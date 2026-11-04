@@ -136,3 +136,10 @@ the [archived ledger](notes/2026-10-12-cluster-status-archive.md).
 <a id="working-tree-joint-mpopepo-cluster-audit-2026-09-28"></a>
 <a id="working-tree-spatial-reuse-2026-09-28"></a>
 <a id="working-tree-trace-only-cluster-evaluation-2026-09-28"></a>
+
+## Isolated FU native dense dispatch, 2026-11-03
+
+Branch `codex/fu-native-dense-als` uses Quimb's existing native dense local
+ALS solve for large Torch/CuPy pair tensors. This fixes the χ=6 CUDA SciPy
+LinearOperator dispatch failure. It is not merged into develop. See the
+[focused validation and ownership record](../../history/2026-11-03-fu-native-dense-als.md).

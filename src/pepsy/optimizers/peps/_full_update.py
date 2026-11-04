@@ -515,7 +515,11 @@ class ReducedPair:
             tol=tolerance, rcond=rcond, solver=controls['solver'],
             monitor_convergence=True,
             initial_factors=(left, transpose(right, (0, 2, 1))),
-            quimb_opts={'contract_optimize': policy, 'enforce_pos': True, 'progbar': False},
+            # Quimb's auto threshold switches large local tensors to a SciPy
+            # LinearOperator, which cannot represent native Torch/CuPy dtypes.
+            # The reduced norm is already dense; keep these local solves native.
+            quimb_opts={'contract_optimize': policy, 'enforce_pos': True,
+                        'dense_solve': True, 'progbar': False},
         )
 
 

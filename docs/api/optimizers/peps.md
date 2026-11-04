@@ -618,6 +618,10 @@ Reduction, PSD projection, and ALS reuse `pepsy.bp.reduced_update`; this path
 does not run BP or use a BP environment. `solver="auto"` delegates to Quimb's
 public ALS fitter, with the existing weighted-QR fallback. `solver="quimb"`
 requires that route, while `solver="qr"` requires weighted least squares.
+Dense Torch/CuPy pair updates explicitly select Quimb's native dense local
+solve. Its automatic policy otherwise switches above 512 tensor entries to
+a SciPy LinearOperator, which cannot handle the native Torch complex dtype.
+This forms the local ALS equation, not the expanded physical-identity metric.
 All new contractions receive Pepsy's Cotengra optimizer. The shared solver
 starts from the target's SVD in the selected basis. Its result is compared against
 the SVD guesses in the same positive metric, retaining the

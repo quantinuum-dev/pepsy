@@ -8,6 +8,9 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- Keep dense Torch/CuPy full-update pair solves on Quimb's native dense ALS
+  path above its automatic 512-element threshold, avoiding SciPy operator dtype errors.
+
 - **Joint PEPO leg updates:** opt into `run(fuse_pepo_legs=True)` to apply
   upper/lower gates on the same bond to one exact target and fit it once.
   Align reversed sites and retain both original gate positions. Reuse SVD/SU
