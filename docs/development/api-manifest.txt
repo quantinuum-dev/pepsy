@@ -43,6 +43,7 @@ MPIRankDiagnostics
 MPIShotError
 MPIShotResult
 MPIShotRunner
+MeasurementBranch
 MeasurementRecord
 MpoChannelEvent
 MpoOptimizer
@@ -180,6 +181,7 @@ draw_symmray_blocks
 draw_symmray_mpo
 draw_symmray_mps
 draw_symmray_peps
+enumerate_measurement_branches
 expec_mpo
 fermi_hubbard_u1u1_gate_stream
 fermi_hubbard_u1u1_hopping_gate_stream

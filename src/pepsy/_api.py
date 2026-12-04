@@ -201,6 +201,8 @@ _SYMBOL_MODULES = {
     "stim_plan_to_gate_stream": ".optimizers",
     "stim_readout_parities": ".optimizers",
     "compile_trajectory_stream": ".optimizers",
+    "enumerate_measurement_branches": ".optimizers",
+    "MeasurementBranch": ".optimizers",
     "run_coalesced_noisy_shots": ".optimizers",
     "run_coalesced_stim_shots": ".optimizers",
     "run_coalesced_trajectory_shots": ".optimizers",

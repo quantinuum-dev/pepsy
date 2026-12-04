@@ -12,6 +12,119 @@ from pepsy.optimizers.stabilizer_tn.operators import pauli_combo_submpo
 pytestmark = [pytest.mark.core, pytest.mark.optional]
 
 
+@pytest.mark.parametrize("subnormal_pivot", [False, True])
+def test_torch_direct_qr_recovers_ill_scaled_factors(subnormal_pivot):
+    """Exercise the Quimb split on QR inputs from two cultivation failures."""
+    torch = pytest.importorskip("torch")
+    from quimb.tensor.decomp import qr_stabilized
+
+    from pepsy import TorchLinalgConfig, backend_torch
+
+    if subnormal_pivot:
+        a = -0.4999999999999999
+        b = -3.987463999926792e-17
+        c = -2.2227587494850775e-162j
+        zero_row = [0, 0, 0, 0]
+        entries = [
+            [-0.5 + 1.2724376887743234e-178j, a - 2.222758749485078e-162j,
+             a + 1.272437688774323e-178j, -a - 1.272437688774323e-178j],
+            zero_row,
+            [0, b + 1.0147598952275332e-194j, b + c, -b - c],
+            zero_row,
+            [0, 0, -5e-324, 5e-324],
+            zero_row,
+            zero_row,
+            zero_row,
+        ]
+    else:
+        a = -5.635362925894617e-132 + 1.0322269502586205e-132j
+        b = -7.718751440188806e-34
+        c = -8.699593140047135e-165 + 1.593500651782085e-165j
+        entries = [
+            [-0.5, -0.5, -0.5, 0.5],
+            [a, a, a, -a],
+            [0, b, 5.04638506981551e-87 - 3.153990668634693e-88j, -b],
+            [0, c, 5.62252958306471e-218 - 1.3972805757420904e-218j, -c],
+        ]
+    x = torch.tensor(entries, dtype=torch.complex128, device="cpu")
+    with TorchLinalgConfig().activated():
+        sim = StabilizerMpsSimulator(2, to_backend=backend_torch(dtype=x.dtype))
+        assert sim.mode == "direct"
+        q, _, r = qr_stabilized(x)
+    torch.testing.assert_close(q @ r, x, rtol=1e-13, atol=1e-14)
+    torch.testing.assert_close(
+        q.mH @ q, torch.eye(4, dtype=x.dtype, device=x.device),
+        rtol=1e-13, atol=1e-13,
+    )
+
+
+@pytest.mark.parametrize("dtype_name", ["complex64", "complex128"])
+def test_torch_direct_qr_phase_handles_subnormal_pivots(dtype_name):
+    torch = pytest.importorskip("torch")
+    from quimb.tensor.decomp import sgn
+
+    from pepsy import backend_torch
+
+    dtype = getattr(torch, dtype_name)
+    StabilizerMpsSimulator(2, to_backend=backend_torch(dtype=dtype))
+    tiny = torch.finfo(dtype).tiny / 16
+    pivots = torch.tensor([0, complex(-tiny, tiny), -2j], dtype=dtype, device="cpu")
+    unit = 2.0 ** -0.5
+    expected = torch.tensor([1, complex(-unit, unit), -1j], dtype=dtype, device="cpu")
+    torch.testing.assert_close(sgn(pivots), expected)
+
+
+def test_torch_svd_recovers_ill_scaled_fit_warm_start():
+    """Exercise the Quimb split on the DMRG2 cultivation warm-start input."""
+    torch = pytest.importorskip("torch")
+    from quimb.tensor.decomp import svd_truncated
+
+    from pepsy import TorchLinalgConfig, backend_torch
+
+    x = torch.tensor(
+        [
+            [1.0000000000000002 - 1.7431527984210484e-32j, -7.676318106267663e-295],
+            [-2.2204460492503126e-16 - 6.106226635438352e-17j, 0],
+            [-6.403622560606764e-98 + 6.714120887169306e-131j, 0],
+            [4.755678635863145e-113 - 2.111536022470393e-145j, 0],
+        ],
+        dtype=torch.complex128,
+        device="cpu",
+    )
+    with TorchLinalgConfig().activated():
+        StabilizerMpsSimulator(2, mode="dmrg2", to_backend=backend_torch(dtype=x.dtype))
+        u, s, vh = svd_truncated(x, absorb=None)
+    torch.testing.assert_close((u * s) @ vh, x, rtol=1e-13, atol=1e-14)
+
+
+@pytest.mark.parametrize("mode", ["dmrg", "dmrg1", "dmrg2", "dmrg3"])
+def test_torch_coefficient_fit_uses_backend_safe_warm_start(mode, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from pepsy import backend_torch
+    from pepsy._internal import quimb as quimb_compat
+
+    monkeypatch.setattr(
+        quimb_compat, "quimb_1d_compression_method_supports_seed", lambda method: False,
+    )
+    settings = dict(chi=2, exact_cooling=False, to_backend=backend_torch(dtype=torch.complex128))
+    gates = [("rxx", 0.37, 0, 3)]
+    direct = StabilizerMpsSimulator(4, **settings).apply(gates)
+    with pytest.warns(RuntimeWarning, match="direct FIT warm start"):
+        fitted = StabilizerMpsSimulator(4, mode=mode, **settings).apply(gates)
+
+    diag = fitted.get_fit_diagnostics()
+    assert diag["fit_init_strategy_requested"] == "guess_src"
+    assert diag["fit_init_strategy"] == "guess_direct"
+    assert diag["guess_method"] == "direct"
+    assert diag["guess_used"]
+    assert fitted.state.max_bond() <= 2
+    a = direct.state.p.to_dense().ravel()
+    b = fitted.state.p.to_dense().ravel()
+    assert b.device.type == "cpu" and b.dtype == torch.complex128
+    fidelity = torch.vdot(a, b).abs().square() / (a.norm().square() * b.norm().square())
+    assert float(fidelity) == pytest.approx(1.0, abs=1e-12)
+
+
 @pytest.mark.parametrize("mode", ["dmrg2", "dmrg3"])
 @pytest.mark.parametrize("fast_path", [False, True])
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])

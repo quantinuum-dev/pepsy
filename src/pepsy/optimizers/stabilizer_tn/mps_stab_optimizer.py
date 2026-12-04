@@ -74,6 +74,7 @@ from ..._internal.random import fit_random_array
 from ..._internal.quimb import (
     quimb_compression_options,
     quimb_1d_compression_cutoff_mode,
+    quimb_fit_guess_method,
     require_quimb_1d_compression_method as _require_quimb_compression_method,
     run_seeded_quimb as _run_seeded_quimb,
 )
@@ -4005,14 +4006,19 @@ class StabilizerMpsSimulator:
     def backend_info(self):
         """Return and cache the live coefficient-MPS backend diagnostics."""
         info = backend_infer(self.state.p)
-        signature = infer_backend_signature(self._state_backend_like())
+        sample = self._state_backend_like()
+        signature = infer_backend_signature(sample)
         if signature != self._backend_signature:
             self._bk_cache.clear()
             self._backend_signature = signature
             self._backend_converter = (
                 self._explicit_backend_converter
-                or infer_backend_converter_from_sample(self._state_backend_like())
+                or infer_backend_converter_from_sample(sample)
             )
+            if info["backend"] == "torch" and sample.device.type == "cpu":
+                from ...backends.linalg_torch import ensure_torch_cpu_linalg_for_simulation
+
+                ensure_torch_cpu_linalg_for_simulation()
         self.backend = info["backend"]
         self.backend_dtype = info["dtype"]
         self.backend_device = info["device"]
@@ -5075,7 +5081,7 @@ class StabilizerMpsSimulator:
         return guess
 
     def _fit_initial_guess(self, p, mpo, where, *, block_size):
-        """Select an isolated FIT guess without changing the live coefficient MPS."""
+        """Return an isolated FIT guess and any compressor used to prepare it."""
         strategy = self._resolved_fit_init_strategy(self.fit_init_strategy)
         if (
             mpo is None
@@ -5084,7 +5090,7 @@ class StabilizerMpsSimulator:
             or self.backend == "symmray"
             or p.isfermionic()
         ):
-            return p
+            return p, None
 
         start, stop = min(where), max(where)
         try:
@@ -5101,10 +5107,10 @@ class StabilizerMpsSimulator:
         # direct/random policies as no-op warm starts once the active bonds
         # are already at their attainable ceilings.
         if at_target and not strategy.startswith("guess_"):
-            return p
+            return p, None
 
         if strategy.startswith("guess_"):
-            method = strategy[len("guess_") :]
+            method = quimb_fit_guess_method(strategy[len("guess_") :], p)
             guess = p.copy(deep=True)
             self._apply_quimb_submpo(
                 guess,
@@ -5114,15 +5120,16 @@ class StabilizerMpsSimulator:
                 max_bond=self.chi,
                 info={},
             )
-            return guess
+            return guess, method
         if strategy in {"random", "random_expand"}:
-            return self._fit_randomized_guess(
+            guess = self._fit_randomized_guess(
                 p,
                 where,
                 block_size=block_size,
                 expand=strategy == "random_expand",
             )
-        return p
+            return guess, None
+        return p, None
 
     def _fit_window_at_rank_targets(self, p, start, stop):
         """Return whether all bonds in a DMRG window have reached their cap."""
@@ -5276,7 +5283,7 @@ class StabilizerMpsSimulator:
         # have exactly this support, so match the ordinary MPS DMRG behavior
         # and fall back to a two-site update locally rather than rejecting a
         # valid ``dmrg3`` run.
-        fit_guess = self._fit_initial_guess(
+        fit_guess, actual_guess_method = self._fit_initial_guess(
             p,
             guess_mpo,
             where,
@@ -5307,22 +5314,16 @@ class StabilizerMpsSimulator:
         resolved_fit_init_strategy = self._resolved_fit_init_strategy(
             self.fit_init_strategy
         )
-        transition_sweeps = self._fit_two_site_transition_sweeps
-        if transition_sweeps is None:
-            transition_sweeps = 1 if self.mode == "dmrg3" else 0
+        if actual_guess_method is not None:
+            resolved_fit_init_strategy = f"guess_{actual_guess_method}"
         guess_method = (
             resolved_fit_init_strategy[len("guess_") :]
             if resolved_fit_init_strategy.startswith("guess_")
             else None
         )
-        guess_used = bool(
-            guess_method is not None
-            and guess_mpo is not None
-            and block_size in {1, 2, 3}
-            and self.chi is not None
-            and self.backend != "symmray"
-            and not p.isfermionic()
-        )
+        transition_sweeps = self._fit_two_site_transition_sweeps
+        if transition_sweeps is None:
+            transition_sweeps = 1 if self.mode == "dmrg3" else 0
         fit.run_gate(
             # Match MpsOptimizer: adjacent pairs inherit the requested budget
             # unless the caller explicitly selects the one-update shortcut.
@@ -5374,7 +5375,7 @@ class StabilizerMpsSimulator:
             "fit_init_strategy": resolved_fit_init_strategy,
             "fit_init_strategy_requested": self.fit_init_strategy,
             "guess_method": guess_method,
-            "guess_used": guess_used,
+            "guess_used": actual_guess_method is not None,
             "target_strategy": target_strategy,
             "cutoff": float(self.cutoff),
             "cutoff_mode": self.cutoff_mode or "rsum2",

@@ -964,10 +964,39 @@ class QR_complex(torch.autograd.Function):
         return _native_qr_backward(A, dQ, dR)
 
 
+def _needs_cpu_linalg_rescale(x, factors, out):
+    """Check for invalid LAPACK factors of finite forward-only inputs."""
+    return (
+        x.device.type == "cpu"
+        and x.is_complex()
+        and out is None
+        and not (torch.is_grad_enabled() and x.requires_grad)
+        and not torch.compiler.is_compiling()
+        and not torch.jit.is_tracing()
+        and not torch._C._are_functorch_transforms_active()
+        and not all(bool(torch.isfinite(factor).all()) for factor in factors)
+        and bool(torch.isfinite(x).all())
+    )
+
+
+def _cpu_linalg_rescale(x):
+    # Raise even the smallest subnormal above the LAPACK safe-minimum range
+    # without rounding normal entries.
+    scale = 2.0 ** (128 if x.dtype == torch.complex128 else 64)
+    if bool(x.abs().amax() > torch.finfo(x.real.dtype).max / scale):
+        return 1.0 / scale
+    return scale
+
+
 def _native_svd(A, *args, **kwargs):
-    """Use native Torch SVD with the thin-factor default expected by Pepsy."""
+    """Use thin native Torch SVD and recover ill-scaled CPU complex inputs."""
     kwargs.setdefault("full_matrices", False)
-    return torch.linalg.svd(A, *args, **kwargs)
+    factors = torch.linalg.svd(A, *args, **kwargs)
+    if not _needs_cpu_linalg_rescale(A, factors, kwargs.get("out")):
+        return factors
+    scale = _cpu_linalg_rescale(A)
+    u, s, vh = torch.linalg.svd(A * scale, *args, **kwargs)
+    return type(factors)((u, s * (1.0 / scale), vh))
 
 
 def _native_svd_configured(A, *args, driver="auto", cpu_svd="torch", **kwargs):
@@ -985,7 +1014,7 @@ def _native_svd_configured(A, *args, driver="auto", cpu_svd="torch", **kwargs):
         )
     if A.is_cuda and driver != "auto":
         kwargs.setdefault("driver", driver)
-    return torch.linalg.svd(A, *args, **kwargs)
+    return _native_svd(A, *args, **kwargs)
 
 
 def _get_native_svd_wrapper(*, driver="auto", cpu_svd="torch"):
@@ -1109,6 +1138,57 @@ def reg_real_qr_torch(*, rank_policy="warn", rank_tol_factor=1.0):
     _register_once("linalg.qr", _get_stabilized_qr_call(QR_real))
 
 
+def _native_torch_qr(A, mode="reduced", *, out=None):
+    """Retry finite, ill-scaled CPU inputs with an exact power-of-two scale."""
+    factors = torch.linalg.qr(A, mode=mode, out=out)
+    if not _needs_cpu_linalg_rescale(A, factors, out):
+        return factors
+
+    scale = _cpu_linalg_rescale(A)
+    q, r = torch.linalg.qr(A * scale, mode=mode)
+    return type(factors)((q, r * (1.0 / scale)))
+
+
+def _torch_qr_phase(x):
+    """Quimb's unit phase with a safe denominator for tiny CPU complex pivots."""
+    if x.device.type == "cpu" and x.is_complex():
+        magnitude = torch.maximum(x.real.abs(), x.imag.abs())
+        limits = torch.finfo(magnitude.dtype)
+        subnormal = (magnitude > 0) & (magnitude < limits.tiny)
+        x = x * torch.where(subnormal, magnitude.new_full((), limits.max), 1.0)
+    zero = x == 0
+    return (x + zero) / (x.abs() + zero)
+
+
+def ensure_torch_cpu_linalg_for_simulation():
+    """Protect Torch CPU simulation while preserving explicit linalg policies."""
+    if ar.get_lib_fn("torch", "linalg.qr") is torch.linalg.qr:
+        reg_complex_qr_torch()
+    svd = ar.get_lib_fn("torch", "linalg.svd")
+    if svd is torch.linalg.svd or (
+        getattr(svd, "__wrapped__", None) is torch.linalg.svd
+        and getattr(svd, "__globals__", {}).get("__name__") == "autoray.autoray"
+    ):
+        reg_native_svd_torch()
+
+    from quimb.tensor.decomp import sgn
+
+    # Quimb's generic phase can yield a nonfinite result even when R is finite.
+    # Probe the upstream generic implementation and keep custom registrations.
+    register = getattr(sgn, "register", None)
+    if (
+        register is None
+        or ar.get_lib_fn("torch", "sgn") is not getattr(sgn, "_default_fn", None)
+    ):
+        return
+    for dtype in (torch.float32, torch.float64):
+        tiny = torch.finfo(dtype).tiny / 16
+        component = torch.full((1,), tiny, dtype=dtype, device="cpu")
+        if not bool(torch.isfinite(sgn(torch.complex(component, component))).all()):
+            register("torch", _torch_qr_phase)
+            break
+
+
 def reg_complex_qr_torch(
     *,
     stabilized=False,
@@ -1122,7 +1202,7 @@ def reg_complex_qr_torch(
     the native Torch operation.
     """
     if not stabilized:
-        _register_once("linalg.qr", torch.linalg.qr)
+        _register_once("linalg.qr", _native_torch_qr)
         return
     _configure_qr_rank_policy(rank_policy, rank_tol_factor)
     _register_once("linalg.qr", _get_stabilized_qr_call(QR_complex_safe))

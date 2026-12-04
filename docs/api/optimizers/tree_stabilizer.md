@@ -104,6 +104,10 @@ centre. After lower-level direct access to the coefficient TTN,
 ``sync_canonicalization()`` explicitly rebuilds that centre before replay
 continues; post-run diagnostics should normally use ``copy()``.
 
+[`enumerate_measurement_branches`](noise.md#enumerating-branches-for-a-fixed-fault)
+replays fixed fault circuits on this simulator and returns the visible records,
+their branch probabilities, and independent states for testing recoveries.
+
 The first milestone supports:
 
 - named and matrix-valued Clifford gates, which update only the tableau;

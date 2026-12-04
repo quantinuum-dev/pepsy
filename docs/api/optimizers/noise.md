@@ -14,6 +14,7 @@ sampling settings (`shots`, `seed`, independent/coalesced replay, and
 | Stim circuit input | `compile_stim_circuit`, `stim_plan_to_gate_stream`, then `engine.compile` / `engine.run` | Unsampled independent Pauli noise in a reusable Pepsy stream |
 | Native correlated/heralded Stim noise | `compile_stim_circuit`, then `run_stim_shots` | Native Stim shot records |
 | Shared noisy prefixes | `run_coalesced_trajectory_shots` / `run_coalesced_stim_shots` | One state per leaf, with a shot count |
+| Fixed fault and all measurement outcomes | `enumerate_measurement_branches` | One conditional state per branch, with its Born probability |
 | Existing prepared optimizer | Shot-aware `optimizer.run(shots=...)` | `NoisyResult` wraps independent or coalesced storage |
 
 These functions are available from `pepsy.optimizers.noise`. Compile a Stim
@@ -46,6 +47,46 @@ Jump to [MPS shots](#shot-aware-mpsoptimizer-api),
 [coalesced ensembles](#exact-coalesced-ensembles-for-rare-noise),
 [MPI](#mpi-shot-ensembles), or
 [custom channels](#user-defined-quantum-trajectories).
+
+### Enumerating branches for a fixed fault
+
+Use `enumerate_measurement_branches(simulator, gates)` with either stabilizer
+tensor network to compare recoveries for a known fault. Insert the fault as an
+ordinary gate. The runner copies the supplied simulator and reuses its current
+state, classical history, and compression settings.
+
+```python
+from pepsy.optimizers import StabilizerMpsSimulator, enumerate_measurement_branches
+
+sim = StabilizerMpsSimulator(2)
+sim.apply([("h", 0), ("t", 0)])
+branches = enumerate_measurement_branches(sim, [
+    ("z", 0),  # Fixed fault on the magic-state qubit.
+    ("h", 1), ("measure", "Z", 1),
+], max_branches=16)
+
+for branch in branches:
+    recovered = branch.optimizer.copy().apply([("z", 0)])
+    print(branch.record, branch.probability, recovered.expectation("Y", 0))
+```
+
+`record` reports the visible bits produced by `gates` in stream order.
+`measurements` includes their stream indices, eigenvalues, and conditional
+probabilities. A bare reset of an entangled qubit can create several states
+with the same visible record. Sum their probabilities to obtain that
+record's weight. To score a recovery, apply the same rule to every state
+with that record. Average the scores using the branch probabilities divided
+by the total probability of the record.
+
+A forced outcome keeps its original probability in the result, so the sum
+of the weights gives the postselection probability at the chosen numerical
+precision. The simulator's forced-measurement tolerance treats conditional
+weights at or below `1e-12` as unresolved. Branch count can grow exponentially
+with the number of random measurements. `max_branches` raises if the live
+frontier exceeds the requested cap. Stochastic noise channels use the shot
+runners above.
+
+### Running noisy shots
 
 ```python
 stream = [

@@ -50,8 +50,11 @@ def scalar_to_host(value):
 
 def diagnostic_scalar(value):
     """Detach bookkeeping while keeping the available real precision."""
-    value = ar.do("stop_gradient", ar.do("real", value))
-    if ar.infer_backend(value) in {"torch", "cupy"}:
+    value = ar.do("real", value)
+    backend = ar.infer_backend(value)
+    if backend not in {"numpy", "builtins"}:
+        value = ar.do("stop_gradient", value)
+    if backend in {"torch", "cupy"}:
         device = getattr(getattr(value, "device", None), "type", None)
         value = ar.astype(value, "float32" if device == "mps" else "float64")
     return value
@@ -102,9 +105,11 @@ def stabilizer_product_eigenstate(vector, *, tol=1e-10):
     cross = xp.conj(vector[0]) * vector[1]
     bloch = xp.stack((2. * xp.real(cross), 2. * xp.imag(cross), weights[0] - weights[1]))
     bloch = bloch / xp.where(norm_sq > tol * tol, norm_sq, 1.)
-    # A classical Stim tableau update needs this small branch decision. The
-    # coefficient tensor and its normalization never leave the device.
-    values = np.asarray(ar.to_numpy(xp.stop_gradient(bloch)))
+    # A classical Stim tableau update needs only these small host scalars.
+    # NumPy has no gradient history to detach.
+    if ar.infer_backend(bloch) != "numpy":
+        bloch = xp.stop_gradient(bloch)
+    values = np.asarray(ar.to_numpy(bloch))
     index = int(np.argmax(np.abs(values)))
     if abs(abs(values[index]) - 1.) > tol or not np.all(np.isfinite(values)):
         return None

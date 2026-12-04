@@ -910,8 +910,8 @@ def test_quimb_torch_split_drivers_stabilize_complex_rank_deficient_block():
 
 
 def test_torch_complex_qr_registration_uses_native_fallback(monkeypatch):
-    """The analytical complex QR rule is not registered through Autoray."""
-    torch = pytest.importorskip("torch")
+    """The default registration uses native QR with a CPU numerical retry."""
+    pytest.importorskip("torch")
     import autoray as ar
     from pepsy.backends import linalg_torch
 
@@ -931,12 +931,12 @@ def test_torch_complex_qr_registration_uses_native_fallback(monkeypatch):
 
     assert len(calls) == 1
     assert calls[0][0][0:2] == ("torch", "linalg.qr")
-    assert linalg_torch._same_callable(calls[0][0][2], torch.linalg.qr)
+    assert calls[0][0][2] is linalg_torch._native_torch_qr
 
 
 def test_register_torch_linalg_complex_uses_native_defaults(monkeypatch):
     """The default complex umbrella registration keeps native linalg."""
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     import autoray as ar
     from pepsy.backends import config, linalg_torch
 
@@ -956,8 +956,28 @@ def test_register_torch_linalg_complex_uses_native_defaults(monkeypatch):
         linalg_torch._REGISTERED_FUNCTIONS.update(original_registered)
 
     registered = {args[1]: args[2] for args, _kwargs in calls}
-    assert linalg_torch._same_callable(registered["linalg.qr"], torch.linalg.qr)
+    assert registered["linalg.qr"] is linalg_torch._native_torch_qr
     assert registered["linalg.svd"].__name__ == "native_svd_gesvd_torch"
+
+
+@pytest.mark.parametrize("name", ["qr", "svd"])
+def test_native_torch_linalg_supports_cpu_complex_vmap(name):
+    torch = pytest.importorskip("torch")
+    import autoray as ar
+
+    from pepsy import TorchLinalgConfig
+
+    generator = torch.Generator(device="cpu").manual_seed(27)
+    x = torch.rand((2, 4, 3), dtype=torch.complex128, device="cpu", generator=generator)
+    with TorchLinalgConfig().activated():
+        factors = torch.vmap(ar.get_lib_fn("torch", f"linalg.{name}"))(x)
+    if name == "qr":
+        q, r = factors
+        reconstructed = q @ r
+    else:
+        u, s, vh = factors
+        reconstructed = (u * s[..., None, :]) @ vh
+    torch.testing.assert_close(reconstructed, x)
 
 
 def test_register_torch_linalg_stabilized_real_is_opt_in(monkeypatch):
@@ -1046,7 +1066,7 @@ def test_register_torch_linalg_passes_qr_policy_to_quimb(monkeypatch):
 
 def test_reset_linalg_registrations_restores_native_torch(monkeypatch):
     """The public reset helper restores native Torch mappings."""
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     import autoray as ar
     from pepsy.backends import config, linalg_torch
 
@@ -1066,7 +1086,7 @@ def test_reset_linalg_registrations_restores_native_torch(monkeypatch):
 
     registered = {args[1]: args[2] for args, _kwargs in calls}
     assert registered["linalg.svd"].__name__ == "native_svd_gesvd_torch"
-    assert linalg_torch._same_callable(registered["linalg.qr"], torch.linalg.qr)
+    assert registered["linalg.qr"] is linalg_torch._native_torch_qr
 
 
 def test_torch_real_qr_rank_policy_error_is_strict():

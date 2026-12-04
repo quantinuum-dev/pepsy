@@ -260,6 +260,7 @@ _EXPECTED_IN_ALL = [
     "ImmediateInjectionReport", "ImmediateProjectionRecord", "MeasurementRecord", "NormEventRecord",
     "StabilizerMpsSettingsAdvice", "StabilizerMpsRunResult",
     "StabilizerTreeRunResult", "StreamAnalysisRecord",
+    "MeasurementBranch", "enumerate_measurement_branches",
     "CoalescedMeasurementRecord", "CoalescedSampleResult", "CoalescedTrajectoryLeaf", "CoalescedTrajectoryResult", "LeakageRecord", "NoisyResult", "NoisyShotResult", "PauliErrorModel", "PauliFault",
     "StimCircuitPlan", "StimDetector", "StimHerald", "StimNoiseSample", "StimObservable", "StimObservableRecord", "StimShotResult", "StimSyndromeRecord",
     "CoherentCrosstalkModel", "TrajectoryChannel", "TrajectoryEvent", "TrajectoryMeasurementRecord", "TrajectoryOutcome", "TrajectoryRecord", "TrajectorySample", "TrajectoryShotResult",
@@ -314,6 +315,7 @@ def test_internal_symbols_not_exported():
 
 
 _CALLABLE_EXPORTS = [
+    "enumerate_measurement_branches",
     "stim_plan_to_gate_stream", "stim_readout_parities",
     "contract_boundary", "contract_flat", "contract_layered", "build_bra_ket", "normalize", "peps_normalize",
     "boundary_norm", "peps_norm", "infidelity", "peps_infidelity", "peps_fidelity",

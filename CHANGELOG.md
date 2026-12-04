@@ -32,6 +32,16 @@ patch versions remain compatible.
   Pauli coordinates. Keep numerical vectors local to the current tensors and
   gauge; document inherited subregions and conservative protected-rank budgets.
 
+- **Stabilizer MPS on Torch CPU** recovers complex QR and SVD factors for
+  ill-scaled inputs and safely extracts the phase of subnormal QR pivots.
+  Finite-bond DMRG uses a direct FIT warm start when Quimb cannot generate
+  backend-native SRC tensors.
+
+- **Stabilizer measurement branches** now expose weighted measurement records
+  and reusable conditional states for fixed-fault MPS and tree circuits.
+  Preserve the simulator's compression settings and support NumPy diagnostics
+  on the default exact-cooling and tree norm-tracking paths.
+
 - **Canonical metadata parity:** add independent, stable `info_c` dictionaries
   to `PauliMPO` and `PauliDMT`, with the same center/synchronization convention
   as `MpoOptimizer`. Reuse validated native gauges, record QR/SVD/DMT centers,

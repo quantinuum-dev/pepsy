@@ -57,15 +57,17 @@ growth or `dmrg3` for a three-site target when the
 active frame window spans at least three sites; `dmrg3` falls back to two-site
 FIT for the common two-qubit window. Legacy STN `dmrg1` retains its two-site
 growth and rank-ceiling latch. Multi-site growth finishes with a one-site
-refinement on multi-site windows, while the SRC guess is kept isolated from
-the exact target construction. On dense backends, the exact coefficient
+refinement on multi-site windows. If Quimb cannot generate backend-native SRC
+tensors, FIT uses a direct-compressed warm start and still fits the exact
+target. On dense backends, the exact coefficient
 sub-MPO is retained as a tagged lazy FIT target layer: the active MPS window
 is canonicalized first, then FIT contracts the MPS and sub-MPO tensors without
 absorbing the operator into an intermediate target MPS. Symmray and fermionic
 routes retain the materialized backend-safe target fallback. The resulting
 `get_fit_diagnostics()` record includes the selected convergence controls.
 `get_fit_diagnostics()` reports the selected block size, growth/refinement
-sweeps, SRC guess method, target representation, and the DMRG1 one-site latch.
+sweeps, requested and effective guess strategy, target representation, and
+the DMRG1 one-site latch.
 
 Adjacent two-site windows honor `n_iter` and the convergence controls in every
 DMRG mode, matching the ordinary MPS engine. With `fit_rtol=None`, the requested
@@ -368,6 +370,11 @@ outside the quantum replay contract.
 
 ## Measurement, reset, and magic-state injection
 
+For deterministic replay of each outcome of a fixed fault circuit, use
+[`enumerate_measurement_branches`](noise.md#enumerating-branches-for-a-fixed-fault).
+Each branch provides its probability and an independent simulator state for
+testing recoveries.
+
 - `measure(pauli, where, *, outcome=None, disentangle=None)` — defaults to
   `disentangle=True`: use certified native Stim collapse, falling back to the
   basis-updating (canonical Lemma-3) form that disentangles the measured
@@ -619,7 +626,10 @@ backend, and user gates/MPOs must be prepared with the same converter before
 they are queued, so the heavy MPS contractions
 (SVD, `swap+split`, sub-MPO application) run on that array backend.  The stim tableau
 (classical Clifford tracking) stays on the CPU.  Constant gate matrices are
-cached per backend/device/dtype. Ordinary compressed unitary replay keeps
+cached per backend/device/dtype. Native QR and SVD on complex Torch CPU
+can retry nonfinite factors at a different scale during simulation. Quimb's
+QR phase calculation also handles subnormal pivots on this path. Ordinary
+compressed unitary replay keeps
 detached norm/log-fidelity scalars on the backend; `get_infidelities()`,
 `get_compression_norm_events()`, and `norm_diagnostics()` materialize Python
 values at readout. `get_infidelities()` retains the historical public list

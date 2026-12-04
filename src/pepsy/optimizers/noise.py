@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from math import prod
 from numbers import Integral
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional
@@ -56,6 +57,7 @@ __all__ = [
     "TrajectoryMeasurementRecord",
     "CoherentCrosstalkModel",
     "LeakageRecord",
+    "MeasurementBranch",
     "TrajectoryChannel",
     "TrajectoryEvent",
     "TrajectoryStreamPlan",
@@ -67,6 +69,7 @@ __all__ = [
     "stim_plan_to_gate_stream",
     "stim_readout_parities",
     "compile_trajectory_stream",
+    "enumerate_measurement_branches",
     "run_coalesced_noisy_shots",
     "run_coalesced_stim_shots",
     "run_coalesced_trajectory_shots",
@@ -995,6 +998,20 @@ class CoalescedMeasurementRecord:
     outcome: int
     probability: float
     reset: bool = False
+
+
+@dataclass(frozen=True)
+class MeasurementBranch:
+    """One conditional simulator state and its probability in the input stream."""
+
+    optimizer: Any
+    probability: float
+    measurements: tuple[CoalescedMeasurementRecord, ...]
+
+    @property
+    def record(self) -> tuple[int, ...]:
+        """Visible measurement bits produced by the replay, in stream order."""
+        return tuple(int(event.outcome < 0) for event in self.measurements)
 
 
 @dataclass(frozen=True)
@@ -4189,6 +4206,10 @@ class _CoalescedBranchCapExceeded(RuntimeError):
     """Internal signal used by auto strategy to restart independently."""
 
 
+# Both stabilizer backends reject forced collapses at this Born probability.
+_FORCED_MEASUREMENT_ATOL = 1e-12
+
+
 def _check_coalesced_optimizer(optimizer):
     """Validate the additional copy contract needed for branch coalescing."""
     _check_trajectory_optimizer(optimizer)
@@ -4281,13 +4302,16 @@ def _split_coalesced_nodes(
     parallel_workers=1,
     parallel_backend="thread",
 ):
-    """Split count-bearing nodes with exact multinomial branch counts."""
+    """Split with multinomial shot counts or enumerate outcomes if rng is None."""
     probabilities = _coalesced_probabilities(probabilities, context=context)
     if len(outcomes) != len(probabilities):
         raise ValueError(f"{context} has mismatched outcomes and probabilities.")
     split = []
     for index, node in enumerate(nodes):
-        counts = rng.multinomial(node.count, probabilities)
+        if rng is None:
+            counts = probabilities > _FORCED_MEASUREMENT_ATOL
+        else:
+            counts = rng.multinomial(node.count, probabilities)
         nonempty = [
             (outcome, float(probability), int(count))
             for outcome, probability, count in zip(outcomes, probabilities, counts)
@@ -4367,6 +4391,8 @@ def _run_coalesced_entries(
         pending = []
 
     for event_index, entry in indexed_entries:
+        if rng is None and not nodes:
+            break
         leakage_parts = _leakage_event_parts(entry)
         if leakage_parts is not None:
             flush()
@@ -4862,6 +4888,8 @@ def _apply_coalesced_measurement(
             checked.append(probabilities[0 if outcome > 0 else 1])
         result = []
         for node, branch_probability in zip(nodes, checked):
+            if rng is None and branch_probability <= _FORCED_MEASUREMENT_ATOL:
+                continue
             apply(node, outcome, branch_probability)
             result.append(node)
         return result
@@ -4917,7 +4945,9 @@ def _coalesced_control_event(
             direct = []
             branch = []
             for node in nodes:
-                if _coalesced_reset_needs_branch(node.optimizer, (site,)):
+                # Enumeration must preserve all hidden reset probabilities and
+                # cannot use the sampled runner's approximate purity shortcut.
+                if rng is None or _coalesced_reset_needs_branch(node.optimizer, (site,)):
                     branch.append(node)
                 else:
                     direct.append(node)
@@ -5069,6 +5099,57 @@ def _coalesced_control_event(
             parallel_backend=parallel_backend,
         )
     return nodes
+
+
+def enumerate_measurement_branches(
+    simulator, gates, *, max_branches=None,
+) -> tuple[MeasurementBranch, ...]:
+    """Replay a fixed circuit on a stabilizer MPS or tree without sampling.
+
+    Start from a copy of ``simulator`` and return a tuple of
+    :class:`MeasurementBranch` objects. The stream may contain unitary gates
+    (including explicit injected faults), Pauli measurements, resets, and
+    record-controlled actions. Forced outcomes act as postselection. The
+    returned probabilities include the cost of postselection and are not
+    rescaled. Branches with the same visible record can arise from hidden
+    reset outcomes; sum their probabilities to marginalize over those outcomes.
+
+    The simulator's normal compression and forced-measurement tolerance apply.
+    An outcome with conditional Born probability at or below ``1e-12`` is
+    treated as unresolved. ``max_branches`` bounds the live branch count and
+    raises if exceeded. Use shot-based replay for stochastic noise entries.
+    """
+    if not _is_stabilizer_trajectory_optimizer(simulator):
+        raise TypeError(
+            "enumerate_measurement_branches requires a StabilizerMpsSimulator "
+            "or StabilizerTreeSimulator."
+        )
+    max_branches = _validate_max_branches(max_branches)
+    plan = compile_trajectory_stream(gates)
+    for entry in plan.entries:
+        parts = MpsOptimizer.control_event_parts(entry)
+        while parts is not None and parts[0] == "conditional":
+            entry = parts[1]["action"]
+            parts = MpsOptimizer.control_event_parts(entry)
+        if (isinstance(entry, TrajectoryEvent)
+                or _trajectory_event_from_stochastic_entry(entry) is not None
+                or _leakage_event_parts(entry) is not None):
+            raise ValueError("Insert fixed faults as gates for measurement branch replay.")
+        if parts is not None and parts[0] == "cap":
+            raise ValueError("Use a forced Pauli measurement to postselect branch replay.")
+
+    node = _copy_coalesced_node(_CoalescedNode(optimizer=simulator, count=1))
+    nodes = _run_coalesced_entries(
+        [node], enumerate(plan.entries), {}, None, max_branches=max_branches,
+    )
+    return tuple(
+        MeasurementBranch(
+            optimizer=node.optimizer,
+            probability=prod((event.probability for event in node.measurements), start=1.0),
+            measurements=tuple(event for event in node.measurements if not event.reset),
+        )
+        for node in nodes
+    )
 
 
 def _coalesced_result(nodes, *, plan=None, retain="all") -> CoalescedTrajectoryResult:

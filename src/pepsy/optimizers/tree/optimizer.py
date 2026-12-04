@@ -7529,7 +7529,10 @@ class TreeOptimizer:
         """Return a detached backend norm and its unmaterialized exponent."""
         squared, exponent = self._norm_components_backend(strip_exponent=True)
         value = ar.do("sqrt", ar.do("abs", ar.do("real", squared)))
-        return ar.do("stop_gradient", value), exponent
+        # NumPy/Python values already have no gradient history.
+        if ar.infer_backend(value) not in {"numpy", "builtins"}:
+            value = ar.do("stop_gradient", value)
+        return value, exponent
 
     def _norm_backend(self):
         """Compute the represented norm without materializing a host scalar."""
