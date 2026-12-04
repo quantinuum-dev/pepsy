@@ -2866,6 +2866,20 @@ def _entry_from_trajectory_outcome(outcome: TrajectoryOutcome | Any, where):
     return (gate, support[0] if len(support) == 1 else support)
 
 
+def _is_identity_mixture_outcome(channel: TrajectoryChannel, outcome: TrajectoryOutcome):
+    """Avoid a lossy MPS update for a stochastic no-op branch.
+
+    Applying an explicit identity matrix can invoke a finite-bond gate
+    compression, so it is not numerically neutral for approximate replay.
+    Built-in Pauli identities are NumPy matrices; leave other payload types
+    on their existing backend-specific path.
+    """
+    gate = outcome.gate
+    return (channel.mode == "mixture" and isinstance(gate, np.ndarray)
+            and gate.ndim == 2 and gate.shape[0] == gate.shape[1]
+            and np.array_equal(gate, np.eye(gate.shape[0], dtype=gate.dtype)))
+
+
 def _sample_trajectory_mixture(channel: TrajectoryChannel, rng):
     """Choose a state-independent random-unitary outcome."""
     probabilities = np.asarray(
@@ -2918,7 +2932,8 @@ def sample_trajectory_stream(
         proposal_probability = float(proposal[index]) if policy is not None else None
         ratio = float(ratios[index])
         weight *= ratio
-        stream.append(_entry_from_trajectory_outcome(outcome, entry.where))
+        if not _is_identity_mixture_outcome(entry.channel, outcome):
+            stream.append(_entry_from_trajectory_outcome(outcome, entry.where))
         records.append(
             TrajectoryRecord(
                 event_index,
@@ -4168,12 +4183,13 @@ def _apply_trajectory_event(
         }
     else:
         norm_event = None
-    _run_trajectory_entries(
-        optimizer,
-        [_entry_from_trajectory_outcome(outcome, event.where)],
-        run_kwargs,
-        non_unitary=non_unitary,
-    )
+    if not _is_identity_mixture_outcome(channel, outcome):
+        _run_trajectory_entries(
+            optimizer,
+            [_entry_from_trajectory_outcome(outcome, event.where)],
+            run_kwargs,
+            non_unitary=non_unitary,
+        )
     if non_unitary:
         _normalize_trajectory_branch(optimizer, event.where, norm_event=norm_event)
     return TrajectoryRecord(
@@ -5751,7 +5767,8 @@ def run_trajectory_shots(
                 for outcome in entry.channel.outcomes
                 if outcome.label == record.label
             )
-            shot_stream.append(_entry_from_trajectory_outcome(outcome, entry.where))
+            if not _is_identity_mixture_outcome(entry.channel, outcome):
+                shot_stream.append(_entry_from_trajectory_outcome(outcome, entry.where))
         flush_pending()
         if magic_context is not None:
             _finish_magic_context(optimizer, magic_context)
@@ -5957,16 +5974,19 @@ def _apply_coalesced_trajectory_outcome(
         }
     else:
         norm_event = None
-    entry = _entry_from_trajectory_outcome(outcome, event.where)
-    _run_trajectory_entries(
-        node.optimizer, (entry,), run_kwargs, non_unitary=non_unitary
-    )
+    identity = _is_identity_mixture_outcome(event.channel, outcome)
+    if not identity:
+        entry = _entry_from_trajectory_outcome(outcome, event.where)
+        _run_trajectory_entries(
+            node.optimizer, (entry,), run_kwargs, non_unitary=non_unitary
+        )
     if non_unitary:
         _normalize_trajectory_branch(
             node.optimizer, event.where, norm_event=norm_event
         )
     node.weight *= float(likelihood_ratio)
-    node.gate_stream.append(entry)
+    if not identity:
+        node.gate_stream.append(entry)
     node.records.append(
         TrajectoryRecord(
             event_index,

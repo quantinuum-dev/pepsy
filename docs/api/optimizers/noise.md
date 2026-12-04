@@ -127,6 +127,12 @@ Supported stochastic entries are:
 - `("pauli_channel2", probs, q0, q1)`, using Stim's 15 non-identity two-qubit Pauli labels
 - `("amplitude_damping", gamma, q)`, sampled with the state-dependent trajectory runner
 
+For the native Pauli entries, the exact identity outcome is recorded in the
+trajectory history but adds no gate to the replay stream. The same no-op
+handling applies to NumPy-backed exact identities in custom fixed mixtures.
+This matters at finite MPS bond dimension: applying a two-site identity as
+an ordinary gate could otherwise invoke an unnecessary compression.
+
 Stateful leakage entries are also Pepsy-native trajectory events:
 
 - `("leakage", p, q)` or `("leak", p, q)` marks `q` leaked with probability `p`

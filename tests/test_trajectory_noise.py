@@ -70,6 +70,41 @@ def test_native_stochastic_pauli_entries_are_gate_stream_events():
     np.testing.assert_allclose(sample.gate_stream[2][0], np.diag([1.0, -1.0]))
 
 
+@pytest.mark.parametrize("strategy", ("independent", "coalesced"))
+def test_no_fault_pauli_outcome_records_without_applying_identity_gate(strategy):
+    """A no-error draw must not add a lossy finite-bond identity update."""
+    stream = [(_X, 0), ("pauli_channel2", {}, 1, 2), (_X, 0)]
+    sample = pepsy.sample_trajectory_stream(stream, seed=5)
+    assert len(sample.gate_stream) == 2
+    assert [record.label for record in sample.records] == ["II"]
+
+    result = pepsy.run_trajectory_shots(
+        lambda: pepsy.MpsOptimizer(
+            qtn.MPS_ghz_state(4, dtype="complex128"),
+            chi=1,
+            mode="direct",
+        ),
+        stream,
+        shots=4,
+        seed=5,
+        strategy=strategy,
+        run_kwargs={"progbar": False},
+    )
+    if strategy == "coalesced":
+        gate_streams = [leaf.gate_stream for leaf in result.leaves]
+        records = [leaf.records for leaf in result.leaves]
+        optimizers = [leaf.optimizer for leaf in result.leaves]
+    else:
+        gate_streams = result.gate_streams
+        records = result.records
+        optimizers = result.optimizers
+    assert all(len(gate_stream) == 2 for gate_stream in gate_streams)
+    assert all(history[0].label == "II" for history in records)
+    reference = qtn.MPS_ghz_state(4, dtype="complex128").to_dense().reshape(-1)
+    for optimizer in optimizers:
+        np.testing.assert_allclose(_statevector(optimizer), reference)
+
+
 def test_mps_optimizer_reuses_coalesced_trajectory_runner():
     """MpsOptimizer owns fresh-state construction and branch reuse."""
     channel = pepsy.TrajectoryChannel.mixture(

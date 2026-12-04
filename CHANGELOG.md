@@ -43,6 +43,11 @@ patch versions remain compatible.
   Preserve the simulator's compression settings and support NumPy diagnostics
   on the default exact-cooling and tree norm-tracking paths.
 
+- **No-error trajectory branches:** record exact identity outcomes of fixed
+  stochastic mixtures without applying an ordinary gate. This prevents an
+  unnecessary finite-bond MPS compression on Pauli no-error draws; independent
+  and coalesced replay now match the clean path when no fault occurs.
+
 - **Canonical metadata parity:** add independent, stable `info_c` dictionaries
   to `PauliMPO` and `PauliDMT`, with the same center/synchronization convention
   as `MpoOptimizer`. Reuse validated native gauges, record QR/SVD/DMT centers,
