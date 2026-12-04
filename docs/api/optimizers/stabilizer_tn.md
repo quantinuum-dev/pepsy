@@ -626,10 +626,11 @@ backend, and user gates/MPOs must be prepared with the same converter before
 they are queued, so the heavy MPS contractions
 (SVD, `swap+split`, sub-MPO application) run on that array backend.  The stim tableau
 (classical Clifford tracking) stays on the CPU.  Constant gate matrices are
-cached per backend/device/dtype. Native QR and SVD on complex Torch CPU
-can retry nonfinite factors at a different scale during simulation. Quimb's
-QR phase calculation also handles subnormal pivots on this path. Ordinary
-compressed unitary replay keeps
+cached per backend/device/dtype. Eager, forward-only native QR and SVD on
+complex Torch CPU retry nonfinite factors with power-of-two scaling per matrix.
+The same SVD driver also retries native convergence errors for finite inputs.
+Quimb's QR phase calculation handles extreme finite pivots on this path.
+Ordinary compressed unitary replay keeps
 detached norm/log-fidelity scalars on the backend; `get_infidelities()`,
 `get_compression_norm_events()`, and `norm_diagnostics()` materialize Python
 values at readout. `get_infidelities()` retains the historical public list

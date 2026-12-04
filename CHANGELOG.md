@@ -33,7 +33,8 @@ patch versions remain compatible.
   gauge; document inherited subregions and conservative protected-rank budgets.
 
 - **Stabilizer MPS on Torch CPU** recovers complex QR and SVD factors for
-  ill-scaled inputs and safely extracts the phase of subnormal QR pivots.
+  ill-scaled inputs, including mixed-scale batches and native SVD convergence
+  errors. Phase extraction handles subnormal and large finite QR pivots.
   Finite-bond DMRG uses a direct FIT warm start when Quimb cannot generate
   backend-native SRC tensors.
 

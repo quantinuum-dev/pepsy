@@ -48,7 +48,10 @@ def _same_callable(left, right):
 
 def _register_once(name, function):
     """Register one Torch autoray function once per active implementation."""
-    if _same_callable(_REGISTERED_FUNCTIONS.get(name), function):
+    if (
+        _same_callable(_REGISTERED_FUNCTIONS.get(name), function)
+        and _same_callable(ar.get_lib_fn("torch", name), function)
+    ):
         return
     ar.register_function("torch", name, function)
     _REGISTERED_FUNCTIONS[name] = function
@@ -964,8 +967,8 @@ class QR_complex(torch.autograd.Function):
         return _native_qr_backward(A, dQ, dR)
 
 
-def _needs_cpu_linalg_rescale(x, factors, out):
-    """Check for invalid LAPACK factors of finite forward-only inputs."""
+def _can_rescale_cpu_linalg(x, out):
+    """Keep data-dependent LAPACK recovery on eager forward-only inputs."""
     return (
         x.device.type == "cpu"
         and x.is_complex()
@@ -974,29 +977,55 @@ def _needs_cpu_linalg_rescale(x, factors, out):
         and not torch.compiler.is_compiling()
         and not torch.jit.is_tracing()
         and not torch._C._are_functorch_transforms_active()
-        and not all(bool(torch.isfinite(factor).all()) for factor in factors)
-        and bool(torch.isfinite(x).all())
     )
 
 
-def _cpu_linalg_rescale(x):
-    # Raise even the smallest subnormal above the LAPACK safe-minimum range
-    # without rounding normal entries.
-    scale = 2.0 ** (128 if x.dtype == torch.complex128 else 64)
-    if bool(x.abs().amax() > torch.finfo(x.real.dtype).max / scale):
-        return 1.0 / scale
-    return scale
+def _cpu_linalg_rescale(x, factors=None):
+    """Choose a representable power-of-two scale independently per matrix."""
+    magnitude = torch.maximum(x.real.abs(), x.imag.abs())
+    peaks = magnitude.amax(dim=(-2, -1), keepdim=True)
+    _, exponents = torch.frexp(peaks)
+    boost, max_power = (128, 1023) if x.dtype == torch.complex128 else (64, 127)
+    # Lift matrices whose entire norm is tiny further than matrices with a
+    # tiny pivot. Leave room for the norm of a matrix with a large entry.
+    shifts = (-exponents).clamp(min=boost, max=max_power)
+    shifts = torch.minimum(shifts, max_power + 1 - boost - exponents)
+    if factors is not None and x.ndim > 2:
+        # Keep the scale of batch members whose first factorization succeeded.
+        valid = torch.ones(x.shape[:-2], dtype=torch.bool, device=x.device)
+        for factor in factors:
+            if factor.numel():
+                valid &= torch.isfinite(factor).flatten(x.ndim - 2).all(dim=-1)
+        shifts = shifts.masked_fill(valid[..., None, None], 0)
+    return torch.ldexp(torch.ones_like(peaks), shifts)
+
+
+def _needs_cpu_linalg_rescale(x, factors):
+    """Check for invalid LAPACK factors of finite inputs."""
+    return (
+        not all(bool(torch.isfinite(factor).all()) for factor in factors)
+        and bool(torch.isfinite(x).all())
+    )
 
 
 def _native_svd(A, *args, **kwargs):
     """Use thin native Torch SVD and recover ill-scaled CPU complex inputs."""
     kwargs.setdefault("full_matrices", False)
-    factors = torch.linalg.svd(A, *args, **kwargs)
-    if not _needs_cpu_linalg_rescale(A, factors, kwargs.get("out")):
-        return factors
-    scale = _cpu_linalg_rescale(A)
-    u, s, vh = torch.linalg.svd(A * scale, *args, **kwargs)
-    return type(factors)((u, s * (1.0 / scale), vh))
+    if not _can_rescale_cpu_linalg(A, kwargs.get("out")):
+        return torch.linalg.svd(A, *args, **kwargs)
+    try:
+        factors = torch.linalg.svd(A, *args, **kwargs)
+    except torch.linalg.LinAlgError:
+        if not bool(torch.isfinite(A).all()):
+            raise
+        factors = None
+    else:
+        if not _needs_cpu_linalg_rescale(A, factors):
+            return factors
+    scale = _cpu_linalg_rescale(A, factors)
+    factors = torch.linalg.svd(A * scale, *args, **kwargs)
+    u, s, vh = factors
+    return type(factors)((u, s * scale.reciprocal().squeeze(-1), vh))
 
 
 def _native_svd_configured(A, *args, driver="auto", cpu_svd="torch", **kwargs):
@@ -1141,36 +1170,31 @@ def reg_real_qr_torch(*, rank_policy="warn", rank_tol_factor=1.0):
 def _native_torch_qr(A, mode="reduced", *, out=None):
     """Retry finite, ill-scaled CPU inputs with an exact power-of-two scale."""
     factors = torch.linalg.qr(A, mode=mode, out=out)
-    if not _needs_cpu_linalg_rescale(A, factors, out):
+    if not _can_rescale_cpu_linalg(A, out) or not _needs_cpu_linalg_rescale(A, factors):
         return factors
 
-    scale = _cpu_linalg_rescale(A)
+    scale = _cpu_linalg_rescale(A, factors)
     q, r = torch.linalg.qr(A * scale, mode=mode)
-    return type(factors)((q, r * (1.0 / scale)))
+    return type(factors)((q, r * scale.reciprocal()))
 
 
 def _torch_qr_phase(x):
-    """Quimb's unit phase with a safe denominator for tiny CPU complex pivots."""
+    """Quimb's unit phase without overflow or underflow on CPU complex pivots."""
     if x.device.type == "cpu" and x.is_complex():
         magnitude = torch.maximum(x.real.abs(), x.imag.abs())
         limits = torch.finfo(magnitude.dtype)
         subnormal = (magnitude > 0) & (magnitude < limits.tiny)
-        x = x * torch.where(subnormal, magnitude.new_full((), limits.max), 1.0)
+        scale = torch.where(
+            magnitude > limits.max / 2, magnitude.new_full((), 0.5), magnitude.new_ones(()),
+        )
+        scale = torch.where(subnormal, magnitude.new_full((), limits.max), scale)
+        x = x * scale
     zero = x == 0
     return (x + zero) / (x.abs() + zero)
 
 
-def ensure_torch_cpu_linalg_for_simulation():
-    """Protect Torch CPU simulation while preserving explicit linalg policies."""
-    if ar.get_lib_fn("torch", "linalg.qr") is torch.linalg.qr:
-        reg_complex_qr_torch()
-    svd = ar.get_lib_fn("torch", "linalg.svd")
-    if svd is torch.linalg.svd or (
-        getattr(svd, "__wrapped__", None) is torch.linalg.svd
-        and getattr(svd, "__globals__", {}).get("__name__") == "autoray.autoray"
-    ):
-        reg_native_svd_torch()
-
+def ensure_quimb_torch_qr_phase():
+    """Repair Quimb's default Torch QR phase when its runtime probe fails."""
     from quimb.tensor.decomp import sgn
 
     # Quimb's generic phase can yield a nonfinite result even when R is finite.
@@ -1182,9 +1206,11 @@ def ensure_torch_cpu_linalg_for_simulation():
     ):
         return
     for dtype in (torch.float32, torch.float64):
-        tiny = torch.finfo(dtype).tiny / 16
-        component = torch.full((1,), tiny, dtype=dtype, device="cpu")
-        if not bool(torch.isfinite(sgn(torch.complex(component, component))).all()):
+        limits = torch.finfo(dtype)
+        component = torch.tensor([limits.tiny / 16, limits.max], dtype=dtype, device="cpu")
+        phase = sgn(torch.complex(component, component))
+        unit = 2.0 ** -0.5
+        if not torch.allclose(phase, torch.full_like(phase, complex(unit, unit))):
             register("torch", _torch_qr_phase)
             break
 

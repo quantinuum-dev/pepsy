@@ -467,17 +467,21 @@ def test_torch_linalg_registration_is_idempotent(monkeypatch):
     from pepsy.backends import linalg_torch
 
     calls = []
+    register = ar.register_function
+    original_svd = ar.get_lib_fn("torch", "linalg.svd")
     original_registered = dict(linalg_torch._REGISTERED_FUNCTIONS)
     linalg_torch._REGISTERED_FUNCTIONS.pop("linalg.svd", None)
-    monkeypatch.setattr(
-        ar,
-        "register_function",
-        lambda *args, **kwargs: calls.append((args, kwargs)),
-    )
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return register(*args, **kwargs)
+
+    monkeypatch.setattr(ar, "register_function", spy)
     try:
         linalg_torch.reg_real_svd_torch()
         linalg_torch.reg_real_svd_torch()
     finally:
+        register("torch", "linalg.svd", original_svd)
         linalg_torch._REGISTERED_FUNCTIONS.clear()
         linalg_torch._REGISTERED_FUNCTIONS.update(original_registered)
 
@@ -491,18 +495,22 @@ def test_torch_linalg_registration_can_switch_svd_modes(monkeypatch):
     from pepsy.backends import linalg_torch
 
     calls = []
+    register = ar.register_function
+    original_svd = ar.get_lib_fn("torch", "linalg.svd")
     original_registered = dict(linalg_torch._REGISTERED_FUNCTIONS)
     linalg_torch._REGISTERED_FUNCTIONS.pop("linalg.svd", None)
-    monkeypatch.setattr(
-        ar,
-        "register_function",
-        lambda *args, **kwargs: calls.append((args, kwargs)),
-    )
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return register(*args, **kwargs)
+
+    monkeypatch.setattr(ar, "register_function", spy)
     try:
         linalg_torch.reg_real_svd_torch()
         linalg_torch.reg_rel_svd_torch()
         linalg_torch.reg_rel_svd_torch()
     finally:
+        register("torch", "linalg.svd", original_svd)
         linalg_torch._REGISTERED_FUNCTIONS.clear()
         linalg_torch._REGISTERED_FUNCTIONS.update(original_registered)
 

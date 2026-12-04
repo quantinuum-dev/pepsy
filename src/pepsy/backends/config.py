@@ -48,9 +48,9 @@ class TorchLinalgConfig:
     stabilized : bool, default=False
         Use Pepsy's relative-regularized SVD VJP and the configured QR policy.
         Set this to ``True`` for Torch autodiff through difficult or
-        rank-deficient tensor-network splits. The default keeps native Torch
-        forward and backward behavior and is the recommended setting for
-        ordinary non-differentiable simulation.
+        rank-deficient tensor-network splits. The default uses native Torch
+        factorization and derivatives. Eager forward-only complex CPU splits
+        can retry ill-scaled inputs in the same native routines.
     svd_driver : {"auto", "gesvdj", "gesvda", "gesvd"}, default="gesvd"
         CUDA cuSOLVER driver. Pepsy defaults to the exact ``"gesvd"`` route;
         ``"auto"`` leaves the choice to Torch and ``"gesvdj"`` remains an
@@ -252,6 +252,29 @@ class TorchLinalgConfig:
 def get_torch_linalg_config():
     """Return the last Pepsy Torch linalg policy, or ``None`` if unknown."""
     return _ACTIVE_TORCH_LINALG_CONFIG
+
+
+def _ensure_torch_cpu_linalg_for_simulation():
+    """Install forward recovery for native dispatch without replacing custom rules."""
+    from . import linalg_torch as lr
+
+    raw_qr = ar.get_lib_fn("torch", "linalg.qr") is torch.linalg.qr
+    svd = ar.get_lib_fn("torch", "linalg.svd")
+    raw_svd = svd is torch.linalg.svd or (
+        getattr(svd, "__wrapped__", None) is torch.linalg.svd
+        and getattr(svd, "__globals__", {}).get("__name__") == "autoray.autoray"
+    )
+    if raw_qr and raw_svd and get_torch_linalg_config() is None:
+        TorchLinalgConfig(svd_driver="auto").register()
+    elif raw_qr or raw_svd:
+        # An advanced caller can override just one Autoray function. Keep that
+        # explicit mapping, and leave any configured driver intact.
+        if raw_qr:
+            lr.reg_complex_qr_torch()
+        if raw_svd:
+            options = get_torch_linalg_config() or TorchLinalgConfig(svd_driver="auto")
+            lr.reg_native_svd_torch(svd_driver=options.svd_driver, cpu_svd=options.cpu_svd)
+    lr.ensure_quimb_torch_qr_phase()
 
 
 def _register_tn_autodiff_linalg(backend, *states, torch_config=None):

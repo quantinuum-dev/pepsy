@@ -59,7 +59,7 @@ def test_torch_direct_qr_recovers_ill_scaled_factors(subnormal_pivot):
 
 
 @pytest.mark.parametrize("dtype_name", ["complex64", "complex128"])
-def test_torch_direct_qr_phase_handles_subnormal_pivots(dtype_name):
+def test_torch_direct_qr_phase_handles_extreme_pivots(dtype_name):
     torch = pytest.importorskip("torch")
     from quimb.tensor.decomp import sgn
 
@@ -67,11 +67,73 @@ def test_torch_direct_qr_phase_handles_subnormal_pivots(dtype_name):
 
     dtype = getattr(torch, dtype_name)
     StabilizerMpsSimulator(2, to_backend=backend_torch(dtype=dtype))
-    tiny = torch.finfo(dtype).tiny / 16
-    pivots = torch.tensor([0, complex(-tiny, tiny), -2j], dtype=dtype, device="cpu")
+    limits = torch.finfo(dtype)
+    tiny = limits.tiny / 16
+    pivots = torch.tensor(
+        [0, complex(-tiny, tiny), -2j, complex(limits.max, limits.max)],
+        dtype=dtype, device="cpu",
+    )
     unit = 2.0 ** -0.5
-    expected = torch.tensor([1, complex(-unit, unit), -1j], dtype=dtype, device="cpu")
+    expected = torch.tensor(
+        [1, complex(-unit, unit), -1j, complex(unit, unit)], dtype=dtype, device="cpu",
+    )
     torch.testing.assert_close(sgn(pivots), expected)
+
+
+@pytest.mark.parametrize("dtype_name, large_power", [("complex64", 95), ("complex128", 970)])
+def test_torch_qr_recovers_mixed_scale_batch(dtype_name, large_power):
+    torch = pytest.importorskip("torch")
+    import autoray as ar
+
+    from pepsy import TorchLinalgConfig
+
+    dtype = getattr(torch, dtype_name)
+    zero = torch.zeros((), dtype=torch.empty((), dtype=dtype, device="cpu").real.dtype)
+    tiny = torch.nextafter(zero, torch.ones_like(zero)) * 16
+    identity = torch.eye(4, dtype=dtype, device="cpu")
+    x = torch.stack([torch.full_like(identity, tiny), identity * 2.0**large_power])
+    with TorchLinalgConfig().activated():
+        q, r = ar.do("linalg.qr", x)
+    torch.testing.assert_close(q @ r, x, rtol=1e-6, atol=0)
+    torch.testing.assert_close(q.mH @ q, identity.expand_as(q), rtol=1e-6, atol=1e-6)
+
+
+def test_torch_svd_retries_native_linalg_error(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import autoray as ar
+
+    from pepsy import TorchLinalgConfig
+
+    native = torch.linalg.svd
+    x = torch.tensor([[1j, 2], [3, 4j], [5, 6j]], dtype=torch.complex128, device="cpu")
+
+    def fail_unscaled(matrix, *args, **kwargs):
+        if matrix is x:
+            raise torch.linalg.LinAlgError("SVD failed to converge")
+        return native(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(torch.linalg, "svd", fail_unscaled)
+    with TorchLinalgConfig().activated():
+        u, s, vh = ar.do("linalg.svd", x)
+    torch.testing.assert_close((u * s) @ vh, x, rtol=1e-13, atol=1e-13)
+
+
+def test_torch_cpu_simulation_preserves_explicit_linalg_policy():
+    torch = pytest.importorskip("torch")
+    import autoray as ar
+
+    from pepsy import TorchLinalgConfig, backend_torch, get_torch_linalg_config
+
+    config = TorchLinalgConfig(stabilized=True)
+    with config.activated():
+        names = ("linalg.qr", "linalg.svd")
+        before = [ar.get_lib_fn("torch", name) for name in names]
+        StabilizerMpsSimulator(2, to_backend=backend_torch(dtype=torch.complex128))
+        assert get_torch_linalg_config() is config
+        assert all(ar.get_lib_fn("torch", name) is func for name, func in zip(names, before))
+        ar.register_function("torch", "linalg.qr", torch.linalg.qr)
+        config.register()
+        assert ar.get_lib_fn("torch", "linalg.qr") is before[0]
 
 
 def test_torch_svd_recovers_ill_scaled_fit_warm_start():

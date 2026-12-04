@@ -3999,9 +3999,8 @@ class StabilizerMpsSimulator:
 
     def _state_backend_like(self):
         """Return a representative live coefficient-MPS array."""
-        for tensor in getattr(self.state.p, "tensors", ()):
-            return tensor.data
-        return None
+        tensor = next(iter(self.state.p), None)
+        return None if tensor is None else tensor.data
 
     def backend_info(self):
         """Return and cache the live coefficient-MPS backend diagnostics."""
@@ -4015,10 +4014,10 @@ class StabilizerMpsSimulator:
                 self._explicit_backend_converter
                 or infer_backend_converter_from_sample(sample)
             )
-            if info["backend"] == "torch" and sample.device.type == "cpu":
-                from ...backends.linalg_torch import ensure_torch_cpu_linalg_for_simulation
+            if info["backend"] == "torch" and sample.device.type == "cpu" and sample.is_complex():
+                from ...backends.config import _ensure_torch_cpu_linalg_for_simulation
 
-                ensure_torch_cpu_linalg_for_simulation()
+                _ensure_torch_cpu_linalg_for_simulation()
         self.backend = info["backend"]
         self.backend_dtype = info["dtype"]
         self.backend_device = info["device"]
@@ -5110,7 +5109,7 @@ class StabilizerMpsSimulator:
             return p, None
 
         if strategy.startswith("guess_"):
-            method = quimb_fit_guess_method(strategy[len("guess_") :], p)
+            method = quimb_fit_guess_method(strategy[len("guess_") :], next(iter(p)).data)
             guess = p.copy(deep=True)
             self._apply_quimb_submpo(
                 guess,
