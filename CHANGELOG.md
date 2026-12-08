@@ -8,6 +8,14 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
+  geometry-aware patch density matrices, and selected observable penalties.
+  Reuse ordinary FIT, Cotengra contraction paths, and compiled JAX host-solver
+  derivatives across compatible steps. Add a 1D transverse-field Ising
+  comparison against global FIT and exact propagation, with trust-region
+  refiners and optional Hessian-vector product budgets. Add a local-first
+  fit with a density-error budget for fidelity recovery.
+
 - **Lattice-DMT transport benchmark:** add the decoupled-chain Fig. 2 physics
   from arXiv:2610.40776, traceless energy-operator evolution, physical-path versus
   chain protection, independent sparse typicality and exact small references,

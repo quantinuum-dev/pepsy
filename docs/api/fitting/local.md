@@ -30,6 +30,91 @@ settings. Choose `backend="jax"` for a full-chain JAX wrapper or
 `backend="torch"` for Torch; the returned wrapper snapshots the inputs and
 does not mutate `fit.p`.
 
+## DensityFit for MPO time steps
+
+`DensityFit` compresses a time step $W|\psi\rangle$ into a normalized MPS at a
+specified bond cap. The exact target for compression keeps the MPO and MPS as
+separate layers. A bounded zip-up guess and ordinary FIT initialize the solve.
+Autodiff then updates the candidate tensors at fixed ranks.
+
+```python
+import quimb.tensor as qtn
+
+from pepsy.fitting import DensityFit
+
+# H and O are FirstDegreeMPO objects. O is the observable to protect.
+# psi is a dense open-boundary MPS.
+W = H.exp(-1j * dt, order=3).to_mpo()
+O_mpo = O.to_mpo()
+fit = DensityFit(max_bond=32, patch_size=3, observables=[(O_mpo, 1.0)])
+for _ in range(n_steps):
+    psi, info = fit.run(psi, W, return_info=True)
+    measured = qtn.expec_TN_1D(psi.H, O_mpo, psi).real
+```
+
+For the normalized post-step target $\phi$ and normalized candidate $v$,
+the objective is
+
+$$
+\mathcal L(v)=
+{\color{blue}1-|\langle\phi|v\rangle|^2}
++{\color{purple}\frac{\lambda}{|\mathcal A|}\sum_{A\in\mathcal A}
+    \|\rho_A(\phi)-\rho_A(v)\|_F^2}
++\sum_j w_j|\langle G_j\rangle_\phi-\langle G_j\rangle_v|^2.
+$$
+
+Here $\lambda$ is `density_weight` and `observables` holds the MPOs $G_j$
+and their nonnegative weights. `run` and `observables` accept both compiled
+Quimb MPOs and `FirstDegreeMPO` objects. Compile once when reusing an operator
+across steps as in the example above. Each observable value is matched to
+the post-step target before compression. To also protect its instantaneous
+rate of change, add `H.commutator(O).scale(1j).to_mpo()` as another observable.
+By default $\mathcal A$ is the set of
+consecutive `patch_size` windows. For a lattice ordered as an MPS, pass
+physical patches mapped to zero-based MPS indices via `patches`, for example
+`patches=[(0, 1, 4), (1, 2, 5)]`. The contractions reuse left and right
+environments and cache the post-step targets for that call. The returned
+diagnostics include fidelity, density error, weighted observable error and
+loss before and after the autodiff refinement.
+
+Set `local_slack=0.05` to fit the patch densities first, then recover global
+fidelity with an error budget of 5% above the local fit. For the local fit
+$v_{\rm loc}$ and slack $s$, the recovery accepts candidates with
+
+$$
+{\color{purple}E_{\rm loc}(v)}\le (1+s)E_{\rm loc}(v_{\rm loc}).
+$$
+
+Recovery searches the tensor-parameter path from $v_{\rm loc}$ toward
+ordinary FIT and keeps the best feasible global score it evaluated. Configured
+observable penalties contribute to that score. In this mode, `density_weight`
+scales the first solve. `local_reference_fidelity`,
+`local_reference_density_error`, and `local_density_limit` describe the
+reference and bound for each step. Set `local_slack=0` for a zero-slack fit.
+
+The default contraction planner is a single reusable Cotengra optimizer from
+[Pepsy's planner builder](../tensors/contractions.md#reusable-path-optimization).
+Pass `contraction_opt` to reuse an existing planner or choose a strategy such
+as `"greedy"`. The backward environment sweep uses that same planner.
+
+Use `n_steps=0` to return the ordinary FIT baseline while measuring the same
+loss. The default SciPy solver uses L-BFGS-B. Pass
+`solver_options={"method": "trust-krylov"}` to use the same loss with a
+trust-region solver. `trust-ncg` is also supported. Set
+`max_hessian_products` in `solver_options` to cap the work inside each
+time-step solve. `solver_reason` reports why refinement stopped. NumPy
+inputs use JAX internally and return NumPy.
+Dense JAX and Torch inputs retain their backend. Each call builds its
+targets from fresh data, and the MPO and input MPS are fixed during autodiff.
+The JAX SciPy and NLopt paths reuse compiled derivatives when the tensor
+layout and patch supports are unchanged. The MPO tensors, input MPS,
+observable tensors and target values enter the compiled loss as fresh data.
+`reused_loss_layout` reports whether the call reused the previous layout.
+
+The [1D Ising example](../../../examples/density_fit_tfim.py) compares the
+fits with a common time-step MPO and exact Hamiltonian propagation. Set
+`--four-site-weight` to include the central four-site correlation in the fit.
+
 ## Functional JAX fitting
 
 `make_jax_fit(target, p, ...)` reconstructs a fresh `FIT` on every call and

@@ -219,6 +219,29 @@ def test_jax_scipy_second_order_callbacks(method):
     np.testing.assert_allclose(result.params["x"], [0., 0.], atol=1e-7)
 
 
+@pytest.mark.parametrize("method", ["trust-krylov", "trust-ncg"])
+def test_jax_trust_region_respects_hessian_product_budget(method, monkeypatch):
+    pytest.importorskip("scipy")
+    original = gradient._JaxHostProblem.hessp
+    calls = []
+
+    def hessp(problem, vector, direction):
+        calls.append(1)
+        return original(problem, vector, direction)
+
+    monkeypatch.setattr(gradient._JaxHostProblem, "hessp", hessp)
+    loss = lambda p: (jnp.array([1., 9., 100.]) * p["x"] ** 2).sum()
+    params = {"x": jnp.array([3., -2., 1.])}
+    result = GradientOptimizer(
+        solver=f"scipy-{method}", n_steps=40, options={"max_hessian_products": 2},
+    ).run(params_init=params, loss_fn=loss)
+
+    assert len(calls) == 2
+    assert result.convergence_reason == "hessian_product_budget"
+    assert float(loss(result.params)) == pytest.approx(result.final_loss)
+    assert result.final_loss <= float(loss(params))
+
+
 def test_jax_host_callbacks_reject_nonscalar_and_nonreal_losses():
     initial = jax.device_put(jnp.array([1., 2.]), jax.devices("cpu")[0])
     problem = gradient._host_problem([("x", initial)], lambda p: p["x"])

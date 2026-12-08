@@ -76,6 +76,10 @@ JIT-compatible; neither Torch nor Optax is required for the JAX host-solver path
 JAX parameters must share one device. Floating/complex dtype, shape and device
 are preserved, and complex values are packed as real/imaginary coordinates.
 SciPy's second-order methods use native JAX Hessians or Hessian-vector products.
+For `trust-krylov`, `trust-ncg`, or `Newton-CG`, set `max_hessian_products`
+in the solver options to cap Hessian-vector products across a solve. The
+solver reports `hessian_product_budget` when it reaches the budget and
+returns the best finite point it evaluated.
 Enable JAX x64 before constructing float64/complex128 parameters if needed.
 Native JAX/Optax updates conjugate JAX's complex derivative to obtain the
 descent direction. Losses must be scalar and real within absolute imaginary

@@ -5,12 +5,16 @@ from __future__ import annotations
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import import_module
 from typing import Any
 
 import autoray as ar
 import numpy as np
 from tqdm.auto import tqdm
+
+from .._internal.validation import normalize_integer
+
 try:
     import torch
 except ImportError:  # pragma: no cover - optional dependency
@@ -1083,6 +1087,57 @@ class _TorchHostProblem:
         return _evaluate_hessp(vector, direction, self.specs, self.loss_fn)
 
 
+@dataclass(frozen=True, eq=False)
+class _LossWithData:
+    """Bind numeric data without making it part of a JAX compilation key."""
+
+    function: Callable
+    data: tuple
+
+    def __call__(self, params):
+        return self.function(params, *self.data)
+
+
+def _jax_host_evaluators(loss_fn, specs):
+    jax, jnp = _require_jax()
+
+    def unpack(vector):
+        params = {}
+        offset = 0
+        for name, shape, size, dtype, is_complex in specs:
+            value = vector[offset:offset + size]
+            offset += size
+            if is_complex:
+                value = value + 1j * vector[offset:offset + size]
+                offset += size
+            params[name] = value.astype(dtype).reshape(shape)
+        return params
+
+    def loss_with_imag(vector, data):
+        loss = jnp.asarray(loss_fn(unpack(vector), *data))
+        if loss.ndim != 0:
+            raise _LossContractError("loss_fn must return a scalar")
+        return loss.real, loss.imag
+
+    def real_loss(vector, data):
+        return loss_with_imag(vector, data)[0]
+
+    grad_fn = jax.grad(real_loss)
+
+    def hessp(vector, direction, data):
+        return jax.jvp(lambda x: grad_fn(x, data), (vector,), (direction,))[1]
+
+    return (
+        unpack,
+        jax.jit(jax.value_and_grad(loss_with_imag, has_aux=True)),
+        jax.jit(jax.hessian(real_loss)),
+        jax.jit(hessp),
+    )
+
+
+_cached_jax_host_evaluators = lru_cache(maxsize=8)(_jax_host_evaluators)
+
+
 class _JaxHostProblem:
     """Pack real coordinates on the host; differentiate on the JAX device.
 
@@ -1116,42 +1171,19 @@ class _JaxHostProblem:
                 parts.append(host.imag.astype(np.float64))
         self.x0 = np.concatenate(parts) if parts else np.empty(0, dtype=np.float64)
 
-        def unpack(vector):
-            params = {}
-            offset = 0
-            for name, shape, size, dtype, is_complex in self.specs:
-                value = vector[offset:offset + size]
-                offset += size
-                if is_complex:
-                    value = value + 1j * vector[offset:offset + size]
-                    offset += size
-                params[name] = value.astype(dtype).reshape(shape)
-            return params
-
-        self.unpack = unpack
-
-        def loss_with_imag(vector):
-            loss = jnp.asarray(loss_fn(unpack(vector)))
-            if loss.ndim != 0:
-                raise _LossContractError("loss_fn must return a scalar")
-            return loss.real, loss.imag
-
-        self.evaluate = jax.jit(jax.value_and_grad(loss_with_imag, has_aux=True))
-        def real_loss(vector):
-            return loss_with_imag(vector)[0]
-
-        self.evaluate_hessian = jax.jit(jax.hessian(real_loss))
-        grad_fn = jax.grad(real_loss)
-        self.evaluate_hessp = jax.jit(
-            lambda vector, direction: jax.jvp(grad_fn, (vector,), (direction,))[1]
-        )
+        self.data = loss_fn.data if isinstance(loss_fn, _LossWithData) else ()
+        if isinstance(loss_fn, _LossWithData):
+            evaluators = _cached_jax_host_evaluators(loss_fn.function, tuple(self.specs))
+        else:
+            evaluators = _jax_host_evaluators(loss_fn, self.specs)
+        self.unpack, self.evaluate, self.evaluate_hessian, self.evaluate_hessp = evaluators
 
     def _vector(self, vector):
         # SciPy/NLopt supply float64 CPU vectors even for float32 parameters.
         return self.jax.device_put(np.asarray(vector), self.device)
 
     def value_and_grad(self, vector):
-        (loss, imag), grad = self.jax.device_get(self.evaluate(self._vector(vector)))
+        (loss, imag), grad = self.jax.device_get(self.evaluate(self._vector(vector), self.data))
         _validate_loss_imaginary(imag)
         return float(loss), np.asarray(grad, dtype=np.float64)
 
@@ -1163,11 +1195,11 @@ class _JaxHostProblem:
         return self.value_and_grad(self.current_vector)[0]
 
     def hessian(self, vector):
-        return np.asarray(self.jax.device_get(self.evaluate_hessian(self._vector(vector))))
+        return np.asarray(self.jax.device_get(self.evaluate_hessian(self._vector(vector), self.data)))
 
     def hessp(self, vector, direction):
         return np.asarray(self.jax.device_get(
-            self.evaluate_hessp(self._vector(vector), self._vector(direction))
+            self.evaluate_hessp(self._vector(vector), self._vector(direction), self.data)
         ))
 
 
@@ -1218,6 +1250,11 @@ def _run_scipy_lbfgs(
     # Determine whether second-order information is needed for this method.
     _needs_hess = method in _SCIPY_HESS_METHODS    # full n×n Hessian (trust-exact)
     _needs_hessp = method in _SCIPY_HESSP_METHODS  # Hessian-vector product (trust-krylov, Newton-CG)
+    max_hessian_products = options.pop("max_hessian_products", None)
+    if max_hessian_products is not None:
+        max_hessian_products = normalize_integer(max_hessian_products, name="max_hessian_products")
+        if max_hessian_products < 1 or not _needs_hessp:
+            raise ValueError("max_hessian_products requires a positive budget and a Hessian-product solver.")
     if _needs_hess and x0.size > 100:
         warnings.warn(
             f"scipy method {method!r} requires a full {x0.size}×{x0.size} Hessian matrix "
@@ -1401,6 +1438,16 @@ def _run_scipy_lbfgs(
         hess_fn = problem.hessian
     elif _needs_hessp:
         hessp_fn = problem.hessp
+        if max_hessian_products is not None:
+            products = 0
+
+            def hessp_fn(x, direction):
+                nonlocal products
+                if products >= max_hessian_products:
+                    state["convergence_reason"] = "hessian_product_budget"
+                    raise StopIteration
+                products += 1
+                return problem.hessp(x, direction)
 
     result = None
     try:
