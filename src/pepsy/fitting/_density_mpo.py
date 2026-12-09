@@ -110,15 +110,17 @@ def _restore_mpo(vector, source, bases):
     return result
 
 
-def _rdm_coordinates(matrix, dimensions):
-    """Transform a physical RDM to the product of the local Hermitian bases."""
+def _rdm_coordinates(matrices, dimensions, bases):
+    """Transform a batch of RDMs to products of local Hermitian coordinates."""
     width = len(dimensions)
-    order = tuple(axis for i in range(width) for axis in (i, i + width))
-    coefficients = matrix.reshape(dimensions + dimensions).transpose(order)
-    coefficients = coefficients.reshape(tuple(dim ** 2 for dim in dimensions))
-    for axis, dim in enumerate(dimensions):
-        basis = _hermitian_basis(dim).conj().reshape(dim ** 2, dim ** 2)
-        coefficients = np.moveaxis(np.tensordot(basis, coefficients, axes=(1, axis)), 0, axis)
+    batch = matrices.shape[0]
+    order = (0, *(axis for i in range(1, width + 1) for axis in (i, i + width)))
+    coefficients = ar.do("transpose", matrices.reshape(batch, *dimensions, *dimensions), order)
+    coefficients = coefficients.reshape(batch, *(dim**2 for dim in dimensions))
+    for axis, (dim, basis) in enumerate(zip(dimensions, bases), start=1):
+        basis = basis.conj().reshape(dim**2, dim**2)
+        transformed = ar.do("tensordot", basis, coefficients, axes=((1,), (axis,)))
+        coefficients = ar.do("moveaxis", transformed, 0, axis)
     return coefficients.real
 
 

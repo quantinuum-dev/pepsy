@@ -1,15 +1,107 @@
 """Exact patch targets from unitary circuits over a dense MPS."""
 
-from functools import lru_cache
+from functools import cached_property, lru_cache
+from math import log10, log2
+from os import environ
+from pathlib import Path
 
-import cotengra as ctg
 import autoray as ar
+import cotengra as ctg
 import numpy as np
 import quimb.tensor as qtn
 
 from .._internal.validation import normalize_integer, normalize_integer_tuple
 from ..backends.convert import _check_backend_condition, _dense_backend_arrays
-from ..tensors.contractions import build_optimizer
+
+
+class _LightConeOptimizer(ctg.ReusableRandomGreedyOptimizer):
+    """Persist the refined tree so later runs skip both search stages."""
+
+    def search(self, inputs, output, size_dict, **kwargs):
+        _, missing = self.hash_query(inputs, output, size_dict)
+        if not missing:
+            return super().search(inputs, output, size_dict)
+        greedy = ctg.RandomGreedyOptimizer(max_repeats=256, seed=42, parallel=False)
+        tree = greedy.search(inputs, output, size_dict, **kwargs)
+        if len(inputs) > 1:
+            # Refine both hotspots and large intermediates. Score the exact
+            # candidates for arithmetic and tensor writes, then live memory.
+            by_work = tree.subtree_reconfigure(subtree_size=8, maxiter=96, seed=21, minimize="combo-64")
+            by_size = tree.subtree_reconfigure(
+                subtree_size=8, maxiter=96, seed=42, minimize="combo-64", weight_what="size",
+            )
+            tree = min((tree, by_work, by_size), key=lambda path: (path.get_score("combo-64"), path.peak_size()))
+        self.update_from_tree(tree, overwrite=False)
+        return tree
+
+
+class _LightConeContractions:
+    """Reuse exact expressions and their Cotengra tree estimates."""
+
+    def __init__(self, contraction_opt, cache_dir):
+        self._contraction_opt = contraction_opt
+        self._cache_dir = cache_dir
+        self._stats = None
+
+        @lru_cache(maxsize=4096)
+        def expression(inputs, output, shapes):
+            reduced_shapes = None
+            if any(1 in shape for shape in shapes):
+                # A greedy path may accumulate size-one virtual axes on a
+                # product state. Removing them before planning keeps the
+                # resulting einsums within the backend's axis limits.
+                kept = set(output)
+                indices = tuple(
+                    tuple((ix, dim) for ix, dim in zip(term, shape) if dim != 1 or ix in kept)
+                    for term, shape in zip(inputs, shapes)
+                )
+                inputs = tuple(tuple(ix for ix, _ in term) for term in indices)
+                shapes = reduced_shapes = tuple(tuple(dim for _, dim in term) for term in indices)
+            tree = ctg.array_contract_tree(inputs, output, shapes=shapes, optimize=self.optimizer)
+            contract = ctg.array_contract_expression(inputs, output, shapes=shapes, optimize=tree, cache=False)
+            return contract, tree.total_flops(), tree.peak_size(), reduced_shapes
+
+        self._expression = expression
+
+    @cached_property
+    def optimizer(self):
+        if self._contraction_opt is not None:
+            return self._contraction_opt
+        directory = self._cache_dir
+        if directory is None:
+            root = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+            directory = root / "pepsy" / "cotengra" / "lightcone-rg256"
+        # A fixed, accelerated search budget avoids a short cold-start time
+        # cutoff on the difficult patches while keeping a many-patch search practical.
+        return _LightConeOptimizer(
+            max_repeats=256, parallel=False, seed=42, hash_method="b",
+            directory=None if directory is False else str(Path(directory).expanduser()),
+        )
+
+    def contract(self, inputs, output, arrays, costs):
+        shapes = tuple(array.shape for array in arrays)
+        expression, flops, peak_elements, reduced_shapes = self._expression(inputs, output, shapes)
+        dtype = np.dtype(ar.get_dtype_name(arrays[0]))
+        # Use Cotengra's real/complex FLOP convention for the working dtype.
+        costs.append((int(flops) * (4 if dtype.kind == "c" else 2), int(peak_elements) * dtype.itemsize))
+        if reduced_shapes is not None:
+            arrays = tuple(array.reshape(shape) for array, shape in zip(arrays, reduced_shapes))
+        return expression(*arrays)
+
+    def record(self, costs):
+        flops = sum(flops for flops, _ in costs)
+        peak_bytes = max(peak for _, peak in costs)
+        self._stats = dict(
+            flops=flops, peak_memory_bytes=peak_bytes,
+            log10_flops=log10(flops) if flops else float("-inf"),
+            log2_peak_memory_bytes=log2(peak_bytes) if peak_bytes else float("-inf"),
+        )
+
+    def stats(self):
+        return None if self._stats is None else self._stats.copy()
+
+    def cache_info(self):
+        return self._expression.cache_info()
 
 
 def _positive_real_condition(value, tolerance):
@@ -41,9 +133,13 @@ class CircuitLightCone:
     Ket and bra MPS layers remain separate; no density MPO or evolved MPS is
     formed. Contraction expressions are reused across matching layouts while
     all state-dependent numerical operands are refreshed at each call.
+    The default path search uses 256 Cotengra random-greedy trials and subtree
+    refinement per layout. It stores paths under the user cache directory.
+    Supply ``cache_dir`` to choose a directory, ``False`` for memory-only
+    caching, or an explicit ``contraction_opt`` to manage the search and cache.
     """
 
-    def __init__(self, n_sites, gates, patches, *, contraction_opt=None):
+    def __init__(self, n_sites, gates, patches, *, contraction_opt=None, cache_dir=None):
         self.n_sites = normalize_integer(n_sites, name="n_sites")
         if self.n_sites < 1:
             raise ValueError("n_sites must be positive.")
@@ -80,13 +176,7 @@ class CircuitLightCone:
                     selected.append(index)
             cones.append(tuple(reversed(selected)))
         self._cones = tuple(cones)
-        optimize = build_optimizer(parallel=False, max_repeats=16) if contraction_opt is None else contraction_opt
-
-        @lru_cache(maxsize=4096)
-        def expression(inputs, output, shapes):
-            return ctg.array_contract_expression(inputs, output, shapes=shapes, optimize=optimize, cache=False)
-
-        self._expression = expression
+        self._contractions = _LightConeContractions(contraction_opt, cache_dir)
 
     def _support(self, sites, name):
         support = normalize_integer_tuple(sites, name=name, allow_scalar=True)
@@ -101,15 +191,23 @@ class CircuitLightCone:
 
     def contraction_cache_info(self):
         """Return expression-cache hits, misses, capacity and current size."""
-        return self._expression.cache_info()
+        return self._contractions.cache_info()
 
-    def _contract(self, network, output=()):
+    def contraction_stats(self):
+        """Return the last layout's total FLOPs and peak live tensor bytes.
+
+        The estimates include the norm and patch contractions, with log10
+        FLOPs and log2 bytes. They describe sequential Cotengra contractions.
+        Return ``None`` before the first evaluation.
+        """
+        return self._contractions.stats()
+
+    def _contract(self, network, costs, output=()):
         labels = {}
         inputs = tuple(tuple(labels.setdefault(ix, len(labels)) for ix in tensor.inds) for tensor in network)
         output = tuple(labels[ix] for ix in output)
         arrays = tuple(tensor.data for tensor in network)
-        expression = self._expression(inputs, output, tuple(array.shape for array in arrays))
-        return expression(*arrays)
+        return self._contractions.contract(inputs, output, arrays, costs)
 
     def __call__(self, state):
         """Evaluate fixed circuit RDMs from the current input MPS."""
@@ -128,7 +226,8 @@ class CircuitLightCone:
 
     def _evaluate(self, source, convert, tolerance):
         gates = tuple((convert(gate), sites) for gate, sites in self._gates)
-        norm = self._contract(source.make_norm()).reshape(())
+        costs = []
+        norm = self._contract(source.make_norm(), costs).reshape(())
         valid = _positive_real_condition(norm, tolerance)
         result = {}
         for patch, selected in zip(self.patches, self._cones):
@@ -142,10 +241,11 @@ class CircuitLightCone:
             bra_inds = tuple(qtn.rand_uuid() for _ in patch)
             network.select(bra_tag).reindex_(dict(zip(ket_inds, bra_inds)))
             size = 2 ** len(patch)
-            panel = self._contract(network, ket_inds + bra_inds).reshape(size, size)
+            panel = self._contract(network, costs, ket_inds + bra_inds).reshape(size, size)
             result[patch], panel_valid = _normalized_rdm(panel, tolerance)
             valid = valid & panel_valid
         # One compact validation transfer per call, rather than synchronizing
         # every patch or detaching a normalization factor from autodiff.
         _check_backend_condition(valid, "The input MPS must have finite positive norm and light-cone RDM traces.")
+        self._contractions.record(costs)
         return result

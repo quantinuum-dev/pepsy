@@ -22,6 +22,29 @@ def _density(vector, patch, length):
     return block @ block.conj().T
 
 
+def test_density_fit_local_only_accepts_batched_rdm_readouts():
+    jnp = pytest.importorskip("jax.numpy")
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=57)
+    mpo = qtn.MPO_rand(4, 2, dtype="complex128", seed=58)
+    regions = ((0, 2), (1, 3))
+
+    def batched_read(candidate, patches, optimize):
+        vector = candidate.to_dense(optimize=optimize).ravel()
+        norm = jnp.vdot(vector, vector).real
+        matrices = [_density(vector, patch, 4) for patch in patches]
+        return norm, jnp.stack(matrices) / norm
+
+    fit = DensityFit(1, patches=regions, global_weight=0, n_steps=3, contraction_opt="greedy")
+    fit._read_mps_densities = batched_read
+    fitted, info = fit.run(state, mpo, return_info=True)
+
+    vector = fitted.to_dense().ravel()
+    target = _normalized(mpo.to_dense() @ state.to_dense())
+    reference = np.mean([np.linalg.norm(_density(vector, p, 4) - _density(target, p, 4)) ** 2 for p in regions])
+    np.testing.assert_allclose(info["loss"], reference, atol=1e-12)
+    assert info["loss"] < info["initial_loss"]
+
+
 def test_density_fit_matches_dense_reference_on_geometry_patches():
     pytest.importorskip("jax")
     state = qtn.MPS_rand_state(5, 3, dtype="complex128", seed=10)
@@ -57,6 +80,71 @@ def test_density_fit_matches_dense_reference_on_geometry_patches():
     assert info["loss"] < info["initial_loss"] - 1e-5
     np.testing.assert_array_equal(state.to_dense(), source)
     np.testing.assert_array_equal(mpo.to_dense(), step)
+
+
+def test_density_fit_complex64_self_fidelity_stays_in_bounds():
+    pytest.importorskip("jax")
+    fit = DensityFit(4, initial_guess="previous", n_steps=0, contraction_opt="greedy")
+    for seed in (0, 1, 3):
+        state = qtn.MPS_rand_state(4, 4, dtype="complex64", seed=seed)
+        _, info = fit.run(state, return_info=True)
+        assert 1 - 2e-6 <= info["fidelity"] <= 1
+        assert info["loss"] >= 0.
+
+
+@pytest.mark.parametrize("density_mpo", [False, True])
+def test_density_fit_single_precision_overlap_is_independent_of_input_scale(density_mpo):
+    pytest.importorskip("jax")
+    fit = DensityFit(1, initial_guess="previous", n_steps=0, contraction_opt="greedy")
+    if density_mpo:
+        source = np.diag(np.array([.8, .2], dtype=np.float32))
+        reference = np.diag(np.array([.25, .75], dtype=np.float32))
+        create = qtn.MPO_product_operator
+        loss_key = "hilbert_schmidt_error"
+        expected = np.linalg.norm(source - reference) ** 2
+        scales = (1e-22, 1e22)
+    else:
+        source = np.array([1., .5], dtype=np.float32)
+        source /= np.linalg.norm(source)
+        reference = np.array([1., 0.], dtype=np.float32)
+        create = qtn.MPS_product_state
+        loss_key = "fidelity"
+        expected = abs(np.vdot(source, reference)) ** 2
+        scales = (1e-12, 1e12)
+
+    for scale in scales:
+        state = create([source * np.float32(scale)])
+        target = create([reference * np.float32(scale)])
+        result, info = fit.run(state, global_target=target, return_info=True)
+        assert info[loss_key] == pytest.approx(expected, abs=2e-6)
+        np.testing.assert_allclose(result.to_dense().reshape(source.shape), source, atol=2e-6)
+
+
+@pytest.mark.parametrize("density_mpo", [False, True])
+def test_evolution_mpo_bonds_can_share_source_physical_names(density_mpo):
+    pytest.importorskip("jax")
+    state = (qtn.MPO_product_operator([np.diag([1., 0.]), np.eye(2) / 2, np.diag([0., 1.])])
+             if density_mpo else qtn.MPS_computational_state("001", dtype="complex128"))
+    step = qtn.MPO_rand(3, 2, dtype="complex128", seed=21)
+    step.upper_ind_id = "out{}"
+    step.lower_ind_id = "in{}"
+    physical = state.upper_ind(0) if density_mpo else state.site_ind(0)
+    step.reindex_({step.bond(0, 1): physical})
+    source = state.to_dense()
+    operator = step.to_dense()
+    target = operator @ source
+    fit = DensityFit(4, patches=((2, 0), (1,)), n_steps=0, contraction_opt="greedy")
+
+    result, info = fit.run(state, step, return_info=True)
+
+    fitted = result.to_dense()
+    if density_mpo:
+        target = target @ operator.conj().T
+        np.testing.assert_allclose(fitted, target / np.trace(target), atol=1e-12)
+    else:
+        assert abs(np.vdot(fitted, target / np.linalg.norm(target))) ** 2 == pytest.approx(1., abs=1e-12)
+    assert info["density_error"] == pytest.approx(0., abs=1e-12)
+    assert step.bond(0, 1) == physical
 
 
 @pytest.mark.parametrize("method", ["L-BFGS-B", "trust-krylov"])
@@ -317,6 +405,20 @@ def test_density_mpo_direct_single_site():
         DensityFit(1).run(traceless)
 
 
+def test_density_mpo_without_active_loss_skips_the_solver():
+    torch = pytest.importorskip("torch")
+    state = qtn.MPO_identity(2, dtype="float64")
+    state.apply_to_arrays(torch.as_tensor)
+    fit = DensityFit(1, density_weight=0., global_weight=0., contraction_opt="greedy")
+
+    result, info = fit.run(state, return_info=True)
+
+    torch.testing.assert_close(result.to_dense(), torch.eye(4, dtype=torch.complex128) / 4.)
+    assert info["loss"] == 0.
+    assert info["history"] == []
+    assert info["solver_reason"] is None
+
+
 def test_density_mpo_meets_patch_and_expectation_bounds():
     pytest.importorskip("jax")
     zero = np.diag([1., 0.])
@@ -346,6 +448,18 @@ def test_density_mpo_warm_start_recovers_discarded_trace_sector():
     assert fitted.max_bond() == 1
     np.testing.assert_allclose(fitted.to_dense(), mixed.to_dense(), atol=1e-12)
     assert info["hilbert_schmidt_error"] == pytest.approx(4.)
+
+
+def test_density_mpo_previous_seed_is_independent_of_target_scale():
+    pytest.importorskip("jax")
+    state = qtn.MPO_product_operator([np.diag([1., 0.])] * 2)
+    flip = qtn.MPO_product_operator([np.fliplr(np.eye(2))] * 2)
+    fit = DensityFit(1, n_steps=0, initial_guess="previous", contraction_opt="greedy")
+
+    for step in (flip, 1e10 * flip):
+        result, info = fit.run(state, step, return_info=True)
+        np.testing.assert_allclose(result.to_dense(), state.to_dense(), atol=1e-12)
+        assert info["initial_density_error"] == pytest.approx(2.)
 
 
 @pytest.mark.parametrize("density_mpo", [False, True])

@@ -1266,10 +1266,12 @@ def _run_scipy_lbfgs(
     if grad_clip_norm is not None and float(grad_clip_norm) <= 0.0:
         raise ValueError("grad_clip_norm must be > 0 when set")
 
+    explicit_ftol = "ftol" in options or "ftol_rel" in options
     if "ftol" in options:
         ftol = _as_nonnegative_float(options.pop("ftol"), key="ftol")
     else:
         ftol = _as_nonnegative_float(options.pop("ftol_rel", 1e-9), key="ftol_rel")
+    trust_ftol = explicit_ftol and ftol > 0 and method in {"trust-ncg", "trust-krylov", "trust-exact"}
 
     if "gtol" in options:
         gtol = _as_nonnegative_float(options.pop("gtol"), key="gtol")
@@ -1287,8 +1289,7 @@ def _run_scipy_lbfgs(
         options.setdefault("maxfun", controls["max_steps"])
     else:
         options["maxiter"] = controls["max_steps"]
-    # ftol is accepted only by L-BFGS-B / TNC / SLSQP — other methods
-    # (BFGS, CG, Newton-CG, trust-*) emit OptimizeWarning if it is passed.
+    # SciPy's unconstrained trust methods apply ftol through our callback.
     if method in {"L-BFGS-B", "TNC", "SLSQP"}:
         options.setdefault("ftol", ftol)
     # Newton-CG converges on relative step size (xtol); all others use gradient norm (gtol).
@@ -1354,8 +1355,11 @@ def _run_scipy_lbfgs(
         )
 
     eval_counter = {"value": 0}
+    accepted_x = x0
+    accepted_loss = None
 
     def objective(x):
+        nonlocal accepted_loss
         eval_counter["value"] += 1
         loss_value = float("nan")
         try:
@@ -1372,6 +1376,8 @@ def _run_scipy_lbfgs(
             loss_value = controls["penalty_on_bad"]
             grad_value = np.zeros_like(np.asarray(x, dtype=np.float64))
         else:
+            if trust_ftol and eval_counter["value"] == 1:
+                accepted_loss = loss_value
             state["bad_consecutive"] = 0
             state["last_gnorm"] = float(np.linalg.norm(grad_value))
             if grad_clip_norm is not None:
@@ -1432,6 +1438,20 @@ def _run_scipy_lbfgs(
                 state["convergence_reason"] = "patience"
                 raise StopIteration
 
+    def trust_callback(intermediate_result):
+        nonlocal accepted_x, accepted_loss
+        x, loss = intermediate_result.x, float(intermediate_result.fun)
+        callback(x, intermediate_result)
+        # A rejected trust-region trial repeats the previous accepted iterate.
+        if np.array_equal(x, accepted_x):
+            return
+        previous = accepted_loss
+        accepted_x, accepted_loss = x.copy(), loss
+        if previous is not None and step_counter["value"] >= controls["min_steps"]:
+            if 0 <= previous - loss <= ftol * max(1.0, abs(previous), abs(loss)):
+                state["convergence_reason"] = "ftol"
+                raise StopIteration
+
     hess_fn = None
     hessp_fn = None
     if _needs_hess:
@@ -1460,7 +1480,7 @@ def _run_scipy_lbfgs(
             hess=hess_fn,
             hessp=hessp_fn,
             options=options,
-            callback=callback,
+            callback=trust_callback if trust_ftol else callback,
         )
     except StopIteration:
         pass

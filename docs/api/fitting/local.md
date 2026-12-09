@@ -76,6 +76,8 @@ To prioritize the patches and the selected observable, increase both
 weighted loss are `fit.global_weight * (1 - info["fidelity"])`,
 `fit.density_weight * info["density_error"]`, and `info["observable_error"]`.
 The observable diagnostic already includes its weight.
+The MPS fidelity uses the normalized overlap amplitude before squaring and
+is bounded by one. The raw state norm still needs to be finite and positive.
 
 By default $\mathcal A$ is the set of
 consecutive `patch_size` windows. For a lattice ordered as an MPS, pass
@@ -102,9 +104,11 @@ $$
 The second solve uses SciPy `trust-constr` with autodiff gradients and
 Hessian-vector products. The objective is global infidelity for an MPS or
 squared Hilbert–Schmidt distance for a density MPO. `refine_patch_size` or
-`refine_patches` selects a larger-patch RDM objective instead. Optional soft
-observable penalties contribute only to the second-stage score. The local fit
-is returned if the second solve finds no feasible improvement.
+`refine_patches` selects a larger-patch RDM objective. Optional soft
+observable penalties contribute to the second-stage score. With
+`global_weight=0` and no refinement patches, weighted observables can
+supply the entire refinement objective. The local fit is returned if the
+second solve finds no feasible improvement.
 
 ```python
 from pepsy.fitting import DensityFit
@@ -125,7 +129,9 @@ state, info = fit.run(state, U, return_info=True)
 Omit `refine_patch_size` for global refinement. Use `refine_steps=0` for
 the RDM-only fit. Otherwise the second stage uses `refine_steps` and
 defaults to `n_steps`. `initial_guess="previous"` uses the input MPS or
-density MPO at the requested cap. The default seed comes from ordinary FIT.
+density MPO at the requested cap. For a density MPO, the seed trace check
+uses the scale of the input density operator. The default seed comes from
+ordinary FIT.
 The first solve uses `density_weight` to scale the RDM error and honors
 `solver_options`. Read `local_reference_density_error` and `density_error`
 for the short-patch error after each stage, and
@@ -137,13 +143,14 @@ enforced bound. `refinement_history`, `refinement_solver_reason`, and
 ### Optional one-site RDM warm-up
 
 `warmup_sweeps=2` makes one forward and one reverse pass without growing bonds
-before the full autodiff solve. `FIT` moves the canonical center through the
-chain. At each site the warm-up uses the RDM patches containing that site,
-with cached left and right environments. Pure MPS centers use a damped
-gradient step at unit norm. Real density MPO centers take one matrix-free
-least-squares step with unit trace. Each completed pass is checked against
-the full short-patch RDM error. If a pass increases it, the fit keeps the
-previous candidate and proceeds to the main solve.
+before the full autodiff solve. The canonical center moves through the chain.
+At each site the warm-up uses the RDM patches containing that site, with
+cached left and right environments and shared cores across overlapping patch
+windows. Pure MPS centers use a damped gradient step at unit norm. Real
+density MPO centers take one matrix-free least-squares step with unit trace.
+Changing one center can also affect patches that omit that site. Each pass is
+accepted only if its full short-patch error stays the same or decreases.
+The subsequent solve uses all configured patches and enforces any bounds.
 
 `info["warmup_density_errors"]` contains the seed error followed by the
 errors of accepted passes. `initial_density_error` then reports the error
@@ -175,28 +182,38 @@ fit = DensityFit(
 ```
 
 Compute `e0` once from the normalized initial state for a time-independent
-Hamiltonian. `None` recomputes the reference from the current layered MPO
-target. Ordinary FIT supplies the first candidate. If it exceeds a bound,
-autodiff seeks a feasible point and the recovery search toward ordinary FIT
-keeps the feasible candidate with the best global score it evaluated. The
-score is infidelity plus any soft observable penalties. A failed feasibility
-search raises `RuntimeError`. Successful runs report `constraints_met` and
-the absolute `expectation_errors` in input order. Explicit bounds and
-`local_slack` are alternative modes.
+Hamiltonian. `None` recomputes the expectation from the selected reference.
+If the seed exceeds a bound, autodiff searches for a feasible point and
+checks candidates along the path back to the seed. With an active global
+or soft-observable objective, a feasible candidate starts a `trust-constr`
+solve of their weighted sum. The fit keeps the feasible candidate if the
+second solve finds no improvement. `n_steps` budgets each solve, and zero
+checks the seed alone. A failed feasibility search raises `RuntimeError`.
+Successful runs report `constraints_met`, the absolute `expectation_errors`
+in input order, and the same refinement diagnostics as the RDM-first mode.
+Explicit bounds and `local_slack` are alternative modes.
 
 The default contraction planner is a single reusable Cotengra optimizer from
 [Pepsy's planner builder](../tensors/contractions.md#reusable-path-optimization).
 Pass `contraction_opt` to reuse an existing planner or choose a strategy such
 as `"greedy"`. The backward environment sweep uses that same planner.
 
-Use `n_steps=0` to evaluate the initial candidate with the default
-refinement budget. The default first-stage
-SciPy solver uses L-BFGS-B. Pass
-`solver_options={"method": "trust-krylov"}` to use the same loss with a
-trust-region solver. `trust-ncg` is also supported. Set
-`max_hessian_products` in `solver_options` to cap the work inside each
-time-step solve. `solver_reason` reports why refinement stopped. NumPy
+Weighted fits default to SciPy `trust-ncg` with an initial trust
+radius of `0.01` and a budget of `n_steps=100` iterations. Use `ftol` and
+`gtol` to set the objective-change and gradient-norm tolerances. The defaults
+are `1e-12` and `1e-9`. For trust-region solves, `ftol` stops on a decrease
+between accepted iterates no larger than the tolerance times the maximum of
+one and the magnitudes of the two objective values. `ftol=0` disables that
+check. `n_steps=0` skips the first-stage solve.
+
+Use `solver_options` to select another method such as `"L-BFGS-B"` or
+`"trust-krylov"`, set `initial_trust_radius`, or cap Hessian-vector work with
+`max_hessian_products`. A top-level `ftol` or `gtol` overrides the corresponding
+solver option. `solver_reason` reports why the first-stage solve stopped. NumPy
 inputs use JAX internally and return NumPy.
+With `local_slack`, the first stage defaults to L-BFGS-B and the second
+stage uses `trust-constr`. The first-stage objective determines the bound
+for the second stage.
 Dense JAX and Torch inputs retain their backend. Each call builds its
 targets from fresh data, and the MPO and input MPS are fixed during autodiff.
 The JAX SciPy and NLopt paths reuse compiled derivatives when the tensor
@@ -235,8 +252,9 @@ rho, info = fit.run(rho, W, return_info=True)
 
 The global loss term is $\color{blue}{\|\rho_{\rm fit}-T\|_F^2}$, the
 squared Hilbert–Schmidt distance. Read it from `hilbert_schmidt_error`
-and `initial_hilbert_schmidt_error`. The local loss uses the same mean squared
-patch Frobenius error as for an MPS. The observable value for $G$ is
+and `initial_hilbert_schmidt_error`. The global overlap contractions divide
+each operator by its trace before contraction. The local loss uses the same
+mean squared patch Frobenius error as for an MPS. The observable value for $G$ is
 $\operatorname{Tr}(G\rho_{\rm fit})$. `local_slack` operates on the patch
 error budget and reports `local_reference_hilbert_schmidt_error`.
 `density_tolerance` and `expectation_constraints` also accept density MPOs.
@@ -245,7 +263,10 @@ The MPO fit optimizes real tensors in a local Hermitian basis of dimension
 $d^2$ per site. Both representations use the same `GradientOptimizer` and
 support SciPy `trust-krylov` and `trust-ncg` with Hessian-vector products.
 JAX JIT compiles the derivatives and reuses them across compatible layouts.
-Torch uses native autodiff. The default remains SciPy L-BFGS-B for both.
+Torch uses native autodiff. Weighted fits of both representations default to
+SciPy `trust-ncg`.
+With both weights set to zero and no active observable terms or constraints,
+the fit returns the normalized initializer without calling the autodiff solver.
 
 ### Fit exact circuit RDMs directly
 
@@ -259,15 +280,33 @@ Supply `local_slack` and a larger-patch cover for constrained RDM refinement.
 an open-boundary NumPy, Torch or JAX qubit MPS or density MPO. Supply the physical edge graph in state site
 order. Each commuting $ZZ$ bond coupling two sites outside the patch cancels
 after tracing. The plan reuses the patch geometry and boundary phase weights
-at each step.
+at each step. For an MPS, it rotates the input cores once and contracts the
+separate ket and bra layers with one diagonal factor per crossing bond.
+On a bond from a kept site $i$ to a traced site $j$, the factor is
+$\exp[-i\,\theta_{ZZ}\,{\color{purple}(z_i-z'_i)z_j}]$. The traced site shares
+one physical label across ket and bra. The internal $ZZ$ phases and the final
+onsite rotations act on the resulting patch matrix.
 
 Reuse one `IsingLightCone` instance across steps. It shares trace intervals
 and boundary transfers across patches in each call. Exact Cotengra expressions
 are cached by the reduced network topology and operand shapes. Use
-`cone.contraction_cache_info()` to inspect expression hits and misses. To
-persist optimized paths across processes, pass
-`contraction_opt=build_optimizer(directory=cache_dir, parallel=False)`.
+`cone.contraction_cache_info()` to inspect expression hits and misses.
+
+Both light-cone classes default to 256 fixed random-greedy Cotengra trials
+followed by two subtree refinements per new topology and shape. Paths persist under
+`$XDG_CACHE_HOME/pepsy/cotengra/lightcone-rg256`, with `~/.cache` as the fallback
+cache root. Pass `cache_dir=path` to select a folder or `cache_dir=False` to
+keep paths in memory. An explicit `contraction_opt` manages its own cache.
 See [Cotengra path caching](../tensors/contractions.md#reusable-path-optimization).
+
+After evaluating a plan, `cone.contraction_stats()` reports `flops`,
+`log10_flops`, `peak_memory_bytes`, and `log2_peak_memory_bytes` for that
+layout. FLOPs sum across the Cotengra trees using Cotengra's working-dtype
+convention. Peak memory is the largest live tensor estimate across the
+sequential contractions, using the working dtype's byte width. The estimates
+cover the norm and RDM contractions for an MPS and the RDM contractions for
+an MPO. Array rotations, backend workspaces, and retained outputs are outside
+the tree estimate.
 
 ```python
 from pepsy.fitting import DensityFit
@@ -301,6 +340,10 @@ $R_A$ are fixed target RDMs; $\widetilde\phi_\kappa$ is a normalized MPS
 reference with cap $\kappa$, independently chosen from output cap $\chi$.
 Both stay fixed during autodiff. Candidate RDM values are recomputed from
 the changing tensors; only contraction structures and compiled code are reused.
+Supplied panels are checked for finite entries, Hermiticity and unit trace
+in batches on their input device. When the panel and solver share a backend,
+the fitter keeps the matrices on device, including the Hermitian-basis
+transform for density MPOs.
 
 ```python
 from pepsy.fitting import DensityFit
@@ -309,7 +352,7 @@ from pepsy.optimizers.mps import build_mps_reference
 
 # gates: unitary (array, sites) pairs, in execution order.
 # patches: physical 2D supports mapped to the input MPS's site order.
-cone = CircuitLightCone(psi.L, gates, patches, contraction_opt="greedy")
+cone = CircuitLightCone(psi.L, gates, patches, cache_dir="cotengra/ising_cones")
 fit = DensityFit(chi, patches=patches, local_slack=0., warmup_sweeps=2)
 for _ in range(n_steps):
     targets = cone(psi)
@@ -377,12 +420,18 @@ psi, info = fit.run(psi, W, global_target=reference, return_info=True)
 Here local targets come from uncompressed `W @ psi`; global agreement uses
 `reference`. Omit `global_target` to use the layered target globally too.
 With only a global reference, local RDMs are read from that reference.
+Reading local RDMs from the evolution MPO requires its output to have a
+finite, positive norm for an MPS or trace for a density MPO.
 Soft-observable and unspecified expectation references are read from the
 selected global reference when one is supplied.
 With supplied RDMs and no evolution/global reference, post-step observables
 are undefined and rejected; fixed expectation constraints remain available.
 The candidate's site tags and physical index convention are preserved when
 a differently tagged reference supplies its numerical initializer.
+When aligning an auxiliary network to the input state, site tags take
+precedence over colliding auxiliary tags on the working copy.
+Lazy MPO application also renames auxiliary bonds that share a source
+physical index name.
 
 Without `local_slack`, both weighted terms are optimized together. With it,
 the first stage minimizes local error and the second improves global

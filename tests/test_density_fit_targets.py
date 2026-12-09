@@ -1,5 +1,6 @@
 """Independent local and global targets on small 2D MPS circuits."""
 
+import cotengra as ctg
 import numpy as np
 import pytest
 import quimb.tensor as qtn
@@ -52,6 +53,8 @@ def test_circuit_lightcone_matches_dense_and_refreshes_state():
 
 def test_ising_mps_cones_match_commuting_dense_circuit():
     state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=17)
+    state.permute_arrays("prl")
+    original = state.to_dense().copy()
     edges = ((0, 1), (1, 2), (3, 4), (4, 5), (0, 3), (1, 4), (2, 5), (0, 5))
     patches = ((5, 0), (1,), (4, 0, 2))
     x_angle, zz_angle = .23, -.31
@@ -59,12 +62,93 @@ def test_ising_mps_cones_match_commuting_dense_circuit():
                    [-1j * np.sin(x_angle), np.cos(x_angle)]])
     zz = np.diag(np.exp(-1j * zz_angle * np.array([1., -1., -1., 1.])))
     onsite = [(rx, (i,)) for i in range(6)]
-    vector = _evolve(state.to_dense(), onsite + [(zz, edge) for edge in edges] + onsite, 6)
+    vector = _evolve(original, onsite + [(zz, edge) for edge in edges] + onsite, 6)
     plan = IsingLightCone(6, edges, patches, x_angle=x_angle, zz_angle=zz_angle, contraction_opt="greedy")
     for _ in range(2):
         for patch, panel in plan(state).items():
             np.testing.assert_allclose(panel, _rdm(vector, patch, 6), atol=2e-13)
     assert plan.contraction_cache_info().hits > 0
+    np.testing.assert_array_equal(state.to_dense(), original)
+
+
+def test_ising_large_product_cone_with_greedy_matches_dense():
+    folded = (0, 1, 3, 5, 7, 6, 4, 2)
+
+    def site(x, y):
+        return folded[x % 8] + 8 * folded[y % 8]
+
+    edges = tuple(sorted(tuple(sorted((site(x, y), site(u, v))))
+                         for x in range(8) for y in range(8) for u, v in ((x + 1, y), (x, y + 1))))
+    patch = (34, 48, 50, 52)
+    local_sites = sorted(set(patch).union(*(e for e in edges if set(e).intersection(patch))))
+    local = {site: i for i, site in enumerate(local_sites)}
+    x_angle, zz_angle = .25, -.25
+    rx = np.array([[np.cos(x_angle), -1j * np.sin(x_angle)],
+                   [-1j * np.sin(x_angle), np.cos(x_angle)]])
+    zz = np.diag(np.exp(-1j * zz_angle * np.array([1., -1., -1., 1.])))
+    vector = np.array([np.cos(.12), np.sin(.12)], dtype="complex128")
+    state = qtn.MPS_product_state([vector] * 64)
+    dense = qtn.MPS_product_state([vector] * len(local)).to_dense()
+    onsite = [(rx, (i,)) for i in range(len(local))]
+    bindings = [(zz, (local[a], local[b])) for a, b in edges if a in local and b in local]
+    exact = _evolve(dense, onsite + bindings + onsite, len(local))
+    expected = _rdm(exact, tuple(local[i] for i in patch), len(local))
+
+    cone = IsingLightCone(64, edges, (patch,), x_angle=x_angle, zz_angle=zz_angle, contraction_opt="greedy")
+    np.testing.assert_allclose(cone(state)[patch], expected, atol=2e-13, rtol=0)
+
+
+def test_lightcone_costs_and_default_disk_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    gates = _circuit()
+    patches = ((3, 0), (2,))
+    state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=11)
+    plan = CircuitLightCone(6, gates, patches)
+    assert plan.contraction_stats() is None
+    expected = plan(state)
+    stats = plan.contraction_stats()
+    assert stats["log10_flops"] == pytest.approx(np.log10(stats["flops"]))
+    assert stats["log2_peak_memory_bytes"] == pytest.approx(np.log2(stats["peak_memory_bytes"]))
+    directory = tmp_path / "pepsy" / "cotengra" / "lightcone-rg256"
+    assert any(path.is_file() for path in directory.rglob("*"))
+
+    def fail_search(*args, **kwargs):
+        pytest.fail("A second plan should reuse the saved Cotengra paths")
+
+    monkeypatch.setattr(ctg.RandomGreedyOptimizer, "search", fail_search)
+    cached = CircuitLightCone(6, gates, patches, cache_dir=directory)
+    for patch, panel in cached(state).items():
+        np.testing.assert_allclose(panel, expected[patch], atol=2e-13)
+    assert cached.contraction_stats() == stats
+
+
+def test_lightcone_costs_use_working_dtype():
+    plan = CircuitLightCone(3, (), ((1,),), contraction_opt="greedy")
+    state = qtn.MPS_rand_state(3, 2, dtype="float64", seed=19)
+    plan(state)
+    real = plan.contraction_stats()
+    state.apply_to_arrays(lambda array: array.astype("complex128"))
+    plan(state)
+    complex_ = plan.contraction_stats()
+    assert complex_["flops"] == 2 * real["flops"]
+    assert complex_["peak_memory_bytes"] == 2 * real["peak_memory_bytes"]
+    assert plan.contraction_cache_info().hits == 2
+
+
+def test_ising_lightcone_reports_mps_and_mpo_costs(tmp_path):
+    plan = IsingLightCone(2, ((0, 1),), ((0,),), x_angle=.23, zz_angle=-.31, cache_dir=tmp_path)
+    assert plan.contraction_stats() is None
+    state = qtn.MPS_computational_state("01", dtype="complex128")
+    rho = qtn.MPO_product_operator([np.diag([1., 0.]), np.diag([0., 1.])])
+    expected = plan(state)
+    mps_stats = plan.contraction_stats()
+    for patch, panel in plan(rho).items():
+        np.testing.assert_allclose(panel, expected[patch], atol=2e-13)
+    mpo_stats = plan.contraction_stats()
+    assert mps_stats["flops"] > 0
+    assert mpo_stats["flops"] > 0 and mpo_stats != mps_stats
+    assert mpo_stats["peak_memory_bytes"] > 0
+    assert any(path.is_file() for path in tmp_path.rglob("*"))
 
 
 @pytest.mark.parametrize("mpo_input", [False, True])
@@ -348,6 +432,71 @@ def test_global_reference_tags_do_not_replace_candidate_site_tags():
     assert "reference-extra" in reference[0].tags
 
 
+@pytest.mark.parametrize("density_mpo", [False, True])
+@pytest.mark.parametrize("with_reference", [False, True])
+def test_auxiliary_tags_cannot_become_wrong_site_tags(density_mpo, with_reference):
+    pytest.importorskip("jax")
+    zero, one = np.diag([1., 0.]), np.diag([0., 1.])
+    if density_mpo:
+        state = qtn.MPO_product_operator([zero, zero])
+        target = qtn.MPO_product_operator([one, zero])
+    else:
+        state = qtn.MPS_computational_state("00")
+        target = qtn.MPS_computational_state("10")
+    state.site_tag_id = "source{}"
+    step = qtn.MPO_product_operator([np.fliplr(np.eye(2)), np.eye(2)])
+    target.site_tag_id = "reference{}"
+    for auxiliary in (step, target):
+        auxiliary[0].add_tag(state.site_tag(1))
+    fit = DensityFit(1, patches=((1,), (0,)), n_steps=0, contraction_opt="greedy")
+
+    result, info = fit.run(state, step, global_target=target if with_reference else None, return_info=True)
+
+    np.testing.assert_allclose(result.to_dense(), target.to_dense(), atol=1e-12)
+    assert info["density_error"] == pytest.approx(0., abs=1e-12)
+    assert state.site_tag(1) not in result[0].tags
+    assert all(state.site_tag(1) in auxiliary[0].tags for auxiliary in (step, target))
+
+
+@pytest.mark.parametrize("density_mpo", [False, True])
+def test_invalid_evolution_target_is_reported_even_with_a_valid_global_reference(density_mpo):
+    pytest.importorskip("jax")
+    state = (qtn.MPO_product_operator([np.diag([1., 0.])] * 2) if density_mpo
+             else qtn.MPS_computational_state("00"))
+    step = qtn.MPO_product_operator([np.zeros((2, 2)), np.eye(2)])
+    options = dict(n_steps=0, contraction_opt="greedy")
+    quantity = "trace" if density_mpo else "norm"
+
+    with pytest.raises(ValueError, match=f"evolution MPO local target must have a finite, positive {quantity}"):
+        DensityFit(1, **options).run(state, step, global_target=state)
+
+    result = DensityFit(1, density_weight=0., **options).run(state, step, global_target=state)
+    np.testing.assert_allclose(result.to_dense(), state.to_dense(), atol=1e-12)
+
+
+def test_rdm_first_refinement_can_use_only_a_weighted_observable():
+    pytest.importorskip("jax")
+    state = qtn.MPS_computational_state("00")
+    x = np.fliplr(np.eye(2))
+    observable = qtn.MPO_product_operator([x, np.eye(2)])
+    reference = qtn.MPS_product_state([np.ones(2) / np.sqrt(2), np.array([1., 0.])])
+    # The RDM on site 1 leaves the observable on site 0 free to improve.
+    fit = DensityFit(
+        1, patches=((1,),), initial_guess="previous", global_weight=0., local_slack=.1,
+        observables=[(observable, .7)], n_steps=0, refine_steps=15, contraction_opt="greedy",
+    )
+    result, info = fit.run(state, global_target=reference, rdm_targets={(1,): np.diag([.9, .1])},
+                           return_info=True)
+
+    vector = result.to_dense().ravel()
+    expectation = np.vdot(vector, observable.to_dense() @ vector).real
+    assert info["refinement_accepted"]
+    assert info["density_error"] <= info["local_density_limit"]
+    assert expectation > .95
+    assert info["refinement_error"] == pytest.approx(.7 * (1 - expectation) ** 2, abs=1e-12)
+    assert info["local_reference_refinement_error"] == pytest.approx(.7)
+
+
 def test_rdm_only_observables_require_a_defined_reference():
     pytest.importorskip("jax")
     state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=93)
@@ -363,3 +512,38 @@ def test_rdm_only_observables_require_a_defined_reference():
                      contraction_opt="greedy")
     _, info = fit.run(state, rdm_targets=targets, return_info=True)
     assert info["constraints_met"]
+
+
+@pytest.mark.parametrize("backend", ["jax", "torch"])
+def test_2d_explicit_bounds_refine_an_already_feasible_seed(backend):
+    lib = pytest.importorskip(backend)
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    identity = np.eye(2)
+    x, z = np.flip(identity, axis=0), np.diag([1., -1.])
+    gates = [((x + z) / np.sqrt(2), (1,))]
+    patches = ((3, 0), (5, 2))
+    rdms = CircuitLightCone(6, gates, patches, contraction_opt="greedy")(state)
+    reference = build_mps_reference(state, gates, max_bond=1, contraction_opt="greedy")
+    expected_ops = (qtn.MPO_product_operator([identity, (1 + .5j) * x, *([identity] * 4)]),
+                    qtn.MPO_product_operator([identity, identity, identity, z, identity, identity]))
+    expectation_constraints = [(expected_ops[0], 0., .4), (expected_ops[1], 1., .05)]
+    if backend == "torch":
+        state.apply_to_arrays(lib.as_tensor)
+    fit = DensityFit(1, patches=patches, initial_guess="previous", n_steps=16,
+                     density_tolerance=.01, expectation_constraints=expectation_constraints,
+                     warmup_sweeps=1, contraction_opt="greedy")
+
+    result, info = fit.run(state, rdm_targets=rdms, global_target=reference, return_info=True)
+
+    assert info["constraints_met"] and info["refinement_accepted"]
+    assert info["history"] == []  # The initial product state already meets all three bounds.
+    assert info["fidelity"] > info["initial_fidelity"] + .1
+    vector = np.asarray(result.to_dense()).ravel()
+    np.testing.assert_allclose(np.linalg.norm(vector), 1., atol=1e-12)
+    expected_density_error = np.mean([np.linalg.norm(_rdm(vector, p, 6) - rdms[p])**2 for p in patches])
+    assert info["density_error"] == pytest.approx(expected_density_error, abs=1e-12)
+    assert expected_density_error <= .01
+    for (operator, target, bound), error in zip(expectation_constraints, info["expectation_errors"]):
+        expected = abs(np.vdot(vector, operator.to_dense() @ vector) - target)
+        assert expected <= bound
+        assert error == pytest.approx(expected, abs=1e-12)

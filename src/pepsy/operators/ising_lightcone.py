@@ -2,15 +2,13 @@
 
 from functools import lru_cache, reduce
 
-import cotengra as ctg
 import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
 from .._internal.validation import normalize_integer, normalize_integer_tuple
 from ..backends.convert import _check_backend_condition, _dense_backend_arrays
-from ..tensors.contractions import build_optimizer
-from .circuit_lightcone import _positive_real_condition
+from .circuit_lightcone import _LightConeContractions, _normalized_rdm, _positive_real_condition
 
 
 @lru_cache(maxsize=8)
@@ -19,26 +17,45 @@ def _basis_pairs(width):
     return bits.repeat(len(bits), axis=0), np.tile(bits, (len(bits), 1))
 
 
+def _mps_indices(n_sites, patch, boundary_edges):
+    """Label the two MPS layers and the diagonal factors across the patch boundary."""
+    n_bonds = n_sites - 1
+    ket = tuple(range(2 * n_bonds, 2 * n_bonds + n_sites))
+    kept = set(patch)
+    bra = tuple(label + n_sites if site in kept else label for site, label in enumerate(ket))
+    inputs = tuple(
+        (*bonds[max(site - 1, 0):site + 1], label)
+        for bonds, physical in ((range(n_bonds), ket), (range(n_bonds, 2 * n_bonds), bra))
+        for site, label in enumerate(physical)
+    )
+    factors = tuple((ket[i], bra[i], ket[j]) for i, j in boundary_edges)
+    output = tuple(ket[i] for i in patch) + tuple(bra[i] for i in patch)
+    return inputs + factors, output
+
+
 class IsingLightCone:
     """Compile exact RDM readouts for ``Rx @ ZZ @ Rx`` on a physical graph.
 
     The onsite operator is ``exp(-1j * x_angle * X)`` on either side of
     the commuting layer ``prod(exp(-1j * zz_angle * Z_i Z_j))``. Edge and
-    patch indices refer to the input MPO's site order, including any periodic
+    patch indices refer to the input state's site order, including any periodic
     seams. Calling the plan returns normalized RDMs in the given patch order.
 
     The input is an open-boundary, dense NumPy, Torch or JAX qubit MPS or density MPO. Only the patch
     matrices are materialized. The normalized RDMs can be passed to
     ``DensityFit.run(..., rdm_targets=...)`` as fixed optimization data.
 
-    ``contraction_opt`` selects the exact Cotengra path optimizer and defaults
-    to a reusable hyper-optimizer, with a cheap greedy search for product MPOs.
-    Compiled expressions are cached by topology and bond shape. Trace intervals
-    and boundary transfers are rebuilt from the current MPO and shared across
-    patches within each call.
+    The default uses 256 Cotengra random-greedy trials with subtree
+    refinement and persists paths in the user cache directory. Supply
+    ``cache_dir`` to choose a directory or ``False`` for memory-only caching.
+    An explicit ``contraction_opt`` manages its own paths. MPS readouts absorb
+    the first onsite rotation once and contract diagonal boundary factors
+    between separate ket and bra layers. The final rotation acts on each
+    reduced matrix. MPO readouts share trace intervals and boundary transfers
+    across patches within each call.
     """
 
-    def __init__(self, n_sites, edges, patches, *, x_angle, zz_angle, contraction_opt=None):
+    def __init__(self, n_sites, edges, patches, *, x_angle, zz_angle, contraction_opt=None, cache_dir=None):
         self.n_sites = normalize_integer(n_sites, name="n_sites")
         x_angle, zz_angle = float(x_angle), float(zz_angle)
         if self.n_sites < 1 or not np.isfinite((x_angle, zz_angle)).all():
@@ -54,10 +71,6 @@ class IsingLightCone:
             neighbors[j].add(i)
             seen.add(pair)
 
-        self._edges = tuple(sorted(seen))
-        self._zz_angle = zz_angle
-        self._contraction_opt = contraction_opt
-        self._mps_cone = None
         self._last_mps = False
 
         self.patches = tuple(normalize_integer_tuple(patch, name="patch", allow_scalar=False) for patch in patches)
@@ -65,20 +78,14 @@ class IsingLightCone:
             raise ValueError("The Ising light cone requires a nonempty list of distinct patches.")
         self._rotation = np.array([[np.cos(x_angle), -1j * np.sin(x_angle)],
                                    [-1j * np.sin(x_angle), np.cos(x_angle)]])
-        optimizer = (build_optimizer(parallel=False, max_repeats=24, max_time=.05)
-                     if contraction_opt is None else contraction_opt)
-
-        @lru_cache(maxsize=4096)
-        def expression(inputs, output, shapes):
-            # All virtual legs are size one on a product state. A general
-            # hyper-search there adds startup cost without a large contraction.
-            product = all(shape[-2:] == (1, 1) for shape in shapes)
-            optimize = "greedy" if contraction_opt is None and product else optimizer
-            return ctg.array_contract_expression(inputs, output, shapes=shapes, optimize=optimize, cache=False)
-
-        self._expression = expression
+        self._contractions = _LightConeContractions(contraction_opt, cache_dir)
+        self._mps_contractions = _LightConeContractions(contraction_opt, cache_dir)
         self._rotations = {}
         self._plans = []
+        self._mps_plans = []
+        self._mps_norm_inputs, _ = _mps_indices(self.n_sites, (), ())
+        z = np.array([1., -1.])
+        self._mps_boundary_phase = np.exp(-1j * zz_angle * (z[:, None] - z[None, :])[..., None] * z)
         boundary_operands = set()
         trace_stops = [set() for _ in range(self.n_sites)]
         trace_stops[0].add(self.n_sites)
@@ -93,14 +100,16 @@ class IsingLightCone:
             positions = {site: k for k, site in enumerate(patch)}
             local = np.zeros(len(digits_a), dtype=int)
             boundary = set()
+            boundary_edges = []
             for site, idx in positions.items():
-                for neighbor in neighbors[site]:
+                for neighbor in sorted(neighbors[site]):
                     if neighbor in positions:
                         if site < neighbor:
                             j = positions[neighbor]
                             local += z_a[:, idx] * z_a[:, j] - z_b[:, idx] * z_b[:, j]
                     else:
                         boundary.add(neighbor)
+                        boundary_edges.append((site, neighbor))
 
             operands, physical_legs = [], []
             cursor = 0
@@ -131,6 +140,8 @@ class IsingLightCone:
             inputs = tuple((*legs, width + i, width + i + 1) for i, legs in enumerate(physical_legs))
             phase = np.exp(-1j * zz_angle * local).reshape(2**width, 2**width)
             self._plans.append((tuple(operands), inputs, phase))
+            mps_inputs, mps_output = _mps_indices(self.n_sites, patch, boundary_edges)
+            self._mps_plans.append((mps_inputs, mps_output, len(boundary_edges), phase))
 
         self._trace_stops = tuple(tuple(sorted(stops)) for stops in trace_stops)
         self._boundary_operands = tuple(sorted(boundary_operands))
@@ -144,18 +155,26 @@ class IsingLightCone:
 
     def contraction_cache_info(self):
         """Return hits, misses, capacity, and size of the expression cache."""
-        if self._last_mps:
-            return self._mps_cone.contraction_cache_info()
-        return self._expression.cache_info()
+        contractions = self._mps_contractions if self._last_mps else self._contractions
+        return contractions.cache_info()
+
+    def contraction_stats(self):
+        """Return the last layout's Cotengra FLOPs and peak live tensor bytes.
+
+        The report includes log10 FLOPs and log2 bytes. For an MPO input it
+        covers the patch contractions. It returns ``None`` before evaluation.
+        """
+        contractions = self._mps_contractions if self._last_mps else self._contractions
+        return contractions.stats()
 
     def __call__(self, state):
         """Return the post-step patch matrices as ``{patch: RDM}``."""
-        self._last_mps = isinstance(state, qtn.MatrixProductState)
-        if self._last_mps:
-            if self._mps_cone is None:
-                self._mps_cone = self._build_mps_cone()
-            return self._mps_cone(state)
-        if (not isinstance(state, qtn.MatrixProductOperator) or state.L != self.n_sites
+        mps = isinstance(state, qtn.MatrixProductState)
+        if mps:
+            if (state.L != self.n_sites or state.cyclic or state.isfermionic()
+                    or state.num_tensors != state.L or any(state.phys_dim(i) != 2 for i in range(state.L))):
+                raise TypeError("IsingLightCone requires a matching open-boundary bosonic qubit MPS.")
+        elif (not isinstance(state, qtn.MatrixProductOperator) or state.L != self.n_sites
                 or state.cyclic or state.isfermionic() or state.num_tensors != state.L
                 or any(state.phys_dim(i, which=leg) != 2 for i in range(state.L) for leg in ("upper", "lower"))):
             raise TypeError("IsingLightCone requires a matching open-boundary bosonic qubit MPO.")
@@ -164,7 +183,42 @@ class IsingLightCone:
             source = state.copy()
             iterator = iter(arrays)
             source.apply_to_arrays(lambda _: next(iterator))
-            return self._evaluate_mpo(source, convert, tolerance)
+            evaluate = self._evaluate_mps if mps else self._evaluate_mpo
+            panels = evaluate(source, convert, tolerance)
+            self._last_mps = mps
+            return panels
+
+    def _evaluate_mps(self, state, convert, tolerance):
+        rotation_t = convert(self._rotation.T)
+        ket = []
+        for site in range(state.L):
+            left = (state.bond(site - 1, site),) if site else ()
+            right = (state.bond(site, site + 1),) if site < state.L - 1 else ()
+            core = state[site].transpose(*left, *right, state.site_ind(site)).data
+            ket.append(core @ rotation_t)
+        layers = (*ket, *(core.conj() for core in ket))
+        boundary_phase = convert(self._mps_boundary_phase)
+        rotations = {width: convert(value) for width, value in self._rotations.items()}
+        contractions = self._mps_contractions
+        costs = []
+        norm = contractions.contract(self._mps_norm_inputs, (), layers, costs).reshape(())
+        valid = _positive_real_condition(norm, tolerance)
+
+        panels = {}
+        for patch, (inputs, output, boundary_count, phase) in zip(self.patches, self._mps_plans):
+            # An exterior ZZ gate cancels under the trace. On a crossing edge
+            # the traced site's ket/bra label is shared, so one rank-three
+            # phase replaces the pair of dense two-qubit gates.
+            arrays = layers + (boundary_phase,) * boundary_count
+            rotation = rotations[len(patch)]
+            matrix = contractions.contract(inputs, output, arrays, costs).reshape(rotation.shape)
+            # Internal ZZ bonds act only on the open patch legs.
+            panel = rotation @ (matrix * convert(phase)) @ rotation.conj().T
+            panels[patch], panel_valid = _normalized_rdm(panel, tolerance)
+            valid = valid & panel_valid
+        _check_backend_condition(valid, "The input MPS must have finite positive norm and light-cone RDM traces.")
+        contractions.record(costs)
+        return panels
 
     def _evaluate_mpo(self, state, convert, tolerance):
         rotation = convert(self._rotation)
@@ -198,37 +252,19 @@ class IsingLightCone:
             boundary = convert(self._boundary_weights[degree]) @ core.reshape(2, -1)
             operands["boundary", site, degree] = boundary.reshape((4,) * degree + core.shape[1:])
 
-        panels = {}
+        panels, costs = {}, []
         rotations = {width: convert(value) for width, value in self._rotations.items()}
         for patch, (keys, inputs, phase) in zip(self.patches, self._plans):
             width = len(patch)
             arrays = tuple(operands[key] for key in keys)
-            contract = self._expression(inputs, tuple(range(width)), shapes=tuple(x.shape for x in arrays))
+            result = self._contractions.contract(inputs, tuple(range(width)), arrays, costs)
             rotation = rotations[width]
             # Turn paired labels (ket_i, bra_i) into matrix row and column axes.
             order = (*range(0, 2 * width, 2), *range(1, 2 * width, 2))
-            result = ar.do("transpose", contract(*arrays).reshape((2, 2) * width), order)
+            result = ar.do("transpose", result.reshape((2, 2) * width), order)
             panel = result.reshape(rotation.shape) * convert(phase) / trace
             panels[patch] = rotation @ panel @ rotation.conj().T
             valid = valid & ar.do("all", ar.do("isfinite", panels[patch]))
         _check_backend_condition(valid, "The input density MPO must have finite real positive trace and finite RDMs.")
+        self._contractions.record(costs)
         return panels
-
-    def _build_mps_cone(self):
-        from .circuit_lightcone import CircuitLightCone
-
-        onsite = [(self._rotation, (i,)) for i in range(self.n_sites)]
-        zz = np.diag(np.exp(-1j * self._zz_angle * np.array([1., -1., -1., 1.])))
-        gates = onsite + [(zz, edge) for edge in self._edges] + onsite
-        plan = CircuitLightCone(self.n_sites, gates, self.patches, contraction_opt=self._contraction_opt)
-        cones = []
-        for patch in self.patches:
-            support = set(patch)
-            bonds = [i for i, edge in enumerate(self._edges) if support.intersection(edge)]
-            initial = support.union(*(self._edges[i] for i in bonds))
-            # Commuting exterior ZZ gates cancel even if they touch a boundary
-            # neighbor. Generic gate-by-gate cones would retain some of them.
-            cones.append(tuple(sorted(initial)) + tuple(self.n_sites + i for i in bonds)
-                         + tuple(self.n_sites + len(self._edges) + i for i in sorted(support)))
-        plan._cones = tuple(cones)
-        return plan

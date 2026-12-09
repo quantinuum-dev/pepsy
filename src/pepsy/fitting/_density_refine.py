@@ -1,12 +1,37 @@
 """Constrained refinement of a fixed-rank DensityFit candidate."""
 
+from math import isfinite
+
 import autoray as ar
 import numpy as np
 
 from ..solvers.gradient import _host_problem, _param_ordered_items
 
 
-def _refine_density_fit(initial, objective, patch_error, *, limit, n_steps):
+def _recover_global_fit(reference, local_terms, warm, warm_terms, evaluate, feasible, global_weight=1.):
+    """Find a better feasible point along the path back to the ordinary FIT."""
+    def score(terms):
+        return global_weight * terms[0] + terms[2]
+
+    if feasible(warm_terms):
+        return (warm, warm_terms) if score(warm_terms) < score(local_terms) else (reference, local_terms)
+
+    best, best_terms = reference, local_terms
+    left, right = 0., 1.
+    for _ in range(8):
+        step = (left + right) / 2
+        trial = {name: array + step * (warm[name] - array) for name, array in reference.items()}
+        terms = evaluate(trial)
+        if all(map(isfinite, terms)) and terms[3] > 0 and feasible(terms):
+            left = step
+            if score(terms) < score(best_terms):
+                best, best_terms = trial, terms
+        else:
+            right = step
+    return best, best_terms
+
+
+def _refine_density_fit(initial, objective, bounds, *, n_steps):
     """Run a matrix-free constrained solve and retain the best feasible iterate."""
     from scipy.optimize import NonlinearConstraint, minimize
     from scipy.sparse.linalg import LinearOperator
@@ -20,12 +45,11 @@ def _refine_density_fit(initial, objective, patch_error, *, limit, n_steps):
         return _host_problem(_param_ordered_items(initial) if torch_backend else items, loss)
 
     objective = host_problem(objective)
-    patch_error = host_problem(patch_error)
-    scale = max(limit, np.finfo(ar.get_dtype_name(items[0][1])).eps)
+    precision = np.finfo(ar.get_dtype_name(items[0][1])).eps
     x0 = objective.x0
     best_x, best_value = x0, np.inf
+    best_trial, trial_value = None, np.inf
     history = []
-    last_x = last_constraint = None
 
     def value_and_grad(problem, x):
         value, grad = problem.value_and_grad(x)
@@ -33,45 +57,77 @@ def _refine_density_fit(initial, objective, patch_error, *, limit, n_steps):
             raise FloatingPointError("non-finite refinement value or gradient")
         return value, grad
 
-    def constraint_at(x):
-        nonlocal last_x, last_constraint
-        if not np.array_equal(x, last_x):
-            value, grad = value_and_grad(patch_error, x)
-            last_x = x.copy()
-            last_constraint = (value - limit) / scale, grad / scale
-        return last_constraint
+    def hessian_product(problem, x, direction):
+        # SciPy can probe a LinearOperator with int8 zeros to infer its dtype.
+        # JAX requires the tangent to have the same dtype as the iterate.
+        return problem.hessp(x, np.asarray(direction, dtype=x.dtype).reshape(-1))
 
-    def constraint_hessian(x, multiplier):
-        def product(direction):
-            return multiplier[0] / scale * patch_error.hessp(x, direction.reshape(-1))
+    def make_constraint(error, limit):
+        problem = host_problem(error)
+        scale = max(limit, precision)
+        last_x = last_constraint = None
 
-        return LinearOperator((x.size, x.size), matvec=product, dtype=np.float64)
+        def constraint_at(x):
+            nonlocal last_x, last_constraint
+            if not np.array_equal(x, last_x):
+                value, grad = value_and_grad(problem, x)
+                last_x = x.copy()
+                last_constraint = (value - limit) / scale, grad / scale
+            return last_constraint
+
+        def hessian(x, multiplier):
+            def product(direction):
+                return multiplier[0] / scale * hessian_product(problem, x, direction)
+
+            return LinearOperator((x.size, x.size), matvec=product, dtype=np.float64)
+
+        return NonlinearConstraint(lambda x: constraint_at(x)[0], -np.inf, 0.,
+                                   jac=lambda x: constraint_at(x)[1], hess=hessian)
+
+    constraints = tuple(make_constraint(error, limit) for error, limit in bounds)
+
+    def feasible(x):
+        return all(constraint.fun(x) <= 0. for constraint in constraints)
 
     def consider(x, value):
-        nonlocal best_x, best_value
-        if np.isfinite(value) and value < best_value and constraint_at(x)[0] <= 0.0:
-            best_x, best_value = x.copy(), value
+        nonlocal best_x, best_value, best_trial, trial_value
+        if np.isfinite(value) and value < best_value:
+            if feasible(x):
+                best_x, best_value = x.copy(), value
+            elif value < trial_value:
+                best_trial, trial_value = x.copy(), value
 
     def record(x, state):
         history.append(float(state.fun))
         consider(x, state.fun)
 
-    constraint = NonlinearConstraint(
-        lambda x: constraint_at(x)[0], -np.inf, 0.0,
-        jac=lambda x: constraint_at(x)[1], hess=constraint_hessian,
-    )
     try:
         best_value = value_and_grad(objective, x0)[0]
         if best_value <= 0.0:
             return initial, [best_value], "refinement objective reached its lower bound"
         result = minimize(
-            lambda x: value_and_grad(objective, x), x0, jac=True, hessp=objective.hessp,
-            constraints=(constraint,), callback=record, method="trust-constr",
+            lambda x: value_and_grad(objective, x), x0, jac=True,
+            hessp=lambda x, direction: hessian_product(objective, x, direction),
+            constraints=constraints, callback=record, method="trust-constr",
             options={"maxiter": n_steps, "initial_barrier_parameter": 0.001,
                      "initial_barrier_tolerance": 0.001},
         )
         consider(result.x, result.fun)
         reason = str(result.message)
+        if best_x is x0 and best_trial is not None:
+            # A short solve can spend all its iterations outside the bound.
+            # Check the segment back to the feasible seed before rolling back.
+            left, right = 0., 1.
+            for _ in range(8):
+                step = (left + right) / 2
+                x = x0 + step * (best_trial - x0)
+                if feasible(x):
+                    left = step
+                    value = value_and_grad(objective, x)[0]
+                    if value < best_value:
+                        best_x, best_value = x, value
+                else:
+                    right = step
     except FloatingPointError as exc:
         # The original local fit and any recorded feasible iterate are valid.
         reason = str(exc)

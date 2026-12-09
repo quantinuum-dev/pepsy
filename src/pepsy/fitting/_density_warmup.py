@@ -1,5 +1,6 @@
 """Cached, matrix-free one-site RDM steps for DensityFit."""
 
+from functools import cache
 from math import isfinite, sqrt
 
 import autoray as ar
@@ -66,6 +67,9 @@ class _PatchEnvironments:
 
     def _windows(self, site, targets):
         halves = {}
+        # A site can occur in many overlapping patch halves. Its cores stay
+        # fixed until this update and its line search finish.
+        layer = cache(self._layer)
         for patch, target in targets:
             start, stop = min(patch), max(patch)
             left_open = tuple(i for i in patch if i < site)
@@ -73,11 +77,11 @@ class _PatchEnvironments:
             left_key, right_key = (start, left_open), (stop + 1, right_open)
             if left_key not in halves:
                 halves[left_key] = self._contract(
-                    self.left[start], *(t for i in range(start, site) for t in self._layer(i, i in left_open)),
+                    self.left[start], *(t for i in range(start, site) for t in layer(i, i in left_open)),
                 )
             if right_key not in halves:
                 halves[right_key] = self._contract(
-                    *(t for i in range(site + 1, stop + 1) for t in self._layer(i, i in right_open)),
+                    *(t for i in range(site + 1, stop + 1) for t in layer(i, i in right_open)),
                     self.right[stop + 1],
                 )
             outer = tuple(self.state.site_ind(i) for i in patch)
@@ -180,17 +184,34 @@ class _PatchEnvironments:
         return False
 
 
-def _warmup_environments(length, patches, targets, optimize, density_mpo):
-    by_site = [[] for _ in range(length)]
+def _run_one_site_warmup(state, patches, targets, *, optimize, density_mpo, n_sweeps, evaluate):
+    """Move a canonical center through an owned candidate with a patch objective."""
+    by_site = [[] for _ in range(state.L)]
     for patch, target in zip(patches, targets):
         for site in patch:
             by_site[site].append((patch, target))
 
-    previous = None
-
-    def build(state, rightward):
-        nonlocal previous
-        previous = _PatchEnvironments(state, by_site, optimize, density_mpo, rightward, previous)
-        return previous
-
-    return build
+    environments = None
+    history = [evaluate(state)]
+    checkpoint = state.copy()
+    for site in range(state.L - 1, 0, -1):
+        state.right_canonize_site(site)
+    for sweep in range(n_sweeps):
+        if sweep:
+            checkpoint = state.copy()
+        rightward = sweep % 2 == 0
+        sites = range(state.L) if rightward else range(state.L - 1, -1, -1)
+        move = state.left_canonize_site if rightward else state.right_canonize_site
+        environments = _PatchEnvironments(state, by_site, optimize, density_mpo, rightward, environments)
+        for site in sites:
+            environments.update(site)
+            if site != sites[-1]:
+                # Pass the full QR remainder into the next center so every
+                # descent step starts from the current represented state.
+                move(site)
+                environments.advance(site)
+        error = evaluate(state)
+        if not isfinite(error) or error > history[-1]:
+            return checkpoint, history
+        history.append(error)
+    return state, history

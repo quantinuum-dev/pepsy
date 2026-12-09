@@ -14,7 +14,9 @@ patch versions remain compatible.
   derivatives across compatible steps. Add a 1D transverse-field Ising
   comparison against global FIT and exact propagation, with trust-region
   refiners and optional Hessian-vector product budgets. Add a local-first
-  fit with a density-error budget for fidelity recovery. Cache JAX readouts
+  fit with a density-error budget for fidelity recovery. Default weighted fits
+  to trust-NCG with a 100-iteration cap and expose `ftol` and `gtol`.
+  Cache JAX readouts
   and pass changing nonzero loss weights as numerical inputs. Add explicit
   patch density and MPO expectation bounds with a feasibility check, plus
   a same-circuit comparison with the Julia Patchwork implementation. Refine
@@ -35,6 +37,19 @@ patch versions remain compatible.
   Evaluate light-cone targets natively with NumPy, Torch or JAX, retaining
   dtype/device and state derivatives, including JAX JIT. Initialize missing
   native stop-gradient dispatch through the existing backend converter APIs.
+  Use a persistent 256-trial Cotengra path search by default for light cones
+  and report total log10 FLOPs and peak log2 live tensor bytes per evaluation.
+  Reduce exact MPS Ising light-cone costs by absorbing onsite rotations and
+  contracting diagonal boundary phases in separate ket and bra layers.
+  Keep previous-density-MPO seeds independent of target scale, handle
+  auxiliary site-tag collisions, and validate evolution-derived local
+  targets when a separate reference is supplied. Support observable-only
+  refinement and match JAX Hessian tangent dtypes in SciPy `trust-constr`.
+  Normalize MPS and density-MPO overlaps before forming squared distances,
+  bound MPS fidelity by one, isolate colliding MPO bond names, and skip the
+  solver when every objective term is disabled. Batch RDM validation and
+  Hermitian-basis conversion on the array backend, reuse overlapping
+  one-site window layers, and refine feasible fits under explicit bounds.
 
 - **Lattice-DMT transport benchmark:** add the decoupled-chain Fig. 2 physics
   from arXiv:2610.40776, traceless energy-operator evolution, physical-path versus

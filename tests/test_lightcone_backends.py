@@ -140,7 +140,7 @@ def test_to_backend_reference_and_density_fit_complete_2d_step(backend):
 
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
-def test_to_backend_density_mpo_fit_uses_native_2d_targets(backend):
+def test_to_backend_density_mpo_fit_uses_native_2d_targets(backend, monkeypatch):
     pytest.importorskip("jax")
     context, convert = _backend(backend, "complex128")
     with context:
@@ -148,8 +148,17 @@ def test_to_backend_density_mpo_fit_uses_native_2d_targets(backend):
         state.apply_to_arrays(convert)
         cone = IsingLightCone(6, EDGES, PATCHES, x_angle=.23, zz_angle=-.31, contraction_opt="greedy")
         targets = cone(state)
-        result, info = DensityFit(2, patches=PATCHES, n_steps=3, initial_guess="previous",
-                                  contraction_opt="greedy").run(state, rdm_targets=targets, return_info=True)
+        target_ids = {id(panel) for panel in targets.values()}
+        to_numpy = ar.to_numpy
+
+        def check_no_download(value):
+            assert ar.infer_backend(value) == "numpy" or id(value) not in target_ids
+            return to_numpy(value)
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(ar, "to_numpy", check_no_download)
+            result, info = DensityFit(2, patches=PATCHES, n_steps=3, initial_guess="previous",
+                                      contraction_opt="greedy").run(state, rdm_targets=targets, return_info=True)
         assert backend_infer(result) == backend_infer(state)
         dense = ar.to_numpy(result.to_dense())
         np.testing.assert_allclose(dense, dense.conj().T, atol=2e-12)

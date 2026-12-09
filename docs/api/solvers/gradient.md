@@ -80,6 +80,11 @@ For `trust-krylov`, `trust-ncg`, or `Newton-CG`, set `max_hessian_products`
 in the solver options to cap Hessian-vector products across a solve. The
 solver reports `hessian_product_budget` when it reaches the budget and
 returns the best finite point it evaluated.
+For `trust-ncg`, `trust-krylov`, and `trust-exact`, a positive `ftol` or
+`ftol_rel` stops when the decrease between accepted iterates is at most
+the tolerance multiplied by `max(1, abs(previous_loss), abs(current_loss))`.
+The solver reports `ftol` for this stop. `gtol` controls SciPy's
+gradient-norm stopping condition.
 Enable JAX x64 before constructing float64/complex128 parameters if needed.
 Native JAX/Optax updates conjugate JAX's complex derivative to obtain the
 descent direction. Losses must be scalar and real within absolute imaginary

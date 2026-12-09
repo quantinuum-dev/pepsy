@@ -219,6 +219,20 @@ def test_jax_scipy_second_order_callbacks(method):
     np.testing.assert_allclose(result.params["x"], [0., 0.], atol=1e-7)
 
 
+def test_jax_trust_ncg_ftol_waits_for_an_accepted_step():
+    pytest.importorskip("scipy")
+    result = GradientOptimizer(
+        solver="scipy-trust-ncg", n_steps=10,
+        options={"ftol": 1.0, "gtol": 0.0, "initial_trust_radius": 3.0},
+    ).run(params_init={"x": jnp.array([0.1])}, loss_fn=lambda p: ((p["x"] ** 2 - 1) ** 2).sum())
+
+    assert result.convergence_reason == "ftol"
+    assert len(result.history) == 2
+    assert result.history[0] == pytest.approx((0.1 ** 2 - 1) ** 2)
+    assert result.history[1] < result.history[0]
+    np.testing.assert_allclose(result.params["x"], [0.85], atol=1e-7)
+
+
 @pytest.mark.parametrize("method", ["trust-krylov", "trust-ncg"])
 def test_jax_trust_region_respects_hessian_product_budget(method, monkeypatch):
     pytest.importorskip("scipy")
