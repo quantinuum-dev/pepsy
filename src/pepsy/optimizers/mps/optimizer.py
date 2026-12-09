@@ -4629,6 +4629,13 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         is intentionally state-derived so replacing the MPS with :meth:`set_p`
         automatically changes the target backend without stale converter state.
         """
+        backend = ar.infer_backend(self._state_backend_like())
+        if backend in {"torch", "jax"}:
+            from ...backends.config import _ensure_dense_backend_dispatch
+
+            # Already-compatible arrays bypass conversion, but fresh native
+            # states still need this scalar replay operation on older Autoray.
+            _ensure_dense_backend_dispatch(backend)
         return self._to_state_backend(array)
 
     _control_operator = _controls._control_operator

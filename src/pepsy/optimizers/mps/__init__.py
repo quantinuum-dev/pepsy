@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 _SYMBOL_MODULES = {
     "GibbsMps": ".gibbs",
     "MpsOptimizer": ".optimizer",
+    "build_mps_reference": ".reference",
     "guess": ".compression",
     "MpsGateStreamLayoutFinder": ".layout",
     "MpsGateStreamSchedule": ".layout",
@@ -18,6 +19,7 @@ _SYMBOL_MODULES = {
 __all__ = [
     "GibbsMps",
     "MpsOptimizer",
+    "build_mps_reference",
     "guess",
     "MpsGateStreamLayoutFinder",
     "MpsGateStreamSchedule",

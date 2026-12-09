@@ -467,6 +467,7 @@ def backend_torch(device="cpu", dtype=None, requires_grad=False):
             "backend_torch requires optional dependency 'torch'. "
             "From a Pepsy checkout, run: python -m pip install '.[torch]'."
         )
+    _ensure_dense_backend_dispatch("torch")
 
     def cast_array(x, device=device, dtype=dtype, requires_grad=requires_grad):
 
@@ -614,6 +615,25 @@ def backend_cupy(device=None, dtype=None):
     return cast_array
 
 
+def _ensure_dense_backend_dispatch(backend):
+    """Initialize namespace isolation and missing native detachment dispatch."""
+    _patch_backend_string_namespace_key()
+    if backend not in {"torch", "jax"}:
+        return
+    try:
+        ar.get_lib_fn(backend, "stop_gradient")
+    except (ImportError, AttributeError):
+        if backend == "torch":
+            import torch as torch_lib
+
+            function = torch_lib.detach
+        else:
+            import jax
+
+            function = jax.lax.stop_gradient
+        ar.register_function(backend, "stop_gradient", function)
+
+
 def backend_jax(device="cpu", dtype=None):
     """Return a converter that materializes arrays as JAX arrays.
 
@@ -662,6 +682,7 @@ def backend_jax(device="cpu", dtype=None):
                 f"jax.devices() = {jax.devices()}"
             ) from err
 
+    _ensure_dense_backend_dispatch("jax")
     target_device = _resolve_device(device)
     if dtype is None:
         target_dtype = None

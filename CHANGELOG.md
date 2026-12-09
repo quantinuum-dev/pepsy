@@ -28,6 +28,13 @@ patch versions remain compatible.
   refinement. `IsingLightCone` computes exact targets for the symmetric Ising
   circuit from a density MPO. Share boundary and trace transfers across its
   patches and reuse exact Cotengra contraction expressions across steps.
+  Accept independent local RDM targets and a global reference for MPS fits,
+  with an explicit global weight and local-only/global-only modes. Add
+  `CircuitLightCone` for unitary gate lists on MPSs, MPS support to
+  `IsingLightCone`, and `build_mps_reference` using existing gate/MPO replay.
+  Evaluate light-cone targets natively with NumPy, Torch or JAX, retaining
+  dtype/device and state derivatives, including JAX JIT. Initialize missing
+  native stop-gradient dispatch through the existing backend converter APIs.
 
 - **Lattice-DMT transport benchmark:** add the decoupled-chain Fig. 2 physics
   from arXiv:2610.40776, traceless energy-operator evolution, physical-path versus

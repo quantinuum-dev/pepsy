@@ -5,8 +5,11 @@ Use `MpsOptimizer` to replay gate streams on an MPS. Jump to
 [Torch SVD policy](#torch-svd-policy), or
 [permutation replay](#lazy-permutation-swap-and-split).
 
-Use [DensityFit](../fitting/local.md#densityfit-for-mpo-time-steps) to
+Use [DensityFit](../fitting/local.md#densityfit-for-pure-mps-and-density-mpos) to
 compress a higher-order MPO step with patch density and observable penalties.
+Use [`build_mps_reference`](../fitting/local.md#independent-local-rdms-and-global-mps-reference)
+from `pepsy.optimizers.mps` to replay gates or an MPO at a separately chosen
+reference bond cap for a local-RDM fit.
 
 ## Imports and ownership
 

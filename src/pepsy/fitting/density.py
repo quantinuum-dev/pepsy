@@ -87,6 +87,10 @@ def _validate_network(network, kind, dimensions=None):
     ):
         raise ValueError("Each input network must have one tensor on every site.")
     if dimensions is not None:
+        if isinstance(network, qtn.MatrixProductState):
+            if tuple(network.phys_dim(i) for i in range(network.L)) != dimensions:
+                raise ValueError("The state and global target must have matching physical dimensions.")
+            return
         upper = tuple(network.phys_dim(i, which="upper") for i in range(network.L))
         lower = tuple(network.phys_dim(i, which="lower") for i in range(network.L))
         if upper != dimensions or lower != dimensions:
@@ -102,6 +106,16 @@ def _prepare(network, convert, *, normalize=True):
     elif network.exponent:
         network.distribute_exponent()
     return network
+
+
+def _align_site_indices(network, site_ind_id):
+    """Align physical outputs without merging them with reference internals."""
+    desired = {site_ind_id.format(i) for i in range(network.L)}
+    # A caller's MPO physical legs become internal after vectorization, and
+    # arbitrary reference bonds can also use the candidate's output names.
+    # Rename those contracted legs before changing the open physical format.
+    network.reindex_({ix: qtn.rand_uuid() for ix in network.inner_inds() if ix in desired})
+    network.site_ind_id = site_ind_id
 
 
 def _window_environments(network, patches, optimize):
@@ -209,27 +223,30 @@ def _network_layout(network):
     )
 
 
-def _read_target(target, operators, patches, optimize, references, density_mpo, read_densities):
+def _read_target(target, operators, patches, optimize, references, density_mpo, read_densities, global_enabled=True):
     normalization, densities = read_densities(target, patches, optimize)
     if density_mpo:
-        squared_norm = target.make_overlap(target, layer_tags=None).contract(all, optimize=optimize).real
+        squared_norm = (target.make_overlap(target, layer_tags=None).contract(all, optimize=optimize).real
+                        if global_enabled else 0.)
         values = _mpo_expectations(target, operators, normalization, optimize, references)
         return (normalization, squared_norm), densities, values
     return normalization, densities, _expectations(target, operators, normalization, optimize, references)
 
 
-def _target_readout(target_skeleton, operator_skeletons, patches, optimize, density_mpo, read_densities):
+def _target_readout(target_skeleton, operator_skeletons, patches, optimize, density_mpo, read_densities,
+                    global_enabled=True):
     def read(target_params, operator_params, references):
         target = qtn.unpack(target_params, target_skeleton)
         operators = tuple(qtn.unpack(arrays, skeleton) for arrays, skeleton in zip(
             operator_params, operator_skeletons,
         ))
-        return _read_target(target, operators, patches, optimize, references, density_mpo, read_densities)
+        return _read_target(target, operators, patches, optimize, references, density_mpo, read_densities,
+                            global_enabled)
 
     return read
 
 
-def _prepare_rdm_targets(targets, patches, dimensions, convert):
+def _prepare_rdm_targets(targets, patches, dimensions, convert, *, density_mpo=True):
     if not isinstance(targets, Mapping) or set(targets) != set(patches):
         raise ValueError("rdm_targets must map each configured patch, in its declared site order, to one RDM.")
     prepared = {}
@@ -244,7 +261,8 @@ def _prepare_rdm_targets(targets, patches, dimensions, convert):
         if (not np.allclose(matrix, matrix.conj().T, rtol=tol, atol=tol)
                 or not np.isclose(matrix.trace(), 1., rtol=0., atol=tol)):
             raise ValueError(f"RDM for patch {patch} must be Hermitian and have trace one.")
-        prepared[patch] = convert(_rdm_coordinates(matrix, dims)).real
+        prepared[patch] = (convert(_rdm_coordinates(matrix, dims)).real if density_mpo
+                           else convert(matrix))
     return tuple(prepared[patch] for patch in patches)
 
 
@@ -261,7 +279,8 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             error = sum(_square_norm(a - b) for a, b in zip(densities, target_densities))
         return error / max(1, len(densities))
 
-    def local_error(params, _target, _operators, _norm, target_densities, _values, _weight, _weights, _bounds):
+    def local_error(params, _target, _operators, _norm, target_densities, _values, _weight, _weights, _bounds,
+                    _global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
         _, densities = read_densities(candidate, patches, optimize)
         return mean_error(densities, target_densities[:n_local])
@@ -284,6 +303,8 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         return 1 - _square_norm(overlap) / (norm * target_norm)
 
     def measure(candidate, operator_params, norm, target_values, count):
+        if density_mpo and count:
+            match_dtype(candidate, operator_params[0])
         operators = tuple(qtn.unpack(arrays, skeleton) for arrays, skeleton in zip(
             operator_params[:count], operator_skeletons,
         ))
@@ -292,7 +313,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         return tuple(_square_norm(value - reference) for value, reference in zip(values, target_values))
 
     def parts(params, target_params, operator_params, target_norm, target_densities, target_values,
-              _density_weight, weights, _bounds):
+              _density_weight, weights, _bounds, _global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
         norm, densities = read_densities(candidate, all_patches, optimize)
         density_error = mean_error(densities[:n_local], target_densities[:n_local])
@@ -307,28 +328,26 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             terms += (mean_error(densities[n_local:], target_densities[n_local:]),)
         return terms
 
-    def refine_score(terms):
-        return (terms[-1] if refine_patches else terms[0]) + terms[2]
+    def refine_score(terms, global_weight):
+        return (terms[-1] if refine_patches else global_weight * terms[0]) + terms[2]
 
     def refine_loss(params, target_params, operator_params, target_norm, target_densities, target_values,
-                    _density_weight, weights, _bounds):
+                    _density_weight, weights, _bounds, global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
         norm, densities = read_densities(candidate, refine_patches, optimize)
         if refine_patches:
             score = mean_error(densities, target_densities[n_local:])
-            if weights:
-                match_dtype(candidate, target_params)
         else:
             target = qtn.unpack(target_params, target_skeleton)
-            score = global_error(candidate, target, norm, target_norm, target_params)
+            score = global_weight * global_error(candidate, target, norm, target_norm, target_params)
         errors = measure(candidate, operator_params, norm, target_values, len(weights))
         return score + sum(weight * error for weight, error in zip(weights, errors))
 
     if density_constrained or constraint_count:
         def loss(params, target_params, operator_params, target_norm, target_densities, target_values,
-                 density_weight, weights, bounds):
+                 density_weight, weights, bounds, global_weight):
             terms = parts(params, target_params, operator_params, target_norm, target_densities,
-                          target_values, density_weight, weights, bounds)
+                          target_values, density_weight, weights, bounds, global_weight)
             errors = (terms[1], *terms[4:]) if density_constrained else terms[4:]
             # Aim slightly inside the bounds so finite solver tolerances
             # can still produce a point that passes the exact checks below.
@@ -339,20 +358,20 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             return data[5] * local_error(params, *data)
     else:
         def loss(params, target_params, operator_params, target_norm, target_densities, target_values,
-                 density_weight, weights, bounds):
+                 density_weight, weights, bounds, global_weight):
             distance, density_error, observable_error, _ = parts(
                 params, target_params, operator_params, target_norm, target_densities, target_values,
-                density_weight, weights, bounds,
+                density_weight, weights, bounds, global_weight,
             )
-            return distance + density_weight * density_error + observable_error
+            return global_weight * distance + density_weight * density_error + observable_error
 
     return parts, loss, local_error, refine_loss, refine_score
 
 
-def _recover_global_fit(reference, local_terms, warm, warm_terms, evaluate, feasible):
+def _recover_global_fit(reference, local_terms, warm, warm_terms, evaluate, feasible, global_weight=1.):
     """Find a better feasible point along the path back to the ordinary FIT."""
     def score(terms):
-        return terms[0] + terms[2]
+        return global_weight * terms[0] + terms[2]
 
     if feasible(warm_terms):
         return (warm, warm_terms) if score(warm_terms) < score(local_terms) else (reference, local_terms)
@@ -401,6 +420,9 @@ class DensityFit:
     runs the RDM fit alone. ``initial_guess='previous'`` starts from the input
     state, and ``lattice`` selects connected shapes in its site order.
     ``warmup_sweeps`` adds fixed-rank one-site RDM passes before autodiff.
+    ``global_weight`` scales global agreement; zero omits its contractions
+    and diagnostics. ``run(..., global_target=...)`` accepts a separate
+    reference without changing supplied RDMs or evolution-MPO local targets.
     ``density_tolerance`` sets an absolute mean squared patch error bound.
     Each ``expectation_constraints`` entry is ``(mpo, reference, tolerance)``.
     ``None`` uses the current post-MPO expectation as the reference. A fixed
@@ -418,7 +440,7 @@ class DensityFit:
         solver_options=None, contraction_opt=None, local_slack=None,
         density_tolerance=None, expectation_constraints=(),
         initial_guess="fit", lattice=None, refine_patch_size=None, refine_patches=None, refine_steps=None,
-        warmup_sweeps=0,
+        warmup_sweeps=0, global_weight=1.0,
     ):
         self.max_bond = normalize_integer(max_bond, name="max_bond")
         self.patch_size = normalize_integer(patch_size, name="patch_size")
@@ -433,6 +455,7 @@ class DensityFit:
             normalize_integer_tuple(patch, name="patch", allow_scalar=False) for patch in patches
         )
         self.density_weight = _nonnegative(density_weight, "density_weight")
+        self.global_weight = _nonnegative(global_weight, "global_weight")
         self.local_slack = None if local_slack is None else _nonnegative(local_slack, "local_slack")
         if self.local_slack is not None and (not self.density_weight or self.patches == ()):
             raise ValueError("local_slack requires an active patch density loss.")
@@ -482,13 +505,16 @@ class DensityFit:
         self._target_layout = None
         self._loss_layout = None
 
-    def run(self, state, mpo=None, *, adjoint=False, return_info=False, rdm_targets=None):
+    def run(self, state, mpo=None, *, adjoint=False, return_info=False, rdm_targets=None, global_target=None):
         """Fit a post-step state or externally computed RDMs.
 
         ``rdm_targets`` maps the configured short and refinement patches to
         normalized density matrices in each patch's declared site order.
-        This mode uses the input density MPO as the seed and requires
-        ``local_slack``. A second solve uses the supplied refinement patches.
+        Targets are fixed data, independent of the input candidate. An optional
+        ``global_target`` supplies the MPS or density MPO used for global
+        agreement. With an evolution MPO, local targets still come from its
+        uncompressed action. Without a global target or evolution MPO,
+        externally supplied RDMs select a local-only fit.
         """
         density_mpo = isinstance(state, qtn.MatrixProductOperator)
         _validate_network(state, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState)
@@ -498,6 +524,9 @@ class DensityFit:
                 raise ValueError("A density MPO requires equal ket and bra dimensions.")
         else:
             dimensions = tuple(state.phys_dim(i) for i in range(state.L))
+        if global_target is not None:
+            _validate_network(global_target, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState,
+                              dimensions)
         observables = tuple((op, weight) for op, weight in self.observables if weight)
         constraints = self.expectation_constraints
         steps = () if mpo is None else (mpo,)
@@ -521,13 +550,16 @@ class DensityFit:
         needs_patches = self.local_slack is not None or self.density_tolerance is not None or self.warmup_sweeps
         if needs_patches and not active_patches:
             raise ValueError("RDM-first fitting, a patch bound, and one-site warm-up require active density patches.")
-        if rdm_targets is not None:
-            if not density_mpo or self.local_slack is None or steps or adjoint or observables or constraints:
-                raise ValueError("rdm_targets requires a density MPO seed, local_slack, and no evolution or observable MPOs.")
-            refine_steps = self.n_steps if self.refine_steps is None else self.refine_steps
-            if refine_steps and not refine_patches:
-                raise ValueError("Refinement with rdm_targets requires refinement patches or refine_steps=0.")
-        context, convert = _working_arrays(state, (state, *operators), complex_required=density_mpo)
+        global_enabled = bool(self.global_weight and (rdm_targets is None or steps or global_target is not None))
+        if (rdm_targets is not None and not steps and global_target is None
+                and (observables or any(ref is None for _, ref, _ in constraints))):
+            raise ValueError("Post-step observable targets require an evolution MPO or global reference; "
+                             "RDM-only fits may use explicit expectation references.")
+        if (self.local_slack is not None and self.refine_steps and not refine_patches and not global_enabled):
+            raise ValueError("Refinement requires a global target or refinement patches, or refine_steps=0.")
+        references = () if global_target is None else (global_target,)
+        context, convert = _working_arrays(state, (state, *operators, *references),
+                                           complex_required=density_mpo or rdm_targets is not None)
         _patch_backend_string_namespace_key()
         with context:
             source = _prepare(state, convert)
@@ -539,42 +571,74 @@ class DensityFit:
                 step = step.H.partial_transpose(range(step.L))
             measured = prepared[len(steps):]
             previous = self.initial_guess == "previous"
+            supplied_rdms = rdm_targets is not None
+            if supplied_rdms:
+                rdm_targets = _prepare_rdm_targets(rdm_targets, active_patches + refine_patches, dimensions, convert,
+                                                   density_mpo=density_mpo)
+            seed_previous = previous or (supplied_rdms and not steps and global_target is None)
             if density_mpo:
                 target, measured, bases, guess = _operator_vectors(
-                    source, step, measured, dimensions, convert, previous=previous and rdm_targets is None,
+                    source, step, measured, dimensions, convert, previous=seed_previous,
                 )
-                if rdm_targets is not None:
-                    guess = target.copy()
-                    rdm_targets = _prepare_rdm_targets(rdm_targets, active_patches + refine_patches, dimensions, convert)
             else:
                 target = source if step is None else source.gate_with_op_lazy(step)
-                guess = source.copy() if previous else None
+                guess = source.copy() if seed_previous else None
+            if global_target is not None:
+                # Preserve circuit/MPO local targets even when the global
+                # reference was compressed more aggressively or independently.
+                if not supplied_rdms and step is not None:
+                    read = _trace_and_densities if density_mpo else self._read_mps_densities
+                    _, rdm_targets = read(target, active_patches + refine_patches, self.contraction_opt)
+                reference = _prepare(global_target, convert)
+                reference.site_tag_id = source.site_tag_id
+                if density_mpo:
+                    reference_vector, _, _, _ = _operator_vectors(reference, None, (), dimensions, convert)
+                    # Each vectorization avoids its own physical-index names.
+                    # Independently supplied MPOs may therefore choose different
+                    # coefficient names; align them before forming overlaps.
+                    _align_site_indices(reference_vector, target.site_ind_id)
+                    target = reference_vector
+                else:
+                    _align_site_indices(reference, source.site_ind_id)
+                    target = reference
             result, info = self._fit(target, active_patches, refine_patches, measured,
                                      tuple(w for _, w in observables), guess=guess, density_mpo=density_mpo,
-                                     rdm_targets=rdm_targets)
+                                     rdm_targets=rdm_targets, global_enabled=global_enabled)
             if density_mpo:
                 result = _restore_mpo(result, source, bases)
+            elif global_target is not None:
+                # The reference initializes numerical cores, not the output's
+                # physical site metadata or user tags.
+                for site in range(source.L):
+                    result[site].modify(tags=source[site].tags)
         if ar.infer_backend(state.tensors[0].data) == "numpy":
             result.apply_to_arrays(ar.to_numpy)
+        info.update(local_target_source=("supplied_rdms" if supplied_rdms else "evolution_mpo" if steps else
+                                         "supplied_reference" if global_target is not None else "state"),
+                    global_target_source=("supplied_reference" if global_target is not None else
+                                          "evolution_mpo" if steps else "state") if global_enabled else None)
         return (result, info) if return_info else result
 
     def _fit(self, target, patches, refine_patches, operators, observable_weights, *, guess, density_mpo,
-             rdm_targets=None):
+             rdm_targets=None, global_enabled=True):
         optimize = self.contraction_opt
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
+        read_target_densities = read_densities
         backend = ar.infer_backend(target.tensors[0].data)
-        if rdm_targets is not None and backend == "jax" and all(target.ind_size(ix) == 4 for ix in target.site_inds):
+        if (density_mpo and rdm_targets is not None and backend == "jax"
+                and all(target.ind_size(ix) == 4 for ix in target.site_inds)):
             read_densities = _batched_qubit_mpo_densities
-        compiled_readout = backend == "jax" and bool(patches or operators or density_mpo)
+        compiled_readout = backend == "jax" and bool(patches or operators or density_mpo or global_enabled)
         if compiled_readout:
             import jax
 
-        target_params, target_skeleton = qtn.pack(target) if rdm_targets is None else (None, None)
+        target_params, target_skeleton = qtn.pack(target) if global_enabled else (None, None)
         packed_operators = tuple(qtn.pack(op) for op in operators)
         operator_params = tuple(params for params, _ in packed_operators)
         operator_skeletons = tuple(shell for _, shell in packed_operators)
         weights = tuple(float(weight) for weight in observable_weights)
         density_weight = float(self.density_weight)
+        global_weight = float(self.global_weight)
         density_constrained = self.density_tolerance is not None
         constraint_count = len(self.expectation_constraints)
         references = (None,) * len(weights) + tuple(ref for _, ref, _ in self.expectation_constraints)
@@ -583,24 +647,27 @@ class DensityFit:
         )
         all_patches = patches + refine_patches
         target_layout = (patches, refine_patches, id(optimize), backend, density_mpo, read_densities,
-                         _network_layout(target) if rdm_targets is None else None,
+                         _network_layout(target), global_enabled, rdm_targets is not None,
                          tuple(_network_layout(op) for op in operators))
         cached_target = self._target_layout
-        if rdm_targets is not None:
-            target_norm, target_densities, target_values = None, rdm_targets, ()
-            norm_value = to_float(_trace_and_densities(target, (), optimize)[0])
-        elif compiled_readout and cached_target is not None and cached_target[0] == target_layout:
-            target_norm, target_densities, target_values = cached_target[1](target_params, operator_params, references)
+        read_patches = all_patches if rdm_targets is None else ()
+        # Read local targets separately from the optional global overlap data.
+        # Local-only mode omits the density-target Hilbert--Schmidt norm and
+        # candidate-target global overlap, including in diagnostics.
+        read_params, read_skeleton = qtn.pack(target)
+        if compiled_readout and cached_target is not None and cached_target[0] == target_layout:
+            target_norm, target_densities, target_values = cached_target[1](read_params, operator_params, references)
         else:
             target_norm, target_densities, target_values = _read_target(
-                target, operators, all_patches, optimize, references, density_mpo, read_densities,
+                target, operators, read_patches, optimize, references, density_mpo, read_target_densities, global_enabled,
             )
             if compiled_readout:
-                read_target = _target_readout(target_skeleton, operator_skeletons, all_patches, optimize,
-                                              density_mpo, read_densities)
+                read_target = _target_readout(read_skeleton, operator_skeletons, read_patches, optimize,
+                                              density_mpo, read_target_densities, global_enabled)
                 self._target_layout = (target_layout, jax.jit(read_target))
-        if rdm_targets is None:
-            norm_value = to_float(target_norm[0] if density_mpo else target_norm)
+        if rdm_targets is not None:
+            target_densities = rdm_targets
+        norm_value = to_float(target_norm[0] if density_mpo else target_norm)
         if not isfinite(norm_value) or norm_value <= 0:
             if density_mpo:
                 raise ValueError("The density MPO target must have a finite, positive trace.")
@@ -681,10 +748,10 @@ class DensityFit:
                 compiled_parts = jax.jit(lambda params, *args: jax.numpy.stack(parts(params, *args)))
             self._loss_layout = (layout, parts, loss, local_error, refine_loss, refine_score, compiled_parts)
         data = (target_params, operator_params, target_norm, target_densities, target_values,
-                density_weight, weights, bounds)
+                density_weight, weights, bounds, global_weight)
 
         def total(terms):
-            return terms[0] + density_weight * terms[1] + terms[2]
+            return global_weight * terms[0] + density_weight * terms[1] + terms[2]
 
         def evaluate(params):
             if compiled_parts is not None and (reused or rdm_targets is not None):
@@ -702,7 +769,7 @@ class DensityFit:
         solver_reason = None
         local_terms, local_arrays = start, initial
         constrained = bool(bounds)
-        if self.n_steps and (patches or operators or density_mpo) and (not constrained or not feasible(start)):
+        if self.n_steps and (patches or operators or density_mpo or global_enabled) and (not constrained or not feasible(start)):
             solve = GradientOptimizer(
                 solver=self.solver, options=self.solver_options, n_steps=self.n_steps,
             ).run(params_init=initial, loss_fn=_LossWithData(loss, data))
@@ -711,7 +778,7 @@ class DensityFit:
             valid = all(map(isfinite, terms)) and terms[3] > 0
             if constrained:
                 if valid and feasible(terms):
-                    final, end = _recover_global_fit(arrays, terms, initial, start, evaluate, feasible)
+                    final, end = _recover_global_fit(arrays, terms, initial, start, evaluate, feasible, global_weight)
                     result = qtn.unpack(final, skeleton)
                 else:
                     end = terms
@@ -726,6 +793,8 @@ class DensityFit:
         if local_first:
             limit = local_terms[1] * (1 + self.local_slack)
             refine_steps = self.n_steps if self.refine_steps is None else self.refine_steps
+            if not global_enabled and not refine_patches:
+                refine_steps = 0
             final, end = local_arrays, local_terms
             refine_history, refine_reason = [], None
             if refine_steps:
@@ -735,7 +804,7 @@ class DensityFit:
                 )
                 terms = evaluate(arrays)
                 if (all(map(isfinite, terms)) and terms[3] > 0 and terms[1] <= limit
-                        and refine_score(terms) < refine_score(end)):
+                        and refine_score(terms, global_weight) < refine_score(end, global_weight)):
                     final, end = arrays, terms
             result = qtn.unpack(final, skeleton)
         normalization = end[3] if density_mpo else sqrt(end[3])
@@ -752,13 +821,13 @@ class DensityFit:
             "reused_loss_layout": reused,
             "warmup_density_errors": warmup_errors,
         }
-        if rdm_targets is None:
+        if global_enabled:
             if density_mpo:
                 info.update(initial_hilbert_schmidt_error=start[0], hilbert_schmidt_error=end[0])
             else:
                 info.update(initial_fidelity=1 - start[0], fidelity=1 - end[0])
         if local_first:
-            if rdm_targets is None:
+            if global_enabled:
                 if density_mpo:
                     info["local_reference_hilbert_schmidt_error"] = local_terms[0]
                 else:
@@ -767,9 +836,9 @@ class DensityFit:
                         refinement_accepted=final is not local_arrays,
                         refinement_history=refine_history,
                         refinement_solver_reason=refine_reason)
-            if rdm_targets is None or refine_patches:
-                info.update(local_reference_refinement_error=refine_score(local_terms),
-                            refinement_error=refine_score(end))
+            if global_enabled or refine_patches:
+                info.update(local_reference_refinement_error=refine_score(local_terms, global_weight),
+                            refinement_error=refine_score(end, global_weight))
         if constrained:
             info.update(constraints_met=True, expectation_errors=tuple(sqrt(error) for error in end[4:]))
         return result, info

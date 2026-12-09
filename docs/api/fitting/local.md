@@ -57,13 +57,14 @@ the objective is
 
 $$
 \mathcal L(v)=
-{\color{blue}1-|\langle\phi|v\rangle|^2}
+{\color{blue}\gamma\bigl(1-|\langle\phi|v\rangle|^2\bigr)}
 +{\color{purple}\frac{\lambda}{|\mathcal A|}\sum_{A\in\mathcal A}
     \|\rho_A(\phi)-\rho_A(v)\|_F^2}
 +\sum_j w_j|\langle G_j\rangle_\phi-\langle G_j\rangle_v|^2.
 $$
 
-Here $\lambda$ is `density_weight` and `observables` holds the MPOs $G_j$
+Here $\gamma$ is `global_weight` (default one), $\lambda$ is `density_weight`,
+and `observables` holds the MPOs $G_j$
 and their nonnegative weights. `run` and `observables` accept both compiled
 Quimb MPOs and `FirstDegreeMPO` objects. Compile once when reusing an operator
 across steps as in the example above. Each observable value is matched to
@@ -72,7 +73,7 @@ rate of change, add `H.commutator(O).scale(1j).to_mpo()` as another observable.
 
 To prioritize the patches and the selected observable, increase both
 `density_weight` and the weight in `observables`. The contributions to the
-weighted loss are `1 - info["fidelity"]`,
+weighted loss are `fit.global_weight * (1 - info["fidelity"])`,
 `fit.density_weight * info["density_error"]`, and `info["observable_error"]`.
 The observable diagnostic already includes its weight.
 
@@ -248,14 +249,14 @@ Torch uses native autodiff. The default remains SciPy L-BFGS-B for both.
 
 ### Fit exact circuit RDMs directly
 
-For a density MPO fit, `rdm_targets` takes a mapping from each configured
+For an MPS or density MPO fit, `rdm_targets` takes a mapping from each configured
 short and refinement patch to its Hermitian, trace-one density matrix. Order
-the physical indices as specified by each patch. Supply `local_slack` and
-use the input MPO as the seed. Set `refine_steps=0` for a short-patch-only
-fit, or supply a larger-patch cover for the constrained second solve.
+the physical indices as specified by each patch. With no evolution MPO or
+global reference, the input state supplies the seed and the loss is local.
+Supply `local_slack` and a larger-patch cover for constrained RDM refinement.
 
 `IsingLightCone` computes these targets for a symmetric Ising step from
-an open-boundary NumPy qubit MPO. Supply the physical edge graph in MPO site
+an open-boundary NumPy, Torch or JAX qubit MPS or density MPO. Supply the physical edge graph in state site
 order. Each commuting $ZZ$ bond coupling two sites outside the patch cancels
 after tracing. The plan reuses the patch geometry and boundary phase weights
 at each step.
@@ -284,6 +285,124 @@ Pass a separately prepared seed as the first argument if needed. The solver
 reports `density_error`, `local_density_limit`, and `refinement_error` against
 the supplied RDMs. The output is Hermitian and trace one. Loss of positivity
 can still occur in a fixed-rank density MPO.
+
+### Independent local RDMs and global MPS reference
+
+Keep accurate local targets separate from a compressed global reference:
+
+$$
+\mathcal L(v)=
+{\color{purple}\frac{\lambda}{|\mathcal A|}
+\sum_{A\in\mathcal A}\|\rho_A(v)-R_A\|_F^2}
++{\color{blue}\gamma\bigl(1-|\langle\widetilde\phi_\kappa|v\rangle|^2\bigr)}.
+$$
+
+$R_A$ are fixed target RDMs; $\widetilde\phi_\kappa$ is a normalized MPS
+reference with cap $\kappa$, independently chosen from output cap $\chi$.
+Both stay fixed during autodiff. Candidate RDM values are recomputed from
+the changing tensors; only contraction structures and compiled code are reused.
+
+```python
+from pepsy.fitting import DensityFit
+from pepsy.operators import CircuitLightCone
+from pepsy.optimizers.mps import build_mps_reference
+
+# gates: unitary (array, sites) pairs, in execution order.
+# patches: physical 2D supports mapped to the input MPS's site order.
+cone = CircuitLightCone(psi.L, gates, patches, contraction_opt="greedy")
+fit = DensityFit(chi, patches=patches, local_slack=0., warmup_sweeps=2)
+for _ in range(n_steps):
+    targets = cone(psi)
+    reference = build_mps_reference(psi, gates, max_bond=2 * chi)
+    psi, info = fit.run(psi, rdm_targets=targets, global_target=reference,
+                        return_info=True)
+```
+
+`CircuitLightCone` accepts dense NumPy, Torch or JAX qubit MPSs and numerical unitary
+gates of arbitrary support. It removes gates outside each backward cone,
+retains separate MPS ket and bra layers, and caches exact contraction
+expressions by topology and shapes. `cone_gate_counts` reports retained
+gates per patch. `IsingLightCone` additionally uses commuting-layer
+cancellation for the symmetric Ising circuit. Neither evaluator builds a
+full evolved MPS or density MPO. Cone contraction can still be expensive
+with deep circuits or large patches.
+Use Pepsy's existing `backend_numpy`, `backend_torch` or `backend_jax`
+converter as `to_backend`, applying it to the MPS and the replay gates:
+
+```python
+psi.apply_to_arrays(to_backend)
+gates = [(to_backend(gate), sites) for gate, sites in gates]
+```
+
+`MpsOptimizer.to_backend(gate)` is also available for state-derived gate
+conversion. Reference replay retains its usual requirement that state and
+gate arrays match backend, dtype and device (NumPy permits dtype promotion).
+For double-precision JAX arrays, create the converter and run within
+`jax.enable_x64()`.
+
+Light-cone contractions keep state arrays and returned RDMs on their input
+backend/device, using the state's working precision and matching complex
+precision when required. Fixed gate coefficients are snapshotted on the
+host once during plan construction, then converted through the existing
+sample-derived converter. State data are not downloaded to NumPy during
+evaluation. Scalar validity checks do not detach normalization factors.
+Returned MPS RDMs restore Hermiticity and trace normalization after
+floating-point drift. Compile plans from concrete gates before JAX
+transforms; input-state gradients work with Torch and JAX, including JAX JIT.
+Pass packed arrays to JIT rather than a Python tensor-network object:
+
+```python
+import jax
+
+params, skeleton = qtn.pack(psi)
+evaluate = jax.jit(lambda arrays: cone(qtn.unpack(arrays, skeleton)))
+targets = evaluate(params)
+```
+
+`build_mps_reference` delegates replay to `MpsOptimizer`, restores site
+order after permutation replay, enforces the requested cap and normalizes.
+Use `mode` and `run_options` to select its compression policy. The input
+state is preserved. Twice the output cap is a starting choice, not an error
+bound; check convergence with reference cap and compression settings.
+References are detached fixed data, including for non-leaf Torch inputs.
+Canceling stored positive scale factors are removed before normalization.
+
+For an affordable evolution MPO `W`, the existing layered route remains:
+
+```python
+reference = build_mps_reference(psi, mpo=W, max_bond=2 * chi)
+psi, info = fit.run(psi, W, global_target=reference, return_info=True)
+```
+
+Here local targets come from uncompressed `W @ psi`; global agreement uses
+`reference`. Omit `global_target` to use the layered target globally too.
+With only a global reference, local RDMs are read from that reference.
+Soft-observable and unspecified expectation references are read from the
+selected global reference when one is supplied.
+With supplied RDMs and no evolution/global reference, post-step observables
+are undefined and rejected; fixed expectation constraints remain available.
+The candidate's site tags and physical index convention are preserved when
+a differently tagged reference supplies its numerical initializer.
+
+Without `local_slack`, both weighted terms are optimized together. With it,
+the first stage minimizes local error and the second improves global
+agreement under the local-error bound. `refine_patches` selects larger-RDM
+refinement instead. A local-only fit skips global refinement when there is
+no second objective. `global_weight=0` disables global loss contractions and
+fidelity/Hilbert–Schmidt diagnostics. `density_weight=0` selects global-only
+fitting when no patch constraints or warm-up are requested.
+
+The default seed is a cap-$\chi$ FIT of the global reference, when available.
+`initial_guess="previous"` uses the supplied input state instead. Autodiff
+and one-site warm-up retain those actual ranks; a cap alone does not expand
+a product-state seed. Supplied RDMs without a reference use the input seed.
+`local_target_source` and `global_target_source` identify the two inputs in
+the returned diagnostics. NumPy, JAX and Torch candidates share the fit and
+light-cone target evaluation. Native Symmray and fermionic light cones remain
+outside these dense evaluators.
+
+The [2D MPS example](../../../examples/density_fit_2d_targets.py) accepts
+`--backend numpy`, `--backend torch` or `--backend jax`.
 
 ## Functional JAX fitting
 

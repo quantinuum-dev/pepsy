@@ -5,6 +5,34 @@ import numpy as np
 import quimb.tensor as qtn
 
 
+def _evolve_dense_qubits(vector, gates, length):
+    """Apply ordered qubit gates without tensor-network compression."""
+    vector = vector.reshape(-1)
+    for gate, sites in gates:
+        rest = tuple(i for i in range(length) if i not in sites)
+        order = tuple(sites) + rest
+        block = vector.reshape((2,) * length).transpose(order).reshape(2 ** len(sites), -1)
+        vector = (gate.reshape(2 ** len(sites), -1) @ block).reshape((2,) * length)
+        vector = vector.transpose(np.argsort(order)).reshape(-1)
+    return vector / np.linalg.norm(vector)
+
+
+def _dense_qubit_rdm(vector, patch, length):
+    """Form an ordered patch RDM from a possibly unnormalized state vector."""
+    order = patch + tuple(i for i in range(length) if i not in patch)
+    block = vector.reshape((2,) * length).transpose(order).reshape(2 ** len(patch), -1)
+    return block @ block.conj().T / np.vdot(vector, vector).real
+
+
+def _dense_operator_rdm(matrix, patch, length):
+    """Trace an operator densely, retaining the declared patch order."""
+    order = patch + tuple(i for i in range(length) if i not in patch)
+    axes = order + tuple(i + length for i in order)
+    block = matrix.reshape((2,) * (2 * length)).transpose(axes)
+    size, rest = 2 ** len(patch), 2 ** (length - len(patch))
+    return np.trace(block.reshape(size, rest, size, rest), axis1=1, axis2=3)
+
+
 def _non_unitary_entangling_gate():
     """Return a small two-site filter that creates entanglement from |++>."""
     return np.diag([1.0, 0.5, 0.5, 2.0]).astype(complex)

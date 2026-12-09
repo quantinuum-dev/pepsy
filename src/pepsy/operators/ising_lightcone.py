@@ -1,13 +1,16 @@
-"""Exact density MPO patch targets for a symmetric Ising Trotter step."""
+"""Exact MPS and density MPO patch targets for a symmetric Ising step."""
 
 from functools import lru_cache, reduce
 
 import cotengra as ctg
+import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
 from .._internal.validation import normalize_integer, normalize_integer_tuple
+from ..backends.convert import _check_backend_condition, _dense_backend_arrays
 from ..tensors.contractions import build_optimizer
+from .circuit_lightcone import _positive_real_condition
 
 
 @lru_cache(maxsize=8)
@@ -24,7 +27,7 @@ class IsingLightCone:
     patch indices refer to the input MPO's site order, including any periodic
     seams. Calling the plan returns normalized RDMs in the given patch order.
 
-    The input is an open-boundary, dense NumPy qubit MPO. Only the patch
+    The input is an open-boundary, dense NumPy, Torch or JAX qubit MPS or density MPO. Only the patch
     matrices are materialized. The normalized RDMs can be passed to
     ``DensityFit.run(..., rdm_targets=...)`` as fixed optimization data.
 
@@ -50,6 +53,12 @@ class IsingLightCone:
             neighbors[i].add(j)
             neighbors[j].add(i)
             seen.add(pair)
+
+        self._edges = tuple(sorted(seen))
+        self._zz_angle = zz_angle
+        self._contraction_opt = contraction_opt
+        self._mps_cone = None
+        self._last_mps = False
 
         self.patches = tuple(normalize_integer_tuple(patch, name="patch", allow_scalar=False) for patch in patches)
         if not self.patches or len(set(self.patches)) != len(self.patches):
@@ -135,14 +144,30 @@ class IsingLightCone:
 
     def contraction_cache_info(self):
         """Return hits, misses, capacity, and size of the expression cache."""
+        if self._last_mps:
+            return self._mps_cone.contraction_cache_info()
         return self._expression.cache_info()
 
     def __call__(self, state):
         """Return the post-step patch matrices as ``{patch: RDM}``."""
+        self._last_mps = isinstance(state, qtn.MatrixProductState)
+        if self._last_mps:
+            if self._mps_cone is None:
+                self._mps_cone = self._build_mps_cone()
+            return self._mps_cone(state)
         if (not isinstance(state, qtn.MatrixProductOperator) or state.L != self.n_sites
                 or state.cyclic or state.isfermionic() or state.num_tensors != state.L
                 or any(state.phys_dim(i, which=leg) != 2 for i in range(state.L) for leg in ("upper", "lower"))):
             raise TypeError("IsingLightCone requires a matching open-boundary bosonic qubit MPO.")
+        with _dense_backend_arrays((tensor.data for tensor in state), complex_required=True) as prepared:
+            arrays, convert, tolerance = prepared
+            source = state.copy()
+            iterator = iter(arrays)
+            source.apply_to_arrays(lambda _: next(iterator))
+            return self._evaluate_mpo(source, convert, tolerance)
+
+    def _evaluate_mpo(self, state, convert, tolerance):
+        rotation = convert(self._rotation)
         operands = {}
         diagonal = []
         for site in range(state.L):
@@ -150,14 +175,11 @@ class IsingLightCone:
             right = (state.bond(site, site + 1),) if site + 1 < state.L else ()
             inds = (*left, *right, state.upper_ind(site), state.lower_ind(site))
             core = state[site].transpose(*inds).data
-            if not isinstance(core, np.ndarray):
-                raise TypeError("IsingLightCone requires dense NumPy tensors.")
             dl, dr = (state.ind_size(side[0]) if side else 1 for side in (left, right))
-            rotated = np.einsum("oi,abij,pj->opab", self._rotation, core.reshape(dl, dr, 2, 2),
-                                self._rotation.conj(), optimize=True)
+            rotated = ar.do("einsum", "oi,abij,pj->opab", rotation, core.reshape(dl, dr, 2, 2), rotation.conj())
             operands["core", site] = rotated.reshape(4, dl, dr)
-            diagonal.append(rotated[np.arange(2), np.arange(2)])
-        traces = [core.sum(axis=0) for core in diagonal]
+            diagonal.append(ar.do("stack", (rotated[0, 0], rotated[1, 1]), axis=0))
+        traces = [ar.do("sum", core, axis=0) for core in diagonal]
         for start, stops in enumerate(self._trace_stops):
             if not stops:
                 continue
@@ -168,24 +190,45 @@ class IsingLightCone:
                     product = product @ traces[cursor]
                     cursor += 1
                 operands["trace", start, stop] = product
-        trace = operands["trace", 0, self.n_sites].item()
-        if not np.isfinite(trace) or trace.real <= 0. or abs(trace.imag) > 1e-10 * trace.real:
-            raise ValueError("The input density MPO must have a finite, real positive trace.")
+        trace = operands["trace", 0, self.n_sites].reshape(())
+        valid = _positive_real_condition(trace, tolerance)
 
         for site, degree in self._boundary_operands:
             core = diagonal[site]
-            boundary = self._boundary_weights[degree] @ core.reshape(2, -1)
+            boundary = convert(self._boundary_weights[degree]) @ core.reshape(2, -1)
             operands["boundary", site, degree] = boundary.reshape((4,) * degree + core.shape[1:])
 
         panels = {}
+        rotations = {width: convert(value) for width, value in self._rotations.items()}
         for patch, (keys, inputs, phase) in zip(self.patches, self._plans):
             width = len(patch)
             arrays = tuple(operands[key] for key in keys)
             contract = self._expression(inputs, tuple(range(width)), shapes=tuple(x.shape for x in arrays))
-            rotation = self._rotations[width]
+            rotation = rotations[width]
             # Turn paired labels (ket_i, bra_i) into matrix row and column axes.
             order = (*range(0, 2 * width, 2), *range(1, 2 * width, 2))
-            result = contract(*arrays).reshape((2, 2) * width).transpose(order)
-            panel = result.reshape(rotation.shape) * phase / trace
+            result = ar.do("transpose", contract(*arrays).reshape((2, 2) * width), order)
+            panel = result.reshape(rotation.shape) * convert(phase) / trace
             panels[patch] = rotation @ panel @ rotation.conj().T
+            valid = valid & ar.do("all", ar.do("isfinite", panels[patch]))
+        _check_backend_condition(valid, "The input density MPO must have finite real positive trace and finite RDMs.")
         return panels
+
+    def _build_mps_cone(self):
+        from .circuit_lightcone import CircuitLightCone
+
+        onsite = [(self._rotation, (i,)) for i in range(self.n_sites)]
+        zz = np.diag(np.exp(-1j * self._zz_angle * np.array([1., -1., -1., 1.])))
+        gates = onsite + [(zz, edge) for edge in self._edges] + onsite
+        plan = CircuitLightCone(self.n_sites, gates, self.patches, contraction_opt=self._contraction_opt)
+        cones = []
+        for patch in self.patches:
+            support = set(patch)
+            bonds = [i for i, edge in enumerate(self._edges) if support.intersection(edge)]
+            initial = support.union(*(self._edges[i] for i in bonds))
+            # Commuting exterior ZZ gates cancel even if they touch a boundary
+            # neighbor. Generic gate-by-gate cones would retain some of them.
+            cones.append(tuple(sorted(initial)) + tuple(self.n_sites + i for i in bonds)
+                         + tuple(self.n_sites + len(self._edges) + i for i in sorted(support)))
+        plan._cones = tuple(cones)
+        return plan

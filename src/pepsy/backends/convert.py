@@ -390,6 +390,9 @@ def _build_to_numpy(sample_data, dtype_name, *, cast_complex_to_real=False):
 
 def _build_to_torch(sample_data, dtype_name, *, cast_complex_to_real=False):
     import torch  # pylint: disable=import-outside-toplevel
+    from .config import _ensure_dense_backend_dispatch
+
+    _ensure_dense_backend_dispatch("torch")
 
     dtype_map = {
         "complex128": torch.complex128,
@@ -482,6 +485,9 @@ def _build_to_cupy(sample_data, dtype_name, *, cast_complex_to_real=False):
 def _build_to_jax(sample_data, dtype_name, *, cast_complex_to_real=False):
     import jax  # pylint: disable=import-outside-toplevel
     import jax.numpy as jnp  # pylint: disable=import-outside-toplevel
+    from .config import _ensure_dense_backend_dispatch
+
+    _ensure_dense_backend_dispatch("jax")
 
     dtype_map = {
         "complex128": jnp.complex128,
@@ -612,3 +618,60 @@ def infer_backend_converter_from_sample(
         )
     except ValueError:
         return None
+
+
+@contextmanager
+def _dense_backend_arrays(arrays, *, complex_required=False):
+    """Prepare common dense arithmetic using the existing sample converter.
+
+    Keep the input backend and device, promoting real arrays to the matching
+    complex precision when required. Fixed host constants use the yielded
+    converter rather than setting their own precision or moving state data.
+    """
+    arrays = tuple(arrays)
+    if not arrays:
+        raise ValueError("Dense backend preparation requires at least one array.")
+    signatures = tuple(infer_backend_signature(array) for array in arrays)
+    backend = signatures[0][0]
+    devices = {signature[2] for signature in signatures if signature[2] is not None}
+    if backend not in {"numpy", "torch", "jax"} or any(
+        signature[0] != backend for signature in signatures
+    ) or len(devices) > 1:
+        raise TypeError("Dense arrays must share one NumPy, Torch, or JAX backend and device.")
+    dtype = np.result_type(*(signature[1] for signature in signatures), np.float32)
+    if complex_required:
+        dtype = np.result_type(dtype, np.complex64)
+    context = nullcontext()
+    if backend == "jax" and dtype.name in {"float64", "complex128"}:
+        import jax
+
+        if not jax.config.x64_enabled:
+            enable = getattr(jax, "enable_x64", None)
+            if enable is None:
+                from jax.experimental import enable_x64 as enable
+            context = enable()
+    from .config import _ensure_dense_backend_dispatch
+
+    _ensure_dense_backend_dispatch(backend)
+    with context, _high_precision_matmul(arrays[0]):
+        like = ar.astype(arrays[0].reshape(-1)[:1], dtype.name)
+        convert = infer_backend_converter_from_sample(like)
+        if convert is None:
+            raise TypeError(f"Unsupported dense backend dtype: {backend}/{dtype.name}.")
+        tolerance = 64 * np.finfo(np.empty((), dtype=dtype).real.dtype).eps
+        yield tuple(convert(array) for array in arrays), convert, tolerance
+
+
+def _check_backend_condition(condition, message):
+    """Check one compact scalar, preserving traced JAX numerical operations."""
+    def require(value):
+        if not bool(value):
+            raise ValueError(message)
+
+    if ar.infer_backend(condition) == "jax":
+        import jax
+
+        if isinstance(condition, jax.core.Tracer):
+            jax.debug.callback(require, condition)
+            return
+    require(_backend_scalar(condition))
