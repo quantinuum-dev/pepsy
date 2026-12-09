@@ -195,6 +195,10 @@ Explicit bounds and `local_slack` are alternative modes.
 
 The default contraction planner is a single reusable Cotengra optimizer from
 [Pepsy's planner builder](../tensors/contractions.md#reusable-path-optimization).
+It inherits `parallel="auto"`, `max_repeats=256`, and `max_time="rate:7e8"`
+from the builder. Paths are stored under
+`$XDG_CACHE_HOME/pepsy/cotengra/density-fit`, with `~/.cache` as the fallback
+cache root.
 Pass `contraction_opt` to reuse an existing planner or choose a strategy such
 as `"greedy"`. The backward environment sweep uses that same planner.
 

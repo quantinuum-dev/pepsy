@@ -50,6 +50,8 @@ patch versions remain compatible.
   solver when every objective term is disabled. Batch RDM validation and
   Hermitian-basis conversion on the array backend, reuse overlapping
   one-site window layers, and refine feasible fits under explicit bounds.
+  Use Pepsy's standard contraction search settings and persist the default
+  DensityFit planner's paths across runs.
 
 - **Lattice-DMT transport benchmark:** add the decoupled-chain Fig. 2 physics
   from arXiv:2610.40776, traceless energy-operator evolution, physical-path versus

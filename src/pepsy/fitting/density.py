@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from functools import lru_cache
 from math import isfinite, prod, sqrt
+from os import environ
+from pathlib import Path
 
 import autoray as ar
 import numpy as np
@@ -327,8 +329,12 @@ class DensityFit:
         for key, value in (("ftol", ftol), ("gtol", gtol)):
             if value is not None:
                 self.solver_options[key] = _nonnegative(value, key)
-        self.contraction_opt = (build_optimizer(parallel=False, max_repeats=16, max_time=None)
-                                if contraction_opt is None else contraction_opt)
+        if contraction_opt is None:
+            cache_root = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").expanduser()
+            contraction_opt = build_optimizer(
+                directory=str(cache_root / "pepsy" / "cotengra" / "density-fit"),
+            )
+        self.contraction_opt = contraction_opt
         self._target_layout = None
         self._loss_layout = None
 

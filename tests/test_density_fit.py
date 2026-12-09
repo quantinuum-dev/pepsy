@@ -1,5 +1,7 @@
 """Dense references for pure MPS and density MPO fits."""
 
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 import quimb.tensor as qtn
@@ -8,6 +10,18 @@ from pepsy.fitting import DensityFit
 from pepsy.operators import ClusterLattice, FirstDegreeMPO, MPOProductTerm
 
 pytestmark = [pytest.mark.optional, pytest.mark.integration, pytest.mark.mps]
+
+
+def test_density_fit_default_contraction_planner_uses_disk_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    build = Mock()
+    monkeypatch.setattr("pepsy.fitting.density.build_optimizer", build)
+
+    assert DensityFit(2).contraction_opt is build.return_value
+    assert DensityFit(2, contraction_opt="greedy").contraction_opt == "greedy"
+    build.assert_called_once_with(
+        directory=str(tmp_path / "pepsy" / "cotengra" / "density-fit"),
+    )
 
 
 def _normalized(array):
