@@ -1,11 +1,11 @@
-"""Dense references for layered MPO–MPS density fits."""
+"""Dense references for pure MPS and density MPO fits."""
 
 import numpy as np
 import pytest
 import quimb.tensor as qtn
 
 from pepsy.fitting import DensityFit
-from pepsy.operators import FirstDegreeMPO, MPOProductTerm
+from pepsy.operators import ClusterLattice, FirstDegreeMPO, MPOProductTerm
 
 pytestmark = [pytest.mark.optional, pytest.mark.integration, pytest.mark.mps]
 
@@ -78,6 +78,11 @@ def test_density_fit_runs_multiple_higher_order_mpo_steps(method):
                      n_steps=4, solver_options={"method": method})
     state = qtn.MPS_computational_state("0101", dtype="complex128")
     for i in range(2):
+        if i:
+            step = h.exp(-.27j, order=3)
+            dense_step = step.to_mpo().to_dense()
+            fit.density_weight = 64.
+            fit.observables = ((rate.scale(-.5), 16.),)
         target = _normalized(dense_step @ state.to_dense())
         state, info = fit.run(state, step, return_info=True)
         fitted = state.to_dense().reshape(-1)
@@ -87,14 +92,30 @@ def test_density_fit_runs_multiple_higher_order_mpo_steps(method):
         assert info["reused_loss_layout"] == (i > 0)
         assert info["loss"] <= info["initial_loss"]
         np.testing.assert_allclose(info["fidelity"], abs(np.vdot(target, fitted)) ** 2, atol=1e-12)
+        density_error = np.mean([
+            np.linalg.norm(_density(fitted, patch, 4) - _density(target, patch, 4)) ** 2
+            for patch in ((0, 1, 2), (1, 2, 3))
+        ])
+        np.testing.assert_allclose(info["density_error"], density_error, atol=1e-12)
+        operator, weight = fit.observables[0]
+        dense_op = operator.to_mpo().to_dense()
+        observable_error = weight * abs(np.vdot(fitted, dense_op @ fitted)
+                                        - np.vdot(target, dense_op @ target)) ** 2
+        np.testing.assert_allclose(info["observable_error"], observable_error, atol=1e-12)
+        np.testing.assert_allclose(info["loss"], 1 - info["fidelity"] +
+                                   fit.density_weight * density_error + observable_error,
+                                   atol=1e-12)
 
 
-def test_density_fit_torch_preserves_backend_and_fixed_rank():
+@pytest.mark.parametrize("method", ["L-BFGS-B", "trust-ncg"])
+def test_density_fit_torch_preserves_backend_and_fixed_rank(method):
     torch = pytest.importorskip("torch")
     state = qtn.MPS_rand_state(4, 3, dtype="complex64", seed=95)
     state.apply_to_arrays(torch.as_tensor)
     mpo = qtn.MPO_rand(4, 2, dtype="complex64", seed=3)
-    fitted, info = DensityFit(2, n_steps=5).run(state, mpo, return_info=True)
+    fitted, info = DensityFit(2, n_steps=5, solver_options={"method": method}).run(
+        state, mpo, return_info=True,
+    )
 
     assert fitted[0].data.dtype == torch.complex64
     assert fitted[0].data.device == state[0].data.device
@@ -137,3 +158,339 @@ def test_density_fit_baseline_handles_orthogonal_step(length):
     np.testing.assert_allclose(fitted.to_dense(), reference.to_dense(), atol=1e-12)
     assert info["loss"] == info["initial_loss"]
     assert info["history"] == []
+
+
+@pytest.mark.parametrize("backend", ["jax", "torch"])
+def test_density_fit_meets_fixed_and_post_step_expectation_bounds(backend):
+    library = pytest.importorskip(backend)
+    state = qtn.MPS_computational_state("00", dtype="complex128")
+    if backend == "torch":
+        state.apply_to_arrays(library.as_tensor)
+    step = qtn.MPO_identity(2, dtype="complex128")
+    identity, x = np.eye(2), np.array([[0., 1.], [1., 0.]])
+    energy = qtn.MPO_product_operator([x, identity])
+    energy.exponent = np.log10(2.)
+    observable = qtn.MPO_product_operator([identity, x])
+    fit = DensityFit(1, density_tolerance=.1, expectation_constraints=[
+        (energy, .2, .01), (observable, None, .01),
+    ], contraction_opt="greedy")
+
+    fitted, info = fit.run(state, step, return_info=True)
+
+    assert info["constraints_met"]
+    assert info["density_error"] <= .1
+    vector = np.asarray(fitted.to_dense()).ravel()
+    for op, reference, error in zip((energy, observable), (.2, 0.), info["expectation_errors"]):
+        value = np.vdot(vector, op.to_dense() @ vector).real
+        assert abs(value - reference) <= .01
+        assert error == pytest.approx(abs(value - reference))
+    impossible = DensityFit(1, expectation_constraints=[(energy, 3., .01)], n_steps=3)
+    with pytest.raises(RuntimeError, match="no feasible fit"):
+        impossible.run(state, step)
+
+
+def _reduced_operator(matrix, patch, length):
+    other = tuple(i for i in range(length) if i not in patch)
+    order = patch + other
+    axes = order + tuple(i + length for i in order)
+    retained, traced = 2 ** len(patch), 2 ** len(other)
+    view = matrix.reshape((2,) * (2 * length)).transpose(axes)
+    return np.trace(view.reshape(retained, traced, retained, traced), axis1=1, axis2=3)
+
+
+@pytest.mark.parametrize("backend", ["jax", "torch"])
+def test_density_mpo_fits_explicit_ordered_rdms_with_refinement(backend):
+    lib = pytest.importorskip(backend)
+    seed = qtn.MPO_identity(4, dtype="complex128")
+    original = seed.to_dense()
+    if backend == "torch":
+        seed.apply_to_arrays(lib.as_tensor)
+    short = ((2, 0), (1,), (3, 1))
+    large = ((3, 0, 2), (3, 2, 1))
+    fit = DensityFit(2, patches=short, local_slack=0., n_steps=7, refine_patches=large, refine_steps=5,
+                     contraction_opt="greedy", solver_options={"method": "trust-ncg"})
+    rng = np.random.default_rng(42)
+    for i in range(2):
+        vectors = rng.normal(size=(16, 3)) + 1j * rng.normal(size=(16, 3))
+        target = vectors @ vectors.conj().T
+        target /= np.trace(target)
+        rdms = {p: _reduced_operator(target, p, 4) for p in (*short, *large)}
+        result, info = fit.run(seed, rdm_targets=rdms, return_info=True)
+        matrix = np.asarray(result.to_dense())
+        assert result.max_bond() <= 2
+        assert "hilbert_schmidt_error" not in info
+        assert info["reused_loss_layout"] == (i > 0)
+        np.testing.assert_allclose(matrix, matrix.conj().T, atol=1e-12)
+        np.testing.assert_allclose(np.trace(matrix), 1., atol=1e-12)
+        short_error = np.mean([np.linalg.norm(_reduced_operator(matrix, p, 4) - rdms[p])**2 for p in short])
+        large_error = np.mean([np.linalg.norm(_reduced_operator(matrix, p, 4) - rdms[p])**2 for p in large])
+        assert info["density_error"] == pytest.approx(short_error, abs=1e-12)
+        assert info["refinement_error"] == pytest.approx(large_error, abs=1e-12)
+        assert info["density_error"] <= info["local_density_limit"] + 1e-12
+        assert info["refinement_error"] <= info["local_reference_refinement_error"] + 1e-12
+        assert info["density_error"] < info["initial_density_error"]
+    np.testing.assert_array_equal(np.asarray(seed.to_dense()), original)
+
+
+def test_density_mpo_explicit_rdms_validate_coverage_and_normalization():
+    pytest.importorskip("jax")
+    seed = qtn.MPO_identity(2)
+    fit = DensityFit(2, patches=[(1,)], local_slack=0., refine_steps=0)
+    with pytest.raises(ValueError, match="map each configured patch"):
+        fit.run(seed, rdm_targets={(0,): np.eye(2) / 2})
+    with pytest.raises(ValueError, match="trace one"):
+        fit.run(seed, rdm_targets={(1,): np.eye(2)})
+
+
+@pytest.mark.parametrize("backend,method", [("jax", "trust-krylov"), ("torch", "trust-ncg")])
+def test_density_mpo_trust_region_matches_dense_reference(backend, method):
+    library = pytest.importorskip(backend)
+    if backend == "jax":
+        context = library.enable_x64()
+        convert = library.numpy.asarray
+    else:
+        from contextlib import nullcontext
+
+        context = nullcontext()
+        convert = library.as_tensor
+    y = np.array([[0, -1j], [1j, 0]])
+    mixed = np.eye(2) / 2 + .15 * y
+    state = qtn.MPO_product_operator([mixed, mixed.conj(), mixed], site_tag_id="rho{}",
+                                     upper_ind_id="ket{}", lower_ind_id="bra{}")
+    state[0].add_tag("left boundary")
+    state.exponent = .5
+    source = state.to_dense()
+    patches = ((2, 0), (0, 1), (1,))
+    fit = DensityFit(1, patches=patches, density_weight=3., n_steps=12, contraction_opt="greedy",
+                     solver_options={"method": method})
+
+    with context:
+        state.apply_to_arrays(convert)
+        for i in range(2 if backend == "jax" else 1):
+            step = qtn.MPO_rand(3, 2, dtype="complex128", seed=47 + i)
+            step.exponent = -.4
+            observable = qtn.MPO_product_operator([np.eye(2), y, (1j + i) * y + np.eye(2)])
+            observable.exponent = .3
+            fit.observables = ((observable, 2. + i),)
+            propagated = step.to_dense() @ source @ step.to_dense().conj().T
+            target = propagated / np.trace(propagated)
+
+            fitted, info = fit.run(state, step, return_info=True)
+            assert isinstance(fitted, qtn.MatrixProductOperator)
+            assert type(fitted[0].data) is type(state[0].data)
+            assert fitted[0].data.dtype == state[0].data.dtype
+            if backend == "torch":
+                assert fitted[0].data.device == state[0].data.device
+            assert fitted.max_bond() == 1
+            assert fitted.site_tag_id == "rho{}"
+            assert fitted.upper_ind_id == "ket{}"
+            assert fitted.lower_ind_id == "bra{}"
+            assert "left boundary" in fitted[0].tags
+            assert info["history"] and info["solver_reason"]
+            assert info["loss"] < info["initial_loss"] - 1e-6
+            assert info["reused_loss_layout"] == (i > 0)
+            dense = np.asarray(fitted.to_dense())
+            np.testing.assert_allclose(dense, dense.conj().T, atol=1e-12)
+            np.testing.assert_allclose(np.trace(dense), 1., atol=1e-12)
+            delta = dense - target
+            density_error = np.mean([np.linalg.norm(_reduced_operator(delta, p, 3)) ** 2 for p in patches])
+            observable_error = (2. + i) * abs(np.trace(observable.to_dense() @ delta)) ** 2
+            assert info["hilbert_schmidt_error"] == pytest.approx(np.linalg.norm(delta) ** 2, abs=1e-12)
+            assert info["density_error"] == pytest.approx(density_error, abs=1e-12)
+            assert info["observable_error"] == pytest.approx(observable_error, abs=1e-12)
+            assert info["loss"] == pytest.approx(np.linalg.norm(delta) ** 2 + 3. * density_error + observable_error)
+            np.testing.assert_allclose(np.asarray(state.to_dense()), source, atol=1e-15)
+
+
+def test_density_mpo_direct_single_site():
+    pytest.importorskip("jax")
+    matrix = np.array([[2., -.2j, .3], [.2j, 1., 0.], [.3, 0., 4.]])
+    state = qtn.MPO_product_operator([matrix])
+    fitted, info = DensityFit(1, density_weight=0).run(state, return_info=True)
+
+    assert isinstance(fitted[0].data, np.ndarray)
+    np.testing.assert_allclose(fitted.to_dense(), matrix / 7., atol=1e-12)
+    assert info["hilbert_schmidt_error"] == pytest.approx(0., abs=1e-12)
+    assert info["solver_reason"]
+    traceless = qtn.MPO_product_operator([np.diag([1., 0., -1.])])
+    with pytest.raises(ValueError, match="positive trace"):
+        DensityFit(1).run(traceless)
+
+
+def test_density_mpo_meets_patch_and_expectation_bounds():
+    pytest.importorskip("jax")
+    zero = np.diag([1., 0.])
+    state = qtn.MPO_product_operator([zero, zero])
+    x = np.array([[0., 1.], [1., 0.]])
+    op = qtn.MPO_product_operator([(1. + 1j) * x, np.eye(2)])
+    reference = .2 + .2j
+    fit = DensityFit(1, density_tolerance=.1, expectation_constraints=[(op, reference, .01)],
+                     solver_options={"method": "trust-krylov"}, contraction_opt="greedy")
+
+    fitted, info = fit.run(state, return_info=True)
+
+    error = abs(np.trace(op.to_dense() @ fitted.to_dense()) - reference)
+    assert info["constraints_met"] and info["history"]
+    assert info["density_error"] <= .1
+    assert error <= .01
+    assert info["expectation_errors"] == pytest.approx((error,))
+
+
+def test_density_mpo_warm_start_recovers_discarded_trace_sector():
+    pytest.importorskip("jax")
+    x = np.array([[0., 1.], [1., 0.]])
+    mixed = qtn.MPO_product_operator([np.eye(2) / 2] * 2)
+    state = mixed + qtn.MPO_product_operator([x, x])
+    fitted, info = DensityFit(1, n_steps=0, contraction_opt="greedy").run(state, return_info=True)
+
+    assert fitted.max_bond() == 1
+    np.testing.assert_allclose(fitted.to_dense(), mixed.to_dense(), atol=1e-12)
+    assert info["hilbert_schmidt_error"] == pytest.approx(4.)
+
+
+@pytest.mark.parametrize("density_mpo", [False, True])
+def test_density_fit_can_start_from_previous_state(density_mpo):
+    pytest.importorskip("jax")
+    zero = np.diag([1., 0.])
+    state = qtn.MPO_product_operator([zero, zero]) if density_mpo else qtn.MPS_computational_state("00")
+    x = np.array([[0., 1.], [1., 0.]])
+    step = qtn.MPO_product_operator([x, x])
+    fitted, info = DensityFit(1, local_slack=0., initial_guess="previous", n_steps=0).run(
+        state, step, return_info=True,
+    )
+
+    np.testing.assert_allclose(fitted.to_dense(), state.to_dense(), atol=1e-12)
+    assert info["density_error"] == pytest.approx(2.)
+    assert info["local_density_limit"] == info["local_reference_density_error"]
+    assert info["history"] == info["refinement_history"] == []
+
+
+def test_density_mpo_can_apply_adjoint_step():
+    pytest.importorskip("jax")
+    rho = np.array([[.7, .15j], [-.15j, .3]])
+    unitary = np.array([[1., -1.], [1., 1.]]) / np.sqrt(2.)
+    fitted = DensityFit(1, n_steps=0).run(
+        qtn.MPO_product_operator([rho]), qtn.MPO_product_operator([unitary]), adjoint=True,
+    )
+    np.testing.assert_allclose(fitted.to_dense(), unitary.conj().T @ rho @ unitary, atol=1e-12)
+
+
+@pytest.mark.parametrize("backend,slack", [("jax", 0.), ("torch", .02)])
+def test_density_fit_refines_larger_connected_patches_with_a_local_bound(backend, slack):
+    library = pytest.importorskip(backend)
+    step = qtn.MPO_rand(4, 2, dtype="complex128", seed=11)
+    w = step.to_dense()
+    lattice = ClusterLattice.square(2, 2)
+    if backend == "jax":
+        state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=10)
+        vector = _normalized(w @ state.to_dense())
+        target = np.outer(vector, vector.conj())
+    else:
+        rng = np.random.default_rng(10)
+        a = rng.normal(size=(16, 16)) + 1j * rng.normal(size=(16, 16))
+        rho = a @ a.conj().T
+        state = qtn.MatrixProductOperator.from_dense(rho, dims=[2] * 4)
+        state.apply_to_arrays(library.as_tensor)
+        target = w @ rho @ w.conj().T
+        target /= np.trace(target)
+    before = np.asarray(state.to_dense()).copy()
+    fit = DensityFit(
+        2, initial_guess="previous", patch_size=1, local_slack=slack, refine_patch_size=2,
+        refine_steps=0, lattice=lattice, n_steps=7, solver_options={"method": "trust-krylov"},
+        contraction_opt="greedy",
+    )
+    _, local = fit.run(state, step, return_info=True)
+    fit.refine_steps = 16
+    fitted, info = fit.run(state, step, return_info=True)
+
+    dense = np.asarray(fitted.to_dense())
+    if backend == "jax":
+        dense = np.outer(dense.ravel(), dense.ravel().conj())
+    else:
+        assert fitted[0].data.dtype == library.complex128
+        np.testing.assert_allclose(dense, dense.conj().T, atol=1e-12)
+        np.testing.assert_allclose(np.trace(dense), 1., atol=1e-12)
+    assert fitted.max_bond() <= 2
+    assert local["refinement_history"] == []
+    assert info["local_reference_density_error"] == pytest.approx(local["density_error"], abs=1e-12)
+    assert info["local_reference_density_error"] < info["initial_density_error"]
+    assert info["density_error"] <= info["local_density_limit"]
+    assert info["refinement_error"] < info["local_reference_refinement_error"] - 1e-6
+    assert info["refinement_history"] and info["refinement_solver_reason"]
+    delta = dense - target
+    local_error = np.mean([np.linalg.norm(_reduced_operator(delta, (i,), 4)) ** 2 for i in range(4)])
+    lattice_edges = ((0, 1), (2, 3), (0, 2), (1, 3))
+    refine_error = np.mean([np.linalg.norm(_reduced_operator(delta, edge, 4)) ** 2 for edge in lattice_edges])
+    assert info["density_error"] == pytest.approx(local_error, abs=1e-12)
+    assert info["refinement_error"] == pytest.approx(refine_error, abs=1e-12)
+    np.testing.assert_allclose(np.asarray(state.to_dense()), before, atol=1e-14)
+
+
+def test_density_fit_uses_the_full_connected_three_site_cover():
+    pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=61)
+    step = qtn.MPO_rand(6, 2, dtype="complex128", seed=17)
+    target = _normalized(step.to_dense() @ state.to_dense())
+    fitted, info = DensityFit(
+        2, patch_size=3, lattice=ClusterLattice.square(2, 3), initial_guess="previous",
+        n_steps=0, contraction_opt="greedy",
+    ).run(state, step, return_info=True)
+
+    vector = fitted.to_dense().ravel()
+    patches = ((0, 1, 2), (3, 4, 5), (0, 1, 3), (0, 1, 4), (1, 2, 4),
+               (1, 2, 5), (0, 3, 4), (1, 3, 4), (1, 4, 5), (2, 4, 5))
+    error = np.mean([np.linalg.norm(_density(vector, patch, 6) - _density(target, patch, 6)) ** 2
+                     for patch in patches])
+    assert info["density_error"] == pytest.approx(error, abs=1e-12)
+
+
+@pytest.mark.parametrize("backend", ["jax", "torch"])
+@pytest.mark.parametrize("density_mpo", [False, True])
+def test_density_fit_one_site_warmup_improves_exact_patch_error(backend, density_mpo):
+    library = pytest.importorskip(backend)
+    step = qtn.MPO_rand(4, 2, dtype="complex128", seed=3)
+    w = step.to_dense()
+    if density_mpo:
+        mixed = np.array([[.66, .17j], [-.17j, .34]])
+        state = .67 * qtn.MPO_product_operator([mixed] * 4)
+        state += .33 * qtn.MPO_product_operator([mixed.conj()] * 4)
+        target = w @ state.to_dense() @ w.conj().T
+        target /= np.trace(target)
+    else:
+        state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=5)
+        vector = _normalized(w @ state.to_dense())
+        target = np.outer(vector, vector.conj())
+    before = state.to_dense().copy()
+    if backend == "torch":
+        state.apply_to_arrays(library.as_tensor)
+    patches = ((2, 0), (1, 2, 3))
+    fit = DensityFit(2, patches=patches, initial_guess="previous", local_slack=0.,
+                     n_steps=0, warmup_sweeps=2, contraction_opt="greedy")
+
+    fitted, info = fit.run(state, step, return_info=True)
+
+    assert fitted.max_bond() == state.max_bond() == 2
+    assert fitted[0].data.dtype == state[0].data.dtype
+    assert info["history"] == []
+    before_warmup, forward_error, reverse_error = info["warmup_density_errors"]
+    assert reverse_error < forward_error < before_warmup
+    dense = np.asarray(fitted.to_dense())
+    if density_mpo:
+        np.testing.assert_allclose(dense, dense.conj().T, atol=1e-12)
+        np.testing.assert_allclose(np.trace(dense), 1., atol=1e-12)
+    else:
+        np.testing.assert_allclose(np.linalg.norm(dense), 1., atol=1e-12)
+        dense = np.outer(dense.ravel(), dense.ravel().conj())
+    error = np.mean([np.linalg.norm(_reduced_operator(dense - target, patch, 4)) ** 2 for patch in patches])
+    assert info["density_error"] == pytest.approx(error, abs=1e-12)
+    assert reverse_error == pytest.approx(error, abs=1e-12)
+    np.testing.assert_allclose(np.asarray(state.to_dense()), before, atol=1e-14)
+
+    if backend == "jax" and not density_mpo:
+        fit.n_steps = 4
+        fit.refine_steps = 0
+        fit.solver_options = {"method": "trust-krylov"}
+        _, polished = fit.run(state, step, return_info=True)
+        assert polished["initial_density_error"] == pytest.approx(reverse_error, abs=1e-12)
+        assert polished["history"] and polished["solver_reason"]
+        assert polished["density_error"] < polished["initial_density_error"]

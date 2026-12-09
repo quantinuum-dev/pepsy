@@ -1,0 +1,170 @@
+"""Hermitian coordinates for the density-operator branch of DensityFit."""
+
+from collections import defaultdict
+from functools import lru_cache
+from math import sqrt
+
+import autoray as ar
+import numpy as np
+import quimb.tensor as qtn
+from quimb.tensor.tn1d.core import TensorNetwork1DVector
+
+
+@lru_cache(maxsize=16)
+def _hermitian_basis(dim):
+    """Hilbert–Schmidt orthonormal basis, starting with I / sqrt(dim)."""
+    matrices = [np.eye(dim, dtype=complex) / sqrt(dim)]
+    for index in range(1, dim):
+        diagonal = np.zeros(dim, dtype=complex)
+        diagonal[:index] = 1
+        diagonal[index] = -index
+        matrices.append(np.diag(diagonal) / sqrt(index * (index + 1)))
+    for row in range(dim):
+        for col in range(row + 1, dim):
+            matrix = np.zeros((dim, dim), dtype=complex)
+            matrix[row, col] = 1 / sqrt(2)
+            matrices.extend((matrix + matrix.T, 1j * (matrix.T - matrix)))
+    return np.stack(matrices)
+
+
+def _operator_vectors(state, step, operators, dimensions, convert, *, previous=False):
+    """Represent a lazy conjugation target and its observables in one basis."""
+    bases_by_dim = {dim: convert(_hermitian_basis(dim)) for dim in set(dimensions)}
+    bases = tuple(bases_by_dim[dim] for dim in dimensions)
+    if step is None:
+        target = state
+    else:
+        adjoint = step.H.partial_transpose(range(step.L))
+        target = step.apply(state, contract=False).apply(adjoint, contract=False)
+
+    # The physical coordinate names must match across all overlap layers.
+    networks = (state, target, *operators)
+    site_ind_id = "_densityfit{}"
+    while any(site_ind_id.format(site) in network.ind_map
+              for network in networks for site in range(state.L)):
+        site_ind_id = "_" + site_ind_id
+
+    def vectorize(operator):
+        vector = operator.copy()
+        for site, basis in enumerate(bases):
+            vector.add_tensor(qtn.Tensor(
+                basis.conj(),
+                inds=(site_ind_id.format(site), operator.upper_ind(site), operator.lower_ind(site)),
+                tags=operator.site_tag(site),
+            ))
+        return vector.view_as_(TensorNetwork1DVector, L=state.L,
+                               site_tag_id=state.site_tag_id, site_ind_id=site_ind_id)
+
+    return vectorize(target), tuple(map(vectorize, operators)), bases, vectorize(state) if previous else None
+
+
+def _site_array(vector, site):
+    left = qtn.bonds(vector[site - 1], vector[site]) if site else ()
+    right = qtn.bonds(vector[site], vector[site + 1]) if site < vector.L - 1 else ()
+    inds = (*left, *right, vector.site_ind(site))
+    data = vector[site].transpose(*inds).data
+    return data.reshape((vector.ind_size(next(iter(left))) if left else 1,
+                         vector.ind_size(next(iter(right))) if right else 1,
+                         data.shape[-1]))
+
+
+def _real_mpo_guess(guess, max_bond, optimize):
+    """Take the real part of the full coefficient vector at bounded rank."""
+    if guess.L == 1:
+        guess.apply_to_arrays(lambda array: array.real)
+        return guess
+
+    # A complex gauge may have imaginary cores even for a Hermitian operator.
+    # Lift the complex bond maps to real 2×2 blocks before selecting Re globally.
+    cores = []
+    for site in range(guess.L):
+        array = _site_array(guess, site)
+        real, imag = array.real, array.imag
+        top = ar.do("concatenate", (real, -imag), axis=1)
+        bottom = ar.do("concatenate", (imag, real), axis=1)
+        cores.append(ar.do("concatenate", (top, bottom), axis=0))
+    cores[0], cores[-1] = cores[0][0], cores[-1][:, 0]
+    real_guess = qtn.MatrixProductState(cores, shape="lrp", site_tag_id=guess.site_tag_id,
+                                        site_ind_id=guess.site_ind_id)
+    return qtn.tensor_network_1d_compress(
+        real_guess, method="direct", max_bond=max_bond, cutoff=0.0, optimize=optimize,
+    )
+
+
+def _restore_mpo(vector, source, bases):
+    """Expand the real fitted coefficients without increasing the MPO rank."""
+    cores = []
+    for site, basis in enumerate(bases):
+        coefficients = ar.do("astype", _site_array(vector, site), ar.get_dtype_name(basis))
+        cores.append(ar.do("tensordot", coefficients, basis, axes=((2,), (0,))))
+    if source.L == 1:
+        cores[0] = cores[0][0, 0]
+    else:
+        cores[0], cores[-1] = cores[0][0], cores[-1][:, 0]
+    result = qtn.MatrixProductOperator(
+        cores, shape="lrud", site_tag_id=source.site_tag_id,
+        upper_ind_id=source.upper_ind_id, lower_ind_id=source.lower_ind_id,
+    )
+    for site in range(source.L):
+        result[site].modify(tags=source[site].tags)
+    return result
+
+
+def _rdm_coordinates(matrix, dimensions):
+    """Transform a physical RDM to the product of the local Hermitian bases."""
+    width = len(dimensions)
+    order = tuple(axis for i in range(width) for axis in (i, i + width))
+    coefficients = matrix.reshape(dimensions + dimensions).transpose(order)
+    coefficients = coefficients.reshape(tuple(dim ** 2 for dim in dimensions))
+    for axis, dim in enumerate(dimensions):
+        basis = _hermitian_basis(dim).conj().reshape(dim ** 2, dim ** 2)
+        coefficients = np.moveaxis(np.tensordot(basis, coefficients, axes=(1, axis)), 0, axis)
+    return coefficients.real
+
+
+def _batched_qubit_mpo_densities(state, patches, _optimize):
+    """Read many patches exactly from fixed-rank, one-core JAX MPO coordinates."""
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+
+    cores = [_site_array(state, site) for site in range(state.L)]
+    rank = max(max(core.shape[:2]) for core in cores)
+    cores = jnp.stack([jnp.pad(core, ((0, rank - core.shape[0]), (0, rank - core.shape[1]), (0, 0)))
+                       for core in cores])
+
+    # gaps[a, b] contracts the identity coordinates at sites in [a, b).
+    def intervals(start):
+        def extend(product, item):
+            site, core = item
+            updated = lax.cond(site < start, lambda: product, lambda: product @ core)
+            return updated, product
+
+        final, products = lax.scan(extend, jnp.eye(rank, dtype=cores.dtype),
+                                   (jnp.arange(state.L), cores[..., 0]))
+        return jnp.concatenate((products, final[None]), axis=0)
+
+    gaps = jax.vmap(intervals)(jnp.arange(state.L + 1))
+    identity = gaps[0, state.L, 0, 0].real
+    trace = identity * 2 ** (state.L / 2)
+
+    def panel(patch):
+        first = patch[0]
+        value = jnp.einsum("a,abp->pb", gaps[0, first, 0], cores[first])
+        for previous, site in zip(patch[:-1], patch[1:]):
+            value = jnp.einsum("...a,abp->...pb", value @ gaps[previous + 1, site], cores[site])
+        value = value @ gaps[patch[-1] + 1, state.L, :, 0]
+        return value.real / (identity * 2 ** (len(patch) / 2))
+
+    panels = [None] * len(patches)
+    by_width = defaultdict(list)
+    for index, patch in enumerate(patches):
+        ordered = tuple(sorted(patch))
+        order = tuple(ordered.index(i) for i in patch)
+        by_width[len(patch)].append((index, ordered, order))
+    for group in by_width.values():
+        indices, supports, orders = zip(*group)
+        values = lax.map(panel, jnp.asarray(supports), batch_size=4)
+        for i, (index, order) in enumerate(zip(indices, orders)):
+            panels[index] = values[i].transpose(order)
+    return trace, tuple(panels)

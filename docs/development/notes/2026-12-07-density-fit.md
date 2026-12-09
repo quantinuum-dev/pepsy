@@ -201,3 +201,102 @@ current post-MPO target and the trajectory error includes earlier steps.
 python examples/density_fit_tfim.py --length 10 --bond 2 --steps 40 --dt .05 \
   --report-every 10 --density-weight 4 --four-site-weight 256
 ```
+
+### Cached readouts and strong observable weights
+
+The JAX target readout now compiles the norm, patch densities and observable
+expectations together on a repeated layout. Candidate scoring compiles the
+four real outputs used by the acceptance checks and local-budget search.
+Both receive fresh tensor arrays, and the loss receives its nonzero weights
+as numerical inputs. This keeps the structural cache reusable as weights or
+MPO values change.
+
+For the 16-site, bond-eight run with time step 0.05, density weight 64,
+observable weight 256 and four refinement iterations, the median sampled
+fitting time for steps at $t\geq1$ fell from 130.5 ms to 70.6 ms. Total
+fitting time including compilation fell from 23.6 s to 21.6 s. Across 12
+samples, the three-site RMS and four-site errors differed from the previous
+implementation by at most $6.8\times10^{-11}$ and $3.8\times10^{-10}$.
+
+At fixed density weight 64 and a budget of 24 refinement iterations per
+step, the observable-weight sweep gave the following errors against exact
+Hamiltonian evolution at $t=3$.
+
+| Observable weight | Global infidelity | Three-site RMS error | Four-site error |
+| ---: | ---: | ---: | ---: |
+| 0 | 0.19427 | 0.07392 | 0.03948 |
+| 16 | 0.19559 | 0.07430 | 0.04195 |
+| 64 | 0.19529 | 0.07486 | 0.04261 |
+| 256 | 0.20213 | 0.07637 | 0.04445 |
+
+At observable weight 64 the final fitting step improved the observable
+residual against its own MPO target from $1.64\times10^{-3}$ to
+$7.93\times10^{-6}$. The full trajectory had its lowest four-site error
+with the density term alone. At observable weight 256, increasing the
+refinement budget from four to 24 improved the three-site error from
+0.12219 to 0.07637 and the four-site error from 0.09309 to 0.04445. Global
+infidelity rose from 0.18435 to 0.20213.
+
+```sh
+python examples/density_fit_tfim.py --length 16 --bond 8 --steps 60 --dt .05 \
+  --report-every 5 --density-weight 64 --four-site-weight 16 --refinement-steps 24
+```
+
+## Same-circuit comparison with Patchwork
+
+The eight-site open Ising chain uses $h=1.05$, $\Delta t=0.05$, and 40 steps
+from $|0\rangle^{\otimes 8}$. Each step uses half a transverse-field layer,
+the nearest-neighbor $ZZ$ layer, and another half field layer. Both MPS fits
+use the exact bond-two MPO for this gate sequence and bond cap four. The
+reference applies the same step to a dense state.
+
+The authors' Julia implementation uses Schrödinger-picture propagation with
+the default depth-three conditional closure. The smaller cover includes
+consecutive three-site patches and the central four sites so that Patchwork
+carries $O=Z_3Z_4Z_5Z_6$ explicitly. A second run uses consecutive five-site
+patches, which already contain the four-site support. The four-qubit
+full-cover check agreed with the dense three-site RDMs and $O$ to within
+$3\times10^{-15}$ at each step.
+[Paper](https://arxiv.org/pdf/2612.06180) ·
+[Julia source at the tested revision](https://github.com/MSRudolph/PatchworkPropagation.jl/tree/76e7478b0185927100c1669420b7f8a27ffb67b3)
+
+DensityFit bounds the mean squared patch error by $2\times10^{-4}$ against
+the current post-MPO state, energy drift per site by $7\times10^{-4}$ against
+the initial energy, and the per-step error in $O$ by $3\times10^{-3}$ against
+the current post-MPO state. Every step met all bounds. The largest observed
+errors in this run were $1.53\times10^{-4}$, $7.00\times10^{-4}$, and
+$3.00\times10^{-3}$, respectively, rounded. The dense gate circuit itself
+has a final energy drift of $1.06\times10^{-3}$ per site from the time split.
+
+| Method | Final energy drift per site | Final three-site RDM RMS error | Final four-site error | Final infidelity |
+| :--- | ---: | ---: | ---: | ---: |
+| Global FIT | 0.00219 | 0.0704 | 0.0540 | 0.02444 |
+| Constrained DensityFit | 0.000618 | 0.0689 | 0.0410 | 0.02442 |
+| Patchwork, three-site cover plus central four | 0.000784 | 0.3590 | 0.0981 | — |
+| Patchwork, five-site cover | 0.00107 | 0.0697 | 0.0626 | — |
+
+Energy drift is relative to the initial energy, and the other columns use
+the dense gate circuit. Across all steps the three-site RMS error averaged
+0.00845 for global FIT and 0.00907 for constrained DensityFit. A per-step
+limit constrains the new compression error while errors in the incoming
+state can accumulate. The same mean patch error was 0.136 for the smaller
+Patchwork cover and 0.0127 for the five-site cover. Patchwork provides the
+local moments for the error columns, and the fits also provide a full pure
+state for infidelity. The settings compare accuracy for two patch covers
+and one MPS bond cap.
+
+Run the [Julia driver](../../../examples/density_fit_patchwork_ising.jl)
+with the authors' checkout as its active project. The run used Julia 1.12.7.
+The local registry lacked PauliPropagation 0.9.1, so the compatible v0.9.1
+tag was added in that checkout. The Julia source was kept at the cited revision.
+
+```sh
+PATCHWORK_ROOT=/path/to/PatchworkPropagation.jl
+julia --project="$PATCHWORK_ROOT" -e 'using Pkg; Pkg.add(url="https://github.com/SparqleSim/PauliPropagation.jl.git", rev="v0.9.1")'
+julia --project="$PATCHWORK_ROOT" examples/density_fit_patchwork_ising.jl \
+  "$PATCHWORK_ROOT" 8 40 .05 1.05 3 > /tmp/patchwork-ising.csv
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python examples/density_fit_patchwork_ising.py \
+  --patchwork-csv /tmp/patchwork-ising.csv
+```
+
+Use `5` as the last argument to the Julia driver for the five-site run.

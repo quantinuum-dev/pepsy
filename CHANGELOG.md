@@ -14,7 +14,20 @@ patch versions remain compatible.
   derivatives across compatible steps. Add a 1D transverse-field Ising
   comparison against global FIT and exact propagation, with trust-region
   refiners and optional Hessian-vector product budgets. Add a local-first
-  fit with a density-error budget for fidelity recovery.
+  fit with a density-error budget for fidelity recovery. Cache JAX readouts
+  and pass changing nonzero loss weights as numerical inputs. Add explicit
+  patch density and MPO expectation bounds with a feasibility check, plus
+  a same-circuit comparison with the Julia Patchwork implementation. Refine
+  the RDM fit with a nonlinear short-patch error bound and a global or
+  larger-patch objective. Accept previous-state seeds and connected lattice
+  supports. Add optional cached one-site RDM warm-up sweeps for MPS and MPO
+  fits. Fit Hermitian, unit-trace density MPOs directly or after a layered
+  conjugation step. Use squared Hilbert–Schmidt distance for the global MPO loss and
+  reuse the MPS optimizer with JAX or Torch autodiff. Fit directly to supplied
+  density MPO patch targets and constrain short-patch error during larger-patch
+  refinement. `IsingLightCone` computes exact targets for the symmetric Ising
+  circuit from a density MPO. Share boundary and trace transfers across its
+  patches and reuse exact Cotengra contraction expressions across steps.
 
 - **Lattice-DMT transport benchmark:** add the decoupled-chain Fig. 2 physics
   from arXiv:2610.40776, traceless energy-operator evolution, physical-path versus

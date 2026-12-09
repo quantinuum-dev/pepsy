@@ -1390,6 +1390,34 @@ class FIT:  # pylint: disable=too-many-instance-attributes
                 break
         return
 
+    def _run_one_site_warmup(self, n_iter, build_environments, evaluate):
+        """Sweep a normalized one-site objective with its own cached environments."""
+        psi = self.p
+        history = [evaluate(psi)]
+        checkpoint = psi.copy()
+        for site in range(psi.L - 1, 0, -1):
+            psi.right_canonize_site(site)
+        for sweep in range(n_iter):
+            if sweep:
+                checkpoint = psi.copy()
+            rightward = sweep % 2 == 0
+            sites = range(psi.L) if rightward else range(psi.L - 1, -1, -1)
+            move = psi.left_canonize_site if rightward else psi.right_canonize_site
+            environments = build_environments(psi, rightward)
+            for site in sites:
+                environments.update(site)
+                if site != sites[-1]:
+                    # Local descent starts from the current neighbor, so pass
+                    # the full QR remainder along with the canonical center.
+                    move(site)
+                    environments.advance(site)
+            error = evaluate(psi)
+            if not math.isfinite(error) or error > history[-1]:
+                self.p = checkpoint
+                break
+            history.append(error)
+        return history
+
     def _run_eff_one_site_sweeps(
         self, psi, L, contraction_opt, *, n_iter, verbose,
         sweep_sequence, min_iter, rtol, patience,

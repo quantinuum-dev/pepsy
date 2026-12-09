@@ -30,7 +30,7 @@ settings. Choose `backend="jax"` for a full-chain JAX wrapper or
 `backend="torch"` for Torch; the returned wrapper snapshots the inputs and
 does not mutate `fit.p`.
 
-## DensityFit for MPO time steps
+## DensityFit for pure MPS and density MPOs
 
 `DensityFit` compresses a time step $W|\psi\rangle$ into a normalized MPS at a
 specified bond cap. The exact target for compression keeps the MPO and MPS as
@@ -69,36 +69,128 @@ Quimb MPOs and `FirstDegreeMPO` objects. Compile once when reusing an operator
 across steps as in the example above. Each observable value is matched to
 the post-step target before compression. To also protect its instantaneous
 rate of change, add `H.commutator(O).scale(1j).to_mpo()` as another observable.
+
+To prioritize the patches and the selected observable, increase both
+`density_weight` and the weight in `observables`. The contributions to the
+weighted loss are `1 - info["fidelity"]`,
+`fit.density_weight * info["density_error"]`, and `info["observable_error"]`.
+The observable diagnostic already includes its weight.
+
 By default $\mathcal A$ is the set of
 consecutive `patch_size` windows. For a lattice ordered as an MPS, pass
 physical patches mapped to zero-based MPS indices via `patches`, for example
-`patches=[(0, 1, 4), (1, 2, 5)]`. The contractions reuse left and right
+`patches=[(0, 1, 4), (1, 2, 5)]`. Alternatively, pass a `ClusterLattice` as
+`lattice` with `lattice.sites` in the MPS or MPO site order. This enumerates
+all connected supports of `patch_size` sites in that geometry, including bent
+and branched shapes when the lattice admits them. The contractions reuse left and right
 environments and cache the post-step targets for that call. The returned
 diagnostics include fidelity, density error, weighted observable error and
 loss before and after the autodiff refinement.
 
-Set `local_slack=0.05` to fit the patch densities first, then recover global
-fidelity with an error budget of 5% above the local fit. For the local fit
-$v_{\rm loc}$ and slack $s$, the recovery accepts candidates with
+### RDM-first fit with constrained refinement
+
+Use `local_slack=0` to minimize the short-patch RDM error first and then
+use that state to start a second optimization over all tensors. With the
+first-stage state $v_{\rm loc}$ and fractional slack $s$, the second stage
+accepts only candidates within the original RDM error budget
 
 $$
 {\color{purple}E_{\rm loc}(v)}\le (1+s)E_{\rm loc}(v_{\rm loc}).
 $$
 
-Recovery searches the tensor-parameter path from $v_{\rm loc}$ toward
-ordinary FIT and keeps the best feasible global score it evaluated. Configured
-observable penalties contribute to that score. In this mode, `density_weight`
-scales the first solve. `local_reference_fidelity`,
-`local_reference_density_error`, and `local_density_limit` describe the
-reference and bound for each step. Set `local_slack=0` for a zero-slack fit.
+The second solve uses SciPy `trust-constr` with autodiff gradients and
+Hessian-vector products. The objective is global infidelity for an MPS or
+squared Hilbert–Schmidt distance for a density MPO. `refine_patch_size` or
+`refine_patches` selects a larger-patch RDM objective instead. Optional soft
+observable penalties contribute only to the second-stage score. The local fit
+is returned if the second solve finds no feasible improvement.
+
+```python
+from pepsy.fitting import DensityFit
+
+U = H.exp(-1j * dt, order=3).to_mpo()
+fit = DensityFit(
+    max_bond=32,
+    patch_size=3,
+    initial_guess="previous",
+    warmup_sweeps=2,
+    local_slack=0,
+    refine_patch_size=5,
+    solver_options={"method": "trust-krylov"},
+)
+state, info = fit.run(state, U, return_info=True)
+```
+
+Omit `refine_patch_size` for global refinement. Use `refine_steps=0` for
+the RDM-only fit. Otherwise the second stage uses `refine_steps` and
+defaults to `n_steps`. `initial_guess="previous"` uses the input MPS or
+density MPO at the requested cap. The default seed comes from ordinary FIT.
+The first solve uses `density_weight` to scale the RDM error and honors
+`solver_options`. Read `local_reference_density_error` and `density_error`
+for the short-patch error after each stage, and
+`local_reference_refinement_error` and `refinement_error` for the second
+objective before and after refinement. `local_density_limit` reports the
+enforced bound. `refinement_history`, `refinement_solver_reason`, and
+`refinement_accepted` describe the second solve.
+
+### Optional one-site RDM warm-up
+
+`warmup_sweeps=2` makes one forward and one reverse pass without growing bonds
+before the full autodiff solve. `FIT` moves the canonical center through the
+chain. At each site the warm-up uses the RDM patches containing that site,
+with cached left and right environments. Pure MPS centers use a damped
+gradient step at unit norm. Real density MPO centers take one matrix-free
+least-squares step with unit trace. Each completed pass is checked against
+the full short-patch RDM error. If a pass increases it, the fit keeps the
+previous candidate and proceeds to the main solve.
+
+`info["warmup_density_errors"]` contains the seed error followed by the
+errors of accepted passes. `initial_density_error` then reports the error
+at the start of autodiff. Set `n_steps=0` with the default refinement budget
+to measure the warm-up alone.
+
+### Explicit patch and expectation bounds
+
+For explicit bounds, give the mean squared patch error limit and a
+tolerance for each protected MPO expectation. With $\phi$ the normalized
+post-step target and $E_{\rho}$ the mean squared Frobenius error above,
+the energy and observable constraints can be written as
+
+$$
+{\color{purple}E_{\rho}(v)\le\epsilon_{\rho}},\qquad
+|\langle H/N\rangle_v-e_0|\le\epsilon_E,\qquad
+|\langle O\rangle_v-\langle O\rangle_{\phi}|\le\epsilon_O.
+$$
+
+```python
+H_per_site = H.scale(1 / psi.L).to_mpo()
+e0 = qtn.expec_TN_1D(psi.H, H_per_site, psi).real
+fit = DensityFit(
+    max_bond=32,
+    patch_size=3,
+    density_tolerance=1e-4,
+    expectation_constraints=[(H_per_site, e0, 1e-3), (O_mpo, None, 1e-3)],
+)
+```
+
+Compute `e0` once from the normalized initial state for a time-independent
+Hamiltonian. `None` recomputes the reference from the current layered MPO
+target. Ordinary FIT supplies the first candidate. If it exceeds a bound,
+autodiff seeks a feasible point and the recovery search toward ordinary FIT
+keeps the feasible candidate with the best global score it evaluated. The
+score is infidelity plus any soft observable penalties. A failed feasibility
+search raises `RuntimeError`. Successful runs report `constraints_met` and
+the absolute `expectation_errors` in input order. Explicit bounds and
+`local_slack` are alternative modes.
 
 The default contraction planner is a single reusable Cotengra optimizer from
 [Pepsy's planner builder](../tensors/contractions.md#reusable-path-optimization).
 Pass `contraction_opt` to reuse an existing planner or choose a strategy such
 as `"greedy"`. The backward environment sweep uses that same planner.
 
-Use `n_steps=0` to return the ordinary FIT baseline while measuring the same
-loss. The default SciPy solver uses L-BFGS-B. Pass
+Use `n_steps=0` to evaluate the initial candidate with the default
+refinement budget. The default first-stage
+SciPy solver uses L-BFGS-B. Pass
 `solver_options={"method": "trust-krylov"}` to use the same loss with a
 trust-region solver. `trust-ncg` is also supported. Set
 `max_hessian_products` in `solver_options` to cap the work inside each
@@ -108,12 +200,90 @@ Dense JAX and Torch inputs retain their backend. Each call builds its
 targets from fresh data, and the MPO and input MPS are fixed during autodiff.
 The JAX SciPy and NLopt paths reuse compiled derivatives when the tensor
 layout and patch supports are unchanged. The MPO tensors, input MPS,
-observable tensors and target values enter the compiled loss as fresh data.
-`reused_loss_layout` reports whether the call reused the previous layout.
+observable tensors, target values, and weights enter the compiled loss as
+fresh data. On a repeated layout, JAX also reuses the compiled target and
+candidate readouts. The candidate readout returns all four real diagnostics
+in one transfer. `reused_loss_layout` reports whether the call reused the
+previous layout.
 
 The [1D Ising example](../../../examples/density_fit_tfim.py) compares the
 fits with a common time-step MPO and exact Hamiltonian propagation. Set
 `--four-site-weight` to include the central four-site correlation in the fit.
+The [Patchwork comparison](../../development/notes/2026-12-07-density-fit.md#same-circuit-comparison-with-patchwork)
+runs the authors' Julia propagation on the same gate circuit as DensityFit.
+
+### Mixed-state density MPOs
+
+Pass an open-boundary Quimb `MatrixProductOperator` as the state to fit a
+density operator. `run(rho, W)` uses the layered target
+$T=W\rho W^\dagger/\operatorname{Tr}(W\rho W^\dagger)$.
+Pass `adjoint=True` for the adjoint action $W^\dagger\rho W$.
+`run(rho)` fits $T=\rho/\operatorname{Tr}(\rho)$ directly. The unnormalized
+target must have positive trace. The returned MPO has unit trace and is
+Hermitian. Fixed-rank compression can produce negative eigenvalues.
+The local basis uses the corresponding complex precision for real MPO inputs.
+
+```python
+fit = DensityFit(
+    max_bond=32,
+    patch_size=3,
+    solver_options={"method": "trust-krylov"},
+)
+rho, info = fit.run(rho, W, return_info=True)
+```
+
+The global loss term is $\color{blue}{\|\rho_{\rm fit}-T\|_F^2}$, the
+squared Hilbert–Schmidt distance. Read it from `hilbert_schmidt_error`
+and `initial_hilbert_schmidt_error`. The local loss uses the same mean squared
+patch Frobenius error as for an MPS. The observable value for $G$ is
+$\operatorname{Tr}(G\rho_{\rm fit})$. `local_slack` operates on the patch
+error budget and reports `local_reference_hilbert_schmidt_error`.
+`density_tolerance` and `expectation_constraints` also accept density MPOs.
+
+The MPO fit optimizes real tensors in a local Hermitian basis of dimension
+$d^2$ per site. Both representations use the same `GradientOptimizer` and
+support SciPy `trust-krylov` and `trust-ncg` with Hessian-vector products.
+JAX JIT compiles the derivatives and reuses them across compatible layouts.
+Torch uses native autodiff. The default remains SciPy L-BFGS-B for both.
+
+### Fit exact circuit RDMs directly
+
+For a density MPO fit, `rdm_targets` takes a mapping from each configured
+short and refinement patch to its Hermitian, trace-one density matrix. Order
+the physical indices as specified by each patch. Supply `local_slack` and
+use the input MPO as the seed. Set `refine_steps=0` for a short-patch-only
+fit, or supply a larger-patch cover for the constrained second solve.
+
+`IsingLightCone` computes these targets for a symmetric Ising step from
+an open-boundary NumPy qubit MPO. Supply the physical edge graph in MPO site
+order. Each commuting $ZZ$ bond coupling two sites outside the patch cancels
+after tracing. The plan reuses the patch geometry and boundary phase weights
+at each step.
+
+Reuse one `IsingLightCone` instance across steps. It shares trace intervals
+and boundary transfers across patches in each call. Exact Cotengra expressions
+are cached by the reduced network topology and operand shapes. Use
+`cone.contraction_cache_info()` to inspect expression hits and misses. To
+persist optimized paths across processes, pass
+`contraction_opt=build_optimizer(directory=cache_dir, parallel=False)`.
+See [Cotengra path caching](../tensors/contractions.md#reusable-path-optimization).
+
+```python
+from pepsy.fitting import DensityFit
+from pepsy.operators import IsingLightCone
+
+short = ((0, 1), (1, 2))
+large = ((0, 1, 2),)
+cone = IsingLightCone(3, ((0, 1), (1, 2)), short + large,
+                     x_angle=h * dt / 2, zz_angle=J * dt)
+fit = DensityFit(16, patches=short, refine_patches=large, local_slack=0.)
+rho, info = fit.run(rho, rdm_targets=cone(rho), return_info=True)
+```
+
+Pass a separately prepared seed as the first argument if needed. The solver
+reports `density_error`, `local_density_limit`, and `refinement_error` against
+the supplied RDMs. The output is Hermitian and trace one. Loss of positivity
+can still occur in a fixed-rank density MPO.
 
 ## Functional JAX fitting
 

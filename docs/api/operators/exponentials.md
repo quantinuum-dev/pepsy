@@ -230,6 +230,11 @@ and [PEPO cluster guide](cluster_expansion.md).
 
 ## Native Trotter gate-product MPO
 
+For local density MPO targets of a symmetric Ising circuit,
+[`IsingLightCone`](../fitting/local.md#fit-exact-circuit-rdms-directly)
+contracts the surviving gates after the exterior trace. Give the physical
+edges in MPO site order and include periodic seams explicitly.
+
 Use `exp_trotter` when the desired construction is an ordered local-gate
 product rather than the analytical history expansion used by `exp_mpo`:
 
