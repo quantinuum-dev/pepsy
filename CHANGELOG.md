@@ -20,6 +20,10 @@ patch versions remain compatible.
   full bond-Gram balancing handles mixed virtual gauges. Large weakly shifted
   Torch solves use a low-rank sketch preconditioner by default.
 
+- **DensityFit TDVP:** evolve an open MPS from a Hamiltonian MPO with a joint
+  fixed-rank tangent solve, patch RDM rate penalties, and explicit midpoint
+  integration. Select explicit contractions or autodiff for the patch Jacobian.
+
 - **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
   geometry-aware patch density matrices, and selected observable penalties.
   Reuse ordinary FIT, Cotengra contraction paths, and compiled JAX host-solver

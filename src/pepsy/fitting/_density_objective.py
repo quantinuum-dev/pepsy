@@ -28,14 +28,19 @@ def _norm_and_densities(state, patches, optimize):
     """Contract normalized RDMs while keeping the state layers separate."""
     bra_tag = qtn.rand_uuid()
     norm = state.make_norm(mangle_append=True, layer_tags=(qtn.rand_uuid(), bra_tag))
-    left, right, norm_squared = _window_environments(norm, patches, optimize)
+    return _overlap_and_densities(norm, state, patches, optimize, bra_tag, normalize=True)
+
+
+def _overlap_and_densities(overlap, state, patches, optimize, bra_tag, *, normalize=False):
+    """Read patch matrices from a ket and bra with aligned sites."""
+    left, right, scalar = _window_environments(overlap, patches, optimize)
 
     densities = []
     for patch in patches:
         start, stop = min(patch), max(patch)
         ket_inds = tuple(state.site_ind(i) for i in patch)
         bra_inds = tuple(qtn.rand_uuid() for _ in patch)
-        window = norm.select(state.site_tags[start:stop + 1], which="any", virtual=False)
+        window = overlap.select(state.site_tags[start:stop + 1], which="any", virtual=False)
         window.select(bra_tag).reindex_(dict(zip(ket_inds, bra_inds)))
         if start:
             window |= left[start]
@@ -43,8 +48,9 @@ def _norm_and_densities(state, patches, optimize):
             window |= right[stop]
         matrix = window.contract(all, output_inds=ket_inds + bra_inds, optimize=optimize).data
         dim = prod(state.ind_size(ix) for ix in ket_inds)
-        densities.append(matrix.reshape((dim, dim)) / norm_squared)
-    return norm_squared, tuple(densities)
+        matrix = matrix.reshape((dim, dim))
+        densities.append(matrix / scalar if normalize else matrix)
+    return scalar, tuple(densities)
 
 
 def _trace_and_densities(state, patches, optimize):

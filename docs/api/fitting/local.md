@@ -91,6 +91,50 @@ environments and cache the post-step targets for that call. The returned
 diagnostics include fidelity, density error, weighted observable error and
 loss before and after the autodiff refinement.
 
+### Joint TDVP with patch RDM rates
+
+Use `DensityFit.tdvp_step` to evolve an open pure MPS from a Hermitian
+Hamiltonian MPO `H`. By default, each stage solves all site velocities jointly
+with matrix-free conjugate gradient and explicit RDM-rate contractions.
+
+```python
+fit = DensityFit(
+    max_bond=8, patch_size=3, density_weight=4.0,
+)
+psi, info = fit.tdvp_step(psi, H, 0.025, return_info=True)
+# Select derivative="autodiff" to use the same joint solve with autodiff.
+```
+
+Let $f=-i(H-\langle H\rangle)\psi$ and
+$D_A(v)=\operatorname{Tr}_{\bar A}(|v\rangle\langle\psi|+|\psi\rangle\langle v|)$.
+In orthonormal tangent coordinates $u$, ordinary TDVP gives $u_0$.
+The map $K$ stacks the patch rates of $u$ scaled by $1/\sqrt{|\mathcal A|}$,
+and $b$ stacks the same rates of $f$. Solve
+
+$$
+\min_u\,
+{\color{blue}w_{\mathrm{ket}}\|u-u_0\|_2^2}
++{\color{purple}\lambda\|Ku-b\|_2^2},
+$$
+
+where $w_{\mathrm{ket}}$ and $\lambda$ are `global_weight` and `density_weight`.
+The contraction backend applies $K$ from the mixed MPS layers and applies
+its transpose with patch operator contractions. The autodiff backend uses
+JAX or Torch to linearize the normalized patch readout. NumPy inputs use
+JAX for autodiff and return NumPy arrays. CuPy autodiff uses the configured
+`autodiff_backend` through DLPack. Both paths use a matrix-free
+conjugate-gradient correction to $u_0$. Set `density_weight=0` for ordinary
+TDVP.
+
+Each explicit midpoint stage recomputes the targets at its own state.
+MPS rank retraction preserves the input bond profile up to `max_bond`.
+Each stored bond must have full numerical Schmidt rank. Prepare any bond
+growth before calling this fixed-rank step. Use
+`cg_rtol` and `cg_maxiter` to control the solve. An unconverged correction
+raises an error. `return_info=True` reports initial and final rate errors
+and the solver residual for both stages. Use `run` for finite-step
+DensityFit compression with observable penalties or fit constraints.
+
 ### BCH energy penalty
 
 For a fixed Trotter step, build the effective Hamiltonian MPO once and

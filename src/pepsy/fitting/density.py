@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache, partial
 from math import isfinite, prod, sqrt
 from os import environ
@@ -495,6 +495,92 @@ class DensityFit:
         self._target_layout = None
         self._loss_layout = None
         self._gate_window_layout = None
+
+    def tdvp_step(self, state, hamiltonian, dt, *, derivative="contraction",
+                  cg_rtol=None, cg_maxiter=100, return_info=False):
+        """Advance a normalized open MPS by one joint RDM-weighted TDVP step.
+
+        Supply a Hermitian Hamiltonian MPO, including a compiled Pepsy
+        ``FirstDegreeMPO``. The input ranks set the fixed-rank manifold and
+        must fit within ``max_bond`` and have full Schmidt rank on each bond.
+        The step uses explicit midpoint with rank retraction and leaves the
+        input networks untouched.
+
+        With active patches, each stage starts from ordinary TDVP and corrects
+        all site velocities in one conjugate-gradient solve. ``global_weight``
+        scores the ket-velocity error and ``density_weight`` scores the mean
+        squared patch RDM rate error.
+        The default derivative uses explicit mixed-layer contractions.
+        Set ``derivative="autodiff"`` to apply the same patch Jacobian and its
+        real transpose with JAX or Torch. ``cg_rtol`` and ``cg_maxiter`` control
+        the joint correction. With ``return_info=True``, return the state and
+        both stages' residual diagnostics.
+        """
+        from ._density_tdvp import _midpoint_step
+
+        if derivative not in {"contraction", "autodiff"}:
+            raise ValueError("TDVP derivative must be 'contraction' or 'autodiff'.")
+        dt = float(dt)
+        cg_maxiter = normalize_integer(cg_maxiter, name="cg_maxiter")
+        if not isfinite(dt) or cg_maxiter < 1:
+            raise ValueError("TDVP requires finite dt and positive cg_maxiter.")
+        if (self.observables or self.expectation_constraints or
+                self.local_slack is not None or self.density_tolerance is not None):
+            raise ValueError("TDVP uses weighted ket and patch rates only; use run for fit constraints.")
+        _validate_network(state, qtn.MatrixProductState)
+        if any(state.bond_size(i, i + 1) > self.max_bond for i in range(state.L - 1)):
+            raise ValueError("TDVP input bonds must fit within max_bond.")
+        if self._coordinate_to_site is not None and state.L != len(self._coordinate_to_site):
+            raise ValueError("The mapper and state must have the same number of sites.")
+        if self.lattice is not None and state.L != len(self.lattice.sites):
+            raise ValueError("The lattice and state must have the same number of sites.")
+        if isinstance(hamiltonian, FirstDegreeMPO):
+            hamiltonian = hamiltonian.to_mpo()
+        _validate_network(hamiltonian, qtn.MatrixProductOperator,
+                          tuple(state.phys_dim(i) for i in range(state.L)))
+
+        patches = _patch_supports(state.L, self.patch_size, self.patches, self.lattice)
+        patches = patches if self.density_weight else ()
+        if not (self.global_weight or patches):
+            raise ValueError("TDVP requires a positive ket weight or an active patch loss.")
+        autodiff = derivative == "autodiff" and bool(patches)
+        backend = ar.infer_backend(state.tensors[0].data)
+        if autodiff and backend != "cupy" and self.autodiff_backend not in {
+            None, "jax" if backend == "numpy" else backend,
+        }:
+            raise ValueError("Use an MPS on the requested autodiff backend, or a CuPy MPS.")
+
+        context, convert = _working_arrays(
+            state, (state, hamiltonian), complex_required=True, preserve_numpy=not autodiff,
+        )
+        _ensure_dense_backend_dispatch(backend)
+        restore = None
+        with ExitStack() as stack:
+            stack.enter_context(context)
+            state = _prepare(state, convert)
+            hamiltonian = _prepare(hamiltonian, convert, normalize=False)
+            dtype = ar.get_dtype_name(state.tensors[0].data)
+            if autodiff and backend == "cupy":
+                context, to_solver, restore = _cupy_autodiff(self.autodiff_backend or "torch", dtype)
+                stack.enter_context(context)
+                state.apply_to_arrays(to_solver)
+                hamiltonian.apply_to_arrays(to_solver)
+            if cg_rtol is None:
+                cg_rtol = max(1e-8, 64 * np.finfo(dtype).eps)
+            cg_rtol = _nonnegative(cg_rtol, "cg_rtol")
+            if not 0 < cg_rtol < 1:
+                raise ValueError("TDVP cg_rtol must be between zero and one.")
+            result, info = _midpoint_step(
+                state, hamiltonian, patches, dt, derivative=derivative,
+                global_weight=self.global_weight, density_weight=self.density_weight,
+                optimize=self.contraction_opt, convert=convert, cg_rtol=cg_rtol,
+                cg_maxiter=cg_maxiter, return_info=return_info,
+            )
+            if restore is not None:
+                result.apply_to_arrays(restore)
+        if autodiff and backend == "numpy":
+            result.apply_to_arrays(ar.to_numpy)
+        return (result, info) if return_info else result
 
     def run(self, state, mpo=None, *, gates=None, reference_max_bond=None, adjoint=False,
             return_info=False, rdm_targets=None, global_target=None, gate_window=None):
