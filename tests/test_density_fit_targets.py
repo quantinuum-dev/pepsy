@@ -279,6 +279,61 @@ def test_joint_dmrg_weights_select_between_conflicting_targets(density_weight, e
     assert abs(result.to_dense().ravel()[expected_site])**2 > .999
 
 
+@pytest.mark.parametrize("independent", [False, True], ids=["layered", "independent"])
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_joint_dmrg_density_mpo_matches_dense_losses(independent, backend, monkeypatch):
+    from pepsy.solvers.gradient import GradientOptimizer
+
+    def check_no_autodiff(*args, **kwargs):
+        raise AssertionError("density MPO sweeps should use trace-constrained center updates")
+
+    monkeypatch.setattr(GradientOptimizer, "run", check_no_autodiff)
+    y = np.array([[0, -1j], [1j, 0]])
+    mixed = np.eye(2) / 2 + .15 * y
+    state = qtn.MPO_product_operator([mixed, mixed.conj(), mixed, mixed.conj()])
+    step = qtn.MPO_rand(4, 2, dtype="complex128", seed=48)
+    before = state.to_dense()
+    w = step.to_dense()
+    target = w @ before @ w.conj().T
+    target /= np.trace(target)
+    patches = ((2, 0), (1, 2), (3,))
+    if independent:
+        reference = .95 * target + .05 * np.eye(16) / 16
+        global_target = qtn.MatrixProductOperator.from_dense(reference, dims=[2] * 4)
+    else:
+        reference, global_target = target, None
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        for network in (state, step, global_target):
+            if network is not None:
+                network.apply_to_arrays(torch.as_tensor)
+
+    fit = DensityFit(1, patches=patches, initial_guess="previous", solver="dmrg", n_steps=3,
+                     global_weight=.7, density_weight=2., contraction_opt="greedy")
+    result, info = fit.run(state, step, global_target=global_target, return_info=True)
+    assert ar.infer_backend(result[0].data) == backend
+    dense = ar.to_numpy(result.to_dense())
+    np.testing.assert_array_equal(ar.to_numpy(state.to_dense()), before)
+    np.testing.assert_allclose(dense, dense.conj().T, atol=2e-12)
+    np.testing.assert_allclose(np.trace(dense), 1., atol=2e-12)
+    assert isinstance(result, qtn.MatrixProductOperator) and result.max_bond() == 1
+    assert info["loss"] < info["initial_loss"] - 1e-4
+    assert np.all(np.diff([info["initial_loss"], *info["history"]]) <= 0.)
+
+    hs_error = np.linalg.norm(dense - reference)**2
+    difference = (dense - target).reshape((2,) * 8)
+    patch_errors = []
+    for patch in patches:
+        exterior = tuple(site for site in range(4) if site not in patch)
+        order = patch + exterior + tuple(4 + i for i in patch + exterior)
+        kept, traced = 2**len(patch), 2**len(exterior)
+        reduced = np.trace(difference.transpose(order).reshape(kept, traced, kept, traced), axis1=1, axis2=3)
+        patch_errors.append(np.linalg.norm(reduced)**2)
+    assert info["density_error"] == pytest.approx(np.mean(patch_errors), abs=2e-12)
+    assert info["hilbert_schmidt_error"] == pytest.approx(hs_error, abs=2e-12)
+    assert info["loss"] == pytest.approx(2 * np.mean(patch_errors) + .7 * hs_error, abs=2e-12)
+
+
 def test_circuit_lightcone_matches_dense_and_refreshes_state():
     gates = _circuit()
     patches = ((3, 0), (2,), (5, 1, 4))

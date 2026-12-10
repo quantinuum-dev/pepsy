@@ -58,6 +58,8 @@ patch versions remain compatible.
   Initialize the variational MPS by directly compressing its global MPS reference.
   Support `guess-zipup` and `guess-src` for FIT initialization before the RDM solve.
   Add joint one-site DMRG sweeps for gate and MPO evolution of pure MPSs.
+  Reuse patch windows across DMRG centers, batch their contractions, and
+  support trace-constrained fitting of density MPOs.
   Prepare CuPy targets and seeds on CUDA and use Torch or JAX autodiff via DLPack.
   Default the first-stage solvers to `ftol=1e-12` and `gtol=1e-9`.
 

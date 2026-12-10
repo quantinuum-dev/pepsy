@@ -10,7 +10,7 @@ on each side of the canonical center. Projected updates use the weighted
 overlap and patches containing the active site. Every accepted sweep must
 decrease or preserve the full weighted objective. Rejected sweeps retry
 with smaller steps and leave the last accepted state intact.
-[DensityFit API](../docs/api/fitting/local.md#joint-dmrg-style-sweeps-for-pure-mpss)
+[DensityFit API](../docs/api/fitting/local.md#joint-dmrg-style-sweeps)
 
 Dense checks cover layered MPOs, independent references, gate targets,
 cached overlaps in both directions, competing objective weights, and

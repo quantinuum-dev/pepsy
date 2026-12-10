@@ -73,31 +73,33 @@ class _PatchEnvironments:
         else:
             self.right[site] = self._contract(*layer, self.right[site + 1])
 
+    def _half_window(self, boundary, keep, from_left, layer):
+        if from_left:
+            start = min(keep, default=boundary)
+            return self._contract(self.left[start], *(t for i in range(start, boundary) for t in layer(i, i in keep)))
+        stop = max(keep, default=boundary - 1) + 1
+        return self._contract(*(t for i in range(boundary, stop) for t in layer(i, i in keep)), self.right[stop])
+
     def _windows(self, site, targets):
         halves = {}
         # A site can occur in many overlapping patch halves. Its cores stay
         # fixed until this update and its line search finish.
         layer = cache(self._layer)
         for patch, target in targets:
-            start, stop = min(patch), max(patch)
-            left_open = tuple(i for i in patch if i < site)
-            right_open = tuple(i for i in patch if i > site)
-            left_key, right_key = (start, left_open), (stop + 1, right_open)
+            left_open = tuple(sorted(i for i in patch if i < site))
+            right_open = tuple(sorted(i for i in patch if i > site))
+            left_key, right_key = (True, left_open), (False, right_open)
             if left_key not in halves:
-                halves[left_key] = self._contract(
-                    self.left[start], *(t for i in range(start, site) for t in layer(i, i in left_open)),
-                )
+                halves[left_key] = self._half_window(site, left_open, True, layer)
             if right_key not in halves:
-                halves[right_key] = self._contract(
-                    *(t for i in range(site + 1, stop + 1) for t in layer(i, i in right_open)),
-                    self.right[stop + 1],
-                )
+                halves[right_key] = self._half_window(site + 1, right_open, False, layer)
             outer = tuple(self.state.site_ind(i) for i in patch)
             if not self.density_mpo:
                 outer += tuple(self.bra_inds[ix] for ix in outer)
-            shape = tuple(self.state.phys_dim(i) for i in patch)
-            shape = shape if self.density_mpo else shape + shape
-            yield halves[left_key], halves[right_key], outer, target.reshape(shape)
+            if target is not None:
+                shape = tuple(self.state.phys_dim(i) for i in patch)
+                target = target.reshape(shape if self.density_mpo else shape + shape)
+            yield halves[left_key], halves[right_key], outer, target
 
     def _residuals(self, data, inds, physical, windows):
         ket = qtn.Tensor(data, inds=inds)

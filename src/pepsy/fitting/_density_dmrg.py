@@ -1,11 +1,82 @@
-"""One-site joint RDM and global-overlap sweeps for pure MPS DensityFit."""
+"""One-site joint RDM and global sweeps for DensityFit."""
 
-from math import isfinite, sqrt
+from collections import OrderedDict
+from math import isfinite, prod, sqrt
 
 import autoray as ar
 import quimb.tensor as qtn
 
+from ._density_patch_batch import _PatchContractions
 from ._density_warmup import _inner, _PatchEnvironments, _patches_by_site
+
+
+_HALF_CACHE_BYTES = 64 << 20
+
+
+class _SweepPatchEnvironments(_PatchEnvironments):
+    """Reuse partially traced windows while moving along a sweep."""
+
+    def __init__(self, state, by_site, optimize, density_mpo, rightward, previous):
+        super().__init__(state, by_site, optimize, density_mpo, rightward, previous)
+        self._half_cache = OrderedDict()
+        self._half_bytes = 0
+
+    def _half_window(self, boundary, keep, from_left, layer):
+        traced = self.left if from_left else self.right
+        trail = []
+        while keep:
+            key = (from_left, boundary, keep)
+            if key in self._half_cache:
+                self._half_cache.move_to_end(key)
+                half = self._half_cache[key]
+                break
+            site = boundary - 1 if from_left else boundary
+            keep_site = site == (keep[-1] if from_left else keep[0])
+            trail.append((key, site, keep_site))
+            boundary += -1 if from_left else 1
+            if keep_site:
+                keep = keep[:-1] if from_left else keep[1:]
+        else:
+            half = traced[boundary]
+
+        # An exterior core is fixed for as long as a window containing it
+        # can be queried. The cache is cleared when the sweep reverses.
+        for key, site, keep_site in reversed(trail):
+            factors = layer(site, keep_site)
+            half = self._contract(half, *factors) if from_left else self._contract(*factors, half)
+            size = half.data.nbytes
+            if size <= _HALF_CACHE_BYTES:
+                while len(self._half_cache) >= 512 or self._half_bytes + size > _HALF_CACHE_BYTES:
+                    _, discarded = self._half_cache.popitem(last=False)
+                    self._half_bytes -= discarded.data.nbytes
+                self._half_cache[key] = half
+                self._half_bytes += size
+        return half
+
+
+def _read_sweep_densities(state, patches, optimize, *, density_mpo=False):
+    """Evaluate every patch using one pass with shared prefix and suffix windows."""
+    by_site = [[] for _ in range(state.L)]
+    for index, patch in enumerate(patches):
+        by_site[sorted(patch)[len(patch) // 2]].append((index, patch))
+    env = _SweepPatchEnvironments(state, None, optimize, density_mpo, True, None)
+    densities = [None] * len(patches)
+    for site, group in enumerate(by_site):
+        if group:
+            ket = state[site]
+            bra = None if density_mpo else env._bra(ket, state.site_ind(site), True)
+            for (index, patch), (left, right, outer, _) in zip(
+                group, env._windows(site, ((patch, None) for _, patch in group)),
+            ):
+                panel = env._contract(left, ket, bra, right, output_inds=outer).data
+                if density_mpo:
+                    densities[index] = panel.real
+                else:
+                    dim = prod(state.phys_dim(i) for i in patch)
+                    densities[index] = panel.reshape(dim, dim)
+        env.advance(site)
+    norm = env.left[-1].data.real
+    return norm, tuple(panel / norm for panel in densities)
 
 
 class _OverlapEnvironments:
@@ -31,7 +102,11 @@ class _OverlapEnvironments:
                 self.left[site + 1] = self._cross(site, self.left[site])
 
     def _cross(self, site, exterior):
-        layers = (self.state[site], *self.layers[site])
+        ket = self.state[site]
+        dtype = ar.get_dtype_name(self.layers[site][0].data)
+        if ar.get_dtype_name(ket.data) != dtype:
+            ket = ket.astype(dtype)
+        layers = (ket, *self.layers[site])
         if exterior is not None:
             layers += (exterior,)
         return qtn.tensor_contract(*layers, optimize=self.optimize, preserve_tensor=True, drop_tags=True)
@@ -50,27 +125,30 @@ class _OverlapEnvironments:
         ).data
 
 
-def _overlap_layers(state, target, target_norm):
+def _overlap_layers(state, target, target_norm, *, density_mpo=False):
     # Keep W @ psi layered. Only the moving boundary contracts the target
     # cores with the candidate, so the uncompressed MPS is never built.
     bra = target.as_network().conj(mangle_inner=True, output_inds=state.outer_inds())
     first = bra.tensors[0]
-    first.modify(data=first.data / sqrt(target_norm))
+    first.modify(data=first.data / (target_norm if density_mpo else sqrt(target_norm)))
     return tuple(tuple(bra.select_tensors(tag)) for tag in state.site_tags)
 
 
-def _step_center(state, site, patch_env, overlap_env, patch_weight, global_weight, gtol, damping):
+def _step_mps(state, site, patch_env, overlap_env, patch_weight, global_weight, gtol, damping):
     center = state[site]
-    physical = state.site_ind(site)
     normal = sqrt(float(_inner(center.data, center.data)))
     if not isfinite(normal) or normal <= 0.:
         return False, float("inf")
     unit = center.data / normal
     windows = tuple(patch_env._windows(site, patch_env.patches_by_site[site])) if patch_env else ()
+    if not windows and overlap_env is None:
+        return False, 0.
+    patches = (_PatchContractions(windows, center, tuple(patch_env.bra_inds[ix] for ix in center.inds),
+                                  patch_env.optimize) if windows else None)
     overlap = overlap_env.effective(site) if overlap_env else None
 
     def local_terms(data):
-        residuals = patch_env._residuals(data, center.inds, physical, windows) if windows else ()
+        residuals = patches.residuals(data, data.conj()) if patches else ()
         amplitude = ar.do("sum", overlap * data) if overlap is not None else 0.
         value = patch_weight * sum(_inner(r, r) for r in residuals) - global_weight * abs(amplitude)**2
         return value, residuals, amplitude
@@ -81,11 +159,9 @@ def _step_center(state, site, patch_env, overlap_env, patch_weight, global_weigh
         return False, float("inf")
     # The RDM term depends on the center and its conjugate. Its Wirtinger
     # gradient has twice the contribution of the opened bra contraction.
-    gradient = 2 * patch_weight * patch_env._gradient(unit, center.inds, windows, residuals) if windows else 0.
+    gradient = 2 * patch_weight * patches.gradient(unit, residuals) if patches else 0.
     if overlap is not None:
         gradient = gradient - global_weight * amplitude * overlap.conj()
-    if not windows and overlap is None:
-        return False, 0.
     direction = gradient - unit * _inner(unit, gradient)
     magnitude = sqrt(float(_inner(direction, direction)))
     if not isfinite(magnitude) or magnitude <= gtol:
@@ -102,10 +178,47 @@ def _step_center(state, site, patch_env, overlap_env, patch_weight, global_weigh
     return False, magnitude
 
 
+def _step_mpo(state, site, patch_env, overlap_env, patch_weight, global_weight, gtol, damping):
+    center = state[site]
+    trace_map = patch_env._trace_map(site, center, state.site_ind(site))
+    trace = float(_inner(trace_map, center.data))
+    trace_square = float(_inner(trace_map, trace_map))
+    if not isfinite(trace) or trace <= 0. or not isfinite(trace_square) or trace_square <= 0.:
+        return False, float("inf")
+    unit = center.data / trace
+    windows = tuple(patch_env._windows(site, patch_env.patches_by_site[site]))
+    if not windows and overlap_env is None:
+        return False, 0.
+    patches = _PatchContractions(windows, center, (), patch_env.optimize) if windows else None
+    gradient = patch_weight * patches.gradient(unit, patches.residuals(unit)) if patches else 0.
+    if overlap_env is not None:
+        gradient = gradient + global_weight * (unit - overlap_env.effective(site).real)
+    direction = gradient - trace_map * (_inner(trace_map, gradient) / trace_square)
+    norm_squared = float(_inner(direction, direction))
+    magnitude = sqrt(norm_squared)
+    if not isfinite(magnitude) or magnitude <= gtol:
+        return False, magnitude
+
+    # In the real Hermitian basis both losses are quadratic on the affine
+    # unit-trace plane. Minimize along the projected gradient in one step.
+    curvature = global_weight * norm_squared
+    if patches:
+        curvature += patch_weight * float(sum(_inner(x, x) for x in patches.panels(direction)))
+    if not isfinite(curvature) or curvature <= 0.:
+        return False, magnitude
+    trial = unit - (damping * norm_squared / curvature) * direction
+    new_trace = float(_inner(trace_map, trial))
+    if not isfinite(new_trace) or new_trace <= 0.:
+        return False, magnitude
+    center.modify(data=trial / new_trace, left_inds=None)
+    return True, magnitude
+
+
 def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize, n_sweeps,
-                      density_weight, global_weight, ftol, gtol, evaluate, start):
+                      density_weight, global_weight, ftol, gtol, evaluate, start, density_mpo=False):
     """Keep only sweeps that improve the full weighted objective."""
-    layers = None if target is None else _overlap_layers(state, target, target_norm)
+    layers = None if target is None else _overlap_layers(state, target, target_norm, density_mpo=density_mpo)
+    update = _step_mpo if density_mpo else _step_mps
     by_site = _patches_by_site(state.L, patches, targets)
     patch_weight = density_weight / max(1, len(patches))
 
@@ -124,15 +237,15 @@ def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize,
         # retries. Only moving boundaries are written during each attempt.
         for damping in (1., .25, .0625):
             trial = state.copy()
-            patch_env = (_PatchEnvironments(trial, by_site, optimize, False, rightward, previous_patch)
-                         if patches else None)
+            patch_env = (_SweepPatchEnvironments(trial, by_site, optimize, density_mpo, rightward, previous_patch)
+                         if patches or density_mpo else None)
             overlap_env = (_OverlapEnvironments(trial, layers, optimize, rightward, previous_overlap)
                            if layers is not None else None)
             move = trial.left_canonize_site if rightward else trial.right_canonize_site
             updated = False
             peak_gradient = 0.
             for site in sites:
-                changed, grad = _step_center(
+                changed, grad = update(
                     trial, site, patch_env, overlap_env, patch_weight, global_weight, gtol, damping,
                 )
                 updated |= changed

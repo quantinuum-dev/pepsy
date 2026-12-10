@@ -3,7 +3,7 @@
 from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
-from functools import lru_cache
+from functools import lru_cache, partial
 from math import isfinite, prod, sqrt
 from os import environ
 from pathlib import Path
@@ -19,7 +19,7 @@ from ..backends.convert import to_float
 from ..operators import FirstDegreeMPO
 from ..solvers.gradient import GradientOptimizer, _LossWithData, _resolve_solver
 from ..tensors.contractions import build_optimizer
-from ._density_dmrg import _run_joint_sweeps
+from ._density_dmrg import _read_sweep_densities, _run_joint_sweeps
 from ._density_mpo import (
     _batched_qubit_mpo_densities,
     _operator_vectors,
@@ -39,6 +39,9 @@ from ._density_objective import (
 from ._density_refine import _recover_global_fit, _refine_density_fit
 from ._density_warmup import _run_one_site_warmup
 from .local import FIT
+
+
+_read_sweep_mpo_densities = partial(_read_sweep_densities, density_mpo=True)
 
 
 def _nonnegative(value, name):
@@ -349,7 +352,7 @@ class DensityFit:
     ``autodiff_backend`` to select the CuPy solver backend explicitly.
 
     ``solver='dmrg'`` alternates one-site sweeps for the weighted RDM and
-    global-overlap loss on a pure MPS. ``n_steps`` counts directional sweeps.
+    global loss on an MPS or density MPO. ``n_steps`` counts directional sweeps.
 
     Set ``local_slack=0`` to fit densities first and then refine the global
     score with the fitted patch error as an upper bound. Positive slack
@@ -501,8 +504,6 @@ class DensityFit:
         _validate_network(state, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState)
         input_backend = ar.infer_backend(state.tensors[0].data)
         dmrg = isinstance(self.solver, str) and self.solver.strip().lower() == "dmrg"
-        if dmrg and density_mpo:
-            raise TypeError("solver='dmrg' requires a pure MPS input.")
         dmrg_tolerances = None
         if dmrg:
             options = _with_fit_tolerances(self.solver_options)
@@ -804,6 +805,11 @@ class DensityFit:
         if (density_mpo and rdm_targets is not None and backend == "jax"
                 and all(target.ind_size(ix) == 4 for ix in target.site_inds)):
             read_densities = _batched_qubit_mpo_densities
+        elif dmrg_tolerances is not None and patches:
+            if density_mpo:
+                read_densities = _read_sweep_mpo_densities
+            elif read_densities is _norm_and_densities:
+                read_densities = _read_sweep_densities
         compiled_readout = backend == "jax" and bool(patches or operators or density_mpo or global_enabled)
         if compiled_readout:
             import jax
@@ -920,7 +926,7 @@ class DensityFit:
                 guess, target if global_enabled else None, normalization, patches, target_densities,
                 optimize=optimize, n_sweeps=self.n_steps, density_weight=density_weight,
                 global_weight=global_weight, ftol=dmrg_tolerances[0], gtol=dmrg_tolerances[1],
-                evaluate=evaluate_sweep, start=start,
+                evaluate=evaluate_sweep, start=start, density_mpo=density_mpo,
             )
         elif self.n_steps and (patches or operators or global_enabled) and (not constrained or not feasible(start)):
             # Callers can replace solver options between fits on the same layout.

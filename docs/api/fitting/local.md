@@ -141,14 +141,14 @@ objective before and after refinement. `local_density_limit` reports the
 enforced bound. `refinement_history`, `refinement_solver_reason`, and
 `refinement_accepted` describe the second solve.
 
-### Joint DMRG-style sweeps for pure MPSs
+### Joint DMRG-style sweeps
 
-Use `solver="dmrg"` to optimize the weighted RDM and global-overlap loss
-by alternating one-site sweeps on the input backend. Each local update
-uses cached environments for the reference overlap and the patches touching
-that site. The update takes a projected descent step at a unit-norm
-canonical center. DensityFit evaluates the full weighted loss after every
-pass, including patches outside the updated sites. It retries a rejected
+Use `solver="dmrg"` to optimize the weighted RDM and global loss by
+alternating one-site sweeps on the input backend. Each update uses cached
+overlap and patch environments. Patches with matching contraction shapes
+are contracted together. Pure MPS updates take a projected descent step
+at a unit-norm canonical center. DensityFit evaluates the full weighted
+loss after every pass, including patches outside the updated sites. It retries a rejected
 pass with smaller steps and keeps the last accepted state if the retries
 fail. The sweep preserves the candidate's bond cap.
 
@@ -160,13 +160,17 @@ psi_fit = fit.run(psi, gates=gates, reference_max_bond=2 * chi)
 
 For an MPO step, call `fit.run(psi, W)`. The target remains layered, and
 the same sweep solver supports an independent `global_target`.
+For a density MPO input, call `fit.run(rho, W)` or `fit.run(rho)`.
+It fits RDM error and squared Hilbert–Schmidt distance using a real
+Hermitian basis. At each center it minimizes the quadratic loss along a
+projected direction on the unit-trace plane.
+
 `n_steps` counts directional passes, so two passes make one forward and one
 reverse sweep. `history` records the full loss of accepted passes. `ftol`
 checks the accepted relative loss decrease. `gtol` is the threshold for
 the projected gradients of the local updates. `solver_reason="sweep_rejected"`
-indicates that the last pass exhausted its retries. This mode covers the weighted
-pure-MPS RDM and global objectives. Observable penalties, hard bounds,
-`local_slack`, and density MPO inputs use the autodiff solvers.
+indicates that the last pass exhausted its retries. Observable penalties,
+hard bounds, and `local_slack` use the autodiff solvers.
 
 ### FIT initialization for an MPO step
 
