@@ -4,6 +4,7 @@ from importlib import import_module
 
 
 _SYMBOL_MODULES = {
+    "bch_hamiltonian_mpo": ".gaugy",
     "GuppyConversionError": ".guppy",
     "GuppyGateStream": ".guppy",
     "GuppyMeasurement": ".guppy",

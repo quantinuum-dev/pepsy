@@ -12,6 +12,10 @@ MPO, boundary, and sampling workflows. Keep approximation choices explicit,
 preserve native array semantics, and measure performance without weakening
 correctness.
 
+For DensityFit target preparation, RDM objectives, and contraction-order
+analysis, start with [DensityFit](../density-fit/SKILL.md). Use this skill
+for its shared FIT initializer.
+
 Read [references/fit-architecture.md](references/fit-architecture.md) before
 editing the solver or its MpsOptimizer integration.
 

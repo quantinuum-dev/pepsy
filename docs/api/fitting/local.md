@@ -60,16 +60,17 @@ $$
 {\color{blue}\gamma\bigl(1-|\langle\phi|v\rangle|^2\bigr)}
 +{\color{purple}\frac{\lambda}{|\mathcal A|}\sum_{A\in\mathcal A}
     \|\rho_A(\phi)-\rho_A(v)\|_F^2}
-+\sum_j w_j|\langle G_j\rangle_\phi-\langle G_j\rangle_v|^2.
++\sum_j w_j|g_j-\langle G_j\rangle_v|^2.
 $$
 
 Here $\gamma$ is `global_weight` (default one), $\lambda$ is `density_weight`,
-and `observables` holds the MPOs $G_j$
-and their nonnegative weights. `run` and `observables` accept both compiled
-Quimb MPOs and `FirstDegreeMPO` objects. Compile once when reusing an operator
-across steps as in the example above. Each observable value is matched to
-the post-step target before compression. To also protect its instantaneous
-rate of change, add `H.commutator(O).scale(1j).to_mpo()` as another observable.
+and `observables` holds the MPOs $G_j$ and their nonnegative weights. Use
+`(mpo, weight)` to set $g_j=\langle G_j\rangle_\phi$ from the post-step target.
+Use `(mpo, weight, reference)` to supply a fixed $g_j$, for example the
+initial energy for an entire trajectory. `run` and `observables` accept
+compiled Quimb MPOs and `FirstDegreeMPO` objects. Compile once when reusing
+an operator across steps. To also protect an instantaneous rate of change,
+add `H.commutator(O).scale(1j).to_mpo()` as another observable.
 
 To prioritize the patches and the selected observable, increase both
 `density_weight` and the weight in `observables`. The contributions to the
@@ -89,6 +90,22 @@ and branched shapes when the lattice admits them. The contractions reuse left an
 environments and cache the post-step targets for that call. The returned
 diagnostics include fidelity, density error, weighted observable error and
 loss before and after the autodiff refinement.
+
+### BCH energy penalty
+
+For a fixed Trotter step, build the effective Hamiltonian MPO once and
+measure its normalized expectation in the initial state. Pass the operator,
+weight, and fixed reference as `observables=((mpo, weight, reference),)`.
+The MPS expectation is $\langle\psi|G|\psi\rangle/\langle\psi|\psi\rangle$
+and the density MPO expectation is $\operatorname{Tr}(G\rho)/\operatorname{Tr}(\rho)$.
+This penalty works with the autodiff and joint DMRG solvers.
+
+For energy per site, take $G=H_{\rm BCH}/N$ before computing the reference.
+The extra loss is $\lambda_E|{\color{purple}e_{\rm BCH}(s)}-{\color{blue}e_{\rm BCH}(0)}|^2$.
+On $N$ sites, the equivalent squared total-energy weight is $\lambda_E/N^2$.
+For example, the 4×4 run used $\lambda_E=100$ per site with global and
+RDM weights 1 and 16. `info["observable_error"]` includes the weight.
+[MPO construction and compression example](../interop.md#gaugy-bch-hamiltonians)
 
 ### RDM-first fit with constrained refinement
 
@@ -143,9 +160,9 @@ enforced bound. `refinement_history`, `refinement_solver_reason`, and
 
 ### Joint DMRG-style sweeps
 
-Use `solver="dmrg"` to optimize the weighted RDM and global loss by
+Use `solver="dmrg"` to optimize the weighted RDM, global, and observable losses by
 alternating one-site sweeps on the input backend. Each update uses cached
-overlap and patch environments. Patches with matching contraction shapes
+overlap, patch, and observable environments. Patches with matching contraction shapes
 are contracted together. Pure MPS updates take a projected descent step
 at a unit-norm canonical center. DensityFit evaluates the full weighted
 loss after every pass, including patches outside the updated sites. It retries a rejected
@@ -169,8 +186,8 @@ projected direction on the unit-trace plane.
 reverse sweep. `history` records the full loss of accepted passes. `ftol`
 checks the accepted relative loss decrease. `gtol` is the threshold for
 the projected gradients of the local updates. `solver_reason="sweep_rejected"`
-indicates that the last pass exhausted its retries. Observable penalties,
-hard bounds, and `local_slack` use the autodiff solvers.
+indicates that the last pass exhausted its retries. Hard bounds and
+`local_slack` use the autodiff solvers.
 
 ### FIT initialization for an MPO step
 
@@ -555,8 +572,8 @@ Reading local RDMs from the evolution MPO requires its output to have a
 finite, positive norm for an MPS or trace for a density MPO.
 Soft-observable and unspecified expectation references are read from the
 selected global reference when one is supplied.
-With supplied RDMs and no evolution/global reference, post-step observables
-are undefined and rejected; fixed expectation constraints remain available.
+With supplied RDMs alone, use fixed references in `observables` or
+`expectation_constraints`.
 The candidate's site tags and physical index convention are preserved when
 a differently tagged reference supplies its numerical initializer.
 When aligning an auxiliary network to the input state, site tags take
@@ -588,6 +605,51 @@ The [2D MPS example](../../../examples/density_fit_2d_targets.py) accepts
 `--backend numpy`, `--backend torch`, `--backend jax`, or `--backend cupy`.
 For CuPy, use `--autodiff-backend jax` or `--autodiff-backend torch` to select
 the solver framework.
+
+### One-step contraction cost
+
+Let $N$ be the qubit count, $\chi$ the input and fitted MPS bond cap, $\kappa$
+the evolution MPO bond cap, and $\chi'$ the optional global reference cap.
+For each RDM patch $A$, let $\ell_A$ be its site count and $w_A$ the length of
+its MPS chain interval. Write $Q=N+\sum_A w_A{\color{purple}4^{\ell_A}}$.
+
+| Stage | Arithmetic for a streaming contraction | Peak frontier in elements |
+| --- | --- | --- |
+| Candidate norm and RDM readout | $O(Q\chi^3)$ | $O(4^{\ell_{\max}}\chi^2)$ |
+| Layered MPO target norm and RDMs | $O(Q\chi^2\kappa^2(\chi+\kappa))$ | $O(4^{\ell_{\max}}\chi^2\kappa^2)$ |
+| Candidate overlap with the layered MPO action | $O(N\chi^2\kappa(2\chi+\kappa))$ | $O(\chi^2\kappa)$ |
+| Candidate overlap with a capped reference | $O(N\chi\chi'(\chi+\chi'))$ | $O(\chi\chi')$ |
+
+The table describes valid contraction orders for pure MPSs. A chosen
+Cotengra tree can have different work and peak storage. The frontiers
+describe individual contractions. Peak step memory also includes saved
+targets, environments, and solver intermediates. Each saved qubit RDM
+uses $4^{\ell_A}$ complex elements.
+
+The Ising light cone prepares exact patch targets independently of $\chi'$.
+For equal-width patches of size $\ell$, fixing each of the $4^\ell$ ket/bra
+assignments gives a serial path of $O(N\chi^3)$ per assignment and patch.
+Cotengra chooses a tree that can reuse intermediate contractions across
+those assignments. The final dense patch rotations cost $O(8^\ell)$ per
+patch and sit outside the reported tree estimate. The optional global
+reference separately incurs replay and overlap work at cap $\chi'$.
+
+The repeated work in a warmed trust-region solve is approximately
+${\color{blue}n_{vg}t_{vg}+n_Ht_H}$ for $n_{vg}$ value/gradient calls and
+$n_H$ Hessian-vector products. Add target preparation, reference replay,
+seeding, warm-up, and diagnostics to get the step time. `n_steps` limits
+outer optimizer iterations. For joint DMRG it limits directional sweeps,
+with additional work for retries.
+
+Fix the ordered output legs before searching for a contraction path.
+For an MPS patch, use all ket legs in the declared site order followed by
+the corresponding bra legs. Compare the resulting RDM with a dense partial
+trace, including a reversed or nonconsecutive patch. Compare tree FLOPs
+and peak live bytes across planners on the same geometry and bond shapes.
+Integrated `gates=` uses the fit's planner. Standalone light cones have
+their own search defaults. The
+[cost analysis and checks](../../development/notes/2026-12-09-density-fit-step-cost.md)
+give the derivations, measured iteration counts, and Ising benchmarks.
 
 ## Functional JAX fitting
 

@@ -42,6 +42,10 @@ skills:
     path: .github/skills/tensor-fitting
     role: core
     upload: [SKILL.md, references/**]
+  - name: density-fit
+    path: .github/skills/density-fit
+    role: domain
+    upload: [SKILL.md]
   - name: tree-optimizer
     path: .github/skills/tree-optimizer
     role: core

@@ -1,4 +1,4 @@
-"""One-site joint RDM and global sweeps for DensityFit."""
+"""One-site joint RDM, global, and observable sweeps for DensityFit."""
 
 from collections import OrderedDict
 from math import isfinite, prod, sqrt
@@ -134,26 +134,75 @@ def _overlap_layers(state, target, target_norm, *, density_mpo=False):
     return tuple(tuple(bra.select_tensors(tag)) for tag in state.site_tags)
 
 
-def _step_mps(state, site, patch_env, overlap_env, patch_weight, global_weight, gtol, damping):
+class _MPSObservableEnvironments(_OverlapEnvironments):
+    """Cache the exteriors of the three-layer expectation network."""
+
+    def __init__(self, state, operator, optimize, rightward, previous):
+        if previous is None:
+            self.bra_inds = {ix: qtn.rand_uuid() for ix in state.ind_map}
+            inds = {ix: qtn.rand_uuid() for ix in operator.inner_inds()}
+            for site in range(state.L):
+                physical = state.site_ind(site)
+                inds[operator.lower_ind(site)] = physical
+                inds[operator.upper_ind(site)] = self.bra_inds[physical]
+            operator = operator.reindex(inds)
+            layers = tuple((operator[site],) for site in range(state.L))
+        else:
+            self.bra_inds = previous.bra_inds
+            layers = previous.layers
+        super().__init__(state, layers, optimize, rightward, previous)
+
+    def _cross(self, site, exterior):
+        ket = self.state[site]
+        bra = qtn.Tensor(ket.data.conj(), inds=tuple(self.bra_inds[ix] for ix in ket.inds))
+        layers = (ket, bra, *self.layers[site])
+        if exterior is not None:
+            layers += (exterior,)
+        return qtn.tensor_contract(*layers, optimize=self.optimize, preserve_tensor=True, drop_tags=True)
+
+    def effective(self, site):
+        ket_inds = self.state[site].inds
+        bra_inds = tuple(self.bra_inds[ix] for ix in ket_inds)
+        fixed = self.layers[site] + tuple(t for t in (self.left[site], self.right[site + 1]) if t is not None)
+        adjoint_layers = tuple(t.conj() for t in fixed)
+
+        def action(data, *, adjoint=False):
+            tensors, input_inds, output_inds = (adjoint_layers, bra_inds, ket_inds) if adjoint else (
+                fixed, ket_inds, bra_inds,
+            )
+            return qtn.tensor_contract(
+                *tensors, qtn.Tensor(data, inds=input_inds), output_inds=output_inds,
+                optimize=self.optimize, preserve_tensor=True, drop_tags=True,
+            ).data
+
+        return action
+
+
+def _step_mps(state, site, patch_env, overlap_env, observables, patch_weight, global_weight, gtol, damping):
     center = state[site]
     normal = sqrt(float(_inner(center.data, center.data)))
     if not isfinite(normal) or normal <= 0.:
         return False, float("inf")
     unit = center.data / normal
     windows = tuple(patch_env._windows(site, patch_env.patches_by_site[site])) if patch_env else ()
-    if not windows and overlap_env is None:
+    if not windows and overlap_env is None and not observables:
         return False, 0.
     patches = (_PatchContractions(windows, center, tuple(patch_env.bra_inds[ix] for ix in center.inds),
                                   patch_env.optimize) if windows else None)
     overlap = overlap_env.effective(site) if overlap_env else None
+    actions = tuple((env.effective(site), weight, reference) for env, weight, reference in observables)
 
     def local_terms(data):
         residuals = patches.residuals(data, data.conj()) if patches else ()
         amplitude = ar.do("sum", overlap * data) if overlap is not None else 0.
         value = patch_weight * sum(_inner(r, r) for r in residuals) - global_weight * abs(amplitude)**2
-        return value, residuals, amplitude
+        applied = tuple(action(data) for action, _, _ in actions)
+        deltas = tuple(ar.do("sum", data.conj() * projected) - reference
+                       for projected, (_, _, reference) in zip(applied, actions))
+        value += sum(weight * abs(delta)**2 for delta, (_, weight, _) in zip(deltas, actions))
+        return value, residuals, amplitude, applied, deltas
 
-    value, residuals, amplitude = local_terms(unit)
+    value, residuals, amplitude, applied, deltas = local_terms(unit)
     error = float(value)
     if not isfinite(error):
         return False, float("inf")
@@ -162,6 +211,11 @@ def _step_mps(state, site, patch_env, overlap_env, patch_weight, global_weight, 
     gradient = 2 * patch_weight * patches.gradient(unit, residuals) if patches else 0.
     if overlap is not None:
         gradient = gradient - global_weight * amplitude * overlap.conj()
+    # A general MPO contributes through both the operator and its adjoint.
+    for projected, delta, (action, weight, _) in zip(applied, deltas, actions):
+        gradient = gradient + weight * (delta.conj() * projected + delta * action(unit, adjoint=True))
+    if observables and not ar.get_dtype_name(unit).startswith("complex"):
+        gradient = gradient.real
     direction = gradient - unit * _inner(unit, gradient)
     magnitude = sqrt(float(_inner(direction, direction)))
     if not isfinite(magnitude) or magnitude <= gtol:
@@ -178,7 +232,7 @@ def _step_mps(state, site, patch_env, overlap_env, patch_weight, global_weight, 
     return False, magnitude
 
 
-def _step_mpo(state, site, patch_env, overlap_env, patch_weight, global_weight, gtol, damping):
+def _step_mpo(state, site, patch_env, overlap_env, observables, patch_weight, global_weight, gtol, damping):
     center = state[site]
     trace_map = patch_env._trace_map(site, center, state.site_ind(site))
     trace = float(_inner(trace_map, center.data))
@@ -187,23 +241,31 @@ def _step_mpo(state, site, patch_env, overlap_env, patch_weight, global_weight, 
         return False, float("inf")
     unit = center.data / trace
     windows = tuple(patch_env._windows(site, patch_env.patches_by_site[site]))
-    if not windows and overlap_env is None:
+    if not windows and overlap_env is None and not observables:
         return False, 0.
     patches = _PatchContractions(windows, center, (), patch_env.optimize) if windows else None
     gradient = patch_weight * patches.gradient(unit, patches.residuals(unit)) if patches else 0.
     if overlap_env is not None:
         gradient = gradient + global_weight * (unit - overlap_env.effective(site).real)
+    # Measurement is Tr(O rho), whose linear coefficients are the conjugate
+    # of the overlap environment in the real Hermitian basis.
+    coefficients = tuple((env.effective(site).conj(), weight, reference) for env, weight, reference in observables)
+    for coefficient, weight, reference in coefficients:
+        delta = ar.do("sum", coefficient * unit) - reference
+        gradient = gradient + weight * (delta.conj() * coefficient).real
     direction = gradient - trace_map * (_inner(trace_map, gradient) / trace_square)
     norm_squared = float(_inner(direction, direction))
     magnitude = sqrt(norm_squared)
     if not isfinite(magnitude) or magnitude <= gtol:
         return False, magnitude
 
-    # In the real Hermitian basis both losses are quadratic on the affine
+    # In the real Hermitian basis the losses are quadratic on the affine
     # unit-trace plane. Minimize along the projected gradient in one step.
     curvature = global_weight * norm_squared
     if patches:
         curvature += patch_weight * float(sum(_inner(x, x) for x in patches.panels(direction)))
+    for coefficient, weight, _ in coefficients:
+        curvature += weight * float(abs(ar.do("sum", coefficient * direction))**2)
     if not isfinite(curvature) or curvature <= 0.:
         return False, magnitude
     trial = unit - (damping * norm_squared / curvature) * direction
@@ -215,20 +277,23 @@ def _step_mpo(state, site, patch_env, overlap_env, patch_weight, global_weight, 
 
 
 def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize, n_sweeps,
-                      density_weight, global_weight, ftol, gtol, evaluate, start, density_mpo=False):
+                      density_weight, global_weight, ftol, gtol, evaluate, start, density_mpo=False, observables=()):
     """Keep only sweeps that improve the full weighted objective."""
     layers = None if target is None else _overlap_layers(state, target, target_norm, density_mpo=density_mpo)
     update = _step_mpo if density_mpo else _step_mps
     by_site = _patches_by_site(state.L, patches, targets)
     patch_weight = density_weight / max(1, len(patches))
+    if density_mpo:
+        observable_layers = tuple(_overlap_layers(state, op, 1., density_mpo=True) for op, _, _ in observables)
 
     def total(terms):
-        return density_weight * terms[1] + global_weight * terms[0]
+        return density_weight * terms[1] + global_weight * terms[0] + terms[2]
 
     best, terms, history = state, start, []
     state = state.copy()
     state.right_canonicalize_()
     previous_patch = previous_overlap = None
+    previous_observables = (None,) * len(observables)
     for sweep in range(n_sweeps):
         rightward = sweep % 2 == 0
         sites = range(state.L) if rightward else range(state.L - 1, -1, -1)
@@ -241,12 +306,19 @@ def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize,
                          if patches or density_mpo else None)
             overlap_env = (_OverlapEnvironments(trial, layers, optimize, rightward, previous_overlap)
                            if layers is not None else None)
+            if density_mpo:
+                environments = tuple(_OverlapEnvironments(trial, layers, optimize, rightward, prev)
+                                     for layers, prev in zip(observable_layers, previous_observables))
+            else:
+                environments = tuple(_MPSObservableEnvironments(trial, op, optimize, rightward, prev)
+                                     for (op, _, _), prev in zip(observables, previous_observables))
+            measurements = tuple((env, weight, ref) for env, (_, weight, ref) in zip(environments, observables))
             move = trial.left_canonize_site if rightward else trial.right_canonize_site
             updated = False
             peak_gradient = 0.
             for site in sites:
                 changed, grad = update(
-                    trial, site, patch_env, overlap_env, patch_weight, global_weight, gtol, damping,
+                    trial, site, patch_env, overlap_env, measurements, patch_weight, global_weight, gtol, damping,
                 )
                 updated |= changed
                 peak_gradient = max(peak_gradient, grad if isfinite(grad) else float("inf"))
@@ -256,6 +328,8 @@ def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize,
                         patch_env.advance(site)
                     if overlap_env is not None:
                         overlap_env.advance(site)
+                    for env in environments:
+                        env.advance(site)
             if not updated:
                 reason = "gtol" if peak_gradient <= gtol else "no_local_step"
                 return best, terms, history, reason
@@ -268,6 +342,7 @@ def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize,
         state = best = trial
         terms = candidate_terms
         previous_patch, previous_overlap = patch_env, overlap_env
+        previous_observables = environments
         history.append(candidate_loss)
         if ftol > 0. and loss - candidate_loss <= ftol * max(1., abs(loss), abs(candidate_loss)):
             return best, terms, history, "ftol"

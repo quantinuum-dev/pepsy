@@ -60,6 +60,10 @@ patch versions remain compatible.
   Add joint one-site DMRG sweeps for gate and MPO evolution of pure MPSs.
   Reuse patch windows across DMRG centers, batch their contractions, and
   support trace-constrained fitting of density MPOs.
+  Support fixed MPO expectation targets and their weighted penalties in both
+  autodiff and one-site DMRG fits. Build effective Hamiltonian MPOs from
+  Gaugy's ordered BCH expansion with `pepsy.interop.bch_hamiltonian_mpo`
+  and select their bond ranks with a canonical SVD sweep by default.
   Prepare CuPy targets and seeds on CUDA and use Torch or JAX autodiff via DLPack.
   Default the first-stage solvers to `ftol=1e-12` and `gtol=1e-9`.
 

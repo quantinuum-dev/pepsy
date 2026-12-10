@@ -24,6 +24,33 @@ def test_density_fit_default_contraction_planner_uses_disk_cache(tmp_path, monke
     )
 
 
+@pytest.mark.parametrize("solver", ["dmrg", "scipy-L-BFGS-B"])
+@pytest.mark.parametrize("density_mpo", [False, True], ids=["mps", "density-mpo"])
+def test_density_fit_fixed_mpo_expectation_with_rdms_only(solver, density_mpo):
+    if solver != "dmrg":
+        pytest.importorskip("jax")
+    psi = np.array([1, .6j, -.4, .3j, .2j, .1, .4j, -.1], dtype=complex)
+    psi /= np.linalg.norm(psi)
+    rho = np.outer(psi, psi.conj())
+    state = (qtn.MatrixProductOperator.from_dense(rho, dims=[2] * 3) if density_mpo else
+             qtn.MatrixProductState.from_dense(psi, dims=[2] * 3))
+    observable = qtn.MPO_rand(3, 2, dtype="complex128", seed=42)
+    matrix = observable.to_dense()
+    reference = np.trace(matrix @ rho) + .08 - .04j
+    rdm = np.trace(rho.reshape(2, 4, 2, 4), axis1=1, axis2=3)
+    fit = DensityFit(4, patches=((0,),), n_steps=8, ftol=0.,
+                     observables=((observable, 3., reference),), solver=solver, contraction_opt="greedy")
+    got, info = fit.run(state, rdm_targets={(0,): rdm}, return_info=True)
+    dense = got.to_dense()
+    if not density_mpo:
+        dense = np.outer(dense.ravel(), dense.ravel().conj())
+    measurement = np.trace(matrix @ dense) / np.trace(dense)
+    assert info["observable_error"] == pytest.approx(3. * abs(measurement - reference)**2, abs=1e-12)
+    assert abs(measurement - reference) < abs(np.trace(matrix @ rho) - reference)
+    assert info["loss"] < info["initial_loss"]
+    assert "fidelity" not in info and "hilbert_schmidt_error" not in info
+
+
 @pytest.mark.parametrize(
     "solver, options, local_slack",
     [

@@ -51,6 +51,20 @@ def _nonnegative(value, name):
     return value
 
 
+def _observable_terms(observables):
+    for op, weight, *target in observables:
+        if len(target) > 1:
+            raise ValueError("Use (mpo, weight) or (mpo, weight, reference) for each observable.")
+        weight = _nonnegative(weight, "observable weight")
+        if target and target[0] is not None:
+            reference = complex(target[0])
+            if not (isfinite(reference.real) and isfinite(reference.imag)):
+                raise ValueError("Observable references must be finite.")
+            yield op, weight, reference
+        else:
+            yield op, weight
+
+
 def _with_fit_tolerances(options, *, ftol=None, gtol=None):
     """Supply first-stage defaults while honoring each solver's option aliases."""
     options = dict(options or {})
@@ -327,8 +341,9 @@ class DensityFit:
     normalization. The density MPO uses real Hermitian coordinates. Its
     compression can yield negative eigenvalues. Both objectives also use
     mean squared Frobenius error of the patch densities and squared errors of
-    full-chain MPO expectations. ``observables`` contains ``(mpo, weight)``
-    pairs. MPOs may be Quimb operators or Pepsy ``FirstDegreeMPO`` objects.
+    full-chain MPO expectations. Use ``(mpo, weight)`` in ``observables`` to
+    match the post-step expectation or ``(mpo, weight, reference)`` to match
+    a fixed value. MPOs may be Quimb operators or Pepsy ``FirstDegreeMPO`` objects.
     ``patches=None`` selects sliding windows of width ``patch_size``
     (up to the chain length). Explicit patches contain distinct, zero-based
     MPS site indices and may be nonconsecutive. A ``OneDMap`` supplied as
@@ -351,8 +366,8 @@ class DensityFit:
     DLPack, and return CuPy tensors on the same device. Set
     ``autodiff_backend`` to select the CuPy solver backend explicitly.
 
-    ``solver='dmrg'`` alternates one-site sweeps for the weighted RDM and
-    global loss on an MPS or density MPO. ``n_steps`` counts directional sweeps.
+    ``solver='dmrg'`` alternates one-site sweeps for the weighted RDM, global,
+    and observable losses on an MPS or density MPO. ``n_steps`` counts directional sweeps.
 
     Set ``local_slack=0`` to fit densities first and then refine the global
     score with the fitted patch error as an upper bound. Positive slack
@@ -441,7 +456,7 @@ class DensityFit:
             raise ValueError("Refinement requires a positive patch size or a nonempty patch list.")
         if self.refine_steps is not None and self.refine_steps < 0:
             raise ValueError("refine_steps must be nonnegative.")
-        self.observables = tuple((op, _nonnegative(weight, "observable weight")) for op, weight in observables)
+        self.observables = tuple(_observable_terms(observables))
         self.density_tolerance = (None if density_tolerance is None else
                                   _nonnegative(density_tolerance, "density_tolerance"))
         self.expectation_constraints = tuple(
@@ -534,14 +549,15 @@ class DensityFit:
         if global_target is not None:
             _validate_network(global_target, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState,
                               dimensions)
-        observables = tuple((op, weight) for op, weight in self.observables if weight)
+        observables = tuple(term for term in _observable_terms(self.observables) if term[1])
+        observable_references = tuple(term[2] if len(term) == 3 else None for term in observables)
         constraints = self.expectation_constraints
-        if dmrg and (observables or constraints or self.local_slack is not None or self.density_tolerance is not None):
-            raise ValueError("solver='dmrg' supports weighted RDM and global losses without hard constraints or observables.")
+        if dmrg and (constraints or self.local_slack is not None or self.density_tolerance is not None):
+            raise ValueError("solver='dmrg' supports weighted losses without hard constraints.")
         steps = () if mpo is None else (mpo,)
         operators = tuple(
             op.to_mpo() if isinstance(op, FirstDegreeMPO) else op
-            for op in (*steps, *(op for op, _ in observables), *(op for op, _, _ in constraints))
+            for op in (*steps, *(term[0] for term in observables), *(op for op, _, _ in constraints))
         )
         for op in operators:
             _validate_network(op, qtn.MatrixProductOperator, dimensions)
@@ -564,7 +580,7 @@ class DensityFit:
         explicit_local = supplied_rdms or gates is not None
         global_enabled = bool(self.global_weight and (not explicit_local or steps or has_reference))
         if (explicit_local and not steps and not has_reference
-                and (observables or any(ref is None for _, ref, _ in constraints))):
+                and (None in observable_references or any(ref is None for _, ref, _ in constraints))):
             raise ValueError("Post-step observable targets require an evolution MPO or global reference; "
                              "RDM-only fits may use explicit expectation references.")
         if self.local_slack is not None and self.refine_steps and not (global_enabled or refine_patches or observables):
@@ -664,7 +680,8 @@ class DensityFit:
                     restore_arrays = ar.to_numpy
             with solver_context:
                 result, info = self._fit(target, active_patches, refine_patches, measured,
-                                         tuple(w for _, w in observables), guess=guess, density_mpo=density_mpo,
+                                         tuple(term[1] for term in observables), observable_references,
+                                         guess=guess, density_mpo=density_mpo,
                                          rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
                                          dmrg_tolerances=dmrg_tolerances)
                 if restore_arrays is not None:
@@ -796,8 +813,8 @@ class DensityFit:
             tensor.modify(left_inds=None)
         return guess, warmup_errors
 
-    def _fit(self, target, patches, refine_patches, operators, observable_weights, *, guess, density_mpo,
-             rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None):
+    def _fit(self, target, patches, refine_patches, operators, observable_weights, observable_references, *,
+             guess, density_mpo, rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None):
         optimize = self.contraction_opt
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
         read_target_densities = read_densities
@@ -824,7 +841,7 @@ class DensityFit:
         global_weight = float(self.global_weight)
         density_constrained = self.density_tolerance is not None
         constraint_count = len(self.expectation_constraints)
-        references = (None,) * len(weights) + tuple(ref for _, ref, _ in self.expectation_constraints)
+        references = observable_references + tuple(ref for _, ref, _ in self.expectation_constraints)
         bounds = ((self.density_tolerance,) if density_constrained else ()) + tuple(
             tol ** 2 for _, _, tol in self.expectation_constraints
         )
@@ -862,9 +879,13 @@ class DensityFit:
                 target_params = {key: to_solver(value) for key, value in target_params.items()}
             operator_params = tuple({key: to_solver(value) for key, value in params.items()}
                                     for params in operator_params)
-            target_norm = tuple(map(to_solver, target_norm)) if density_mpo else to_solver(target_norm)
+
+            def move_scalar(value):
+                return to_solver(value) if hasattr(value, "shape") else value
+
+            target_norm = tuple(map(move_scalar, target_norm)) if density_mpo else move_scalar(target_norm)
             target_densities = tuple(map(to_solver, target_densities))
-            target_values = tuple(map(to_solver, target_values))
+            target_values = tuple(map(move_scalar, target_values))
             backend = ar.infer_backend(guess.tensors[0].data)
             if backend == "jax":
                 import jax
@@ -913,7 +934,7 @@ class DensityFit:
         solver_reason = None
         local_terms, local_arrays = start, initial
         constrained = bool(bounds)
-        if dmrg_tolerances is not None and self.n_steps and (patches or global_enabled):
+        if dmrg_tolerances is not None and self.n_steps and (patches or global_enabled or operators):
             def evaluate_sweep(candidate):
                 arrays, shell = qtn.pack(candidate)
                 if _network_layout(candidate) == guess_layout:
@@ -925,8 +946,9 @@ class DensityFit:
             result, end, history, solver_reason = _run_joint_sweeps(
                 guess, target if global_enabled else None, normalization, patches, target_densities,
                 optimize=optimize, n_sweeps=self.n_steps, density_weight=density_weight,
-                global_weight=global_weight, ftol=dmrg_tolerances[0], gtol=dmrg_tolerances[1],
+                global_weight=global_weight if global_enabled else 0., ftol=dmrg_tolerances[0], gtol=dmrg_tolerances[1],
                 evaluate=evaluate_sweep, start=start, density_mpo=density_mpo,
+                observables=tuple(zip(operators, weights, target_values)),
             )
         elif self.n_steps and (patches or operators or global_enabled) and (not constrained or not feasible(start)):
             # Callers can replace solver options between fits on the same layout.

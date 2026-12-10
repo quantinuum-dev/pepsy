@@ -23,6 +23,7 @@ for scoped validation.
 | --- | --- | --- |
 | Package ownership | Pepsy owns graph/tensor-network construction, contraction and general solvers; Gaugy consumes public APIs for its objectives | [Package layout](package_layout.md#pepsy-and-downstream-packages) |
 | Downstream MPS replay | Native mode discovery, named DMRG schedules and arbitrary-support sub-MPO fit windows; Gaugy preserves logical permutation indices and cached targets | [MPS guide](../api/optimizers/mps.md), [scoped alignment evidence](notes/2026-10-13-mps-mode-alignment.md) |
+| Gaugy BCH operators | Ordered Pauli BCH coefficients compile to an effective Hamiltonian MPO with explicit step size. DensityFit can hold its initial expectation as a fixed soft target | [Gaugy BCH adapter](../api/interop.md#gaugy-bch-hamiltonians) |
 | Interaction clusters | Shared graph inventories, ordered product adapters, structural reuse and explicit construction budgets | [Interaction clusters](../api/operators/interaction_clusters.md) |
 | Constructed PEPO traces | `trace_exp` traces the selected PEPO with its caps/compression; `partition_trace_exp` names the separate scalar shortcut | [Trace contract](../api/operators/cluster_expansion.md#trace-of-the-constructed-pepo) |
 | Local cluster updates | Centered six-site loop-union patch, direct SU/BP-closed reduced environment, native dense ALS and local diagonal-gauge extraction; dense PEPO upper/lower streams | [BP cluster updates](../api/bp.md#centered-six-site-gate-updates) |
