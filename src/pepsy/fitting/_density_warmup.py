@@ -12,6 +12,14 @@ def _inner(left, right):
     return ar.do("sum", (left.conj() * right).real)
 
 
+def _patches_by_site(length, patches, targets):
+    by_site = [[] for _ in range(length)]
+    for patch, target in zip(patches, targets):
+        for site in patch:
+            by_site[site].append((patch, target))
+    return by_site
+
+
 class _PatchEnvironments:
     """Frozen window halves with moving and fixed exterior contractions."""
 
@@ -186,10 +194,7 @@ class _PatchEnvironments:
 
 def _run_one_site_warmup(state, patches, targets, *, optimize, density_mpo, n_sweeps, evaluate):
     """Move a canonical center through an owned candidate with a patch objective."""
-    by_site = [[] for _ in range(state.L)]
-    for patch, target in zip(patches, targets):
-        for site in patch:
-            by_site[site].append((patch, target))
+    by_site = _patches_by_site(state.L, patches, targets)
 
     environments = None
     history = [evaluate(state)]

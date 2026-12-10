@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 from math import isfinite, prod, sqrt
 from os import environ
@@ -12,12 +12,14 @@ import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
-from .._internal.validation import normalize_integer, normalize_integer_tuple
-from ..backends.config import _patch_backend_string_namespace_key
+from .._internal.quimb import quimb_fit_guess_method, run_seeded_quimb
+from .._internal.validation import is_strict_integer, normalize_integer, normalize_integer_tuple
+from ..backends.config import _ensure_dense_backend_dispatch
 from ..backends.convert import to_float
 from ..operators import FirstDegreeMPO
-from ..solvers.gradient import GradientOptimizer, _LossWithData
+from ..solvers.gradient import GradientOptimizer, _LossWithData, _resolve_solver
 from ..tensors.contractions import build_optimizer
+from ._density_dmrg import _run_joint_sweeps
 from ._density_mpo import (
     _batched_qubit_mpo_densities,
     _operator_vectors,
@@ -46,6 +48,57 @@ def _nonnegative(value, name):
     return value
 
 
+def _with_fit_tolerances(options, *, ftol=None, gtol=None):
+    """Supply first-stage defaults while honoring each solver's option aliases."""
+    options = dict(options or {})
+    for key, alias, value, default in (
+        ("ftol", "ftol_rel", ftol, 1e-12),
+        ("gtol", "xtol_rel", gtol, 1e-9),
+    ):
+        if value is not None:
+            options.pop(alias, None)
+            options[key] = _nonnegative(value, key)
+        elif alias not in options:
+            options.setdefault(key, default)
+    return options
+
+
+def _chain_support(sites, coordinate_to_site, name, *, allow_scalar=False):
+    if coordinate_to_site is None or is_strict_integer(sites):
+        return normalize_integer_tuple(sites, name=name, allow_scalar=allow_scalar)
+    try:
+        labels = tuple(sites)
+    except TypeError:
+        return normalize_integer_tuple(sites, name=name, allow_scalar=allow_scalar)
+    support = []
+    for label in labels:
+        if is_strict_integer(label):
+            support.append(int(label))
+            continue
+        coordinate = normalize_integer_tuple(label, name=f"{name} coordinate", allow_scalar=False)
+        if coordinate not in coordinate_to_site:
+            raise ValueError(f"{name} contains coordinate {coordinate} outside the mapper.")
+        support.append(coordinate_to_site[coordinate])
+    return tuple(support)
+
+
+def _lattice_in_chain_order(lattice, coordinate_to_site):
+    if lattice is None:
+        return None
+    from ..operators import ClusterLattice
+
+    if not isinstance(lattice, ClusterLattice):
+        raise TypeError("lattice must be a ClusterLattice.")
+    if coordinate_to_site is None:
+        return lattice
+    chain_sites = tuple(range(len(coordinate_to_site)))
+    if set(lattice.sites) == coordinate_to_site.keys():
+        chain_sites = tuple(sorted(lattice.sites, key=coordinate_to_site.__getitem__))
+    elif set(lattice.sites) != set(chain_sites):
+        raise ValueError("lattice.sites must match the mapper's coordinates or chain indices.")
+    return ClusterLattice.from_edges(chain_sites, lattice.edges, name=lattice.name)
+
+
 @lru_cache(maxsize=16)
 def _patch_supports(length, width, explicit, lattice):
     if explicit is not None:
@@ -61,17 +114,44 @@ def _patch_supports(length, width, explicit, lattice):
                  for shape in lattice.connected_cluster_shapes(width, min_sites=width))
 
 
-def _working_arrays(state, networks, *, complex_required=False):
+@contextmanager
+def _jax_precision(dtype):
+    import jax
+
+    x64 = nullcontext()
+    if dtype in {"float64", "complex128"} and not jax.config.x64_enabled:
+        enable_x64 = getattr(jax, "enable_x64", None)
+        if enable_x64 is None:
+            from jax.experimental import enable_x64
+        x64 = enable_x64()
+    matmul = (jax.default_matmul_precision("highest")
+              if jax.config.jax_default_matmul_precision is None else nullcontext())
+    with x64, matmul:
+        yield
+
+
+def _working_arrays(state, networks, *, complex_required=False, preserve_numpy=False):
     sample = state.tensors[0].data
     backend = ar.infer_backend(sample)
     arrays = tuple(tensor.data for tn in networks for tensor in tn)
-    if backend not in {"numpy", "jax", "torch"} or any(
+    if backend not in {"numpy", "jax", "torch", "cupy"} or any(
         ar.infer_backend(array) not in {"numpy", backend} for array in arrays
     ):
-        raise TypeError("DensityFit requires dense NumPy, JAX, or Torch networks on a common backend.")
+        raise TypeError("DensityFit requires dense NumPy, JAX, Torch or CuPy networks on a common backend.")
     dtype = np.result_type(*(ar.get_dtype_name(array) for array in arrays), np.float32)
     if complex_required:
         dtype = np.result_type(dtype, np.complex64)
+    if backend == "numpy" and preserve_numpy:
+        return nullcontext(), lambda array: np.asarray(array, dtype=dtype)
+    if backend == "cupy":
+        import cupy
+
+        def convert(array):
+            if ar.infer_backend(array) == "cupy" and array.device != sample.device:
+                raise ValueError("DensityFit CuPy inputs must use the same CUDA device.")
+            return cupy.asarray(array, dtype=dtype)
+
+        return sample.device, convert
     if backend == "torch":
         import torch
 
@@ -82,19 +162,42 @@ def _working_arrays(state, networks, *, complex_required=False):
 
         return nullcontext(), convert
 
-    import jax
     import jax.numpy as jnp
 
     device = sample.device if backend == "jax" else None
-    needs_x64 = dtype.name in {"float64", "complex128"} and not jax.config.x64_enabled
-    enable_x64 = getattr(jax, "enable_x64", None)
-    if enable_x64 is None:
-        from jax.experimental import enable_x64
+    return _jax_precision(dtype.name), lambda array: jnp.asarray(array, dtype=dtype, device=device)
 
-    return (
-        enable_x64() if needs_x64 else nullcontext(),
-        lambda array: jnp.asarray(array, dtype=dtype, device=device),
-    )
+
+def _cupy_autodiff(backend, dtype):
+    """Use the producing CUDA stream and device at the DLPack boundary."""
+    import cupy
+
+    _ensure_dense_backend_dispatch(backend)
+    if backend == "jax":
+        import jax
+        from jax.dlpack import from_dlpack
+
+        try:
+            jax.devices("gpu")
+        except RuntimeError as exc:
+            raise RuntimeError("CuPy fitting with autodiff_backend='jax' requires JAX CUDA support.") from exc
+        context = _jax_precision(dtype)
+    else:
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CuPy fitting with autodiff_backend='torch' requires Torch CUDA support.")
+        from_dlpack = torch.from_dlpack
+        context = nullcontext()
+
+    def convert(array):
+        if ar.infer_backend(array) != "cupy":
+            return array
+        if not array.flags.c_contiguous:
+            array = cupy.ascontiguousarray(array)
+        return from_dlpack(array)
+
+    return context, convert, cupy.from_dlpack
 
 
 def _validate_network(network, kind, dimensions=None):
@@ -161,19 +264,26 @@ def _validate_target_normalization(value, density_mpo, target_name="target"):
     return value
 
 
-def _prepare_rdm_targets(targets, patches, dimensions, convert, *, bases, working_backend):
+def _prepare_rdm_targets(targets, patches, dimensions, convert, *, bases, working_backend, coordinate_to_site=None):
+    if coordinate_to_site is not None and isinstance(targets, Mapping):
+        mapped = {_chain_support(patch, coordinate_to_site, "RDM patch"): values for patch, values in targets.items()}
+        if len(mapped) != len(targets):
+            raise ValueError("rdm_targets contains multiple entries for the same mapped patch.")
+        targets = mapped
     if not isinstance(targets, Mapping) or set(targets) != set(patches):
         raise ValueError("rdm_targets must map each configured patch, in its declared site order, to one RDM.")
     groups = defaultdict(list)
     for patch, values in targets.items():
         backend = ar.infer_backend(values)
-        if backend not in {"numpy", "jax", "torch"}:
-            raise TypeError("rdm_targets must contain dense NumPy, JAX, or Torch arrays.")
+        if backend not in {"numpy", "jax", "torch", "cupy"}:
+            raise TypeError("rdm_targets must contain dense NumPy, JAX, Torch, or CuPy arrays.")
+        if "cupy" in {backend, working_backend} and backend not in {"numpy", working_backend}:
+            raise TypeError("Supply CuPy patch targets with a CuPy state and use autodiff_backend for the solve.")
         dtype = np.dtype(ar.get_dtype_name(values))
         dims = tuple(dimensions[site] for site in patch)
         if values.shape != (prod(dims),) * 2 or dtype.kind not in "fc":
             raise ValueError(f"RDM for patch {patch} must be a finite floating-point matrix of the physical dimensions.")
-        groups[backend, getattr(values, "device", None), dtype, dims].append((patch, values))
+        groups[backend, str(getattr(values, "device", None)), dtype, dims].append((patch, values))
 
     prepared = {}
     for (backend, _, dtype, dims), group in groups.items():
@@ -218,15 +328,28 @@ class DensityFit:
     pairs. MPOs may be Quimb operators or Pepsy ``FirstDegreeMPO`` objects.
     ``patches=None`` selects sliding windows of width ``patch_size``
     (up to the chain length). Explicit patches contain distinct, zero-based
-    MPS site indices and may be nonconsecutive.
+    MPS site indices and may be nonconsecutive. A ``OneDMap`` supplied as
+    ``mapper`` also allows lattice coordinates for patches and gate supports.
+    Build the state and any MPO in that mapper's chain order.
 
-    Ordinary FIT is the default initializer. Autodiff refines the tensors
-    at fixed ranks against the cached post-step targets. Weighted fits default
-    to SciPy trust-NCG with up to 100 iterations, ``ftol=1e-12`` and
-    ``gtol=1e-9``. ``n_steps=0`` evaluates the initial candidate.
+    By default an independent global MPS reference is compressed directly to
+    initialize the candidate. Other state targets use ordinary FIT. With
+    local targets alone, the input state seeds the fit. ``initial_guess='fit'``
+    selects ordinary FIT when a state target is available. ``fit_init_strategy``
+    chooses ``'guess-zipup'`` or ``'guess-src'`` before the ``fit_sweeps``
+    two-site passes. An explicit strategy selects the FIT initializer.
+    Autodiff refines the tensors at fixed ranks against the cached targets. Weighted fits default
+    to SciPy trust-NCG with up to 100 iterations. First-stage solvers receive
+    ``ftol=1e-12`` and ``gtol=1e-9`` by default. ``n_steps=0`` evaluates the
+    initial candidate.
     NumPy inputs use JAX for optimization and return NumPy arrays. Native
-    dense JAX and Torch inputs retain their backend. The operator and
-    reference state are treated as fixed data.
+    JAX and Torch inputs retain their backend. CuPy inputs prepare targets
+    and the seed on their CUDA device, use Torch or JAX for autodiff via
+    DLPack, and return CuPy tensors on the same device. Set
+    ``autodiff_backend`` to select the CuPy solver backend explicitly.
+
+    ``solver='dmrg'`` alternates one-site sweeps for the weighted RDM and
+    global-overlap loss on a pure MPS. ``n_steps`` counts directional sweeps.
 
     Set ``local_slack=0`` to fit densities first and then refine the global
     score with the fitted patch error as an upper bound. Positive slack
@@ -255,8 +378,9 @@ class DensityFit:
         observables=(), fit_sweeps=2, n_steps=100, solver="scipy",
         solver_options=None, contraction_opt=None, local_slack=None,
         density_tolerance=None, expectation_constraints=(),
-        initial_guess="fit", lattice=None, refine_patch_size=None, refine_patches=None, refine_steps=None,
-        warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None,
+        initial_guess=None, lattice=None, refine_patch_size=None, refine_patches=None, refine_steps=None,
+        warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
+        fit_init_strategy=None, fit_init_seed=0,
     ):
         self.max_bond = normalize_integer(max_bond, name="max_bond")
         self.patch_size = normalize_integer(patch_size, name="patch_size")
@@ -267,21 +391,35 @@ class DensityFit:
             raise ValueError("warmup_sweeps must be nonnegative.")
         if min(self.max_bond, self.patch_size, self.fit_sweeps) < 1 or self.n_steps < 0:
             raise ValueError("max_bond, patch_size and fit_sweeps must be positive and n_steps nonnegative.")
+        self.mapper = mapper
+        self._coordinate_to_site = None
+        if mapper is not None:
+            from ..tensors import OneDMap
+
+            if not isinstance(mapper, OneDMap):
+                raise TypeError("mapper must be a OneDMap.")
+            _, self._coordinate_to_site = mapper.build()
         self.patches = None if patches is None else tuple(
-            normalize_integer_tuple(patch, name="patch", allow_scalar=False) for patch in patches
+            _chain_support(patch, self._coordinate_to_site, "patch") for patch in patches
         )
         self.density_weight = _nonnegative(density_weight, "density_weight")
         self.global_weight = _nonnegative(global_weight, "global_weight")
         self.local_slack = None if local_slack is None else _nonnegative(local_slack, "local_slack")
         if self.local_slack is not None and (not self.density_weight or self.patches == ()):
             raise ValueError("local_slack requires an active patch density loss.")
-        if initial_guess not in {"fit", "previous"}:
-            raise ValueError("initial_guess must be 'fit' or 'previous'.")
-        if lattice is not None:
-            from ..operators import ClusterLattice
-
-            if not isinstance(lattice, ClusterLattice):
-                raise TypeError("lattice must be a ClusterLattice in state site order.")
+        if initial_guess not in {None, "fit", "previous"}:
+            raise ValueError("initial_guess must be None, 'fit', or 'previous'.")
+        if fit_init_strategy is not None:
+            fit_init_strategy = str(fit_init_strategy).strip().lower().replace("_", "-")
+            if fit_init_strategy not in {"guess-zipup", "guess-src"}:
+                raise ValueError("fit_init_strategy must be 'guess-zipup' or 'guess-src'.")
+            if initial_guess == "previous":
+                raise ValueError("fit_init_strategy requires the FIT initializer.")
+            initial_guess = "fit"
+        self.fit_init_strategy = fit_init_strategy or "guess-zipup"
+        self.fit_init_seed = normalize_integer(fit_init_seed, name="fit_init_seed")
+        if self.fit_init_seed < 0:
+            raise ValueError("fit_init_seed must be nonnegative.")
         if self.local_slack is None and any(value is not None for value in (
             refine_patch_size, refine_patches, refine_steps,
         )):
@@ -289,11 +427,11 @@ class DensityFit:
         if refine_patch_size is not None and refine_patches is not None:
             raise ValueError("Choose either refine_patch_size or refine_patches.")
         self.initial_guess = initial_guess
-        self.lattice = lattice
+        self.lattice = _lattice_in_chain_order(lattice, self._coordinate_to_site)
         self.refine_patch_size = (None if refine_patch_size is None else
                                   normalize_integer(refine_patch_size, name="refine_patch_size"))
         self.refine_patches = None if refine_patches is None else tuple(
-            normalize_integer_tuple(patch, name="refine_patch", allow_scalar=False) for patch in refine_patches
+            _chain_support(patch, self._coordinate_to_site, "refine_patch") for patch in refine_patches
         )
         self.refine_steps = None if refine_steps is None else normalize_integer(refine_steps, name="refine_steps")
         if (self.refine_patch_size is not None and self.refine_patch_size < 1) or self.refine_patches == ():
@@ -315,20 +453,16 @@ class DensityFit:
                for _, ref, tol in self.expectation_constraints):
             raise ValueError("Expectation constraints require positive tolerances and finite references.")
         self.solver = solver
-        self.solver_options = dict(solver_options or {})
+        if autodiff_backend not in {None, "jax", "torch"}:
+            raise ValueError("autodiff_backend must be None, 'jax', or 'torch'.")
+        self.autodiff_backend = autodiff_backend
+        self.solver_options = _with_fit_tolerances(solver_options, ftol=ftol, gtol=gtol)
         # Keep the local-first initializer's solver. A different local
         # optimum changes the error bound for its constrained second stage.
         default_method = not any(self.solver_options.get(key) for key in ("method", "algorithm", "optimizer"))
         if self.local_slack is None and default_method and isinstance(solver, str) and solver.strip().lower() == "scipy":
             self.solver_options["method"] = "trust-ncg"
             self.solver_options.setdefault("initial_trust_radius", 0.01)
-            if "ftol_rel" not in self.solver_options:
-                self.solver_options.setdefault("ftol", 1e-12)
-            if "xtol_rel" not in self.solver_options:
-                self.solver_options.setdefault("gtol", 1e-9)
-        for key, value in (("ftol", ftol), ("gtol", gtol)):
-            if value is not None:
-                self.solver_options[key] = _nonnegative(value, key)
         if contraction_opt is None:
             cache_root = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").expanduser()
             contraction_opt = build_optimizer(
@@ -338,8 +472,16 @@ class DensityFit:
         self._target_layout = None
         self._loss_layout = None
 
-    def run(self, state, mpo=None, *, adjoint=False, return_info=False, rdm_targets=None, global_target=None):
+    def run(self, state, mpo=None, *, gates=None, reference_max_bond=None, adjoint=False,
+            return_info=False, rdm_targets=None, global_target=None):
         """Fit a post-step state or externally computed RDMs.
+
+        Supply an evolution MPO or a sequence of numerical unitary qubit
+        gates ``(array, sites)``. Gate lists act on MPSs. A gate list computes
+        exact patch targets unless ``rdm_targets`` is supplied.
+        ``reference_max_bond`` builds a compressed global MPS reference from
+        the supplied evolution and is an alternative to ``global_target``.
+        Gate reference replay uses MpsOptimizer's DMRG defaults.
 
         ``rdm_targets`` maps the configured short and refinement patches to
         normalized density matrices in each patch's declared site order.
@@ -349,19 +491,52 @@ class DensityFit:
         uncompressed action. Without a global target or evolution MPO,
         externally supplied RDMs select a local-only fit.
         """
+        if gates is not None and mpo is not None:
+            raise ValueError("Supply either gates or mpo for the evolution step.")
+        if reference_max_bond is not None:
+            reference_max_bond = normalize_integer(reference_max_bond, name="reference_max_bond")
+            if reference_max_bond < 1 or global_target is not None or (gates is None and mpo is None):
+                raise ValueError("reference_max_bond must be positive, requires gates or mpo, and replaces global_target.")
         density_mpo = isinstance(state, qtn.MatrixProductOperator)
         _validate_network(state, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState)
+        input_backend = ar.infer_backend(state.tensors[0].data)
+        dmrg = isinstance(self.solver, str) and self.solver.strip().lower() == "dmrg"
+        if dmrg and density_mpo:
+            raise TypeError("solver='dmrg' requires a pure MPS input.")
+        dmrg_tolerances = None
+        if dmrg:
+            options = _with_fit_tolerances(self.solver_options)
+            extra = options.keys() - {"ftol", "ftol_rel", "gtol", "xtol_rel"}
+            if extra:
+                raise ValueError("Unrecognized DMRG sweep options: " + ", ".join(sorted(extra)))
+            dmrg_tolerances = (
+                _nonnegative(options.get("ftol", options.get("ftol_rel")), "ftol"),
+                _nonnegative(options.get("gtol", options.get("xtol_rel")), "gtol"),
+            )
+        autodiff_backend = self.autodiff_backend
+        if input_backend != "cupy" and not dmrg and autodiff_backend not in {
+            None, "jax" if input_backend == "numpy" else input_backend,
+        }:
+            raise ValueError("Use an input state on the requested autodiff backend, or a CuPy state.")
+        if self._coordinate_to_site is not None and state.L != len(self._coordinate_to_site):
+            raise ValueError("The mapper and state must have the same number of sites.")
+        if density_mpo and (gates is not None or reference_max_bond is not None):
+            raise TypeError("Gate lists and compressed reference construction require an MPS input.")
         if density_mpo:
             dimensions = tuple(state.phys_dim(i, which="upper") for i in range(state.L))
             if dimensions != tuple(state.phys_dim(i, which="lower") for i in range(state.L)):
                 raise ValueError("A density MPO requires equal ket and bra dimensions.")
         else:
             dimensions = tuple(state.phys_dim(i) for i in range(state.L))
+        if gates is not None and any(d != 2 for d in dimensions):
+            raise TypeError("Gate lists require a qubit MPS input.")
         if global_target is not None:
             _validate_network(global_target, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState,
                               dimensions)
         observables = tuple((op, weight) for op, weight in self.observables if weight)
         constraints = self.expectation_constraints
+        if dmrg and (observables or constraints or self.local_slack is not None or self.density_tolerance is not None):
+            raise ValueError("solver='dmrg' supports weighted RDM and global losses without hard constraints or observables.")
         steps = () if mpo is None else (mpo,)
         operators = tuple(
             op.to_mpo() if isinstance(op, FirstDegreeMPO) else op
@@ -383,17 +558,42 @@ class DensityFit:
         needs_patches = self.local_slack is not None or self.density_tolerance is not None or self.warmup_sweeps
         if needs_patches and not active_patches:
             raise ValueError("RDM-first fitting, a patch bound, and one-site warm-up require active density patches.")
-        global_enabled = bool(self.global_weight and (rdm_targets is None or steps or global_target is not None))
-        if (rdm_targets is not None and not steps and global_target is None
+        supplied_rdms = rdm_targets is not None
+        has_reference = global_target is not None or reference_max_bond is not None
+        explicit_local = supplied_rdms or gates is not None
+        global_enabled = bool(self.global_weight and (not explicit_local or steps or has_reference))
+        if (explicit_local and not steps and not has_reference
                 and (observables or any(ref is None for _, ref, _ in constraints))):
             raise ValueError("Post-step observable targets require an evolution MPO or global reference; "
                              "RDM-only fits may use explicit expectation references.")
         if self.local_slack is not None and self.refine_steps and not (global_enabled or refine_patches or observables):
             raise ValueError("Refinement requires a global term, refinement patches, or weighted observables.")
+        target_patches = active_patches + refine_patches
+        if gates is not None:
+            from ..operators.circuit_lightcone import CircuitLightCone, _prepare_qubit_gates
+
+            mapped_gates = ((array, _chain_support(sites, self._coordinate_to_site, "gate sites", allow_scalar=True))
+                            for array, sites in gates)
+            gates = _prepare_qubit_gates(state.L, mapped_gates, adjoint=adjoint)
+            if not supplied_rdms:
+                # Patches shared by both fit stages need only one readout.
+                distinct_patches = tuple(dict.fromkeys(target_patches))
+                if distinct_patches:
+                    cone = CircuitLightCone._from_prepared_gates(state.L, gates, distinct_patches, self.contraction_opt)
+                    rdm_targets = cone(state)
+                else:
+                    rdm_targets = {}
+        if reference_max_bond is not None:
+            global_target = self._evolution_reference(
+                state, gates, operators[0] if steps else None, reference_max_bond, adjoint=adjoint,
+            )
         references = () if global_target is None else (global_target,)
+        # Keep a NumPy SRC guess on NumPy, including on Quimb versions whose
+        # randomized compressor cannot generate sketches on JAX.
+        numpy_src = input_backend == "numpy" and self.fit_init_strategy == "guess-src"
         context, convert = _working_arrays(state, (state, *operators, *references),
-                                           complex_required=density_mpo or rdm_targets is not None)
-        _patch_backend_string_namespace_key()
+                                           complex_required=density_mpo or explicit_local, preserve_numpy=numpy_src or dmrg)
+        _ensure_dense_backend_dispatch(input_backend)
         with context:
             source = _prepare(state, convert)
             prepared = tuple(_prepare(op, convert, normalize=i < len(steps)) for i, op in enumerate(operators))
@@ -408,9 +608,7 @@ class DensityFit:
                 step = step.H.partial_transpose(range(step.L))
             measured = prepared[len(steps):]
             previous = self.initial_guess == "previous"
-            supplied_rdms = rdm_targets is not None
-            target_patches = active_patches + refine_patches
-            seed_previous = previous or (supplied_rdms and not steps and global_target is None)
+            seed_previous = previous or (rdm_targets is not None and not steps and global_target is None)
             if density_mpo:
                 target, measured, bases, guess = _operator_vectors(
                     source, step, measured, dimensions, convert, previous=seed_previous,
@@ -419,15 +617,15 @@ class DensityFit:
                 target = source if step is None else source.gate_with_op_lazy(step)
                 guess = source.copy() if seed_previous else None
                 bases = ()
-            if supplied_rdms:
+            if rdm_targets is not None:
                 rdm_targets = _prepare_rdm_targets(
                     rdm_targets, target_patches, dimensions, convert, bases=bases,
-                    working_backend=ar.infer_backend(source.tensors[0].data),
+                    working_backend=ar.infer_backend(source.tensors[0].data), coordinate_to_site=self._coordinate_to_site,
                 )
             if global_target is not None:
                 # Preserve circuit/MPO local targets even when the global
                 # reference was compressed more aggressively or independently.
-                if not supplied_rdms and step is not None and target_patches:
+                if rdm_targets is None and step is not None and target_patches:
                     read = _trace_and_densities if density_mpo else self._read_mps_densities
                     normalization, rdm_targets = read(target, target_patches, self.contraction_opt)
                     _validate_target_normalization(normalization, density_mpo, "evolution MPO local target")
@@ -443,9 +641,33 @@ class DensityFit:
                 else:
                     _align_site_indices(reference, source.site_ind_id)
                     target = reference
-            result, info = self._fit(target, active_patches, refine_patches, measured,
-                                     tuple(w for _, w in observables), guess=guess, density_mpo=density_mpo,
-                                     rdm_targets=rdm_targets, global_enabled=global_enabled)
+                    if self.initial_guess is None:
+                        guess = reference.copy()
+            solver_context, to_solver, restore_arrays = nullcontext(), None, None
+            first_solve = self.n_steps and (active_patches or measured or global_enabled)
+            if input_backend == "cupy" and not dmrg and (first_solve or self.refine_steps):
+                solver_name, _ = _resolve_solver(self.solver)
+                autodiff_backend = autodiff_backend or ("jax" if solver_name.startswith("jax-") else "torch")
+                if first_solve and solver_name.startswith(("jax-", "torch-")) and not solver_name.startswith(
+                    f"{autodiff_backend}-"
+                ):
+                    raise ValueError(f"solver={self.solver!r} requires a matching autodiff_backend.")
+                dtype = ar.get_dtype_name(target.tensors[0].data)
+                solver_context, to_solver, restore_arrays = _cupy_autodiff(autodiff_backend, dtype)
+            elif numpy_src and not dmrg and (first_solve or self.refine_steps):
+                import jax.numpy as jnp
+
+                solver_context = _jax_precision(ar.get_dtype_name(target.tensors[0].data))
+                to_solver = jnp.asarray
+                if density_mpo:
+                    restore_arrays = ar.to_numpy
+            with solver_context:
+                result, info = self._fit(target, active_patches, refine_patches, measured,
+                                         tuple(w for _, w in observables), guess=guess, density_mpo=density_mpo,
+                                         rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
+                                         dmrg_tolerances=dmrg_tolerances)
+                if restore_arrays is not None:
+                    result.apply_to_arrays(restore_arrays)
             if density_mpo:
                 result = _restore_mpo(result, source, bases)
             elif global_target is not None:
@@ -453,13 +675,57 @@ class DensityFit:
                 # physical site metadata or user tags.
                 for site in range(source.L):
                     result[site].modify(tags=source[site].tags)
-        if ar.infer_backend(state.tensors[0].data) == "numpy":
+        if input_backend == "numpy":
             result.apply_to_arrays(ar.to_numpy)
-        info.update(local_target_source=("supplied_rdms" if supplied_rdms else "evolution_mpo" if steps else
+        info.update(local_target_source=("supplied_rdms" if supplied_rdms else "circuit_lightcone" if gates is not None else
+                                         "evolution_mpo" if steps else
                                          "supplied_reference" if global_target is not None else "state"),
-                    global_target_source=("supplied_reference" if global_target is not None else
+                    global_target_source=("compressed_reference" if reference_max_bond is not None else
+                                          "supplied_reference" if global_target is not None else
                                           "evolution_mpo" if steps else "state") if global_enabled else None)
         return (result, info) if return_info else result
+
+    def _evolution_reference(self, state, gates, mpo, max_bond, *, adjoint):
+        from ..operators.circuit_lightcone import _convert_gate
+        from ..optimizers.mps import build_mps_reference
+
+        networks = (state,) if mpo is None else (state, mpo)
+        complex_gates = gates is not None and any("complex" in ar.get_dtype_name(array) for array, _ in gates)
+        # Replay on the input backend, before NumPy inputs are converted to
+        # JAX for the fit. Compressed replay and its tensor gauge depend on
+        # the backend even when the reference represents the same state.
+        context, convert = _working_arrays(state, networks, complex_required=complex_gates, preserve_numpy=True)
+        with context:
+            source = _prepare(state, convert)
+            if mpo is not None:
+                mpo = _prepare(mpo, convert)
+                _align_site_tags(mpo, source.site_tag_id)
+                _rename_colliding_bonds(mpo, set(source.outer_inds()))
+                if adjoint:
+                    mpo = mpo.H.partial_transpose(range(mpo.L))
+            backend = ar.infer_backend(source.tensors[0].data)
+            replay_gates = None
+            if gates is not None:
+                replay_gates = []
+                for array, sites in gates:
+                    array = _convert_gate(array, backend, convert)
+                    width = len(sites)
+                    if width <= 2:
+                        replay_gates.append((array, sites))
+                        continue
+                    # MpsOptimizer's dense gate stream accepts up to two sites.
+                    # Factor larger gates exactly in increasing chain order.
+                    order = tuple(sorted(range(width), key=sites.__getitem__))
+                    sites = tuple(sites[i] for i in order)
+                    axes = order + tuple(i + width for i in order)
+                    array = ar.do("transpose", array, axes)
+                    submpo = qtn.MatrixProductOperator.from_dense(
+                        array, dims=(2,) * width, sites=sites, L=source.L, method="qr",
+                    )
+                    replay_gates.append(("submpo", submpo, sites))
+            return build_mps_reference(
+                source, replay_gates, mpo=mpo, max_bond=max_bond, contraction_opt=self.contraction_opt,
+            )
 
     def _initial_candidate(self, target, guess, density_mpo, target_norm, patches, target_densities, read_densities):
         """Build the capped seed and apply optional fixed-rank RDM warm-up."""
@@ -481,9 +747,12 @@ class DensityFit:
             guess = target.copy()
             guess.contract_tags_(target.site_tag(0), optimize=optimize)
         else:
-            guess = qtn.tensor_network_1d_compress(
-                target, method="zipup", max_bond=self.max_bond, cutoff=0.0,
-                canonize=False, optimize=optimize,
+            method = quimb_fit_guess_method(self.fit_init_strategy.removeprefix("guess-"), target)
+            random_seed = self.fit_init_seed if method == "src" else None
+            guess = run_seeded_quimb(
+                random_seed, qtn.tensor_network_1d_compress, target,
+                method=method, max_bond=self.max_bond, cutoff=0.0,
+                canonize=method != "zipup", optimize=optimize,
             )
             if density_mpo:
                 guess.view_as_(qtn.MatrixProductState, L=target.L, cyclic=False,
@@ -527,7 +796,7 @@ class DensityFit:
         return guess, warmup_errors
 
     def _fit(self, target, patches, refine_patches, operators, observable_weights, *, guess, density_mpo,
-             rdm_targets=None, global_enabled=True):
+             rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None):
         optimize = self.contraction_opt
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
         read_target_densities = read_densities
@@ -579,20 +848,40 @@ class DensityFit:
         guess, warmup_errors = self._initial_candidate(
             target, guess, density_mpo, normalization, patches, target_densities, read_densities,
         )
+        if to_solver is not None:
+            # Keep target construction, compression and warm-up on the input
+            # backend. Transfer their fixed data together before autodiff.
+            guess.apply_to_arrays(to_solver)
+            if target_params is not None:
+                target_params = {key: to_solver(value) for key, value in target_params.items()}
+            operator_params = tuple({key: to_solver(value) for key, value in params.items()}
+                                    for params in operator_params)
+            target_norm = tuple(map(to_solver, target_norm)) if density_mpo else to_solver(target_norm)
+            target_densities = tuple(map(to_solver, target_densities))
+            target_values = tuple(map(to_solver, target_values))
+            backend = ar.infer_backend(guess.tensors[0].data)
+            if backend == "jax":
+                import jax
+
         initial, skeleton = qtn.pack(guess)
         local_first = self.local_slack is not None
-        layout = (target_layout, local_first, density_constrained, constraint_count, _network_layout(guess))
+        guess_layout = _network_layout(guess)
+        layout = (target_layout, backend, local_first, density_constrained, constraint_count, guess_layout)
+
+        def make_parts(shell):
+            return _loss_parts(
+                shell, target_skeleton, operator_skeletons, patches, refine_patches, optimize, local_first,
+                density_constrained, constraint_count, density_mpo, read_densities,
+            )
+
         cached = self._loss_layout
         reused = cached is not None and cached[0] == layout
         if reused:
             _, parts, loss, local_error, refine_loss, refine_score, constraint_losses, compiled_parts = cached
         else:
-            parts, loss, local_error, refine_loss, refine_score, constraint_losses = _loss_parts(
-                skeleton, target_skeleton, operator_skeletons, patches, refine_patches, optimize, local_first,
-                density_constrained, constraint_count, density_mpo, read_densities,
-            )
+            parts, loss, local_error, refine_loss, refine_score, constraint_losses = make_parts(skeleton)
             compiled_parts = None
-            if compiled_readout:
+            if backend == "jax" and (compiled_readout or to_solver is not None):
                 compiled_parts = jax.jit(lambda params, *args: jax.numpy.stack(parts(params, *args)))
             self._loss_layout = (layout, parts, loss, local_error, refine_loss, refine_score,
                                  constraint_losses, compiled_parts)
@@ -618,9 +907,26 @@ class DensityFit:
         solver_reason = None
         local_terms, local_arrays = start, initial
         constrained = bool(bounds)
-        if self.n_steps and (patches or operators or global_enabled) and (not constrained or not feasible(start)):
+        if dmrg_tolerances is not None and self.n_steps and (patches or global_enabled):
+            def evaluate_sweep(candidate):
+                arrays, shell = qtn.pack(candidate)
+                if _network_layout(candidate) == guess_layout:
+                    return evaluate(arrays)
+                # Canonicalization can remove redundant virtual dimensions.
+                # Evaluate that layout instead of unpacking it into the seed.
+                return tuple(map(to_float, make_parts(shell)[0](arrays, *data)))
+
+            result, end, history, solver_reason = _run_joint_sweeps(
+                guess, target if global_enabled else None, normalization, patches, target_densities,
+                optimize=optimize, n_sweeps=self.n_steps, density_weight=density_weight,
+                global_weight=global_weight, ftol=dmrg_tolerances[0], gtol=dmrg_tolerances[1],
+                evaluate=evaluate_sweep, start=start,
+            )
+        elif self.n_steps and (patches or operators or global_enabled) and (not constrained or not feasible(start)):
+            # Callers can replace solver options between fits on the same layout.
             solve = GradientOptimizer(
-                solver=self.solver, options=self.solver_options, n_steps=self.n_steps,
+                solver=self.solver, options=_with_fit_tolerances(self.solver_options),
+                n_steps=self.n_steps,
             ).run(params_init=initial, loss_fn=_LossWithData(loss, data))
             arrays, history, solver_reason = solve.params, solve.history, solve.convergence_reason
             terms = evaluate(arrays)

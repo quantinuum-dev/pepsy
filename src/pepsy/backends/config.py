@@ -618,7 +618,9 @@ def backend_cupy(device=None, dtype=None):
 def _ensure_dense_backend_dispatch(backend):
     """Initialize namespace isolation and missing native detachment dispatch."""
     _patch_backend_string_namespace_key()
-    if backend not in {"torch", "jax"}:
+    if backend == "cupy":
+        _patch_unhashable_device_namespace_key()
+    if backend not in {"torch", "jax", "cupy"}:
         return
     try:
         ar.get_lib_fn(backend, "stop_gradient")
@@ -627,10 +629,14 @@ def _ensure_dense_backend_dispatch(backend):
             import torch as torch_lib
 
             function = torch_lib.detach
-        else:
+        elif backend == "jax":
             import jax
 
             function = jax.lax.stop_gradient
+        else:
+            def function(array):
+                return array
+
         ar.register_function(backend, "stop_gradient", function)
 
 

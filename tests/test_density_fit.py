@@ -24,6 +24,58 @@ def test_density_fit_default_contraction_planner_uses_disk_cache(tmp_path, monke
     )
 
 
+@pytest.mark.parametrize(
+    "solver, options, local_slack",
+    [
+        ("scipy", {}, None),
+        ("scipy", {"method": "trust-krylov"}, None),
+        ("scipy-L-BFGS-B", {}, None),
+        ("scipy", {}, 0.0),
+        ("jax-lbfgs", {}, None),
+        ("nlopt", {}, None),
+    ],
+)
+def test_density_fit_solvers_receive_the_same_tolerance_defaults(solver, options, local_slack):
+    fit = DensityFit(2, solver=solver, solver_options=options, local_slack=local_slack,
+                     contraction_opt="greedy")
+    assert fit.solver_options["ftol"] == 1e-12
+    assert fit.solver_options["gtol"] == 1e-9
+    if local_slack is not None:
+        assert "method" not in fit.solver_options
+
+
+def test_density_fit_tolerance_defaults_preserve_overrides_and_aliases():
+    options = {"ftol_rel": 0.0, "xtol_rel": 1e-5}
+    fit = DensityFit(2, solver="nlopt", solver_options=options, contraction_opt="greedy")
+    assert fit.solver_options == options
+
+    override = DensityFit(2, solver="nlopt", solver_options=options,
+                          ftol=1e-8, gtol=0.0, contraction_opt="greedy")
+    assert override.solver_options == {"ftol": 1e-8, "gtol": 0.0}
+    assert options == {"ftol_rel": 0.0, "xtol_rel": 1e-5}
+
+
+@pytest.mark.parametrize("density_mpo", [False, True], ids=["mps", "density-mpo"])
+def test_density_fit_applies_tolerance_defaults_after_replacing_solver_options(monkeypatch, density_mpo):
+    pytest.importorskip("jax")
+    opt = Mock()
+    opt.return_value.run.side_effect = lambda params_init, loss_fn: Mock(
+        params=params_init, history=[], convergence_reason="test",
+    )
+    monkeypatch.setattr("pepsy.fitting.density.GradientOptimizer", opt)
+    fit = DensityFit(1, n_steps=1, patches=(), contraction_opt="greedy", initial_guess="previous")
+    state = (qtn.MPO_identity(2, dtype="complex128") if density_mpo
+             else qtn.MPS_computational_state("00", dtype="complex128"))
+
+    fit.solver_options = {"method": "trust-krylov"}
+    fit.run(state)
+    assert opt.call_args.kwargs["options"] == {"method": "trust-krylov", "ftol": 1e-12, "gtol": 1e-9}
+
+    fit.solver_options = {"method": "trust-krylov", "ftol_rel": 0.0, "gtol": 1e-8}
+    fit.run(state)
+    assert opt.call_args.kwargs["options"] == {"method": "trust-krylov", "ftol_rel": 0.0, "gtol": 1e-8}
+
+
 def _normalized(array):
     vector = np.asarray(array).reshape(-1)
     return vector / np.linalg.norm(vector)
@@ -344,8 +396,11 @@ def test_density_mpo_explicit_rdms_validate_coverage_and_normalization():
         fit.run(seed, rdm_targets={(1,): np.eye(2)})
 
 
-@pytest.mark.parametrize("backend,method", [("jax", "trust-krylov"), ("torch", "trust-ncg")])
-def test_density_mpo_trust_region_matches_dense_reference(backend, method):
+@pytest.mark.parametrize("backend,method", [
+    ("jax", "trust-krylov"), ("torch", "trust-ncg"),
+    ("jax", "L-BFGS-B"), ("torch", "L-BFGS-B"),
+])
+def test_density_mpo_solver_matches_dense_reference(backend, method):
     library = pytest.importorskip(backend)
     if backend == "jax":
         context = library.enable_x64()

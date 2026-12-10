@@ -130,8 +130,9 @@ Omit `refine_patch_size` for global refinement. Use `refine_steps=0` for
 the RDM-only fit. Otherwise the second stage uses `refine_steps` and
 defaults to `n_steps`. `initial_guess="previous"` uses the input MPS or
 density MPO at the requested cap. For a density MPO, the seed trace check
-uses the scale of the input density operator. The default seed comes from
-ordinary FIT.
+uses the scale of the input density operator. Ordinary FIT initializes a
+layered evolution target. A separate global MPS reference initializes the
+candidate by direct compression.
 The first solve uses `density_weight` to scale the RDM error and honors
 `solver_options`. Read `local_reference_density_error` and `density_error`
 for the short-patch error after each stage, and
@@ -139,6 +140,56 @@ for the short-patch error after each stage, and
 objective before and after refinement. `local_density_limit` reports the
 enforced bound. `refinement_history`, `refinement_solver_reason`, and
 `refinement_accepted` describe the second solve.
+
+### Joint DMRG-style sweeps for pure MPSs
+
+Use `solver="dmrg"` to optimize the weighted RDM and global-overlap loss
+by alternating one-site sweeps on the input backend. Each local update
+uses cached environments for the reference overlap and the patches touching
+that site. The update takes a projected descent step at a unit-norm
+canonical center. DensityFit evaluates the full weighted loss after every
+pass, including patches outside the updated sites. It retries a rejected
+pass with smaller steps and keeps the last accepted state if the retries
+fail. The sweep preserves the candidate's bond cap.
+
+```python
+fit = DensityFit(chi, patches=patches, density_weight=16, global_weight=1,
+                 solver="dmrg", n_steps=2)
+psi_fit = fit.run(psi, gates=gates, reference_max_bond=2 * chi)
+```
+
+For an MPO step, call `fit.run(psi, W)`. The target remains layered, and
+the same sweep solver supports an independent `global_target`.
+`n_steps` counts directional passes, so two passes make one forward and one
+reverse sweep. `history` records the full loss of accepted passes. `ftol`
+checks the accepted relative loss decrease. `gtol` is the threshold for
+the projected gradients of the local updates. `solver_reason="sweep_rejected"`
+indicates that the last pass exhausted its retries. This mode covers the weighted
+pure-MPS RDM and global objectives. Observable penalties, hard bounds,
+`local_slack`, and density MPO inputs use the autodiff solvers.
+
+### FIT initialization for an MPO step
+
+`fit_init_strategy="guess-zipup"` compresses the state target by zip-up.
+`fit_init_strategy="guess-src"` uses successive randomized compression with
+`fit_init_seed` (default `0`). Both refine the capped guess with `fit_sweeps`
+two-site FIT sweeps before the RDM and global optimization. The strategy
+selects FIT initialization explicitly, including with a separate reference.
+
+```python
+fit = DensityFit(chi, patches=patches, fit_init_strategy="guess-zipup", fit_sweeps=5)
+psi_fit = fit.run(psi, W, global_target=target_qr)
+```
+
+Here `target_qr` is the exact QR-factorized MPS for `W @ psi`. Passing `W`
+provides the layered target for the local RDMs. Omit `global_target` to fit
+the layered MPO action directly. Density MPO inputs use the same seed
+options in their Hermitian coefficient basis.
+
+For `guess-src`, NumPy inputs prepare the guess and run FIT in NumPy, then
+use JAX for autodiff. For JAX, Torch, and CuPy, Quimb must support native
+SRC noise to use it on device. Older builds warn and use direct compression
+for the guess before running the requested FIT sweeps.
 
 ### Optional one-site RDM warm-up
 
@@ -203,18 +254,21 @@ Pass `contraction_opt` to reuse an existing planner or choose a strategy such
 as `"greedy"`. The backward environment sweep uses that same planner.
 
 Weighted fits default to SciPy `trust-ncg` with an initial trust
-radius of `0.01` and a budget of `n_steps=100` iterations. Use `ftol` and
-`gtol` to set the objective-change and gradient-norm tolerances. The defaults
-are `1e-12` and `1e-9`. For trust-region solves, `ftol` stops on a decrease
+radius of `0.01` and a budget of `n_steps=100` iterations. DensityFit supplies
+`ftol=1e-12` and `gtol=1e-9` to the selected first-stage solver by default,
+including when switching methods between runs. Each solver applies its
+[supported stopping rules](../solvers/gradient.md).
+For the unconstrained SciPy trust-region solves, `ftol` stops on a decrease
 between accepted iterates no larger than the tolerance times the maximum of
 one and the magnitudes of the two objective values. `ftol=0` disables that
 check. `n_steps=0` skips the first-stage solve.
 
 Use `solver_options` to select another method such as `"L-BFGS-B"` or
 `"trust-krylov"`, set `initial_trust_radius`, or cap Hessian-vector work with
-`max_hessian_products`. A top-level `ftol` or `gtol` overrides the corresponding
-solver option. `solver_reason` reports why the first-stage solve stopped. NumPy
-inputs use JAX internally and return NumPy.
+`max_hessian_products`. Explicit solver tolerances and supported aliases
+override the defaults. A top-level `ftol` or `gtol` takes precedence over the
+corresponding solver option. `solver_reason` reports why the first-stage solve
+stopped. NumPy inputs use JAX internally and return NumPy.
 With `local_slack`, the first stage defaults to L-BFGS-B and the second
 stage uses `trust-constr`. The first-stage objective determines the bound
 for the second stage.
@@ -233,6 +287,40 @@ fits with a common time-step MPO and exact Hamiltonian propagation. Set
 `--four-site-weight` to include the central four-site correlation in the fit.
 The [Patchwork comparison](../../development/notes/2026-12-07-density-fit.md#same-circuit-comparison-with-patchwork)
 runs the authors' Julia propagation on the same gate circuit as DensityFit.
+
+### Backend and CUDA placement
+
+JAX and Torch states keep their backend and device through reference replay,
+compression, target readouts, and autodiff. NumPy states use JAX internally
+for the fit and return NumPy arrays. JAX uses full-precision matrix products
+by default and honors an explicit JAX precision setting.
+
+With a CuPy state, gate replay, light-cone and MPO target contractions, seed
+compression, and optional RDM warm-up use CuPy on the input CUDA device.
+`autodiff_backend="torch"` or `"jax"` selects the framework for the loss,
+gradient, and Hessian-vector products. The default is Torch for host solvers
+and JAX for a `jax-*` solver. Use a CUDA-enabled build of the chosen framework.
+The prepared tensors cross to the solver through DLPack on that device.
+The fitted state returns as CuPy on the same device. SciPy and NLopt still
+manage their iterations on the host and exchange packed vectors and values
+with the device callbacks. Use `solver="jax-lbfgs"` or `solver="torch-lbfgs"`
+for device-resident first-stage optimizer updates.
+For seed evaluation, `n_steps=0` with the default refinement budget keeps
+the entire fit on CuPy.
+
+```python
+from pepsy.backends import backend_cupy
+from pepsy.fitting import DensityFit
+
+to_device = backend_cupy(device=0, dtype="complex128")
+psi.apply_to_arrays(to_device)
+gates = [(to_device(gate), sites) for gate, sites in gates]
+fit = DensityFit(chi, patches=patches, autodiff_backend="jax")
+psi = fit.run(psi, gates=gates, reference_max_bond=2 * chi)
+```
+
+Use the same CUDA device for the CuPy state, gates, supplied targets, and
+operators. NumPy constants are accepted and converted to the input device.
 
 ### Mixed-state density MPOs
 
@@ -268,7 +356,8 @@ $d^2$ per site. Both representations use the same `GradientOptimizer` and
 support SciPy `trust-krylov` and `trust-ncg` with Hessian-vector products.
 JAX JIT compiles the derivatives and reuses them across compatible layouts.
 Torch uses native autodiff. Weighted fits of both representations default to
-SciPy `trust-ncg`.
+SciPy `trust-ncg`. A density MPO uses the first-stage defaults `ftol=1e-12`
+and `gtol=1e-9`, with the override rules above.
 With both weights set to zero and no active observable terms or constraints,
 the fit returns the normalized initializer without calling the autodiff solver.
 
@@ -281,7 +370,7 @@ global reference, the input state supplies the seed and the loss is local.
 Supply `local_slack` and a larger-patch cover for constrained RDM refinement.
 
 `IsingLightCone` computes these targets for a symmetric Ising step from
-an open-boundary NumPy, Torch or JAX qubit MPS or density MPO. Supply the physical edge graph in state site
+an open-boundary NumPy, Torch, JAX or CuPy qubit MPS or density MPO. Supply the physical edge graph in state site
 order. Each commuting $ZZ$ bond coupling two sites outside the patch cancels
 after tracing. The plan reuses the patch geometry and boundary phase weights
 at each step. For an MPS, it rotates the input cores once and contracts the
@@ -331,6 +420,38 @@ can still occur in a fixed-rank density MPO.
 
 ### Independent local RDMs and global MPS reference
 
+`DensityFit.run(..., gates=gates)` evaluates exact circuit RDMs for a dense
+qubit MPS. Pass `reference_max_bond` to also replay the step with `MpsOptimizer`
+and use its capped MPS as the global reference. Gate references use `dmrg`
+with MpsOptimizer's default `guess-src` initialization. With no reference,
+the gate-list fit uses local RDMs alone. `adjoint=True` reverses the gate list
+and adjoints each gate. Supply one evolution input using `gates=` or `mpo=`.
+
+Map lattice coordinates once for all steps with `DensityFit(mapper=...)`.
+Integer site labels refer to positions on the MPS chain. A coordinate is a
+tuple within the support, so a one-site gate at `(x, y)` uses `((x, y),)`.
+The mapper resolves gate supports, patch supports, refinement patches, and
+supplied RDM keys in their declared order. With `lattice=`, it sets the chain
+order for the lattice's sites. Build the input state and any MPO with the
+same ordering. An already built network supplies its chain indices and local
+dimensions, with its physical ordering supplied by the caller.
+
+```python
+from pepsy.fitting import DensityFit
+from pepsy.tensors import OneDMap
+
+mapper = OneDMap(Lx, Ly, mode="snake")
+fit = DensityFit(chi, mapper=mapper, patches=patches_xy, warmup_sweeps=2)
+psi, info = fit.run(psi, gates=gates_xy, reference_max_bond=2 * chi,
+                    return_info=True)
+```
+
+`reference_max_bond` also works with `mpo=` for an MPS input. Use
+`global_target=` to pass a reference prepared separately. The MPO path
+supports both pure MPS and density MPO inputs. For automatic preparation,
+`local_target_source` reports `circuit_lightcone` and `global_target_source`
+reports `compressed_reference` when those targets enter the fit.
+
 Keep accurate local targets separate from a compressed global reference:
 
 $$
@@ -365,7 +486,7 @@ for _ in range(n_steps):
                         return_info=True)
 ```
 
-`CircuitLightCone` accepts dense NumPy, Torch or JAX qubit MPSs and numerical unitary
+`CircuitLightCone` accepts dense NumPy, Torch, JAX or CuPy qubit MPSs and numerical unitary
 gates of arbitrary support. It removes gates outside each backward cone,
 retains separate MPS ket and bra layers, and caches exact contraction
 expressions by topology and shapes. `cone_gate_counts` reports retained
@@ -373,7 +494,7 @@ gates per patch. `IsingLightCone` additionally uses commuting-layer
 cancellation for the symmetric Ising circuit. Neither evaluator builds a
 full evolved MPS or density MPO. Cone contraction can still be expensive
 with deep circuits or large patches.
-Use Pepsy's existing `backend_numpy`, `backend_torch` or `backend_jax`
+Use Pepsy's `backend_numpy`, `backend_torch`, `backend_jax` or `backend_cupy`
 converter as `to_backend`, applying it to the MPS and the replay gates:
 
 ```python
@@ -389,10 +510,10 @@ For double-precision JAX arrays, create the converter and run within
 
 Light-cone contractions keep state arrays and returned RDMs on their input
 backend/device, using the state's working precision and matching complex
-precision when required. Fixed gate coefficients are snapshotted on the
-host once during plan construction, then converted through the existing
-sample-derived converter. State data are not downloaded to NumPy during
-evaluation. Scalar validity checks do not detach normalization factors.
+precision when required. Fixed gate coefficients are snapshotted on their
+input backend. Place gates on the same backend and device as the state to
+avoid staging gate arrays through the host. Scalar validity checks leave
+normalization factors differentiable.
 Returned MPS RDMs restore Hermiticity and trace normalization after
 floating-point drift. Compile plans from concrete gates before JAX
 transforms; input-state gradients work with Torch and JAX, including JAX JIT.
@@ -408,9 +529,11 @@ targets = evaluate(params)
 
 `build_mps_reference` delegates replay to `MpsOptimizer`, restores site
 order after permutation replay, enforces the requested cap and normalizes.
-Use `mode` and `run_options` to select its compression policy. The input
-state is preserved. Twice the output cap is a starting choice, not an error
-bound; check convergence with reference cap and compression settings.
+Gate streams default to `dmrg` with `guess-src`. When Quimb's SRC noise is
+unavailable on the replay backend, `MpsOptimizer` starts the DMRG sweeps
+with a direct guess. The `mpo=` input defaults to `direct`. Use `mode` and
+`run_options` to choose the compression policy. The input state is preserved.
+The reference accuracy depends on the cap and compression settings.
 References are detached fixed data, including for non-leaf Torch inputs.
 Canceling stored positive scale factors are removed before normalization.
 
@@ -445,17 +568,22 @@ no second objective. `global_weight=0` disables global loss contractions and
 fidelity/Hilbert–Schmidt diagnostics. `density_weight=0` selects global-only
 fitting when no patch constraints or warm-up are requested.
 
-The default seed is a cap-$\chi$ FIT of the global reference, when available.
+With a global MPS reference, the default `initial_guess=None` uses direct
+compression of the reference to cap $\chi$. The seed then enters the weighted
+RDM and global solve. `initial_guess="fit"` selects the FIT initializer,
+with `guess-zipup` as its default strategy. `warmup_sweeps=0` is the default.
 `initial_guess="previous"` uses the supplied input state instead. Autodiff
 and one-site warm-up retain those actual ranks; a cap alone does not expand
 a product-state seed. Supplied RDMs without a reference use the input seed.
 `local_target_source` and `global_target_source` identify the two inputs in
-the returned diagnostics. NumPy, JAX and Torch candidates share the fit and
+the returned diagnostics. NumPy, JAX, Torch and CuPy inputs share the fit and
 light-cone target evaluation. Native Symmray and fermionic light cones remain
 outside these dense evaluators.
 
 The [2D MPS example](../../../examples/density_fit_2d_targets.py) accepts
-`--backend numpy`, `--backend torch` or `--backend jax`.
+`--backend numpy`, `--backend torch`, `--backend jax`, or `--backend cupy`.
+For CuPy, use `--autodiff-backend jax` or `--autodiff-backend torch` to select
+the solver framework.
 
 ## Functional JAX fitting
 

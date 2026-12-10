@@ -1,5 +1,6 @@
 """Independent local and global targets on small 2D MPS circuits."""
 
+import autoray as ar
 import cotengra as ctg
 import numpy as np
 import pytest
@@ -8,8 +9,9 @@ import quimb.tensor as qtn
 from _mps_test_helpers import _dense_qubit_rdm as _rdm, _evolve_dense_qubits as _evolve
 
 from pepsy.fitting import DensityFit
-from pepsy.operators import CircuitLightCone, IsingLightCone
-from pepsy.optimizers.mps import build_mps_reference
+from pepsy.operators import CircuitLightCone, ClusterLattice, IsingLightCone
+from pepsy.optimizers.mps import MpsOptimizer, build_mps_reference
+from pepsy.tensors import OneDMap
 
 pytestmark = pytest.mark.mps
 
@@ -23,6 +25,258 @@ def _circuit():
         gate, _ = np.linalg.qr(rng.normal(size=(size, size)) + 1j * rng.normal(size=(size, size)))
         gates.append((gate, sites))
     return gates
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_density_fit_gate_list_uses_mapped_sites_and_independent_reference(adjoint):
+    pytest.importorskip("jax")
+    mapper = OneDMap(2, 3, mode="snake-row-major")
+    coordinates, _ = mapper.build()
+    gates = _circuit()
+    patches = ((3, 0), (5, 1, 4), (2,))
+    coordinate_gates = [(gate, tuple(coordinates[i] for i in support)) for gate, support in gates]
+    coordinate_patches = tuple(tuple(coordinates[i] for i in patch) for patch in patches)
+    state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=29)
+    before = state.to_dense().ravel().copy()
+    directed = [(gate.conj().T, support) for gate, support in reversed(gates)] if adjoint else gates
+    exact = _evolve(before, directed, 6)
+    exact /= np.linalg.norm(exact)
+
+    fit = DensityFit(2, mapper=mapper, patches=coordinate_patches, n_steps=0,
+                     initial_guess="previous", contraction_opt="greedy")
+    fitted, info = fit.run(state, gates=coordinate_gates, reference_max_bond=8, adjoint=adjoint, return_info=True)
+
+    assert fit.patches == patches
+    assert fitted.max_bond() <= 2
+    np.testing.assert_array_equal(state.to_dense().ravel(), before)
+    out = fitted.to_dense().ravel()
+    error = np.mean([np.linalg.norm(_rdm(out, patch, 6) - _rdm(exact, patch, 6))**2 for patch in patches])
+    assert info["density_error"] == pytest.approx(error, abs=2e-12)
+    assert info["fidelity"] == pytest.approx(abs(np.vdot(exact, out))**2, abs=2e-12)
+    assert info["local_target_source"] == "circuit_lightcone"
+    assert info["global_target_source"] == "compressed_reference"
+
+    _, local = fit.run(state, gates=coordinate_gates, adjoint=adjoint, return_info=True)
+    assert local["density_error"] == pytest.approx(error, abs=2e-12)
+    assert "fidelity" not in local
+
+
+def test_density_fit_replays_wide_gates_with_declared_axis_order():
+    pytest.importorskip("jax")
+    rng = np.random.default_rng(83)
+    state = qtn.MPS_rand_state(5, 2, dtype="complex128", seed=18)
+    gates = []
+    for sites in ((4, 1, 3), (1,), (2, 0, 4, 1)):
+        dim = 2 ** len(sites)
+        gate, _ = np.linalg.qr(rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim)))
+        gates.append((gate, sites))
+    exact = _evolve(state.to_dense().ravel(), gates, state.L)
+    fit = DensityFit(4, patches=((4, 0, 1), (2,)), n_steps=0, contraction_opt="greedy")
+
+    result, info = fit.run(state, gates=gates, reference_max_bond=4, return_info=True)
+
+    assert abs(np.vdot(exact, result.to_dense().ravel()))**2 == pytest.approx(1., abs=2e-12)
+    assert info["initial_fidelity"] == pytest.approx(1., abs=2e-12)
+    assert info["initial_density_error"] < 1e-22
+
+
+def test_density_fit_maps_lattice_patches_and_supplied_rdm_keys():
+    pytest.importorskip("jax")
+    mapper = OneDMap(2, 3, mode="snake-row-major")
+    coordinates, indices = mapper.build()
+    lattice = ClusterLattice.square(2, 3)
+    patches = tuple(tuple(sorted(indices[xy] for xy in edge)) for edge in lattice.edges)
+    state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=31)
+    exact = _evolve(state.to_dense().ravel(), _circuit(), 6)
+    targets = {tuple(coordinates[i] for i in patch): _rdm(exact, patch, 6) for patch in patches}
+    fit = DensityFit(2, mapper=mapper, lattice=lattice, patch_size=2, n_steps=0, contraction_opt="greedy")
+
+    result, info = fit.run(state, rdm_targets=targets, return_info=True)
+    assert fit.lattice.sites == tuple(coordinates[i] for i in range(6))
+    out = result.to_dense().ravel()
+    error = np.mean([np.linalg.norm(_rdm(out, patch, 6) - _rdm(exact, patch, 6))**2 for patch in patches])
+    assert info["density_error"] == pytest.approx(error, abs=2e-12)
+    assert info["local_target_source"] == "supplied_rdms"
+    with pytest.raises(ValueError, match="same mapped patch"):
+        fit.run(state, rdm_targets={**targets, patches[0]: _rdm(exact, patches[0], 6)})
+
+
+def test_density_fit_mpo_reference_cap_preserves_exact_local_targets():
+    pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=41)
+    mpo = qtn.MPO_rand(4, 2, dtype="complex128", seed=42)
+    patches = ((3, 0), (2, 1))
+    reference = build_mps_reference(state, mpo=mpo.H.partial_transpose(range(mpo.L)),
+                                    max_bond=2, contraction_opt="greedy")
+    fit = DensityFit(1, patches=patches, n_steps=0, contraction_opt="greedy")
+
+    expected, expected_info = fit.run(state, mpo, adjoint=True, global_target=reference, return_info=True)
+    result, info = fit.run(state, mpo=mpo, adjoint=True, reference_max_bond=2, return_info=True)
+
+    np.testing.assert_allclose(result.to_dense(), expected.to_dense(), atol=2e-12)
+    assert info["density_error"] == pytest.approx(expected_info["density_error"], abs=2e-12)
+    assert info["fidelity"] == pytest.approx(expected_info["fidelity"], abs=2e-12)
+    assert info["local_target_source"] == "evolution_mpo"
+    assert info["global_target_source"] == "compressed_reference"
+
+
+@pytest.mark.parametrize("strategy, method", [("guess-zipup", "zipup"), ("guess_src", "src")])
+def test_mpo_fit_seed_strategy_and_sweeps_with_qr_reference(strategy, method, monkeypatch):
+    pytest.importorskip("jax")
+    from pepsy.fitting.local import FIT
+    from pepsy.solvers.gradient import GradientOptimizer
+
+    state = qtn.MPS_rand_state(5, 2, dtype="complex128", seed=37)
+    step = qtn.MPO_rand(5, 2, dtype="complex128", seed=38)
+    exact = (step.to_dense() @ state.to_dense()).ravel()
+    exact /= np.linalg.norm(exact)
+    reference = qtn.MatrixProductState.from_dense(exact, dims=[2] * 5, method="qr", cutoff=0.)
+    patches = ((4, 1), (2, 3))
+    compress = qtn.tensor_network_1d_compress
+    run_eff = FIT.run_eff
+    optimize = GradientOptimizer.run
+    methods, sweeps = [], []
+
+    def check_compression(network, *, method, **kwargs):
+        methods.append(method)
+        if method == "src":
+            assert all(ar.infer_backend(tensor.data) == "numpy" for tensor in network)
+        return compress(network, method=method, **kwargs)
+
+    def check_fit(self, *, n_iter, block_size, **kwargs):
+        sweeps.append((n_iter, block_size))
+        return run_eff(self, n_iter=n_iter, block_size=block_size, **kwargs)
+
+    def check_optimizer(self, *, params_init, **kwargs):
+        assert all(ar.infer_backend(array) == "jax" for array in params_init.values())
+        return optimize(self, params_init=params_init, **kwargs)
+
+    monkeypatch.setattr(qtn, "tensor_network_1d_compress", check_compression)
+    monkeypatch.setattr(FIT, "run_eff", check_fit)
+    monkeypatch.setattr(GradientOptimizer, "run", check_optimizer)
+    fit = DensityFit(2, patches=patches, fit_init_strategy=strategy, fit_sweeps=5, n_steps=1,
+                     contraction_opt="greedy")
+    result, info = fit.run(state, step, global_target=reference, return_info=True)
+    assert methods == [method]
+    assert sweeps == [(5, 2)]
+    assert result.max_bond() == 2
+    assert info["history"]
+    vector = result.to_dense().ravel()
+    error = np.mean([np.linalg.norm(_rdm(vector, patch, 5) - _rdm(exact, patch, 5))**2 for patch in patches])
+    assert info["density_error"] == pytest.approx(error, abs=2e-12)
+    assert info["fidelity"] == pytest.approx(abs(np.vdot(exact, vector))**2, abs=2e-12)
+
+
+def test_density_fit_rejects_inconsistent_evolution_or_map():
+    state = qtn.MPS_computational_state("0000", dtype="complex128")
+    mapper = OneDMap(2, 2)
+    fit = DensityFit(2, mapper=mapper, n_steps=0, contraction_opt="greedy")
+
+    with pytest.raises(ValueError, match="either gates or mpo"):
+        fit.run(state, qtn.MPO_identity(4), gates=[])
+    with pytest.raises(ValueError, match="replaces global_target"):
+        fit.run(state, gates=[], reference_max_bond=2, global_target=state)
+    with pytest.raises(ValueError, match="same number of sites"):
+        fit.run(qtn.MPS_computational_state("00"), gates=[])
+    with pytest.raises(TypeError, match="require an MPS"):
+        fit.run(qtn.MPO_identity(4), gates=[])
+    with pytest.raises(ValueError, match="outside the mapper"):
+        fit.run(state, gates=[(np.eye(2), ((2, 0),))])
+
+
+@pytest.mark.parametrize("evolution", ["gates", "layered-mpo", "mpo-reference"])
+def test_joint_dmrg_sweeps_match_dense_mps_cost(evolution, monkeypatch):
+    from pepsy.solvers.gradient import GradientOptimizer
+
+    def check_no_autodiff(*args, **kwargs):
+        raise AssertionError("DMRG sweeps should keep the solve on the input backend")
+
+    monkeypatch.setattr(GradientOptimizer, "run", check_no_autodiff)
+    state = qtn.MPS_rand_state(6, 3, dtype="complex128", seed=42)
+    before = state.to_dense().ravel().copy()
+    patches = ((3, 0), (4, 1, 2), (5,))
+    if evolution == "gates":
+        gates = _circuit()
+        run_options = {"gates": gates, "reference_max_bond": 4}
+        exact = _evolve(before, gates, 6)
+        reference = build_mps_reference(state, gates, max_bond=4, contraction_opt="greedy").to_dense().ravel()
+    else:
+        step = qtn.MPO_rand(6, 2, dtype="complex128", seed=43)
+        run_options = {"mpo": step}
+        exact = step.to_dense() @ before
+        reference = exact / np.linalg.norm(exact)
+        if evolution == "mpo-reference":
+            run_options["reference_max_bond"] = 4
+            reference = build_mps_reference(state, mpo=step, max_bond=4, contraction_opt="greedy").to_dense().ravel()
+    exact = exact / np.linalg.norm(exact)
+    fit = DensityFit(3, patches=patches, initial_guess="previous", n_steps=3, solver="dmrg",
+                     density_weight=2., global_weight=.7, contraction_opt="greedy")
+    fitted, info = fit.run(state, return_info=True, **run_options)
+
+    assert fitted.max_bond() <= 3
+    assert info["loss"] < info["initial_loss"] - 1e-4
+    loss_trace = [info["initial_loss"], *info["history"]]
+    assert len(loss_trace) > 1 and np.all(np.diff(loss_trace) <= 0.)
+    np.testing.assert_array_equal(state.to_dense().ravel(), before)
+    vector = fitted.to_dense().ravel()
+    np.testing.assert_allclose(np.linalg.norm(vector), 1., atol=2e-12)
+    local_error = np.mean([np.linalg.norm(_rdm(vector, p, 6) - _rdm(exact, p, 6))**2 for p in patches])
+    fidelity = abs(np.vdot(reference, vector))**2
+    assert info["density_error"] == pytest.approx(local_error, abs=2e-12)
+    assert info["fidelity"] == pytest.approx(fidelity, abs=2e-12)
+    assert info["loss"] == pytest.approx(2 * local_error + .7 * (1 - fidelity), abs=2e-12)
+
+
+def test_joint_dmrg_rolls_back_sweep_when_full_objective_increases():
+    from pepsy.fitting._density_dmrg import _run_joint_sweeps
+
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=15)
+    reference = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=16)
+    before = state.to_dense().copy()
+    start = (.5, 0., 0., 1.)
+    fitted, terms, history, reason = _run_joint_sweeps(
+        state, reference, float(reference.norm())**2, (), (), optimize="greedy", n_sweeps=2,
+        density_weight=0., global_weight=1., ftol=0., gtol=0.,
+        evaluate=lambda trial: (.6, 0., 0., 1.), start=start,
+    )
+    assert terms == start and history == [] and reason == "sweep_rejected"
+    np.testing.assert_array_equal(fitted.to_dense(), before)
+    np.testing.assert_array_equal(state.to_dense(), before)
+
+
+def test_joint_dmrg_layered_overlap_cache_matches_dense_in_both_directions():
+    from pepsy.fitting._density_dmrg import _OverlapEnvironments, _overlap_layers
+
+    state = qtn.MPS_rand_state(5, 2, dtype="complex128", seed=53)
+    source = qtn.MPS_rand_state(5, 3, dtype="complex128", seed=54)
+    step = qtn.MPO_rand(5, 2, dtype="complex128", seed=55)
+    vector = (step.to_dense() @ source.to_dense()).ravel()
+    expected = np.vdot(vector / np.linalg.norm(vector), state.to_dense().ravel())
+    layers = _overlap_layers(state, source.gate_with_op_lazy(step), np.linalg.norm(vector)**2)
+    state.right_canonicalize_()
+    previous = None
+    for rightward in (True, False):
+        env = _OverlapEnvironments(state, layers, "greedy", rightward, previous)
+        sites = range(state.L) if rightward else range(state.L - 1, -1, -1)
+        move = state.left_canonize_site if rightward else state.right_canonize_site
+        for site in sites:
+            overlap = np.sum(env.effective(site) * state[site].data)
+            assert overlap == pytest.approx(expected, abs=2e-13)
+            if site != sites[-1]:
+                move(site)
+                env.advance(site)
+        previous = env
+
+
+@pytest.mark.parametrize("density_weight, expected_site", [(0.05, 0), (1., 1)])
+def test_joint_dmrg_weights_select_between_conflicting_targets(density_weight, expected_site):
+    state = qtn.MPS_product_state([np.array([1., 1j]) / np.sqrt(2)])
+    reference = qtn.MPS_computational_state("0", dtype="complex128")
+    patch = (0,)
+    fit = DensityFit(1, patches=(patch,), initial_guess="previous", solver="dmrg", n_steps=16,
+                     density_weight=density_weight, global_weight=1., contraction_opt="greedy")
+    result = fit.run(state, rdm_targets={patch: np.diag([0., 1.])}, global_target=reference)
+    assert abs(result.to_dense().ravel()[expected_site])**2 > .999
 
 
 def test_circuit_lightcone_matches_dense_and_refreshes_state():
@@ -149,6 +403,153 @@ def test_ising_lightcone_reports_mps_and_mpo_costs(tmp_path):
     assert mpo_stats["flops"] > 0 and mpo_stats != mps_stats
     assert mpo_stats["peak_memory_bytes"] > 0
     assert any(path.is_file() for path in tmp_path.rglob("*"))
+
+
+def test_gate_reference_uses_dmrg_guess_src_defaults():
+    state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=27)
+    gates = _circuit()
+    options = {"contraction_opt": "greedy"}
+    optimizer = MpsOptimizer(state.copy(), gates, chi=2, mode="dmrg", **options)
+    expected = optimizer.run(fit_init_strategy="guess-src").to_dense().ravel()
+    reference = build_mps_reference(state, gates, max_bond=2, **options)
+
+    assert reference.max_bond() == 2
+    np.testing.assert_allclose(reference.to_dense().ravel(), expected / np.linalg.norm(expected), atol=2e-12)
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["supplied", "automatic"])
+def test_density_fit_default_seed_directly_compresses_mps_reference(automatic):
+    pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=27)
+    gates = _circuit()
+    patches = ((3, 0), (4, 1))
+    reference = build_mps_reference(state, gates, max_bond=4, contraction_opt="greedy")
+    reference_vector = reference.to_dense().ravel().copy()
+    assert reference.max_bond() == 4
+    expected = qtn.tensor_network_1d_compress(
+        reference, method="direct", max_bond=2, cutoff=0., optimize="greedy",
+    ).to_dense().ravel()
+    expected /= np.linalg.norm(expected)
+
+    target_options = {"reference_max_bond": 4} if automatic else {"global_target": reference}
+    fit = DensityFit(2, patches=patches, n_steps=0, contraction_opt="greedy")
+    result, info = fit.run(state, gates=gates, return_info=True, **target_options)
+
+    assert result.max_bond() == 2
+    np.testing.assert_allclose(result.to_dense().ravel(), expected, atol=2e-12)
+    np.testing.assert_array_equal(reference.to_dense().ravel(), reference_vector)
+    exact = _evolve(state.to_dense().ravel(), gates, 6)
+    exact /= np.linalg.norm(exact)
+    error = np.mean([np.linalg.norm(_rdm(expected, patch, 6) - _rdm(exact, patch, 6))**2 for patch in patches])
+    assert info["density_error"] == pytest.approx(error, abs=2e-12)
+    assert info["initial_fidelity"] == pytest.approx(abs(np.vdot(reference_vector, expected))**2, abs=2e-12)
+
+
+@pytest.mark.optional
+def test_cupy_density_fit_with_zero_weights_needs_no_autodiff(monkeypatch):
+    cp = pytest.importorskip("cupy")
+    try:
+        if not cp.cuda.runtime.getDeviceCount():
+            pytest.skip("CuPy CUDA device unavailable")
+    except cp.cuda.runtime.CUDARuntimeError as exc:
+        pytest.skip(str(exc))
+
+    def unexpected_autodiff(*args):
+        pytest.fail("A zero-objective fit must keep the initializer on CuPy.")
+
+    monkeypatch.setattr("pepsy.fitting.density._cupy_autodiff", unexpected_autodiff)
+    state = qtn.MPS_computational_state("00", dtype="complex128")
+    state.apply_to_arrays(cp.asarray)
+    result, info = DensityFit(1, global_weight=0., density_weight=0., contraction_opt="greedy").run(
+        state, return_info=True,
+    )
+
+    assert all(isinstance(array.data, cp.ndarray) for array in result)
+    assert info["loss"] == 0.
+    assert info["history"] == []
+
+
+@pytest.mark.optional
+@pytest.mark.parametrize("autodiff_backend", ["torch", "jax"])
+@pytest.mark.parametrize("density_mpo,dtype", [
+    pytest.param(False, "complex128", id="gates-double"),
+    pytest.param(False, "complex64", id="gates-single"),
+    pytest.param(True, "complex128", id="density-mpo"),
+])
+def test_cupy_density_fit_keeps_preparation_on_cuda(autodiff_backend, density_mpo, dtype, monkeypatch):
+    cp = pytest.importorskip("cupy")
+    try:
+        if not cp.cuda.runtime.getDeviceCount():
+            pytest.skip("CuPy CUDA device unavailable")
+    except cp.cuda.runtime.CUDARuntimeError as exc:
+        pytest.skip(str(exc))
+    library = pytest.importorskip(autodiff_backend)
+    if autodiff_backend == "jax":
+        try:
+            library.devices("gpu")
+        except RuntimeError as exc:
+            pytest.skip(str(exc))
+    elif not library.cuda.is_available():
+        pytest.skip("Torch CUDA device unavailable")
+
+    from pepsy.solvers.gradient import GradientOptimizer
+
+    if density_mpo:
+        y = np.array([[0, -1j], [1j, 0]])
+        mixed = np.eye(2) / 2 + .15 * y
+        state = qtn.MPO_product_operator([mixed, mixed.conj(), mixed])
+        step = qtn.MPO_rand(3, 2, dtype="complex128", seed=47)
+        step.apply_to_arrays(cp.asarray)
+        run_options = {"mpo": step}
+        patches, chi = ((2, 0), (0, 1), (1,)), 1
+    else:
+        state = qtn.MPS_rand_state(6, 2, dtype=dtype, seed=27)
+        gates = [(cp.asarray(gate, dtype=dtype), support) for gate, support in _circuit()]
+        run_options = {"gates": gates, "reference_max_bond": 4}
+        patches, chi = ((0, 3), (1, 4)), 2
+    state.apply_to_arrays(cp.asarray)
+    device = state[0].data.__dlpack_device__()
+    as_numpy = ar.to_numpy
+    optimize = GradientOptimizer.run
+    compress = qtn.tensor_network_1d_compress
+    compressed_on_cuda = []
+
+    def check_to_numpy(array, *args, **kwargs):
+        assert not isinstance(array, cp.ndarray) or array.ndim == 0
+        return as_numpy(array, *args, **kwargs)
+
+    def check_compression(network, *args, **kwargs):
+        assert all(isinstance(tensor.data, cp.ndarray) for tensor in network)
+        compressed_on_cuda.append(True)
+        return compress(network, *args, **kwargs)
+
+    def check_optimization(self, *, params_init, **kwargs):
+        assert all(ar.infer_backend(array) == autodiff_backend and array.__dlpack_device__() == device
+                   for array in params_init.values())
+        return optimize(self, params_init=params_init, **kwargs)
+
+    monkeypatch.setattr(ar, "to_numpy", check_to_numpy)
+    monkeypatch.setattr(qtn, "tensor_network_1d_compress", check_compression)
+    monkeypatch.setattr(GradientOptimizer, "run", check_optimization)
+    fit = DensityFit(chi, patches=patches, n_steps=3, warmup_sweeps=1,
+                     autodiff_backend=autodiff_backend, contraction_opt="greedy")
+    result, info = fit.run(state, return_info=True, **run_options)
+
+    assert compressed_on_cuda and info["history"]
+    assert len(info["warmup_density_errors"]) == 2
+    assert info["loss"] < info["initial_loss"]
+    assert all(isinstance(tensor.data, cp.ndarray) and tensor.data.dtype == dtype
+               and tensor.data.__dlpack_device__() == device for tensor in result)
+    if density_mpo:
+        dense = result.to_dense()
+        cp.testing.assert_allclose(cp.trace(dense), 1., atol=1e-12)
+        cp.testing.assert_allclose(dense, dense.conj().T, atol=1e-12)
+    else:
+        cp.testing.assert_allclose(result.norm(), 1., atol=4 * np.finfo(dtype).eps)
+    if dtype == "complex64":
+        fit.n_steps = 0
+        _, seed = fit.run(state, return_info=True, **run_options)
+        assert info["initial_loss"] == pytest.approx(seed["loss"], abs=2e-6)
 
 
 @pytest.mark.parametrize("mpo_input", [False, True])

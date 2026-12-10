@@ -41,7 +41,7 @@ class IsingLightCone:
     patch indices refer to the input state's site order, including any periodic
     seams. Calling the plan returns normalized RDMs in the given patch order.
 
-    The input is an open-boundary, dense NumPy, Torch or JAX qubit MPS or density MPO. Only the patch
+    The input is an open-boundary, dense NumPy, Torch, JAX or CuPy qubit MPS or density MPO. Only the patch
     matrices are materialized. The normalized RDMs can be passed to
     ``DensityFit.run(..., rdm_targets=...)`` as fixed optimization data.
 

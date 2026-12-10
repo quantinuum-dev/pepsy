@@ -12,7 +12,7 @@ from ...backends.config import _ensure_dense_backend_dispatch
 from ...operators import FirstDegreeMPO
 
 
-def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode="direct",
+def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
                         contraction_opt="auto-hq", run_options=None):
     """Replay gates or apply an MPO on an owned MPS at ``max_bond``.
 
@@ -21,8 +21,9 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode="direct",
     unchanged. Gate streams use MpsOptimizer's existing payload conventions;
     this helper accepts deterministic gate/sub-MPO events only.
 
-    ``mode`` and ``run_options`` select the existing replay/compression
-    policy. No accuracy guarantee follows from using twice the output cap.
+    Gate replay defaults to ``"dmrg"`` with MpsOptimizer's ``"guess-src"``
+    initialization. An explicit ``mpo=`` defaults to ``"direct"``. Use
+    ``mode`` and ``run_options`` to select another replay policy.
     """
     from .optimizer import MpsOptimizer
 
@@ -31,6 +32,8 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode="direct",
         raise ValueError("Supply exactly one of gates or mpo and a positive max_bond.")
     if not isinstance(state, qtn.MatrixProductState) or state.cyclic or state.isfermionic():
         raise TypeError("The reference requires an open-boundary bosonic MPS.")
+    if mode is None:
+        mode = "dmrg" if mpo is None else "direct"
     if mpo is not None:
         mpo = mpo.to_mpo() if isinstance(mpo, FirstDegreeMPO) else mpo
         gates = [("submpo", mpo, tuple(range(state.L)))]

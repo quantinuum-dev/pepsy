@@ -20,5 +20,21 @@ on CPU. A separately compiled direct-density comparison matched the batched
 readout value, gradient and Hessian to absolute tolerance `1e-12`. Ruff and
 Git whitespace checks passed. The GPU runs use the RTX A5000 and JAX 0.11.2.
 
+## GPU benchmark
+
+The complex128 `(0, 1)` run completed all 40 steps at $\Delta t=0.25$ with
+MPS bond cap 16, MPO bond cap 128, `ftol=1e-8`, and `gtol=1e-6`. Every step
+reached the 64-product Hessian-vector budget after 1–11 outer iterations
+with a median of 8. The RDM fit improved at all 40 steps. At $t|J|=10$ the
+mean patch error was `8.55836e-4`, the overlap infidelity against the MPO
+target was `0.441019`, and trajectory infidelity against the uncompressed
+Strang circuit was `0.957105`. The 40 step timings sum to 361.92 seconds.
+The compiled loss layout was reused at 38 steps and the maximum deviation
+of the squared norm from one was `2.22e-15`.
+
+The local output is in
+`pepsy_examples/DMT/store/densityfit_mpo_local_trust_100_c128.uOFOax/`.
+The uncapped double-precision pilot was stopped during its first solve.
+
 See the [DensityFit API](../docs/api/fitting/local.md#densityfit-for-pure-mps-and-density-mpos)
 and the [SciPy optimizer callback documentation](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.minimize.html).

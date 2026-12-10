@@ -11,7 +11,7 @@ import numpy as np
 import quimb.tensor as qtn
 
 from .._internal.validation import normalize_integer, normalize_integer_tuple
-from ..backends.convert import _check_backend_condition, _dense_backend_arrays
+from ..backends.convert import _check_backend_condition, _dense_backend_arrays, _small_matrix_precision
 
 
 class _LightConeOptimizer(ctg.ReusableRandomGreedyOptimizer):
@@ -117,6 +117,51 @@ def _normalized_rdm(panel, tolerance):
     return ((panel + ar.do("transpose", panel.conj(), (1, 0))) * .5) / trace.real, valid
 
 
+def _qubit_support(sites, n_sites, name):
+    support = normalize_integer_tuple(sites, name=name, allow_scalar=True)
+    if not support or len(set(support)) != len(support) or min(support) < 0 or max(support) >= n_sites:
+        raise ValueError(f"Invalid {name}: {support}.")
+    return support
+
+
+def _prepare_qubit_gates(n_sites, gates, *, adjoint=False):
+    """Snapshot unitary gates for light cones and independent MPS replay."""
+    prepared = []
+    for array, sites in gates:
+        sites = _qubit_support(sites, n_sites, "gate sites")
+        backend = ar.infer_backend(array)
+        if backend not in {"numpy", "torch", "jax", "cupy"}:
+            raise TypeError("CircuitLightCone requires dense NumPy, Torch, JAX, or CuPy gates.")
+        dtype = np.dtype(ar.get_dtype_name(array))
+        if dtype.kind not in "fc":
+            raise TypeError("CircuitLightCone requires floating-point gates.")
+        size = 2 ** len(sites)
+        shape = (2,) * (2 * len(sites))
+        if array.shape not in ((size, size), shape):
+            raise ValueError("Gate shape must match its qubit support.")
+        if backend == "torch":
+            array = array.detach()
+        with _dense_backend_arrays((array,)) as ((matrix,), convert, _):
+            matrix = matrix.reshape(size, size)
+            tolerance = min(128 * np.finfo(dtype).eps, 1e-5)
+            identity = convert(np.eye(size, dtype=dtype))
+            _check_backend_condition(ar.do("all", ar.do("isfinite", matrix)), "Gate entries must be finite.")
+            with _small_matrix_precision(matrix) as checked:
+                error = abs(checked.conj().T @ checked - identity)
+                valid = ar.do("all", error <= tolerance * (1 + abs(identity)))
+            _check_backend_condition(valid, "Light-cone cancellation requires unitary gates.")
+            directed = (matrix.conj().T if adjoint else matrix).reshape(shape)
+            copied = directed.clone() if backend == "torch" else directed.copy()
+        prepared.append((copied, sites))
+    return tuple(reversed(prepared) if adjoint else prepared)
+
+
+def _convert_gate(gate, backend, convert):
+    if ar.infer_backend(gate) not in {"numpy", backend}:
+        gate = ar.to_numpy(gate)
+    return convert(gate)
+
+
 class CircuitLightCone:
     """Compile backward light cones for a unitary qubit gate list.
 
@@ -126,10 +171,10 @@ class CircuitLightCone:
     Numerical gates are snapshotted and checked for unitarity: cancellation
     outside the cone is invalid for nonunitary gates.
 
-    Calls accept dense NumPy, Torch or JAX open-boundary MPSs and return RDMs
-    on the same backend/device, using the state's working precision. Fixed
-    gates may use any of these backends and are snapshotted on the host once
-    during construction; state arrays are never transferred to NumPy.
+    Calls accept dense NumPy, Torch, JAX or CuPy open-boundary MPSs and return
+    RDMs on the same backend/device, using the state's working precision.
+    Gates are checked and snapshotted on their input backend. Use the same
+    backend for gates and state to keep all numerical contractions on device.
     Ket and bra MPS layers remain separate; no density MPO or evolved MPS is
     formed. Contraction expressions are reused across matching layouts while
     all state-dependent numerical operands are refreshed at each call.
@@ -143,29 +188,23 @@ class CircuitLightCone:
         self.n_sites = normalize_integer(n_sites, name="n_sites")
         if self.n_sites < 1:
             raise ValueError("n_sites must be positive.")
-        self.patches = tuple(self._support(patch, "patch") for patch in patches)
+        self.patches = tuple(_qubit_support(patch, self.n_sites, "patch") for patch in patches)
         if not self.patches or len(set(self.patches)) != len(self.patches):
             raise ValueError("Supply a nonempty list of distinct patches.")
-        prepared = []
-        for array, sites in gates:
-            sites = self._support(sites, "gate sites")
-            if ar.infer_backend(array) not in {"numpy", "torch", "jax"}:
-                raise TypeError("CircuitLightCone requires dense NumPy, Torch or JAX gates.")
-            array = np.asarray(ar.to_numpy(array))
-            if array.dtype.kind not in "fc":
-                raise TypeError("CircuitLightCone requires floating-point gates.")
-            size = 2 ** len(sites)
-            if array.shape not in ((size, size), (2,) * (2 * len(sites))) or not np.isfinite(array).all():
-                raise ValueError("Gate shape must match its qubit support and all entries must be finite.")
-            matrix = array.reshape(size, size)
-            tolerance = min(128 * np.finfo(matrix.real.dtype).eps, 1e-5)
-            checked = matrix.astype(np.result_type(matrix.dtype, np.float64))
-            if not np.allclose(checked.conj().T @ checked, np.eye(size), atol=tolerance, rtol=tolerance):
-                raise ValueError("Light-cone cancellation requires unitary gates.")
-            copied = array.reshape((2,) * (2 * len(sites))).copy()
-            copied.flags.writeable = False
-            prepared.append((copied, sites))
-        self._gates = tuple(prepared)
+        self._gates = _prepare_qubit_gates(self.n_sites, gates)
+        self._compile(contraction_opt, cache_dir)
+
+    @classmethod
+    def _from_prepared_gates(cls, n_sites, gates, patches, optimize):
+        """Use the same validated gate snapshot for local and global targets."""
+        cone = cls.__new__(cls)
+        cone.n_sites = n_sites
+        cone.patches = patches
+        cone._gates = gates
+        cone._compile(optimize, cache_dir=None)
+        return cone
+
+    def _compile(self, contraction_opt, cache_dir):
         cones = []
         for patch in self.patches:
             active, selected = set(patch), []
@@ -177,12 +216,6 @@ class CircuitLightCone:
             cones.append(tuple(reversed(selected)))
         self._cones = tuple(cones)
         self._contractions = _LightConeContractions(contraction_opt, cache_dir)
-
-    def _support(self, sites, name):
-        support = normalize_integer_tuple(sites, name=name, allow_scalar=True)
-        if not support or len(set(support)) != len(support) or min(support) < 0 or max(support) >= self.n_sites:
-            raise ValueError(f"Invalid {name}: {support}.")
-        return support
 
     @property
     def cone_gate_counts(self):
@@ -215,7 +248,7 @@ class CircuitLightCone:
                 or state.cyclic or state.isfermionic() or state.num_tensors != state.L
                 or any(state.phys_dim(i) != 2 for i in range(state.L))):
             raise TypeError("CircuitLightCone requires a matching open-boundary bosonic qubit MPS.")
-        complex_required = any(np.iscomplexobj(gate) for gate, _ in self._gates)
+        complex_required = any("complex" in ar.get_dtype_name(gate) for gate, _ in self._gates)
         with _dense_backend_arrays((tensor.data for tensor in state), complex_required=complex_required) as prepared:
             arrays, convert, tolerance = prepared
             source = state.copy()
@@ -225,7 +258,8 @@ class CircuitLightCone:
             return self._evaluate(source, convert, tolerance)
 
     def _evaluate(self, source, convert, tolerance):
-        gates = tuple((convert(gate), sites) for gate, sites in self._gates)
+        backend = ar.infer_backend(source.tensors[0].data)
+        gates = tuple((_convert_gate(gate, backend, convert), sites) for gate, sites in self._gates)
         costs = []
         norm = self._contract(source.make_norm(), costs).reshape(())
         valid = _positive_real_condition(norm, tolerance)

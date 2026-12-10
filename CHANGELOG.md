@@ -52,6 +52,14 @@ patch versions remain compatible.
   one-site window layers, and refine feasible fits under explicit bounds.
   Use Pepsy's standard contraction search settings and persist the default
   DensityFit planner's paths across runs.
+  Accept `OneDMap` for coordinate supports, unitary `gates=` in `DensityFit.run`,
+  and an optional capped global reference from either evolution input.
+  Use DMRG replay with the standard `guess-src` initializer for gate references.
+  Initialize the variational MPS by directly compressing its global MPS reference.
+  Support `guess-zipup` and `guess-src` for FIT initialization before the RDM solve.
+  Add joint one-site DMRG sweeps for gate and MPO evolution of pure MPSs.
+  Prepare CuPy targets and seeds on CUDA and use Torch or JAX autodiff via DLPack.
+  Default the first-stage solvers to `ftol=1e-12` and `gtol=1e-9`.
 
 - **Lattice-DMT transport benchmark:** add the decoupled-chain Fig. 2 physics
   from arXiv:2610.40776, traceless energy-operator evolution, physical-path versus
