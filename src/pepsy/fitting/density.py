@@ -377,6 +377,9 @@ class DensityFit:
     runs the RDM fit alone. ``initial_guess='previous'`` starts from the input
     state, and ``lattice`` selects connected shapes in its site order.
     ``warmup_sweeps`` adds fixed-rank one-site RDM passes before autodiff.
+    Full-chain MPS fits share partial left and right contractions across
+    the candidate's patch RDMs. Set ``reuse_rdm_environments=False`` to
+    contract each patch independently.
     ``global_weight`` scales global agreement; zero omits its contractions
     and diagnostics. ``run(..., global_target=...)`` accepts a separate
     reference without changing supplied RDMs or evolution-MPO local targets.
@@ -399,7 +402,7 @@ class DensityFit:
         density_tolerance=None, expectation_constraints=(),
         initial_guess=None, lattice=None, refine_patch_size=None, refine_patches=None, refine_steps=None,
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
-        fit_init_strategy=None, fit_init_seed=0,
+        fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True,
     ):
         self.max_bond = normalize_integer(max_bond, name="max_bond")
         self.patch_size = normalize_integer(patch_size, name="patch_size")
@@ -423,6 +426,7 @@ class DensityFit:
         )
         self.density_weight = _nonnegative(density_weight, "density_weight")
         self.global_weight = _nonnegative(global_weight, "global_weight")
+        self.reuse_rdm_environments = bool(reuse_rdm_environments)
         self.local_slack = None if local_slack is None else _nonnegative(local_slack, "local_slack")
         if self.local_slack is not None and (not self.density_weight or self.patches == ()):
             raise ValueError("local_slack requires an active patch density loss.")
@@ -909,6 +913,8 @@ class DensityFit:
              guess, density_mpo, rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None):
         optimize = self.contraction_opt
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
+        # An evolution target can have multiple tensors per site. Shared
+        # windows operate on the candidate's single-core MPS layout.
         read_target_densities = read_densities
         backend = ar.infer_backend(target.tensors[0].data)
         if (density_mpo and rdm_targets is not None and backend == "jax"
@@ -919,6 +925,9 @@ class DensityFit:
                 read_densities = _read_sweep_mpo_densities
             elif read_densities is _norm_and_densities:
                 read_densities = _read_sweep_densities
+        elif (self.reuse_rdm_environments and (patches or refine_patches)
+              and read_densities is _norm_and_densities):
+            read_densities = _read_sweep_densities
         compiled_readout = backend == "jax" and bool(patches or operators or density_mpo or global_enabled)
         if compiled_readout:
             import jax

@@ -8,6 +8,25 @@ MPO is assumed to be available at the start of the step. On an $L\times L$
 lattice, $N=L^2$.
 [DensityFit API](../../api/fitting/local.md#densityfit-for-pure-mps-and-density-mpos)
 
+## Shared patch contractions on the 5×5 Ising quench
+
+On 2026-12-10, the RTX A5000 JAX cache at $\chi=16$ recorded 50 s
+for the gradient compile with 150 three-site patches and 533 s with
+475 four-site patches. Tracing the four-site gradient with JAX 0.11.2
+produced about 99,000 StableHLO operations.
+
+The existing shared MPS readout reused partial left and right windows,
+reducing that graph to about 45,000 operations on the same saved seed.
+With four CPU cores, its gradient compiled in 163 s. The original CPU
+compile was stopped after 304 s. The RDM readouts agreed within
+$3.2\times10^{-15}$ and three finite-difference directional derivatives
+agreed within $2.1\times10^{-11}$ in absolute value. The shared option's
+CUDA compile and warm fit times remain to be measured.
+
+Full-chain MPS fits use this shared readout by default. Each objective
+evaluation uses fresh tensors and normalized RDMs.
+[DensityFit API](../../api/fitting/local.md#densityfit-for-pure-mps-and-density-mpos)
+
 ## Exact targets and repeated fit cost
 
 Let $A$ denote a patch, $\ell_A=|A|$ its width in sites, and $w_A$ the length

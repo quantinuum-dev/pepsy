@@ -23,7 +23,9 @@ patch versions remain compatible.
 - **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
   geometry-aware patch density matrices, and selected observable penalties.
   Reuse ordinary FIT, Cotengra contraction paths, and compiled JAX host-solver
-  derivatives across compatible steps. Add a 1D transverse-field Ising
+  derivatives across compatible steps. Share partial left and right
+  contractions across MPS patch readouts by default.
+  Add a 1D transverse-field Ising
   comparison against global FIT and exact propagation, with trust-region
   refiners and optional Hessian-vector product budgets. Add a local-first
   fit with a density-error budget for fidelity recovery. Default weighted fits

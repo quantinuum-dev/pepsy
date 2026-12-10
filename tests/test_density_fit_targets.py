@@ -762,7 +762,8 @@ def test_compressed_reference_preserves_source_and_order(mpo_input):
 
 
 @pytest.mark.parametrize("backend", ["jax", "torch"])
-def test_mps_targets_are_independent_and_cache_fresh_data(backend):
+@pytest.mark.parametrize("reuse_environments", [False, True])
+def test_mps_targets_are_independent_and_cache_fresh_data(backend, reuse_environments):
     library = pytest.importorskip(backend)
     patches = ((3, 0), (2,), (5, 1, 4))
     state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=7)
@@ -773,7 +774,8 @@ def test_mps_targets_are_independent_and_cache_fresh_data(backend):
     if backend == "torch":
         state.apply_to_arrays(library.as_tensor)
     fit = DensityFit(2, patches=patches, initial_guess="previous", n_steps=0,
-                     global_weight=.37, density_weight=1.9, contraction_opt="greedy")
+                     global_weight=.37, density_weight=1.9, contraction_opt="greedy",
+                     reuse_rdm_environments=reuse_environments)
     for repeat in range(2):
         if repeat:
             reference[0].modify(data=reference[0].data * np.array([1., -1j]))
@@ -788,6 +790,29 @@ def test_mps_targets_are_independent_and_cache_fresh_data(backend):
         assert info["fidelity"] == pytest.approx(fidelity, abs=1e-12)
         assert info["loss"] == pytest.approx(fit.global_weight * (1 - fidelity) + 1.9 * local, abs=1e-12)
         assert info["reused_loss_layout"] == bool(repeat)
+
+
+def test_reused_mps_rdm_environments_match_weighted_autodiff_fit():
+    pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=31)
+    reference = qtn.MPS_rand_state(6, 3, dtype="complex128", seed=32)
+    patches = ((5, 1, 4, 0), (5, 1, 3, 0), (4, 0), (2,))
+    evolved = _evolve(state.to_dense().ravel(), _circuit(), 6)
+    targets = {patch: _rdm(evolved, patch, 6) for patch in patches}
+    settings = dict(patches=patches, initial_guess="previous", n_steps=4,
+                    solver="scipy-L-BFGS-B", global_weight=.02, density_weight=.98,
+                    contraction_opt="greedy")
+    baseline_fit = DensityFit(2, reuse_rdm_environments=False, **settings)
+    shared_fit = DensityFit(2, **settings)
+    assert shared_fit.reuse_rdm_environments
+    inputs = dict(global_target=reference, rdm_targets=targets, return_info=True)
+    baseline, baseline_info = baseline_fit.run(state, **inputs)
+    shared, shared_info = shared_fit.run(state, **inputs)
+    assert shared_info["loss"] < shared_info["initial_loss"]
+    for key in ("initial_loss", "loss", "density_error", "fidelity"):
+        assert shared_info[key] == pytest.approx(baseline_info[key], abs=1e-11)
+    np.testing.assert_allclose(shared.to_dense(), baseline.to_dense(), atol=2e-9)
+    assert shared.max_bond() == baseline.max_bond() == 2
 
 
 @pytest.mark.parametrize("backend", ["jax", "torch"])

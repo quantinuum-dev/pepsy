@@ -303,6 +303,11 @@ candidate readouts. The candidate readout returns all four real diagnostics
 in one transfer. `reused_loss_layout` reports whether the call reused the
 previous layout.
 
+Full-chain MPS fits share partial left and right contractions across
+the candidate's patches. This computes the same normalized RDMs and can
+reduce JAX compile time when many patches overlap. Set
+`reuse_rdm_environments=False` for independent patch contractions.
+
 The [1D Ising example](../../../examples/density_fit_tfim.py) compares the
 fits with a common time-step MPO and exact Hamiltonian propagation. Set
 `--four-site-weight` to include the central four-site correlation in the fit.
