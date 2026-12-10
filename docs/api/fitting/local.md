@@ -473,6 +473,46 @@ supports both pure MPS and density MPO inputs. For automatic preparation,
 `local_target_source` reports `circuit_lightcone` and `global_target_source`
 reports `compressed_reference` when those targets enter the fit.
 
+### Gate-window RDM fits
+
+For a small unitary batch, `gate_window="touching"` fits only the MPS tensors
+in the chain interval $G$ from the first to the last site acted on. It keeps
+every configured patch $A$ with $A\cap G\ne\varnothing$, including patches
+that cross either boundary. Sites between nonconsecutive gate supports are
+part of the interval. The patch size and geometry come from the existing
+`patches` or `lattice` and `patch_size` arguments.
+
+```python
+fit = DensityFit(chi, lattice=lattice, patch_size=4,
+                 solver="scipy", solver_options={"method": "L-BFGS-B"})
+for batch in gate_batches:
+    psi, info = fit.run(psi, gates=batch, gate_window="touching", return_info=True)
+```
+
+DensityFit gauges the MPS around $G$ and compresses the gate-applied window
+to initialize the bounded-rank fit. Set `initial_guess="previous"` to start
+from the incoming window instead. Bonds at the window boundary or farther
+out must already meet the cap after canonicalization. The joint gradient
+solve holds the exterior cores fixed in this gauge and reuses their
+contractions for each patch. Compatible patch contractions are batched by
+their shapes and index roles. Loss and gradient evaluations use tensor
+contractions at fixed ranks. Up to four sites, DensityFit contracts the
+untruncated gate action in the canonical window to obtain exact RDM targets.
+Wider windows use the gate light cone. Supplied `rdm_targets` override
+automatic targets for the patches used in the fit.
+
+Use `gate_window="all"` to keep the entire configured patch loss with the
+same restricted tensor updates. A window fit can change the fitted
+exterior RDMs through its boundary bonds. The all-patch loss scores those
+changes as well. The returned `gate_window` is a half-open interval in MPS
+site order. `window_patch_scope` and `window_patch_count` identify which RDMs
+were included. `local_target_source="canonical_gate_window"` identifies a
+direct exact window readout. This mode supports a weighted RDM objective with gradient
+solvers. Use the ordinary fit for global references, observable terms,
+constraints, warm-up, refinement, or DMRG sweeps.
+
+### Joint RDM and reference loss
+
 Keep accurate local targets separate from a compressed global reference:
 
 $$

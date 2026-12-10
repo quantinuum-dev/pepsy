@@ -60,6 +60,9 @@ patch versions remain compatible.
   Add joint one-site DMRG sweeps for gate and MPO evolution of pure MPSs.
   Reuse patch windows across DMRG centers, batch their contractions, and
   support trace-constrained fitting of density MPOs.
+  Add opt-in gate-window RDM fits that update only the canonical MPS
+  window and cache exterior contractions. Select touching patches or retain
+  the full configured patch loss.
   Support fixed MPO expectation targets and their weighted penalties in both
   autodiff and one-site DMRG fits. Build effective Hamiltonian MPOs from
   Gaugy's ordered BCH expansion with `pepsy.interop.bch_hamiltonian_mpo`

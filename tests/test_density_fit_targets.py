@@ -9,6 +9,7 @@ import quimb.tensor as qtn
 from _mps_test_helpers import _dense_qubit_rdm as _rdm, _evolve_dense_qubits as _evolve
 
 from pepsy.fitting import DensityFit
+from pepsy.fitting._density_window import _WindowRDMs
 from pepsy.operators import CircuitLightCone, ClusterLattice, IsingLightCone
 from pepsy.optimizers.mps import MpsOptimizer, build_mps_reference
 from pepsy.tensors import OneDMap
@@ -25,6 +26,109 @@ def _circuit():
         gate, _ = np.linalg.qr(rng.normal(size=(size, size)) + 1j * rng.normal(size=(size, size)))
         gates.append((gate, sites))
     return gates
+
+
+@pytest.mark.parametrize("scope", ["touching", "all"])
+def test_density_fit_gate_window_matches_dense_loss_and_keeps_exterior(scope):
+    pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(7, 3, dtype="complex128", seed=41)
+    incoming = state.to_dense().ravel().copy()
+    zz = np.diag(np.exp(-.3j * np.array([1., -1., -1., 1.])))
+    gates = [(zz, (4, 2)), (np.array([[0., 1.], [1., 0.]]), (3,)), (zz, (3, 2))]
+    patches = ((0, 1), (3, 2, 0), (4, 6), (5, 6))
+    active = patches if scope == "all" else ((3, 2, 0), (4, 6))
+    target = _evolve(incoming, gates, state.L)
+    target /= np.linalg.norm(target)
+    settings = dict(patches=patches, solver_options={"method": "L-BFGS-B"}, contraction_opt="greedy")
+    seed = DensityFit(3, n_steps=0, **settings).run(state, gates=gates, gate_window=scope)
+    result, info = DensityFit(3, n_steps=8, **settings).run(
+        state, gates=gates, gate_window=scope, return_info=True,
+    )
+
+    out = result.to_dense().ravel()
+    error = np.mean([np.linalg.norm(_rdm(out, patch, state.L) - _rdm(target, patch, state.L))**2
+                     for patch in active])
+    assert info["density_error"] == pytest.approx(error, abs=2e-12)
+    assert 0. < info["density_error"] < info["initial_density_error"]
+    assert info["gate_window"] == (2, 5)
+    assert info["window_patch_scope"] == scope
+    assert info["window_patch_count"] == len(active)
+    assert result.max_bond() <= 3
+    np.testing.assert_allclose(np.linalg.norm(out), 1., atol=2e-12)
+    np.testing.assert_array_equal(state.to_dense().ravel(), incoming)
+    for site in (0, 1, 5, 6):
+        np.testing.assert_array_equal(seed[site].data, result[site].data)
+
+
+@pytest.mark.parametrize(("support", "target_source"), [
+    ((4, 2, 3), "canonical_gate_window"),
+    ((6, 1, 4), "circuit_lightcone"),
+])
+def test_gate_window_seed_applies_ordered_wide_gates_exactly_when_rank_allows(support, target_source):
+    pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(7, 2, dtype="complex128", seed=44)
+    rng = np.random.default_rng(50)
+    gate, _ = np.linalg.qr(rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8)))
+    hadamard = np.array([[1., 1.], [1., -1.]]) / np.sqrt(2.)
+    gates = [(gate, support), (hadamard, (4,))]
+    adjoint = [(matrix.conj().T, sites) for matrix, sites in reversed(gates)]
+    target = _evolve(state.to_dense().ravel(), adjoint, state.L)
+    target /= np.linalg.norm(target)
+    result, info = DensityFit(8, patch_size=3, n_steps=0, contraction_opt="greedy").run(
+        state, gates=gates, adjoint=True, gate_window="all", return_info=True,
+    )
+    np.testing.assert_allclose(result.to_dense().ravel(), target, atol=2e-12, rtol=0)
+    assert info["density_error"] < 1e-22
+    assert info["local_target_source"] == target_source
+
+
+def test_cached_gate_window_rdm_gradient_matches_dense_finite_difference():
+    torch = pytest.importorskip("torch")
+    state = qtn.MPS_rand_state(7, 3, dtype="complex128", seed=46).canonicalize((2, 4))
+    patches = ((4, 2, 0), (6, 3), (6, 1))
+    reference = qtn.MPS_rand_state(7, 3, dtype="complex128", seed=47).to_dense().ravel()
+    reference /= np.linalg.norm(reference)
+    targets = tuple(_rdm(reference, patch, state.L) for patch in patches)
+    rng = np.random.default_rng(18)
+    directions = {i: rng.normal(size=state[i].shape) + 1j * rng.normal(size=state[i].shape) for i in (2, 3, 4)}
+
+    def dense_loss(delta):
+        trial = state.copy()
+        for i, direction in directions.items():
+            trial[i].modify(data=trial[i].data + delta * direction)
+        values = trial.to_dense().ravel()
+        values /= np.linalg.norm(values)
+        return sum(np.linalg.norm(_rdm(values, patch, state.L) - target)**2 for patch, target in zip(patches, targets))
+
+    native = state.copy()
+    native.apply_to_arrays(torch.as_tensor)
+    read = _WindowRDMs(native, (2, 5), patches, "greedy")
+    delta = torch.tensor(0., dtype=torch.float64, requires_grad=True)
+    params = {i: native[i].data + delta * torch.as_tensor(direction) for i, direction in directions.items()}
+    _, densities = read(params)
+    loss = sum((rdm - torch.as_tensor(target)).abs().square().sum() for rdm, target in zip(densities, targets))
+    loss.backward()
+    step = 1e-6
+    assert loss.item() == pytest.approx(dense_loss(0.), abs=2e-12)
+    assert delta.grad.item() == pytest.approx((dense_loss(step) - dense_loss(-step)) / (2 * step), abs=1e-8)
+
+
+def test_gate_window_rejects_bond_cap_below_frozen_exterior_rank():
+    pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(8, 3, dtype="complex128", seed=43)
+    fit = DensityFit(2, n_steps=0, contraction_opt="greedy")
+    with pytest.raises(ValueError, match="frozen gate-window bond"):
+        fit.run(state, gates=[(np.eye(2), (3,))], gate_window="touching")
+
+
+def test_gate_window_supports_a_one_site_chain():
+    pytest.importorskip("jax")
+    state = qtn.MPS_computational_state("0", dtype="complex128")
+    result, info = DensityFit(1, n_steps=0, contraction_opt="greedy").run(
+        state, gates=[(np.array([[0., 1.], [1., 0.]]), (0,))], gate_window="touching", return_info=True,
+    )
+    np.testing.assert_allclose(result.to_dense().ravel(), [0., 1.], atol=2e-12)
+    assert info["density_error"] == pytest.approx(0., abs=2e-12)
 
 
 @pytest.mark.parametrize("adjoint", [False, True])

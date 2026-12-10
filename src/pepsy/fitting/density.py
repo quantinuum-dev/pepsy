@@ -38,6 +38,7 @@ from ._density_objective import (
 )
 from ._density_refine import _recover_global_fit, _refine_density_fit
 from ._density_warmup import _run_one_site_warmup
+from ._density_window import _WindowRDMs, _fit_window, _gate_window_seed
 from .local import FIT
 
 
@@ -491,7 +492,7 @@ class DensityFit:
         self._loss_layout = None
 
     def run(self, state, mpo=None, *, gates=None, reference_max_bond=None, adjoint=False,
-            return_info=False, rdm_targets=None, global_target=None):
+            return_info=False, rdm_targets=None, global_target=None, gate_window=None):
         """Fit a post-step state or externally computed RDMs.
 
         Supply an evolution MPO or a sequence of numerical unitary qubit
@@ -508,7 +509,17 @@ class DensityFit:
         agreement. With an evolution MPO, local targets still come from its
         uncompressed action. Without a global target or evolution MPO,
         externally supplied RDMs select a local-only fit.
+
+        Set ``gate_window="touching"`` to optimize only the chain interval
+        spanning a gate batch and use patches that intersect that interval.
+        ``gate_window="all"`` uses the same frozen exterior and retains all
+        configured patches. This RDM-only MPS mode uses the gradient solver
+        with fixed window ranks and cached exterior contractions.
         """
+        if gate_window not in (None, "touching", "all"):
+            raise ValueError("gate_window must be None, 'touching', or 'all'.")
+        if gate_window is not None and gates is None:
+            raise ValueError("gate_window requires a nonempty gate batch.")
         if gates is not None and mpo is not None:
             raise ValueError("Supply either gates or mpo for the evolution step.")
         if reference_max_bond is not None:
@@ -572,6 +583,13 @@ class DensityFit:
             if not refine_patches:
                 raise ValueError("The lattice has no connected refinement patches of the requested size.")
         active_patches = patches if self.density_weight or self.density_tolerance is not None else ()
+        if gate_window is not None:
+            if (dmrg or self.warmup_sweeps or self.initial_guess == "fit" or self.local_slack is not None
+                    or self.density_tolerance is not None or constraints or observables
+                    or reference_max_bond is not None or global_target is not None):
+                raise ValueError("gate_window supports the ordinary gradient solver and a weighted RDM loss only.")
+            if not active_patches:
+                raise ValueError("gate_window requires an active patch density loss.")
         needs_patches = self.local_slack is not None or self.density_tolerance is not None or self.warmup_sweeps
         if needs_patches and not active_patches:
             raise ValueError("RDM-first fitting, a patch bound, and one-site warm-up require active density patches.")
@@ -592,7 +610,20 @@ class DensityFit:
             mapped_gates = ((array, _chain_support(sites, self._coordinate_to_site, "gate sites", allow_scalar=True))
                             for array, sites in gates)
             gates = _prepare_qubit_gates(state.L, mapped_gates, adjoint=adjoint)
-            if not supplied_rdms:
+            if gate_window is not None:
+                if not gates:
+                    raise ValueError("gate_window requires a nonempty gate batch.")
+                start = min(min(sites) for _, sites in gates)
+                stop = max(max(sites) for _, sites in gates) + 1
+                if gate_window == "touching":
+                    target_patches = tuple(
+                        patch for patch in target_patches if any(start <= i < stop for i in patch)
+                    )
+                    if not target_patches:
+                        raise ValueError("No configured patches touch the gate window.")
+            # For up to four sites the exact window ranks are bounded by
+            # four times a boundary rank. Use light cones on wider spans.
+            if not supplied_rdms and (gate_window is None or stop - start > 4):
                 # Patches shared by both fit stages need only one readout.
                 distinct_patches = tuple(dict.fromkeys(target_patches))
                 if distinct_patches:
@@ -600,6 +631,15 @@ class DensityFit:
                     rdm_targets = cone(state)
                 else:
                     rdm_targets = {}
+            if gate_window is not None:
+                result, info = self._run_gate_window(state, gates, (start, stop), target_patches, rdm_targets)
+                info.update(
+                    gate_window=(start, stop), window_patch_scope=gate_window, window_patch_count=len(target_patches),
+                    local_target_source=("supplied_rdms" if supplied_rdms else
+                                         "canonical_gate_window" if rdm_targets is None else "circuit_lightcone"),
+                    global_target_source=None,
+                )
+                return (result, info) if return_info else result
         if reference_max_bond is not None:
             global_target = self._evolution_reference(
                 state, gates, operators[0] if steps else None, reference_max_bond, adjoint=adjoint,
@@ -702,6 +742,55 @@ class DensityFit:
                                           "supplied_reference" if global_target is not None else
                                           "evolution_mpo" if steps else "state") if global_enabled else None)
         return (result, info) if return_info else result
+
+    def _run_gate_window(self, state, gates, window, patches, rdm_targets):
+        from ..operators.circuit_lightcone import _convert_gate
+
+        context, convert = _working_arrays(state, (state,), complex_required=True)
+        input_backend = ar.infer_backend(state.tensors[0].data)
+        optimizer = GradientOptimizer(
+            solver=self.solver, options=_with_fit_tolerances(self.solver_options), n_steps=self.n_steps,
+        )
+        with context:
+            seed = _prepare(state, convert)
+            backend = ar.infer_backend(seed.tensors[0].data)
+            _ensure_dense_backend_dispatch(backend)
+            converted_gates = tuple((_convert_gate(gate, backend, convert), sites) for gate, sites in gates)
+            seed, exact = _gate_window_seed(
+                seed, converted_gates, window, self.max_bond, self.contraction_opt,
+                previous=self.initial_guess == "previous", exact_targets=rdm_targets is None,
+            )
+            if exact is None:
+                targets = _prepare_rdm_targets(
+                    rdm_targets, patches, (2,) * state.L, convert, bases=(), working_backend=backend,
+                    coordinate_to_site=self._coordinate_to_site,
+                )
+            else:
+                read = _WindowRDMs(exact, window, patches, self.contraction_opt)
+                norm, targets = read({site: exact[site].data for site in read.sites})
+                _validate_target_normalization(norm, False, "gate-window local target")
+                targets = tuple(targets)
+            solver_context, to_solver, restore_arrays = nullcontext(), None, None
+            if backend == "cupy" and self.n_steps:
+                solver_name, _ = _resolve_solver(self.solver)
+                autodiff = self.autodiff_backend or ("jax" if solver_name.startswith("jax-") else "torch")
+                if solver_name.startswith(("jax-", "torch-")) and not solver_name.startswith(f"{autodiff}-"):
+                    raise ValueError(f"solver={self.solver!r} requires a matching autodiff_backend.")
+                solver_context, to_solver, restore_arrays = _cupy_autodiff(
+                    autodiff, ar.get_dtype_name(seed.tensors[0].data),
+                )
+            with solver_context:
+                if to_solver is not None:
+                    seed.apply_to_arrays(to_solver)
+                    targets = tuple(map(to_solver, targets))
+                result, info = _fit_window(
+                    seed, window, patches, targets, self.contraction_opt, optimizer, self.density_weight,
+                )
+                if restore_arrays is not None:
+                    result.apply_to_arrays(restore_arrays)
+        if input_backend == "numpy":
+            result.apply_to_arrays(ar.to_numpy)
+        return result, info
 
     def _evolution_reference(self, state, gates, mpo, max_bond, *, adjoint):
         from ..operators.circuit_lightcone import _convert_gate
