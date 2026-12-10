@@ -490,6 +490,7 @@ class DensityFit:
         self.contraction_opt = contraction_opt
         self._target_layout = None
         self._loss_layout = None
+        self._gate_window_layout = None
 
     def run(self, state, mpo=None, *, gates=None, reference_max_bond=None, adjoint=False,
             return_info=False, rdm_targets=None, global_target=None, gate_window=None):
@@ -783,13 +784,15 @@ class DensityFit:
                 if to_solver is not None:
                     seed.apply_to_arrays(to_solver)
                     targets = tuple(map(to_solver, targets))
-                result, info = _fit_window(
+                result, info, layout = _fit_window(
                     seed, window, patches, targets, self.contraction_opt, optimizer, self.density_weight,
+                    self._gate_window_layout,
                 )
                 if restore_arrays is not None:
                     result.apply_to_arrays(restore_arrays)
         if input_backend == "numpy":
             result.apply_to_arrays(ar.to_numpy)
+        self._gate_window_layout = layout
         return result, info
 
     def _evolution_reference(self, state, gates, mpo, max_bond, *, adjoint):

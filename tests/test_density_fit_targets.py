@@ -60,6 +60,25 @@ def test_density_fit_gate_window_matches_dense_loss_and_keeps_exterior(scope):
         np.testing.assert_array_equal(seed[site].data, result[site].data)
 
 
+def test_gate_window_reuses_layout_with_fresh_exterior_and_targets():
+    pytest.importorskip("jax")
+    fit = DensityFit(3, patch_size=3, n_steps=3, contraction_opt="greedy",
+                     solver_options={"method": "L-BFGS-B"})
+    zz = np.diag(np.exp(-.3j * np.array([1., -1., -1., 1.])))
+    gates = [(zz, (2, 4))]
+    for i in range(2):
+        state = qtn.MPS_rand_state(7, 3, dtype="complex128", seed=60 + i)
+        exact = _evolve(state.to_dense().ravel(), gates, state.L)
+        exact /= np.linalg.norm(exact)
+        result, info = fit.run(state, gates=gates, gate_window="touching", return_info=True)
+        actual = result.to_dense().ravel()
+        patches = tuple(tuple(range(start, start + 3)) for start in range(5))
+        error = np.mean([np.linalg.norm(_rdm(actual, patch, state.L) - _rdm(exact, patch, state.L))**2
+                         for patch in patches])
+        assert info["reused_loss_layout"] is bool(i)
+        assert info["density_error"] == pytest.approx(error, abs=2e-12)
+
+
 @pytest.mark.parametrize(("support", "target_source"), [
     ((4, 2, 3), "canonical_gate_window"),
     ((6, 1, 4), "circuit_lightcone"),

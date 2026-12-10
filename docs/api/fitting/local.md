@@ -495,7 +495,9 @@ from the incoming window instead. Bonds at the window boundary or farther
 out must already meet the cap after canonicalization. The joint gradient
 solve holds the exterior cores fixed in this gauge and reuses their
 contractions for each patch. Compatible patch contractions are batched by
-their shapes and index roles. Loss and gradient evaluations use tensor
+their shapes and index roles. Batches with matching layouts reuse the
+contraction plans and JAX loss code with fresh environments and targets.
+Loss and gradient evaluations use tensor
 contractions at fixed ranks. Up to four sites, DensityFit contracts the
 untruncated gate action in the canonical window to obtain exact RDM targets.
 Wider windows use the gate light cone. Supplied `rdm_targets` override

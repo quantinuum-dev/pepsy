@@ -1,7 +1,7 @@
 """Fixed-exterior gate seeds and cached RDM contractions for dense MPSs."""
 
 from collections import defaultdict
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from math import isfinite, prod, sqrt
 
 import autoray as ar
@@ -65,18 +65,49 @@ def _bra_layers(ket, physical, bra_inds):
     return qtn.Tensor(data, inds=opened), qtn.Tensor(data, inds=closed)
 
 
+@lru_cache(maxsize=16)
+def _window_functions(sites, backend, norm_forward, groups):
+    """Keep plans stable across batches and pass changing environments as data."""
+    patch_count = sum(len(positions) for positions, _, _ in groups)
+
+    def read(params, environments):
+        active = tuple(array for site in sites for array in (params[site], params[site].conj()))
+        norm_env, patch_envs = environments
+        norm = norm_forward(*active, *norm_env, backend=backend).real
+        densities = [None] * patch_count
+        for (positions, forward, dim), arrays in zip(groups, patch_envs):
+            panels = forward(*active, *arrays, backend=backend).reshape(-1, dim, dim) / norm
+            for i, position in enumerate(positions):
+                densities[position] = panels[i if panels.shape[0] > 1 else 0]
+        return norm, densities
+
+    def evaluate(params, environments, targets):
+        norm, densities = read(params, environments)
+        residual = ar.do("concatenate", tuple((rho - target).reshape(-1) for rho, target in zip(densities, targets)))
+        return _square_norm(residual) / patch_count, norm
+
+    def loss(params, environments, targets, weight):
+        return weight * evaluate(params, environments, targets)[0]
+
+    if backend == "jax":
+        import jax
+
+        return jax.jit(read), jax.jit(evaluate), loss
+    return read, evaluate, loss
+
+
 class _WindowRDMs:
     """Contract varying cores against fixed left and right patch environments."""
 
     def __init__(self, state, window, patches, optimize):
         start, stop = window
         self.sites = range(start, stop)
-        self.indices = tuple(state[i].inds for i in self.sites)
-        self.physical = tuple(state.site_inds)
-        self.bra_inds = {ix: qtn.rand_uuid() for ix in state.ind_map}
-        self.backend = ar.infer_backend(state[start].data)
-        self.contract = partial(
-            qtn.tensor_contract, optimize=optimize, backend=self.backend,
+        indices = tuple(state[i].inds for i in self.sites)
+        physical_inds = tuple(state.site_inds)
+        bra_inds = {ix: qtn.rand_uuid() for ix in state.ind_map}
+        backend = ar.infer_backend(state[start].data)
+        contract = partial(
+            qtn.tensor_contract, optimize=optimize, backend=backend,
             preserve_tensor=True, drop_tags=True,
         )
 
@@ -86,25 +117,22 @@ class _WindowRDMs:
             layers = []
             for site in sites:
                 ket = state[site]
-                opened, closed = _bra_layers(ket, self.physical[site], self.bra_inds)
+                opened, closed = _bra_layers(ket, physical_inds[site], bra_inds)
                 layers.extend((ket, opened if site in keep else closed))
-            return (self.contract(*layers),) if layers else ()
+            return (contract(*layers),) if layers else ()
 
-        self.norm_exterior = exterior((), True) + exterior((), False)
-        self.patch_count = len(patches)
         active_shapes = tuple(shape for site in self.sites for shape in (state[site].shape,) * 2)
-        buckets = defaultdict(list)
-        for position, patch in enumerate(patches):
+        def layout(patch):
             left = tuple(sorted(i for i in patch if i < start))
             right = tuple(sorted(i for i in patch if i >= stop))
             outside = exterior(left, True) + exterior(right, False)
             active_inds = []
-            for site, inds in zip(self.sites, self.indices):
-                physical = self.physical[site]
-                bra = tuple(ix if ix == physical and site not in patch else self.bra_inds[ix] for ix in inds)
+            for site, inds in zip(self.sites, indices):
+                physical = physical_inds[site]
+                bra = tuple(ix if ix == physical and site not in patch else bra_inds[ix] for ix in inds)
                 active_inds.extend((inds, bra))
-            ket = tuple(self.physical[i] for i in patch)
-            outer = ket + tuple(self.bra_inds[ix] for ix in ket)
+            ket = tuple(physical_inds[i] for i in patch)
+            outer = ket + tuple(bra_inds[ix] for ix in ket)
             labels = {}
 
             def label(ix):
@@ -117,11 +145,21 @@ class _WindowRDMs:
                 order = sorted(tensor.inds, key=labels.__getitem__)
                 environment_inds.append(tuple(map(label, order)))
                 arrays.append(tensor.transpose(*order).data)
+            return inputs, tuple(environment_inds), output, tuple(arrays)
+
+        inputs, environment_inds, _, norm_arrays = layout(())
+        norm_forward = array_contract_expression(
+            inputs + environment_inds, (),
+            shapes=active_shapes + tuple(array.shape for array in norm_arrays), optimize=optimize,
+        )
+        buckets = defaultdict(list)
+        for position, patch in enumerate(patches):
+            inputs, environment_inds, output, arrays = layout(patch)
             shape = tuple(array.shape for array in arrays)
             dim = prod(state.phys_dim(i) for i in patch)
-            buckets[(inputs, tuple(environment_inds), shape, output, dim)].append((position, tuple(arrays)))
+            buckets[(inputs, environment_inds, shape, output, dim)].append((position, arrays))
 
-        self.groups = []
+        groups, patch_arrays = [], []
         for (inputs, environment_inds, shape, output, dim), rows in buckets.items():
             chunk_size = max(1, (1 << 20) // (sum(map(prod, shape)) + dim**2))
             for offset in range(0, len(rows), chunk_size):
@@ -136,46 +174,30 @@ class _WindowRDMs:
                     inputs + outer_inputs, panel_output,
                     shapes=active_shapes + tuple(array.shape for array in arrays), optimize=optimize,
                 )
-                self.groups.append((positions, arrays, forward, dim))
+                groups.append((positions, forward, dim))
+                patch_arrays.append(arrays)
+        self.environments = (norm_arrays, tuple(patch_arrays))
+        self.read, self.evaluate, self.loss = _window_functions(tuple(self.sites), backend, norm_forward, tuple(groups))
 
     def __call__(self, params):
-        norm_layers, active = [], []
-        for site, inds in zip(self.sites, self.indices):
-            ket = qtn.Tensor(params[site], inds=inds)
-            opened, closed = _bra_layers(ket, self.physical[site], self.bra_inds)
-            norm_layers.extend((ket, closed))
-            active.extend((ket.data, opened.data))
-        norm = self.contract(*self.norm_exterior, *norm_layers, output_inds=()).data.real
-        densities = [None] * self.patch_count
-        for positions, arrays, forward, dim in self.groups:
-            panels = forward(*active, *arrays, backend=self.backend).reshape(-1, dim, dim) / norm
-            for i, position in enumerate(positions):
-                densities[position] = panels[i if panels.shape[0] > 1 else 0]
-        return norm, densities
+        return self.read(params, self.environments)
 
 
-def _fit_window(seed, window, patches, targets, optimize, optimizer, weight):
+def _fit_window(seed, window, patches, targets, optimize, optimizer, weight, previous_layout):
     """Optimize the window cores jointly, preserving their exterior gauge."""
     read = _WindowRDMs(seed, window, patches, optimize)
     initial = {site: seed[site].data for site in read.sites}
 
-    def evaluate(params, targets):
-        norm, densities = read(params)
-        residual = ar.do("concatenate", tuple((rho - target).reshape(-1) for rho, target in zip(densities, targets)))
-        error = _square_norm(residual) / len(patches)
-        return error, norm
-
-    def loss(params, targets):
-        return weight * evaluate(params, targets)[0]
-
-    start_error, norm = map(to_float, evaluate(initial, targets))
+    data = (read.environments, targets)
+    layout = (read.loss, ar.get_dtype_name(seed[window[0]].data))
+    start_error, norm = map(to_float, read.evaluate(initial, *data))
     if not isfinite(start_error) or not isfinite(norm) or norm <= 0.:
         raise FloatingPointError("The DensityFit gate-window seed has invalid norm or loss.")
     best, error, history, reason = initial, start_error, [], None
     if optimizer.n_steps:
-        result = optimizer.run(params_init=initial, loss_fn=_LossWithData(loss, (targets,)))
+        result = optimizer.run(params_init=initial, loss_fn=_LossWithData(read.loss, (*data, weight)))
         history, reason = result.history, result.convergence_reason
-        proposed_error, proposed_norm = map(to_float, evaluate(result.params, targets))
+        proposed_error, proposed_norm = map(to_float, read.evaluate(result.params, *data))
         if isfinite(proposed_error) and isfinite(proposed_norm) and proposed_norm > 0. and proposed_error <= error:
             best, error, norm = result.params, proposed_error, proposed_norm
     for site, data in best.items():
@@ -184,6 +206,6 @@ def _fit_window(seed, window, patches, targets, optimize, optimizer, weight):
         "initial_loss": weight * start_error, "loss": weight * error,
         "initial_density_error": start_error, "density_error": error,
         "initial_observable_error": 0., "observable_error": 0.,
-        "history": history, "solver_reason": reason, "reused_loss_layout": False,
+        "history": history, "solver_reason": reason, "reused_loss_layout": layout == previous_layout,
         "warmup_density_errors": [],
-    }
+    }, layout
