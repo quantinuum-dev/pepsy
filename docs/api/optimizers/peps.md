@@ -1783,6 +1783,33 @@ velocity solves. Each reports the compressed-state energy, the actual
 diagonal shift, and the shifted and unshifted relative residuals. A failed
 solve raises before updating the state.
 
+Torch also reports `cg_iterations` and `metric_matvecs` per solve. The
+matvec count includes shift estimation and true residual checks. JAX leaves
+these counts unset. Pass
+`profile=True` on Torch for `boundary_seconds`, `force_seconds`, and
+`metric_seconds`. The timings cover frozen boundary and overlap preparation,
+force construction, and the metric calls counted in `metric_matvecs`. Profile
+mode synchronizes CUDA for those measurements.
+
+Profile mode also reports `gauge_metric_norms` and `gauge_force_overlaps`
+for a central horizontal and vertical virtual bond, respectively. Each
+probe is a unit-norm coordinate direction $U$ whose full PEPS tangent
+vanishes. The values are $\sqrt{U^\dagger S U}$ and
+$\lvert U^\dagger g\rvert/\|g\|$. Probe contractions are excluded from the
+metric count and timing. A missing or trivial bond gives `None`.
+
+Torch automatically selects a rank-96 Nyström sketch on CPU or CUDA when
+the half-boundary cap is at least five, the PEPS has at least
+2,048 tensor parameters, and $0 < \mathrm{ridge} \le 10^{-4}$. Pass
+`preconditioner_rank=0` for ordinary CG or a positive integer for an explicit
+rank. The sketch dampens large modes of the coupled metric inside CG.
+The shift and true-residual stopping criterion stay the same. A failed
+preconditioned solve retries with ordinary CG. `preconditioner_rank` in the
+Torch diagnostics reports the rank of the successful solve. The sketch
+uses up to one metric action per rank and stores vectors of the size of the
+parameter array. `metric_matvecs` and `metric_seconds` include the sketch
+actions. `preconditioner_seconds` includes those actions and sketch setup.
+
 Each solve uses shared ket compression maps with rank
 $\lfloor\sqrt{\chi_{\mathrm b}}\rfloor$ per half, rebuilt for each
 midpoint stage. Let $|\phi\rangle$ be the compressed ket, $J_A$ its tensor
@@ -1811,9 +1838,12 @@ Set `balance_sweeps=8` to run eight diagonal bond-balancing passes before
 each velocity solve. Reciprocal rescaling on the two sides of each virtual
 bond preserves the represented PEPS. The ridge and residuals use the
 balanced coordinates, while the returned velocity and the integrator use the
-input tensor coordinates. The default is zero passes. At finite boundary
-rank and ridge, compare the projected physical velocities of equivalent PEPS
-gauges to measure residual gauge sensitivity.
+input tensor coordinates. The default is zero passes. With `balance_mode="gram"`,
+each pass uses an invertible matrix gauge to balance the full bond Grams.
+It handles mixing of virtual channels and transports both the warm start and
+the fitted velocity through the matrix gauge. At finite boundary rank and
+ridge, compare the projected physical velocities of equivalent PEPS gauges
+to measure residual gauge sensitivity.
 
 The [XXZ example](../../../examples/peps_tdvp_xxz.py) compares a
 $4\times4$ trajectory against exact spin evolution. It exposes

@@ -59,6 +59,7 @@ contracts when a domain skill does not repeat them.
 - Symmetry-conserving DMRG2 → [`symdmrg2`](../symdmrg2/SKILL.md)
 - Belief propagation or loop/PNE methods → [`belief-propagation`](../belief-propagation/SKILL.md)
 - Direct PEPS sampling, conditioned boundary MPS, or PEPS proposal batching → [`peps-sampler`](../peps-sampler/SKILL.md)
+- Deterministic finite-PEPS real-time TDVP, frozen boundary solves, or exact PEPS quench benchmarks → [`peps-tdvp`](../peps-tdvp/SKILL.md)
 - Torch/NetKet/JAX variational Monte Carlo → [`pepsy-vmc`](../pepsy-vmc/SKILL.md)
 - Fermion operators, Symmray charges, or fermionic gates → [`pepsy-fermion-operators`](../pepsy-fermion-operators/SKILL.md)
 - qMERA energy optimization → [`qmera-energy-optimizer`](../qmera-energy-optimizer/SKILL.md)

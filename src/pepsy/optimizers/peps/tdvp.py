@@ -33,6 +33,15 @@ class PepsTDVPInfo:
     shift: float
     relative_residual: float
     unshifted_relative_residual: float
+    cg_iterations: int | None = None
+    metric_matvecs: int | None = None
+    boundary_seconds: float | None = None
+    force_seconds: float | None = None
+    metric_seconds: float | None = None
+    preconditioner_seconds: float | None = None
+    preconditioner_rank: int | None = None
+    gauge_metric_norms: tuple[float | None, float | None] | None = None
+    gauge_force_overlaps: tuple[float | None, float | None] | None = None
 
 
 def _site_layout(state, sites, *, detach):
@@ -60,19 +69,22 @@ def _site_layout(state, sites, *, detach):
     return tuple(arrays), tuple(storage)
 
 
-def _balance_bonds(arrays, lattice_shape, sweeps, xp):
-    """Return a balanced PEPS and the diagonal parameter map that produced it."""
+def _virtual_bonds(lattice_shape):
     height, width = lattice_shape
-    balanced = tuple(array.copy() if xp is np else array.clone() for array in arrays)
-    scales = tuple(xp.ones_like(array.real) for array in arrays)
-    limits = xp.finfo(arrays[0].real.dtype)
-    bonds = []
     for row, col in np.ndindex(height, width):
         site = row * width + col
         if col + 1 < width:
-            bonds.append((site, 3, site + 1, 2))
+            yield site, 3, site + 1, 2
         if row + 1 < height:
-            bonds.append((site, 1, site + width, 0))
+            yield site, 1, site + width, 0
+
+
+def _balance_bonds(arrays, lattice_shape, sweeps, xp):
+    """Return a balanced PEPS and the diagonal parameter map that produced it."""
+    balanced = tuple(array.copy() if xp is np else array.clone() for array in arrays)
+    scales = tuple(xp.ones_like(array.real) for array in arrays)
+    limits = xp.finfo(arrays[0].real.dtype)
+    bonds = tuple(_virtual_bonds(lattice_shape))
 
     for _ in range(sweeps):
         for left, axis_left, right, axis_right in bonds:
@@ -91,6 +103,55 @@ def _balance_bonds(arrays, lattice_shape, sweeps, xp):
             xp.moveaxis(scales[left], axis_left, -1)[:] *= factor
             xp.moveaxis(scales[right], axis_right, -1)[:] /= factor
     return balanced, xp.concatenate([scale.ravel() for scale in scales])
+
+
+def _apply_bond_maps(arrays, maps, xp):
+    balanced = list(arrays)
+    for site, axis, change in maps:
+        moved = xp.moveaxis(balanced[site], axis, -1)
+        balanced[site] = xp.moveaxis(moved @ change, -1, axis)
+    return balanced
+
+
+def _balance_bond_grams(arrays, lattice_shape, sweeps, xp):
+    """Equalize neighboring bond Grams with invertible local gauge changes."""
+    limits = xp.finfo(arrays[0].real.dtype)
+
+    def paired_powers(gram, power):
+        values, basis = xp.linalg.eigh((gram + gram.conj().T) / 2)
+        floor = xp.maximum(values[-1] * max(1e-12, limits.eps), xp.full_like(values[-1], limits.tiny))
+        weights = xp.maximum(values, floor) ** power
+        return (basis * weights) @ basis.conj().T, (basis / weights) @ basis.conj().T
+
+    bonds = tuple(_virtual_bonds(lattice_shape))
+    balanced = list(arrays)
+    accumulated = {}
+    for _ in range(sweeps):
+        for left, axis_left, right, axis_right in bonds:
+            a = xp.moveaxis(balanced[left], axis_left, -1)
+            b = xp.moveaxis(balanced[right], axis_right, 0)
+            a_matrix = a.reshape(-1, a.shape[-1])
+            b_matrix = b.reshape(b.shape[0], -1)
+            root, inverse_root = paired_powers(a_matrix.conj().T @ a_matrix, 0.5)
+            right_gram = b_matrix @ b_matrix.conj().T
+            # X = L^{-1/2}(L^{1/2} R L^{1/2})^{1/4} preserves the bond while
+            # giving both sides the same Gram for positive definite L and R.
+            quarter, inverse_quarter = paired_powers(root @ right_gram @ root, 0.25)
+            change = inverse_root @ quarter
+            inverse = inverse_quarter @ root
+            balanced[left] = xp.moveaxis(a @ change, -1, axis_left)
+            balanced[right] = xp.moveaxis((inverse @ b_matrix).reshape(b.shape), 0, axis_right)
+            key = left, axis_left, right, axis_right
+            if key in accumulated:
+                old_change, old_inverse = accumulated[key]
+                change, inverse = old_change @ change, inverse @ old_inverse
+            accumulated[key] = change, inverse
+
+    forward, reverse = [], []
+    for (left, axis_left, right, axis_right), (change, inverse) in accumulated.items():
+        forward.extend(((left, axis_left, change), (right, axis_right, inverse.T)))
+        reverse.extend(((left, axis_left, inverse), (right, axis_right, change.T)))
+    return balanced, forward, reverse
 
 
 def _make_velocity_solver(jax, jnp, unpack, lattice_shape, ridge, tol, maxiter):
@@ -147,8 +208,11 @@ class PepsTDVP:
     at each velocity solve. The rank per ket half is
     floor(sqrt(boundary_chi)). The diagonal shift is scaled by the metric
     action on the right-hand side. Positive balance_sweeps equalizes virtual
-    bond slice norms before each solve and returns velocities in the original
-    tensor coordinates.
+    bond slice norms before each solve. Set balance_mode="gram" to balance
+    the full bond Grams. Velocities use the original tensor coordinates.
+    Torch selects a metric sketch for large, weakly shifted solves. Pass an
+    explicit preconditioner_rank to override that selection. Profile mode
+    measures timing and gauge leakage.
     """
 
     def __init__(
@@ -161,7 +225,10 @@ class PepsTDVP:
         tol=None,
         maxiter=250,
         balance_sweeps=0,
+        balance_mode="diagonal",
         backend="auto",
+        profile=False,
+        preconditioner_rank=None,
     ):
         if not isinstance(state, PEPS):
             raise TypeError("PepsTDVP requires a quimb PEPS.")
@@ -178,6 +245,16 @@ class PepsTDVP:
             or balance_sweeps < 0
         ):
             raise ValueError("balance_sweeps must be a nonnegative integer.")
+        if balance_mode not in {"diagonal", "gram"}:
+            raise ValueError("balance_mode must be 'diagonal' or 'gram'.")
+        if preconditioner_rank is not None and (
+            not isinstance(preconditioner_rank, Integral)
+            or isinstance(preconditioner_rank, bool)
+            or preconditioner_rank < 0
+        ):
+            raise ValueError("preconditioner_rank must be a nonnegative integer.")
+        if preconditioner_rank and ridge == 0:
+            raise ValueError("A metric sketch preconditioner requires a positive ridge.")
         self._lattice_shape = state.Lx, state.Ly
         self._sites = tuple(np.ndindex(self._lattice_shape))
         if len(state.tensors) != len(self._sites):
@@ -194,6 +271,10 @@ class PepsTDVP:
             raise ValueError("backend must be 'auto', 'torch', or 'jax'.")
         if input_backend not in {"numpy", backend}:
             raise ValueError("The TDVP backend must match a native Torch or JAX PEPS.")
+        if profile and backend != "torch":
+            raise ValueError("TDVP profile mode requires the Torch backend.")
+        if preconditioner_rank and backend != "torch":
+            raise ValueError("The metric sketch preconditioner requires the Torch backend.")
 
         arrays, self._storage = _site_layout(state, self._sites, detach=input_backend == "torch")
         dtype = np.result_type(*(ar.get_dtype_name(array) for array in arrays), np.complex64)
@@ -207,6 +288,7 @@ class PepsTDVP:
         self._numpy_output = input_backend == "numpy"
         self._rank = isqrt(boundary_chi)
         self._balance_sweeps = balance_sweeps
+        self._balance_mode = balance_mode
         self._tol = tol
         self._template = state.copy()
         if input_backend == "torch":
@@ -228,11 +310,22 @@ class PepsTDVP:
             if len(devices) != 1:
                 raise ValueError("PepsTDVP requires input Torch tensors on a single device.")
             device = devices.pop()
+            if preconditioner_rank is None:
+                # Restrict automatic sketch setup to the scale of the fixed-cap
+                # quench checks, where warm-started solves still need many matvecs.
+                use_sketch = (
+                    device.type in {"cpu", "cuda"}
+                    and self._rank >= 5
+                    and self._limits[-1] >= 2048
+                    and 0 < ridge <= 1e-4
+                )
+                preconditioner_rank = 96 if use_sketch else 0
             self._xp = torch
             self._precision = torch.no_grad
             convert = partial(torch.as_tensor, device=device, dtype=getattr(torch, dtype.name))
             self._solver = make_velocity_solver(
-                torch, self._unpack, self._lattice_shape, self._rank, ridge, tol, maxiter
+                torch, self._unpack, self._lattice_shape, self._rank, ridge, tol, maxiter,
+                profile=profile, preconditioner_rank=preconditioner_rank,
             )
         else:
             try:
@@ -290,7 +383,23 @@ class PepsTDVP:
         xp = self._xp if self.backend == "torch" else np
         arrays = self._unpack(flat if self.backend == "torch" else np.asarray(flat))
         scale = None
-        if self._balance_sweeps:
+        reverse = None
+        if self._balance_sweeps and self._balance_mode == "gram":
+            arrays, forward, reverse = _balance_bond_grams(
+                arrays, self._lattice_shape, self._balance_sweeps, xp
+            )
+            if any(not bool(xp.all(xp.isfinite(matrix))) for _, _, matrix in (*forward, *reverse)):
+                raise RuntimeError("PEPS TDVP Gram balancing produced a nonfinite parameter map.")
+            saved = previous if self.backend == "torch" else np.asarray(previous)
+            warm = _apply_bond_maps(self._unpack(saved), forward, xp)
+            flat_in = xp.concatenate([array.ravel() for array in arrays])
+            warm_in = xp.concatenate([array.ravel() for array in warm])
+            if self.backend == "torch":
+                flat, previous = flat_in, warm_in
+            else:
+                flat = self._jax.device_put(flat_in, flat.device)
+                previous = self._jax.device_put(warm_in, flat.device)
+        elif self._balance_sweeps:
             arrays, scale = _balance_bonds(arrays, self._lattice_shape, self._balance_sweeps, xp)
             if not bool(xp.all(xp.isfinite(scale) & (scale > 0))):
                 raise RuntimeError("PEPS TDVP bond balancing produced a singular parameter map.")
@@ -300,8 +409,9 @@ class PepsTDVP:
             # warm start into its coordinates and return the velocity in the
             # original coordinates so both midpoint stages use the same basis.
             flat, previous = flat * scale, previous * scale
+        statistics = {}
         if self.backend == "torch":
-            velocity, energy, shift, shifted, unshifted = self._solver(
+            velocity, energy, shift, shifted, unshifted, statistics = self._solver(
                 flat, self._operators, previous
             )
         else:
@@ -311,7 +421,7 @@ class PepsTDVP:
                 flat, maps, self._operators, previous
             )
         diagnostics = PepsTDVPInfo(
-            float(energy.real), float(shift), float(shifted), float(unshifted)
+            float(energy.real), float(shift), float(shifted), float(unshifted), **statistics,
         )
         if (
             not all(
@@ -331,6 +441,12 @@ class PepsTDVP:
             )
         if scale is not None:
             velocity = velocity / scale
+        if reverse is not None:
+            values = velocity if self.backend == "torch" else np.asarray(velocity)
+            restored = _apply_bond_maps(self._unpack(values), reverse, xp)
+            values = xp.concatenate([array.ravel() for array in restored])
+            velocity = values if self.backend == "torch" else self._jax.device_put(values, flat.device)
+        if scale is not None or reverse is not None:
             if not bool(self._xp.all(self._xp.isfinite(velocity))):
                 raise RuntimeError("PEPS TDVP inverse bond scaling produced a nonfinite velocity.")
         return velocity, diagnostics

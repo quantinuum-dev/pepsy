@@ -49,6 +49,8 @@ the existing router instead of adding a duplicate writing skill.
   independent accuracy/performance validation.
 - [Belief propagation](belief-propagation/SKILL.md)
 - [Direct PEPS sampling](peps-sampler/SKILL.md)
+- [PEPS TDVP](peps-tdvp/SKILL.md) for deterministic real-time evolution,
+  frozen-boundary velocity solves, and exact quench comparisons.
 - [Fermion operators](pepsy-fermion-operators/SKILL.md)
 - [Variational Monte Carlo](pepsy-vmc/SKILL.md)
 - [Stabilizer tensor networks](stabilizer-tensor-networks/SKILL.md)

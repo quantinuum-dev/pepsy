@@ -75,6 +75,10 @@ skills:
     path: .github/skills/peps-sampler
     role: domain
     upload: [SKILL.md, references/**]
+  - name: peps-tdvp
+    path: .github/skills/peps-tdvp
+    role: domain
+    upload: [SKILL.md]
   - name: pepsy-vmc
     path: .github/skills/pepsy-vmc
     role: domain

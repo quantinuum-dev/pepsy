@@ -1,20 +1,111 @@
 # Deterministic real-time TDVP for finite PEPS
 
-**Status.** The experimental [PepsTDVP driver](../../api/optimizers/peps.md#deterministic-real-time-tdvp)
-supports dense open-boundary states and local terms. The
-[XXZ example](../../../examples/peps_tdvp_xxz.py) exercises the package
-driver. For NumPy input, the default is explicit Torch tangent and adjoint
-contractions when PyTorch is available. JAX autodiff remains a reference.
-Optional diagonal bond balancing precedes each velocity solve.
-Factored physical columns and projection of virtual-bond gauge directions
-are proposed.
+**Implemented.** The experimental `PepsTDVP` driver advances
+fixed-bond dense open-boundary PEPS under Hermitian one-site and
+nearest-neighbor terms. It uses explicit Torch contractions by default for
+NumPy input when PyTorch is available, with JAX as the autodiff reference.
+The dense $2\times3$ velocity and midpoint tests, truncated Torch/JAX
+comparisons, and equivalent-gauge tests cover the current numerical path.
+[PEPS TDVP API](../../api/optimizers/peps.md#deterministic-real-time-tdvp).
+
+## Metric and force
+
+Let $A$ be the current site tensors and $|\phi(A)\rangle$ the compressed ket.
+Build the two boundary maps at $A$ and hold them fixed during the solve. Let
+$\mathcal J_A$ denote the derivative of this frozen-map ket. Write
+$n=\langle\phi|\phi\rangle$, $E=\langle\phi|H|\phi\rangle/n$, and
+$P_\perp=I-|\phi\rangle\langle\phi|/n$. The velocity fit projects the
+Schrödinger direction onto the tangent space of the compressed PEPS ray.
+
+$$
+\begin{aligned}
+\mathcal L(B^{\mathrm{vec}})
+  &= \frac{\bigl\|P_\perp\bigl(\mathcal J_A B^{\mathrm{vec}}+
+        iH|\phi\rangle\bigr)\bigr\|^2}{n}
+      +\lambda\|B^{\mathrm{vec}}\|^2,\\
+\bigl({\color{blue}S}+\lambda I\bigr) B^{\mathrm{vec}}
+  &= -i\,{\color{red}g},\\
+{\color{blue}S}
+  &=\frac{\mathcal J_A^\dagger P_\perp\mathcal J_A}{n},&
+{\color{red}g}
+  &=\frac{\mathcal J_A^\dagger (H-E)|\phi\rangle}{n}.
+\end{aligned}
+$$
+
+The driver computes $g$ once per stage from local operator insertions and
+reuses prefix and suffix environments. The diagonal shift $\lambda$ scales
+the input ridge by the metric response to the right-hand side. For each CG
+trial $U^{\mathrm{vec}}$,
+the ket forward sweep propagates the sum of single-tensor insertions
+$A_i\mapsto U_i$. At an absorbed row $k$, with row map $W_k$ and incoming
+boundary $C_{k-1}$, the tangent $\delta C_k$ follows the product rule.
+
+$$
+\delta C_k
+  = {\color{blue}W_k\,\delta C_{k-1}}
+     + {\color{red}(\delta W_k)\,C_{k-1}}.
+$$
+
+The maps that compress the ordinary ket boundary also compress its tangent
+at that stage. A reverse contraction opens the bra tensor indices and
+applies $\mathcal J_A^\dagger$. The shared ket construction supplies the
+Gram form of $S$ and couples the velocity blocks across sites. Torch runs
+these forward and adjoint contractions without autograd. JAX provides the
+same actions by differentiating the network with the maps fixed.
+
+The driver can balance virtual bonds before each solve by diagonal
+rescaling or full bond-Gram matching. It applies the same coordinate change
+to the warm start and transports the fitted velocity back to the integration
+coordinates. Explicit midpoint builds new maps and solves again at the trial
+midpoint. Torch can precondition the coupled solve with a low-rank Nyström
+sketch of $S$ at the same diagonal shift.
+
+$$
+A_{1/2}=A+\frac{\Delta t}{2}B(A),\qquad
+A_{\mathrm{next}}=A+\Delta t\, B(A_{1/2}).
+$$
+
+For full Gram balancing, reshape the site tensors on a bond as matrices
+$A_i$ and $A_j$ with the bond on the right and left, respectively. Set
+$L=A_i^\dagger A_i$ and $R=A_j A_j^\dagger$. For positive definite Grams,
+the bond gauge gives equal Grams on both sides.
+
+$$
+{\color{blue}X}=L^{-1/2}(L^{1/2}RL^{1/2})^{1/4},\qquad
+(A_i,A_j)\longmapsto(A_i{\color{blue}X},{\color{blue}X^{-1}}A_j).
+$$
+
+The sketch applies $S$ to the columns of a thin orthonormal matrix $W$.
+With $Y=SW$, the Nyström approximation uses $Y(W^\dagger Y)^{-1}Y^\dagger$
+with an eigenvalue floor in the small Gram inverse. The preconditioner
+damps the large modes of this approximation. CG still solves
+$({\color{blue}S}+\lambda I)B^{\mathrm{vec}}=-i{\color{red}g}$.
+
+Each half retains $r=\lfloor\sqrt{\chi_{\mathrm b}}\rfloor$ ket states and the
+merged column bond has cap $r^2$. The physical legs in a column are currently
+fused, giving physical dimension $d^{L_{\mathrm{row}}}$ for uniform local
+dimension $d$ and $L_{\mathrm{row}}$ rows.
 
 ## TFIM benchmark for subsequent changes
 
-Use the [seeded $4\times4$ open-square quench](../../../examples/peps_tdvp_tfim.py)
-at $D=4$, with $J=1$ and $h=4\to1.5$. Keep the same initial PEPS and exact
-16-spin reference. The frozen-ket route at boundary cap $\chi_{\mathrm b}=32$
-uses rank five per half and a column cap of 25.
+Use the seeded $4\times4$ open-square quench at $D=4$, with $J=1$ and
+$h=4\to1.5$. Keep the same initial PEPS and exact 16-spin reference.
+[TFIM benchmark](../../../examples/peps_tdvp_tfim.py).
+
+The time study measured these fidelities at $\Delta t=0.02$.
+[Boundary-cap measurements](../../../history/2026-12-10-peps-tdvp-tfim-refinement.md#higher-boundary-caps-over-time).
+
+| Requested cap | Merged cap | Fidelity at $t=0.4$ | Fidelity at $t=1.2$ |
+| ---: | ---: | ---: | ---: |
+| 32 | 25 | 0.95578 | 0.12843 |
+| 46 | 36 | 0.97047 | 0.25570 |
+| 56 | 49 | 0.98157 | 0.37113 |
+
+Caps 46 and 56 were run on JAX CUDA. Cap 32 is the earlier CPU baseline.
+At cap 56 the maximum shifted CG residual stayed below $10^{-7}$, and
+the projected physical velocity error reached $51.5\%$ at $t=1.2$.
+The current route works well on this short-time quench and loses
+substantial state fidelity at late times.
 
 Compare the normalized fidelity, transverse magnetization, nearest-neighbor
 $ZZ$ correlation, and energy drift at shared checkpoints. Track both
@@ -22,10 +113,11 @@ linear-solve residuals, raw norm, and solve time separately. When testing
 an accuracy change, vary the time step, boundary rank, or ridge one at a time.
 Use the same device and backend when comparing contraction costs.
 
-The [measured checkpoints](../../../history/2026-12-10-peps-tdvp-tfim-baseline.md)
-provide a shared $t=0.4$ target and a longer JAX trajectory. A first
-accuracy comparison can halve $\Delta t$ at cap 32, then increase the
-boundary cap at fixed $\Delta t$ to measure the two effects independently.
+Use `--velocity-error` to compare the full PEPS tangent with the exact
+phase-projected Schrödinger velocity at the current state. This measures the
+physical direction. The shifted CG residual measures convergence of the
+compressed linear system. Retain both alongside trajectory fidelity.
+[Refinement benchmark](../../../history/2026-12-10-peps-tdvp-tfim-refinement.md).
 
 ## Reuse in Pepsy
 
@@ -41,62 +133,58 @@ and for contraction and solver patterns. TDVP advances all tensor velocities
 from one common tangent problem. A full strip sweep which changes tensors
 during its solves would define a different integrator.
 
-## Metric and force
-
-For a PEPS tensor vector $A$, build the two boundary compression maps at $A$
-and hold them fixed during one right-hand-side evaluation. The prototype
-sweeps from both open ends and compresses the ket on each side to rank
-$\lfloor\sqrt{\chi_{\rm boundary}}\rfloor$. The corresponding purified norm
-boundary has bond cap $\chi_{\rm boundary}$ for the square ranks used here.
-This keeps the approximate norm a Gram form. Contracting only the incoming
-rows and keeping their physical indices yields an MPS of physical columns.
-
-Let $J$ be the derivative of that approximate ket, $n=\langle\psi|\psi\rangle$,
-and $P_\perp=I-|\psi\rangle\langle\psi|/n$. The prototype solves
-
-$$
-\bigl({\color{blue}J^\dagger P_\perp J/n}+\lambda I\bigr)B
-=-i\,{\color{red}J^\dagger(H-E)\psi/n}.
-$$
-
-Compute the blue metric action with a ket JVP and bra pullback of a mixed
-overlap. Compute the red force from shared prefix and suffix contractions of
-the mixed local-term energy. Neither solve builds a dense parameter metric.
-The example rebuilds compression at each explicit-midpoint stage and warm
-starts CG. The ridge controls poorly resolved directions. Frozen boundary
-maps can also introduce gauge dependence, so report the unshifted residual
-alongside the residual of the solved system.
-
 ## Implementation sequence
 
-1. Keep the example as a reference for dense OBC states. On $2\times3$,
-   compare the metric action, force and projected physical velocity with
-   exact contractions. On $4\times4$, use $D=4$ and $\chi_{\rm boundary}=16$
-   and compare Heisenberg/XXZ trajectories with exact 16-spin evolution,
-   measuring fidelity, energy drift, staggered magnetization and both
-   residuals. Compare the Pepsy energy and DMRG norm readouts with the exact
-   final PEPS readout independently of the velocity.
-2. Move only the contraction and derivative operations that reproduce this
-   reference into the owning boundary subsystem. Retain separate bra and
-   ket inputs, share static contraction plans, and rebuild numeric projector
-   maps after each changed state. Expose the prepared metric action to the
-   optimizer. Use a gauge-aware basis or project out virtual-bond null
-   directions, and test under deliberate bond gauge transformations.
-3. Use site or strip norm blocks as preconditioners for the coupled solve.
-   Compare total right-hand-side time and iterations against the current
-   warm-started solver at the same unshifted residual. Preserve the common
-   normalization and verify the full metric action against the reference.
-4. Eliminate the exponential physical-column dimension by keeping the
-   column's physical legs factored and contracting operator insertions into
-   that column. Audit a one-sided versus two-sided sweep and raise boundary
-   rank and reduce the integration step independently. Broaden the experimental
-   driver's scope once these checks establish the supported routes and controls.
+The fixed-cap TFIM audit identifies three stability gaps. A horizontal
+virtual-bond gauge direction has zero full PEPS tangent to roundoff and
+nonzero norm in the compressed metric. Smaller ridge takes substantially
+more CG work and can worsen the full physical velocity despite reducing
+the compressed residual. The full PEPS norm drifts along the fitted
+velocity. [Fixed-cap stability audit](../../../history/2026-12-10-peps-tdvp-stability-audit.md).
+
+1. **Instrument the fixed-cap solve.** Torch reports CG iterations, metric
+   actions, actual shift, and both residuals. Profile mode measures
+   boundary, force, metric, and preconditioner setup time and probes central
+   bond gauge directions. Check the force against a directional finite
+   difference of the energy with maps frozen,
+   $D E[U]=2\operatorname{Re}(U^\dagger g)$.
+2. **Reduce gauge dependence and CG work.** Full Gram balancing reduces
+   sensitivity to mixed virtual gauges. On the cap-56 fixture, it improves
+   fidelity through intermediate times and has higher physical velocity
+   error than diagonal balancing at $t=1.2$. The rank-96 Torch metric sketch
+   reduces total matvecs on CPU and CUDA in warm-started midpoint solves.
+   It is the default for large, weakly shifted Torch solves. Exact site
+   blocks increased CG work on this fixture.
+   Compare $S$, $g$, and the projected physical velocity under equivalent
+   virtual-bond gauges to assess further changes to the compression. Gauge
+   projection solves $Q^\dagger(S+\lambda I)Qy=-iQ^\dagger g$ and recovers
+   $B^{\mathrm{vec}}=Qy$, where $Q$ spans the complement of the gauge
+   directions in balanced coordinates. The dense projection increased
+   physical velocity error and time in the initial snapshot. Use it as a
+   diagnostic when refining the contraction.
+3. **Measure integration error at fixed cap.** Exact-norm retraction
+   restored the amplitude with negligible change in normalized fidelity
+   on the short quench. Step doubling measures the phase-invariant
+   normalized distance between one midpoint step and two half steps.
+   Track that distance alongside the physical velocity error before
+   introducing a controller.
+4. **Factor the physical columns.** Keep physical legs separate and
+   contract local operator insertions without materializing fused columns.
+   Preserve the shared ket Gram construction. Compare force, metric action,
+   and projected velocity with the current route on exact and truncated
+   small lattices. Use the same TFIM trajectory to check agreement and
+   resource savings before extending lattice height.
+5. **Isolate the remaining accuracy limits.** Compare caps 56 and 64 at
+   fixed step size, and vary the step size at fixed cap. If errors plateau
+   across rank and step size, vary $D$ separately to measure the fixed-bond
+   limitation.
+
+[Fixed-cap implementation and measurements](../../../history/2026-12-10-peps-tdvp-stability-implementation.md).
 
 The existing scalar DMRG/FIT boundary can provide numerical targets and
-candidate environments. Applying independent double-layer truncations to
-mixed overlaps does not, by itself, preserve the positive metric required by
-CG. A scalable replacement needs a Gram-preserving construction or explicit
-spectral and residual checks that establish which projected system it solves.
+candidate environments. A replacement for the TDVP metric needs a
+Gram-preserving construction or spectral and residual checks that establish
+the projected system being solved.
 
 ## Direct compression and DMRG sweeps
 

@@ -80,6 +80,13 @@ def test_peps_tdvp_velocity_and_midpoint_match_dense_tangent(backend):
         atol=1e-12,
     )
     assert info.relative_residual < 1e-9
+    if expected_backend == "torch":
+        assert info.cg_iterations > 0
+        assert info.metric_matvecs >= info.cg_iterations + 4
+    else:
+        assert info.cg_iterations is None
+        assert info.metric_matvecs is None
+    assert info.metric_seconds is None
 
     dt = 0.01
     first, second = driver.step(dt)
@@ -102,6 +109,8 @@ def test_zero_hamiltonian_preserves_single_row_native_state(backend):
     driver = PepsTDVP(state, {}, balance_sweeps=2)
     first, second = driver.step(0.01)
     assert first.relative_residual == second.relative_residual == 0.0
+    if backend == "torch":
+        assert first.cg_iterations == first.metric_matvecs == 0
     result = driver.get_state()
     for site in ((0, 0), (0, 1)):
         assert result[site].data.dtype == xp.complex64
@@ -120,6 +129,73 @@ def equivalent_peps_pair():
     gauged[right].multiply_index_diagonal_(bond, 1 / scales)
     np.testing.assert_allclose(_dense_ket(state), _dense_ket(gauged), atol=1e-12)
     return state, gauged
+
+
+def test_torch_profile_reports_frozen_map_gauge_leakage(equivalent_peps_pair):
+    pytest.importorskip("torch")
+    state, _ = equivalent_peps_pair
+    terms = {(1, 1): np.diag([1, -1])}
+    options = dict(backend="torch", ridge=1e-3, tol=1e-9)
+    for cap in (4, 16):
+        ordinary = PepsTDVP(state, terms, boundary_chi=cap, **options)
+        profiled = PepsTDVP(state, terms, boundary_chi=cap, profile=True, **options)
+        reference, reference_info = ordinary.velocity()
+        velocity, info = profiled.velocity()
+        for site in velocity:
+            np.testing.assert_array_equal(velocity[site], reference[site])
+        assert info.metric_matvecs == reference_info.metric_matvecs
+        assert info.cg_iterations == reference_info.cg_iterations
+        assert min(info.boundary_seconds, info.force_seconds, info.metric_seconds) > 0
+        if cap == 4:
+            assert info.gauge_metric_norms[0] > 1e-6
+        else:
+            np.testing.assert_allclose(info.gauge_metric_norms, 0, atol=1e-7)
+            np.testing.assert_allclose(info.gauge_force_overlaps, 0, atol=1e-12)
+
+
+def test_metric_sketch_preserves_shifted_solution(equivalent_peps_pair):
+    pytest.importorskip("torch")
+    state, _ = equivalent_peps_pair
+    terms = {((1, 1), (1, 2)): np.kron(np.diag([1, -1]), [[0, 1], [1, 0]])}
+    options = dict(backend="torch", boundary_chi=4, ridge=1e-3, tol=1e-10, profile=True)
+    ordinary = PepsTDVP(state, terms, **options)
+    sketched = PepsTDVP(state, terms, preconditioner_rank=12, **options)
+    reference, reference_info = ordinary.velocity()
+    result, info = sketched.velocity()
+    assert info.shift == reference_info.shift
+    assert reference_info.preconditioner_rank == 0
+    assert info.preconditioner_rank == 12
+    assert info.relative_residual <= 1e-10
+    assert info.preconditioner_seconds > 0
+    assert info.metric_matvecs >= info.cg_iterations + 16
+    for site in result:
+        np.testing.assert_allclose(result[site], reference[site], rtol=1e-7, atol=3e-8)
+
+
+def test_metric_sketch_retries_with_ordinary_cg(equivalent_peps_pair, monkeypatch):
+    pytest.importorskip("torch")
+    from pepsy.optimizers.peps import _tdvp_torch
+
+    state, _ = equivalent_peps_pair
+    terms = {(1, 1): np.diag([1, -1])}
+    options = dict(backend="torch", boundary_chi=4, ridge=1e-3, tol=1e-9)
+    ordinary = PepsTDVP(state, terms, preconditioner_rank=0, **options)
+    reference, baseline_info = ordinary.velocity()
+    solve = _tdvp_torch.solve_cg
+
+    def fail_preconditioned(*args, precondition=None, **kwargs):
+        if precondition is not None:
+            raise _tdvp_torch.CGFailure("iteration_limit", cg_iterations=3)
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(_tdvp_torch, "solve_cg", fail_preconditioned)
+    driver = PepsTDVP(state, terms, preconditioner_rank=12, **options)
+    velocity, info = driver.velocity()
+    assert info.preconditioner_rank == 0
+    assert info.cg_iterations == baseline_info.cg_iterations + 3
+    assert info.metric_matvecs == baseline_info.metric_matvecs + 12
+    for site in velocity:
+        np.testing.assert_array_equal(velocity[site], reference[site])
 
 
 def _projected_velocity(state, driver):
@@ -167,6 +243,44 @@ def test_tdvp_bond_balancing_reduces_gauge_dependence(equivalent_peps_pair):
     left = _dense_ket(original.get_state())
     right = _dense_ket(rescaled.get_state())
     assert np.linalg.norm(left - right) / np.linalg.norm(left) < 5e-5
+
+
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_gram_balancing_transports_velocity_under_mixed_gauge(equivalent_peps_pair, backend):
+    pytest.importorskip(backend)
+    state, _ = equivalent_peps_pair
+    gauged = state.copy()
+    sites = (1, 1), (1, 2)
+    bond = gauged.bond(*sites)
+    first, second = (gauged[site] for site in sites)
+    gauge = np.array([[0.6, 0.4j], [0.2, 1.5]])
+    axis_first, axis_second = first.inds.index(bond), second.inds.index(bond)
+    a = np.moveaxis(first.data, axis_first, -1)
+    b = np.moveaxis(second.data, axis_second, 0)
+    first.modify(data=np.moveaxis(a @ gauge, -1, axis_first))
+    inverse_b = np.linalg.solve(gauge, b.reshape(2, -1)).reshape(b.shape)
+    second.modify(data=np.moveaxis(inverse_b, 0, axis_second))
+    np.testing.assert_allclose(_dense_ket(state), _dense_ket(gauged), atol=1e-12)
+
+    terms = {(1, 1): np.array([[0, 1], [1, 0]])}
+    options = dict(backend=backend, boundary_chi=4, ridge=1e-3, tol=1e-9, balance_sweeps=8)
+    diagonal = [PepsTDVP(psi, terms, **options) for psi in (state, gauged)]
+    gram = [PepsTDVP(psi, terms, balance_mode="gram", **options) for psi in (state, gauged)]
+    diag_delta = np.linalg.norm(
+        _projected_velocity(state, diagonal[0]) - _projected_velocity(gauged, diagonal[1])
+    )
+    gram_delta = np.linalg.norm(
+        _projected_velocity(state, gram[0]) - _projected_velocity(gauged, gram[1])
+    )
+    assert gram_delta < diag_delta * 0.05
+    assert gram_delta < 1e-4
+    for driver in gram:
+        driver.step(0.01)
+        driver.step(0.01)
+    left, right = (_dense_ket(driver.get_state()) for driver in gram)
+    left, right = left / np.linalg.norm(left), right / np.linalg.norm(right)
+    overlap = np.vdot(right, left)
+    assert np.linalg.norm(left - overlap / abs(overlap) * right) < 2e-6
 
 
 def test_truncated_torch_velocity_matches_jax_and_retains_no_gradient(

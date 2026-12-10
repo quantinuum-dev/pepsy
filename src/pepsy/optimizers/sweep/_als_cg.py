@@ -102,12 +102,13 @@ def prepare_operator(network, left, right, sample, *, optimize):
     return hermitian_action, diagonal, exponent
 
 
-def solve_cg(action, diagonal, rhs, initial, *, rtol, maxiter, shift):
-    """Jacobi-preconditioned CG for (N_H + shift * scale * I) x = b.
+def solve_cg(action, diagonal, rhs, initial, *, rtol, maxiter, shift, precondition=None):
+    """Preconditioned CG for (N_H + shift * scale * I) x = b.
 
     Physical RHS columns form independent copies of N, solved together with
     a Frobenius inner product. Only scalar convergence decisions leave device.
     A nonpositive curvature or unmet true residual triggers explicit failure.
+    The default is Jacobi. A custom action applies the inverse preconditioner.
     """
     scale = float(ar.do('max', ar.do('abs', diagonal)))
     if not math.isfinite(scale) or scale <= 0:
@@ -115,7 +116,11 @@ def solve_cg(action, diagonal, rhs, initial, *, rtol, maxiter, shift):
     ridge = shift * scale
     if float(ar.do('min', diagonal)) + ridge <= 0:
         raise CGFailure('nonpositive_diagonal')
-    preconditioner = (diagonal + ridge)[:, None]
+    if precondition is None:
+        preconditioner = (diagonal + ridge)[:, None]
+
+        def precondition(residual):
+            return residual / preconditioner
 
     def apply(x):
         return action(x) + ridge * x
@@ -129,7 +134,7 @@ def solve_cg(action, diagonal, rhs, initial, *, rtol, maxiter, shift):
     x = initial + ar.do('zeros_like', initial)
     residual = rhs - apply(x)
     relative = float(ar.do('linalg.norm', residual)) / rhs_norm
-    z = residual / preconditioner
+    z = precondition(residual)
     direction = z
     rho = inner(residual, z)
     for iteration in range(maxiter + 1):
@@ -143,7 +148,7 @@ def solve_cg(action, diagonal, rhs, initial, *, rtol, maxiter, shift):
                 return x, dict(solver='cg', matrix_size=int(rhs.shape[0]),
                                cg_iterations=iteration, relative_residual=relative,
                                cg_shift=shift, converged=True)
-            z = residual / preconditioner
+            z = precondition(residual)
             direction = z
             rho = inner(residual, z)
         if iteration == maxiter:
@@ -156,7 +161,7 @@ def solve_cg(action, diagonal, rhs, initial, *, rtol, maxiter, shift):
         x = x + step * direction
         residual = residual - step * product
         relative = float(ar.do('linalg.norm', residual)) / rhs_norm
-        z = residual / preconditioner
+        z = precondition(residual)
         next_rho = inner(residual, z)
         direction = z + (next_rho / rho) * direction
         rho = next_rho

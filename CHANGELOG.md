@@ -14,7 +14,11 @@ patch versions remain compatible.
   Torch uses explicit tangent and adjoint contractions by default when
   installed for NumPy input. JAX provides the autodiff reference.
   Optional diagonal bond balancing uses equivalent PEPS coordinates for each
-  solve and returns the velocity in the input coordinates.
+  solve and returns the velocity in the input coordinates. Torch reports
+  CG iterations and metric actions per solve. Its optional profile mode
+  records contraction timings and virtual-bond gauge leakage. Optional
+  full bond-Gram balancing handles mixed virtual gauges. Large weakly shifted
+  Torch solves use a low-rank sketch preconditioner by default.
 
 - **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
   geometry-aware patch density matrices, and selected observable penalties.
