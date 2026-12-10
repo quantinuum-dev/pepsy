@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 _SYMBOL_MODULES = {
     "BoundaryChiLimitError": ".._boundary_control",
     "PepsOptimizer": ".optimizer",
+    "PepsTDVP": ".tdvp",
+    "PepsTDVPInfo": ".tdvp",
     "SimpleUpdateGen": ".simple_update",
 }
 
@@ -16,18 +18,22 @@ _SUBMODULES = (
     "optimizer",
     "routing",
     "simple_update",
+    "tdvp",
     "warmstart",
 )
 
 __all__ = [
     "BoundaryChiLimitError",
     "PepsOptimizer",
+    "PepsTDVP",
+    "PepsTDVPInfo",
     "SimpleUpdateGen",
     "diagnostics",
     "gates",
     "optimizer",
     "routing",
     "simple_update",
+    "tdvp",
     "warmstart",
 ]
 
@@ -52,3 +58,4 @@ def __getattr__(name):
 if TYPE_CHECKING:
     from .optimizer import PepsOptimizer  # noqa: F401
     from .simple_update import SimpleUpdateGen  # noqa: F401
+    from .tdvp import PepsTDVP, PepsTDVPInfo  # noqa: F401

@@ -1756,3 +1756,68 @@ also accepts `atol`, `min_round_trips`, and `patience`, independently of the
 outer sweep schedule and CG residual tolerance. These controls are supplied
 through `optimizer_options`; none changes boundary chi. See the
 [sweep controls and single-strip API](sweep.md#fixed-chi-performance-controls).
+
+## Deterministic real-time TDVP
+
+`PepsTDVP` is an experimental driver for small dense open-boundary PEPS.
+It accepts a Quimb `LocalHam2D` or a mapping of Hermitian one-site and
+nearest-neighbor two-site terms. A one-site key can be `(x, y)` or
+`((x, y),)`. A two-site key preserves the ordering of the operator legs.
+
+`backend="auto"` uses Torch for NumPy PEPS when PyTorch is installed and JAX
+otherwise. Native Torch and JAX PEPS stay on their input backend and device.
+Select `backend="jax"` on NumPy input for the autodiff reference.
+
+```python
+from pepsy.optimizers.peps import PepsTDVP
+
+driver = PepsTDVP(state, hamiltonian, boundary_chi=16, ridge=1e-4)
+velocity, info = driver.velocity()
+initial, midpoint = driver.step(0.02)
+state = driver.get_state()
+```
+
+`velocity()` returns the current velocity tensors keyed by site. `step(dt)`
+advances the state with explicit midpoint and returns diagnostics for both
+velocity solves. Each reports the compressed-state energy, the actual
+diagonal shift, and the shifted and unshifted relative residuals. A failed
+solve raises before updating the state.
+
+Each solve uses shared ket compression maps with rank
+$\lfloor\sqrt{\chi_{\mathrm b}}\rfloor$ per half, rebuilt for each
+midpoint stage. Let $|\phi\rangle$ be the compressed ket, $J_A$ its tensor
+Jacobian with those maps fixed, $n=\langle\phi|\phi\rangle$,
+$E=\langle\phi|H|\phi\rangle/n$, and $P_\perp=I-|\phi\rangle\langle\phi|/n$.
+
+$$
+{\color{blue} S U^{\mathrm{vec}}}
+  =\frac{J_A^\dagger P_\perp J_A U^{\mathrm{vec}}}{n},
+\qquad
+{\color{red} g}=\frac{J_A^\dagger(H-E)|\phi\rangle}{n}.
+$$
+
+Torch applies $J_A$ by propagating the sum of trial tensor insertions and
+applies $J_A^\dagger$ by opening the bra tensors. It caches the ordinary
+environments, builds $g$ once per stage, and applies $S$ to each CG trial.
+These explicit contractions run under `torch.no_grad()`. The joint shifted
+system yields one velocity block per PEPS site.
+
+`get_state()` preserves PEPS bonds, index order, tags, and the input array
+backend. Real input is promoted to matching complex precision.
+The method fuses all physical legs in each column, so memory grows
+exponentially with lattice height.
+
+Set `balance_sweeps=8` to run eight diagonal bond-balancing passes before
+each velocity solve. Reciprocal rescaling on the two sides of each virtual
+bond preserves the represented PEPS. The ridge and residuals use the
+balanced coordinates, while the returned velocity and the integrator use the
+input tensor coordinates. The default is zero passes. At finite boundary
+rank and ridge, compare the projected physical velocities of equivalent PEPS
+gauges to measure residual gauge sensitivity.
+
+The [XXZ example](../../../examples/peps_tdvp_xxz.py) compares a
+$4\times4$ trajectory against exact spin evolution. It exposes
+`--backend`, `--boundary-chi`, `--ridge`, and `--balance-sweeps` independently.
+The [TFIM quench](../../../examples/peps_tdvp_tfim.py) fixes the initial
+state and compares the trajectory and solver diagnostics with an exact
+$4\times4$ reference at boundary cap 32.

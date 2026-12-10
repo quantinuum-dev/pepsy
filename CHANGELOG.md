@@ -8,6 +8,14 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **PEPS TDVP:** add an experimental driver for deterministic real-time
+  evolution of small dense open-boundary PEPS from local Hamiltonian terms,
+  with frozen boundary maps, matrix-free CG, and explicit midpoint steps.
+  Torch uses explicit tangent and adjoint contractions by default when
+  installed for NumPy input. JAX provides the autodiff reference.
+  Optional diagonal bond balancing uses equivalent PEPS coordinates for each
+  solve and returns the velocity in the input coordinates.
+
 - **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
   geometry-aware patch density matrices, and selected observable penalties.
   Reuse ordinary FIT, Cotengra contraction paths, and compiled JAX host-solver
