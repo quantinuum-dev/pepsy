@@ -210,6 +210,37 @@ def _working_arrays(state, networks, *, complex_required=False, preserve_numpy=F
     return _jax_precision(dtype.name), lambda array: jnp.asarray(array, dtype=dtype, device=device)
 
 
+def _replay_gate_payloads(gates, source, convert):
+    from ..operators.circuit_lightcone import _convert_gate
+
+    backend = ar.infer_backend(source.tensors[0].data)
+    for array, sites in gates:
+        array = _convert_gate(array, backend, convert)
+        width = len(sites)
+        if width <= 2:
+            yield array, sites
+            continue
+        # MpsOptimizer's dense gate stream accepts up to two sites. Factor
+        # larger gates exactly in increasing chain order.
+        order = tuple(sorted(range(width), key=sites.__getitem__))
+        sites = tuple(sites[i] for i in order)
+        axes = order + tuple(i + width for i in order)
+        # The compressor groups the MPS and sub-MPO by their shared site tags.
+        submpo = qtn.MatrixProductOperator.from_dense(
+            ar.do("transpose", array, axes), dims=(2,) * width, sites=sites, L=source.L,
+            site_tag_id=source.site_tag_id, method="qr",
+        )
+        yield "submpo", submpo, sites
+
+
+def _is_diagonal_gate(array):
+    # An exact zero test keeps the scheduled circuit equivalent even when
+    # an off-diagonal entry is smaller than the replay tolerance.
+    size = 2 ** (array.ndim // 2)
+    matrix = ar.to_numpy(array).reshape(size, size)
+    return np.count_nonzero(matrix) == np.count_nonzero(matrix.diagonal())
+
+
 def _cupy_autodiff(backend, dtype):
     """Use the producing CUDA stream and device at the DLPack boundary."""
     import cupy
@@ -616,7 +647,7 @@ class DensityFit:
         exact patch targets unless ``rdm_targets`` is supplied.
         ``reference_max_bond`` builds a compressed global MPS reference from
         the supplied evolution and is an alternative to ``global_target``.
-        Gate reference replay uses MpsOptimizer's DMRG defaults.
+        Gate reference replay defaults to one-site DMRG with ``"guess-src"``.
 
         With ``reference_rdms=True``, replay the gates into one MPS capped at
         four times ``max_bond`` by default. Use that MPS for both the global
@@ -907,6 +938,87 @@ class DensityFit:
             info["reference_accuracy"]["check_max_bond"] = reference_check_max_bond
         return (result, info) if return_info else result
 
+    def run_adaptive(self, state, gates, *, min_local_fidelity=0.99999, max_batch_infidelity=1e-6,
+                     reference_max_bond=None, reference_mode="dmrg", gate_order="input", adjoint=False,
+                     return_info=False):
+        """Fit gate prefixes sized by the capped replay's compression fidelity.
+
+        Accept a gate while every compression retains at least
+        ``min_local_fidelity`` and one minus the product stays at or below
+        ``max_batch_infidelity``. Fit the accepted reference at ``max_bond``
+        and retry the rejected gate in a fresh batch. References default to
+        a cap of ``4 * max_bond`` and one-site DMRG with ``"guess-src"``
+        initialization. A gate that fails at the start of a batch raises.
+
+        Set ``gate_order="mountain"`` to use the chain-aware scheduler on
+        disjoint gates and pairs of exactly diagonal gates. ``"input"``
+        preserves the requested execution order. With ``return_info=True``,
+        each batch reports the original gate indices, replay diagnostics,
+        and its DensityFit loss information.
+        """
+        from ..operators.circuit_lightcone import _prepare_qubit_gates
+        from ..optimizers.mps.reference import _build_mps_reference_prefix
+
+        min_local_fidelity = _nonnegative(min_local_fidelity, "min_local_fidelity")
+        if not 0 < min_local_fidelity <= 1:
+            raise ValueError("min_local_fidelity must be in (0, 1].")
+        max_batch_infidelity = _nonnegative(max_batch_infidelity, "max_batch_infidelity")
+        if max_batch_infidelity > 1:
+            raise ValueError("max_batch_infidelity must be in [0, 1].")
+        if reference_mode not in ("dmrg", "direct"):
+            raise ValueError("reference_mode must be 'dmrg' or 'direct'.")
+        if gate_order not in ("input", "mountain"):
+            raise ValueError("gate_order must be 'input' or 'mountain'.")
+        cap = (4 * self.max_bond if reference_max_bond is None else
+               normalize_integer(reference_max_bond, name="reference_max_bond"))
+        if cap < 1:
+            raise ValueError("reference_max_bond must be positive.")
+        _validate_network(state, qtn.MatrixProductState)
+        if any(state.phys_dim(site) != 2 for site in range(state.L)):
+            raise TypeError("Adaptive gate fitting requires a qubit MPS input.")
+        if self._coordinate_to_site is not None and state.L != len(self._coordinate_to_site):
+            raise ValueError("The mapper and state must have the same number of sites.")
+        mapped = ((array, _chain_support(sites, self._coordinate_to_site, "gate sites", allow_scalar=True))
+                  for array, sites in gates)
+        prepared = _prepare_qubit_gates(state.L, mapped, adjoint=adjoint)
+        order = tuple(range(len(prepared)))
+        if gate_order == "mountain":
+            from ..optimizers.mps.layout import _gate_stream_dependency_order
+
+            order = _gate_stream_dependency_order(
+                (sites for _, sites in prepared), order=range(state.L),
+                diagonal=tuple(_is_diagonal_gate(array) for array, _ in prepared),
+            )
+        scheduled = tuple(prepared[i] for i in order)
+        indices = tuple(len(prepared) - 1 - i for i in order) if adjoint else order
+        complex_gates = any("complex" in ar.get_dtype_name(array) for array, _ in scheduled)
+        offset = 0
+        batches = []
+        result = state if scheduled else state.copy()
+        while offset < len(scheduled):
+            context, convert = _working_arrays(result, (result,), complex_required=complex_gates, preserve_numpy=True)
+            with context:
+                source = _prepare(result, convert)
+                remaining = (scheduled[i] for i in range(offset, len(scheduled)))
+                payloads = _replay_gate_payloads(remaining, source, convert)
+                reference, accepted, replay = _build_mps_reference_prefix(
+                    source, payloads, max_bond=cap, mode=reference_mode, contraction_opt=self.contraction_opt,
+                    min_local_fidelity=min_local_fidelity, max_batch_infidelity=max_batch_infidelity,
+                )
+            if not accepted:
+                raise ValueError(f"Gate {indices[offset]} fails the replay fidelity limits at the start of a batch "
+                                 f"(local fidelity {replay['next_gate_fidelity']:.8g}, "
+                                 f"batch infidelity {replay['next_batch_infidelity']:.8g}, reference cap {cap}).")
+            result, fit_info = self.run(result, global_target=reference, return_info=True)
+            end = offset + accepted
+            if return_info:
+                batches.append({"gate_indices": indices[offset:end], "reference_replay": replay, "fit": fit_info})
+            offset = end
+        if return_info:
+            return result, {"batches": tuple(batches), "gate_indices": indices, "reference_max_bond": cap,
+                            "min_local_fidelity": min_local_fidelity, "max_batch_infidelity": max_batch_infidelity}
+        return result
+
     def _run_gate_window(self, state, gates, window, patches, rdm_targets):
         from ..operators.circuit_lightcone import _convert_gate
 
@@ -959,7 +1071,6 @@ class DensityFit:
         return result, info
 
     def _evolution_reference(self, state, gates, mpo, max_bond, *, adjoint, mode, return_info):
-        from ..operators.circuit_lightcone import _convert_gate
         from ..optimizers.mps import build_mps_reference
 
         networks = (state,) if mpo is None else (state, mpo)
@@ -976,26 +1087,7 @@ class DensityFit:
                 _rename_colliding_bonds(mpo, set(source.outer_inds()))
                 if adjoint:
                     mpo = mpo.H.partial_transpose(range(mpo.L))
-            backend = ar.infer_backend(source.tensors[0].data)
-            replay_gates = None
-            if gates is not None:
-                replay_gates = []
-                for array, sites in gates:
-                    array = _convert_gate(array, backend, convert)
-                    width = len(sites)
-                    if width <= 2:
-                        replay_gates.append((array, sites))
-                        continue
-                    # MpsOptimizer's dense gate stream accepts up to two sites.
-                    # Factor larger gates exactly in increasing chain order.
-                    order = tuple(sorted(range(width), key=sites.__getitem__))
-                    sites = tuple(sites[i] for i in order)
-                    axes = order + tuple(i + width for i in order)
-                    array = ar.do("transpose", array, axes)
-                    submpo = qtn.MatrixProductOperator.from_dense(
-                        array, dims=(2,) * width, sites=sites, L=source.L, method="qr",
-                    )
-                    replay_gates.append(("submpo", submpo, sites))
+            replay_gates = None if gates is None else list(_replay_gate_payloads(gates, source, convert))
             return build_mps_reference(
                 source, replay_gates, mpo=mpo, max_bond=max_bond, mode=mode,
                 contraction_opt=self.contraction_opt, return_info=return_info,

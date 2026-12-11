@@ -2402,14 +2402,13 @@ def _normalize_gate_stream_schedule_strategy(strategy):
     return name
 
 
-def _gate_stream_dependency_order(supports, *, strategy="mountain", order=None):
+def _gate_stream_dependency_order(supports, *, strategy="mountain", order=None, diagonal=None):
     """Return a dependency-safe event ordering.
 
-    Gates that touch a common logical site retain their input order.  Only
-    events on disjoint supports can move past each other.  The ``mountain``
-    strategy chooses among ready events using a cheap time-resolved frontier
-    cut proxy; it is intentionally a scheduler heuristic, not a replacement
-    for the state-aware replay objective.
+    Gates that touch a common logical site retain their input order by
+    default. ``diagonal`` can mark diagonal gates in the common computational
+    basis, which also commute on shared sites. The ``mountain`` strategy
+    chooses among ready events using a time-resolved frontier cut proxy.
     """
     strategy = _normalize_gate_stream_schedule_strategy(strategy)
     # ``mountain_early`` is meaningful only at the mixed-stream replay
@@ -2424,12 +2423,19 @@ def _gate_stream_dependency_order(supports, *, strategy="mountain", order=None):
 
     predecessors = [set() for _ in range(n_events)]
     last_event = {}
+    pending_diagonal = {}
     for event_index, support in enumerate(supports):
         for site in _unique_ordered(support):
             previous = last_event.get(site)
             if previous is not None:
                 predecessors[event_index].add(previous)
-            last_event[site] = event_index
+            if diagonal is not None and diagonal[event_index]:
+                pending_diagonal.setdefault(site, []).append(event_index)
+            else:
+                # A non-diagonal gate must follow every diagonal gate since
+                # the previous non-diagonal operation on this site.
+                predecessors[event_index].update(pending_diagonal.pop(site, ()))
+                last_event[site] = event_index
 
     if strategy == "dependency":
         # Stable topological order: the smallest input index wins every tie.

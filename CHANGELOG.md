@@ -72,11 +72,15 @@ patch versions remain compatible.
   DensityFit planner's paths across runs.
   Accept `OneDMap` for coordinate supports, unitary `gates=` in `DensityFit.run`,
   and an optional capped global reference from either evolution input.
-  Use DMRG replay with the standard `guess-src` initializer for gate references.
+  Default gate references to one-site DMRG replay with `guess-src` initialization.
   Optionally use one capped MPS for both the gate-step overlap and patch
   RDM targets. Default its cap to four times the fit cap and report local
   replay compression fidelities for DMRG and direct replay. An optional
   larger-cap replay reports the change in overlap and patch RDM targets.
+  Add adaptive DensityFit gate batches with a local replay fidelity floor
+  and a cumulative batch infidelity budget of `1e-6` by default.
+  Optionally schedule disjoint and exactly diagonal gates on the MPS chain.
+  Preserve custom MPS site tags when replaying gates on three or more sites.
   Initialize the variational MPS by directly compressing its global MPS reference.
   Support `guess-zipup` and `guess-src` for FIT initialization before the RDM solve.
   Add joint one-site DMRG sweeps for gate and MPO evolution of pure MPSs.

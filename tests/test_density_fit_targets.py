@@ -588,7 +588,7 @@ def test_gate_reference_uses_dmrg_guess_src_defaults():
     gates = _circuit()
     options = {"contraction_opt": "greedy"}
     optimizer = MpsOptimizer(state.copy(), gates, chi=2, mode="dmrg", **options)
-    expected = optimizer.run(fit_init_strategy="guess-src").to_dense().ravel()
+    expected = optimizer.run(fit_block_size=1, fit_init_strategy="guess-src").to_dense().ravel()
     reference = build_mps_reference(state, gates, max_bond=2, **options)
 
     assert reference.max_bond() == 2
@@ -671,6 +671,145 @@ def test_gate_reference_reports_final_compression_without_replay_events():
     assert info["cumulative_fidelity"] is None
     assert info["final_cap_fidelity"] == pytest.approx(fidelity, abs=2e-12)
     assert .0 < fidelity < .999
+
+
+@pytest.mark.parametrize("mode", [None, "direct"], ids=["default-dmrg", "direct"])
+def test_density_fit_adaptive_retries_first_rejected_gate_after_fit(mode, monkeypatch):
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    before = state.to_dense().ravel().copy()
+    flip_pair = np.kron([[0., 1.], [1., 0.]], [[0., 1.], [1., 0.]])
+    gates = [(np.cos(angle) * np.eye(4) + 1j * np.sin(angle) * flip_pair, sites)
+             for angle, sites in zip((.31, .42, .25), ((5, 0), (4, 1), (3, 2)))]
+    # The last entangler still exceeds the rank cap in the first trial. Its
+    # extra local flip makes skipping or double-applying it observable at chi=1.
+    last_gate, last_sites = gates[-1]
+    gates[-1] = (np.kron([[0., 1.], [1., 0.]], np.eye(2)) @ last_gate, last_sites)
+    fit = DensityFit(1, patches=((5, 0), (4, 1), (3, 2)), solver="dmrg", n_steps=1, contraction_opt="greedy")
+    run = MpsOptimizer.run
+    replay_options = []
+
+    def record_replay_options(optimizer, *args, **kwargs):
+        replay_options.append((kwargs.get("fit_block_size"), kwargs.get("fit_init_strategy")))
+        return run(optimizer, *args, **kwargs)
+
+    monkeypatch.setattr(MpsOptimizer, "run", record_replay_options)
+    mode_options = {} if mode is None else {"reference_mode": mode}
+    result, info = fit.run_adaptive(state, iter(gates), return_info=True, **mode_options)
+    first, last = info["batches"]
+    assert first["reference_replay"]["mode"] == (mode or "dmrg")
+    assert replay_options == [(1, "guess-src") if mode is None else (None, None)] * 4
+    assert first["gate_indices"] == (0, 1)
+    assert last["gate_indices"] == (2,)
+    assert info["gate_indices"] == (0, 1, 2)
+    assert info["reference_max_bond"] == 4
+    assert first["reference_replay"]["next_gate_fidelity"] < info["min_local_fidelity"]
+    assert last["reference_replay"]["next_gate_fidelity"] is None
+    assert all(value >= info["min_local_fidelity"] for batch in (first, last)
+               for value in batch["reference_replay"]["local_fidelities"])
+    assert result.max_bond() == 1
+    assert result.norm() == pytest.approx(1., abs=2e-12)
+    assert abs(np.vdot(before, result.to_dense().ravel())) < 2e-12
+
+    expected = state
+    for group in (gates[:2], gates[2:]):
+        reference = build_mps_reference(expected, group, max_bond=4, mode=mode, contraction_opt="greedy",
+                                        run_options={"cutoff": 0.})
+        expected = fit.run(expected, global_target=reference)
+    fidelity = abs(np.vdot(result.to_dense().ravel(), expected.to_dense().ravel())) ** 2
+    assert fidelity == pytest.approx(1., abs=2e-12)
+
+    with pytest.raises(ValueError, match=r"Gate 0 fails the replay fidelity limits.*reference cap 1"):
+        fit.run_adaptive(state, gates, reference_max_bond=1, **mode_options)
+    np.testing.assert_array_equal(state.to_dense().ravel(), before)
+
+
+def test_density_fit_adaptive_limits_product_of_local_fidelities():
+    state = qtn.MPS_computational_state("00", dtype="complex128")
+    local_loss = 6e-7
+    x = np.array([[0., 1.], [1., 0.]])
+    weak_gate = np.sqrt(1. - local_loss) * np.eye(4) + 1j * np.sqrt(local_loss) * np.kron(x, x)
+    gates = [(weak_gate, (0, 1)), (weak_gate, (0, 1))]
+    fit = DensityFit(1, patches=((0, 1),), solver="dmrg", n_steps=0, contraction_opt="greedy")
+    options = dict(reference_max_bond=1, reference_mode="direct", return_info=True)
+
+    _, info = fit.run_adaptive(state, gates, **options)
+    first, second = info["batches"]
+    assert info["max_batch_infidelity"] == 1e-6
+    assert first["gate_indices"] == (0,)
+    assert second["gate_indices"] == (1,)
+    first_replay = first["reference_replay"]
+    assert first_replay["next_gate_fidelity"] > info["min_local_fidelity"]
+    assert first_replay["next_batch_infidelity"] > info["max_batch_infidelity"]
+    expected_trial_loss = local_loss * (2. - local_loss)
+    assert first_replay["next_batch_infidelity"] == pytest.approx(expected_trial_loss, abs=2e-12)
+    for batch in (first, second):
+        replay = batch["reference_replay"]
+        assert replay["cumulative_fidelity"] == pytest.approx(1. - local_loss, abs=2e-12)
+        assert replay["cumulative_infidelity"] == pytest.approx(local_loss, abs=2e-12)
+    assert second["reference_replay"]["next_batch_infidelity"] is None
+
+    _, relaxed = fit.run_adaptive(state, gates, max_batch_infidelity=2e-6, **options)
+    batch, = relaxed["batches"]
+    assert batch["gate_indices"] == (0, 1)
+    assert batch["reference_replay"]["cumulative_infidelity"] == pytest.approx(expected_trial_loss, abs=2e-12)
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_density_fit_adaptive_mountain_order_preserves_diagonal_and_nondiagonal_circuit(adjoint):
+    state = qtn.MPS_rand_state(5, 2, dtype="complex128", seed=113)
+    vec = state.to_dense().ravel()
+    zz = np.diag(np.exp(-.39j * np.array([1., -1., -1., 1.])))
+    x = np.array([[0., 1.], [1., 0.]])
+    gates = [(zz, (4, 0)), (zz, (0, 1)), (x, (0,)), (zz, (3, 0)), (zz, (4, 2)), (x, (4,))]
+    fit = DensityFit(4, patches=((4, 0, 2),), solver="dmrg", n_steps=0, contraction_opt="greedy")
+
+    result, info = fit.run_adaptive(state, gates, gate_order="mountain", reference_mode="direct", adjoint=adjoint,
+                                    return_info=True)
+    indices = info["gate_indices"]
+    assert sorted(indices) == list(range(len(gates)))
+    assert len(info["batches"]) == 1
+    if adjoint:
+        assert indices.index(2) < indices.index(0)
+        assert indices.index(2) < indices.index(1)
+        assert indices.index(3) < indices.index(2)
+        directed = [(gate.conj().T, sites) for gate, sites in reversed(gates)]
+    else:
+        # These first two gates share site 0, so disjoint scheduling alone
+        # could not reverse them. The intervening X still acts in order.
+        assert indices.index(1) < indices.index(0) < indices.index(2) < indices.index(3)
+        directed = gates
+    exact = _evolve(vec, directed, state.L)
+    assert abs(np.vdot(exact / np.linalg.norm(exact), result.to_dense().ravel())) ** 2 == pytest.approx(1., abs=2e-12)
+
+
+@pytest.mark.parametrize("mode", ["direct", "dmrg"])
+@pytest.mark.parametrize("adaptive", [False, True], ids=["whole-block", "adaptive"])
+def test_density_fit_replays_wide_gate_with_custom_site_tags(mode, adaptive):
+    state = qtn.MPS_rand_state(6, 3, dtype="complex128", seed=8, site_tag_id="site-{}", site_ind_id="phys-{}")
+    for site in range(state.L):
+        state[site].add_tag(f"metadata-{site}")
+    before = state.to_dense().ravel().copy()
+    rng = np.random.default_rng(22)
+    gate, _ = np.linalg.qr(rng.normal(size=(8, 8)) + 1j * rng.normal(size=(8, 8)))
+    mapper = OneDMap(2, 3, mode="snake")
+    _, coordinate_to_site = mapper.build()
+    coordinates = {site: coord for coord, site in coordinate_to_site.items()}
+    sites = (4, 0, 2)
+    support = tuple(coordinates[site] for site in sites)
+    fit = DensityFit(8, patches=(support,), mapper=mapper, solver="dmrg", n_steps=0, contraction_opt="greedy")
+    if adaptive:
+        result = fit.run_adaptive(state, [(gate, support)], reference_mode=mode, gate_order="mountain", adjoint=True)
+    else:
+        result = fit.run(state, gates=[(gate, support)], reference_rdms=True, reference_mode=mode, adjoint=True)
+
+    expected = _evolve(before, [(gate.conj().T, sites)], state.L)
+    fidelity = abs(np.vdot(expected / np.linalg.norm(expected), result.to_dense().ravel())) ** 2
+    assert fidelity == pytest.approx(1., abs=2e-12)
+    assert result.site_tag_id == state.site_tag_id
+    assert result.site_ind_id == state.site_ind_id
+    for site in range(state.L):
+        assert result[site].tags == state[site].tags
+    np.testing.assert_array_equal(state.to_dense().ravel(), before)
 
 
 @pytest.mark.parametrize("automatic", [False, True], ids=["supplied", "automatic"])

@@ -492,8 +492,8 @@ can still occur in a fixed-rank density MPO.
 
 `DensityFit.run(..., gates=gates)` evaluates exact circuit RDMs for a dense
 qubit MPS. Pass `reference_max_bond` to also replay the step with `MpsOptimizer`
-and use its capped MPS as the global reference. Gate references use `dmrg`
-with MpsOptimizer's default `guess-src` initialization. With no reference,
+and use its capped MPS as the global reference. Gate references default to
+one-site DMRG with `guess-src` initialization. With no reference,
 the gate-list fit uses local RDMs alone. `adjoint=True` reverses the gate list
 and adjoints each gate. Supply one evolution input using `gates=` or `mpo=`.
 
@@ -531,12 +531,12 @@ evaluations. Gate replay runs once before the fit.
 
 ```python
 fit = DensityFit(chi, patches=patches)
-psi, info = fit.run(psi, gates=gates, reference_rdms=True,
-                    reference_mode="direct", return_info=True)
+psi, info = fit.run(psi, gates=gates, reference_rdms=True, return_info=True)
 ```
 
-The default replay is `"dmrg"`. Both methods use a cap of `4 * chi`
-unless you set `reference_max_bond`. Both target sources report
+The default replay is one-site DMRG with `guess-src` initialization. Use
+`reference_mode="direct"` for direct replay. The cap defaults to `4 * chi`
+and can be set with `reference_max_bond`. Both target sources report
 `compressed_reference` when their loss terms are active.
 The same objective is available for a prepared MPS via
 `fit.run(psi, global_target=reference)`.
@@ -562,6 +562,43 @@ Compare the RDM disagreement with `info["density_error"]`, which measures
 the fit's patch error against its target. The larger-cap check measures
 sensitivity to the replay cap. Exact checks on affordable systems can
 calibrate how that sensitivity relates to target accuracy.
+
+### Adaptive gate batches
+
+`run_adaptive` multiplies the local retained-norm fidelities in the
+current batch. A trial gate ends the batch if its compression misses the
+local fidelity floor or would raise $1-\prod_i F_i$ above
+`max_batch_infidelity`. DensityFit fits a new bond-$\chi$ MPS to the
+accepted prefix and retries the gate with a fresh batch budget.
+
+```python
+fit = DensityFit(chi, patches=patches)
+psi, info = fit.run_adaptive(
+    psi, gates, max_batch_infidelity=1e-6, gate_order="mountain", return_info=True,
+)
+```
+
+The defaults are a batch infidelity budget of `1e-6`, a local fidelity
+floor of `0.99999`, and a replay cap of `4 * chi`. Replay uses one-site DMRG
+with `guess-src` initialization in input order.
+Use `reference_mode="direct"` for direct replay. `gate_order="mountain"`
+uses the MPS frontier scheduler on the existing chain. Disjoint gates and
+exactly diagonal gates may commute during scheduling. Other overlapping
+gates retain their relative order. `adjoint=True` reverses the input gate
+list and conjugate-transposes each gate before scheduling.
+
+Each `info["batches"]` entry gives the accepted `gate_indices` in the
+original input list, the `reference_replay` fidelities and the `fit` loss
+information. `cumulative_infidelity` describes the accepted prefix.
+`next_gate_fidelity` and `next_batch_infidelity` describe the rejected trial
+and are `None` at the end of the stream. `info["gate_indices"]` gives the
+full execution order. A gate that exceeds the limits even at the start of
+a batch raises an error. If the input needs compression to reach the
+reference cap, `initial_cap_fidelity` also enters the batch product. An
+empty gate list leaves the state at its input bond dimension. Local replay
+fidelity and the fit's fidelity to its batch reference both contribute to
+the accuracy of the final MPS.
+[One-step comparisons](../../development/notes/2026-12-11-density-fit-adaptive-gates.md)
 
 ### Gate-window RDM fits
 
@@ -682,7 +719,7 @@ targets = evaluate(params)
 
 `build_mps_reference` delegates replay to `MpsOptimizer`, restores site
 order after permutation replay, enforces the requested cap and normalizes.
-Gate streams default to `dmrg` with `guess-src`. When Quimb's SRC noise is
+Gate streams default to one-site DMRG with `guess-src`. When Quimb's SRC noise is
 unavailable on the replay backend, `MpsOptimizer` starts the DMRG sweeps
 with a direct guess. The `mpo=` input defaults to `direct`. Use `mode` and
 `run_options` to choose the compression policy. The input state is preserved.
