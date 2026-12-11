@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from functools import cache, lru_cache, partial
-from math import isfinite, prod, sqrt
+from math import isfinite, prod
 
 import autoray as ar
 import quimb.tensor as qtn
@@ -183,8 +183,10 @@ class _WindowRDMs:
         return self.read(params, self.environments)
 
 
-def _fit_window(seed, window, patches, targets, optimize, optimizer, weight, previous_layout):
+def _fit_window(seed, window, patches, targets, optimize, optimizer, weight, previous_layout, *, center_site):
     """Optimize the window cores jointly, preserving their exterior gauge."""
+    span = (window[0], window[1] - 1)
+    seed.canonicalize_(center_site, cur_orthog=span)
     read = _WindowRDMs(seed, window, patches, optimize)
     initial = {site: seed[site].data for site in read.sites}
 
@@ -199,13 +201,17 @@ def _fit_window(seed, window, patches, targets, optimize, optimizer, weight, pre
         history, reason = result.history, result.convergence_reason
         proposed_error, proposed_norm = map(to_float, read.evaluate(result.params, *data))
         if isfinite(proposed_error) and isfinite(proposed_norm) and proposed_norm > 0. and proposed_error <= error:
-            best, error, norm = result.params, proposed_error, proposed_norm
-    for site, data in best.items():
-        seed[site].modify(data=data / sqrt(norm) if site == window[0] else data, left_inds=None)
+            best, error = result.params, proposed_error
+    if best is not initial:
+        for site, data in best.items():
+            seed[site].modify(data=data, left_inds=None)
+        seed.canonicalize_(center_site, cur_orthog=span)
+    center = seed[center_site]
+    center.modify(data=center.data / ar.do("linalg.norm", center.data), left_inds=None)
     return seed, {
         "initial_loss": weight * start_error, "loss": weight * error,
         "initial_density_error": start_error, "density_error": error,
         "initial_observable_error": 0., "observable_error": 0.,
         "history": history, "solver_reason": reason, "reused_loss_layout": layout == previous_layout,
-        "warmup_density_errors": [],
+        "warmup_density_errors": [], "center_site": center_site,
     }, layout

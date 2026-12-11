@@ -41,6 +41,8 @@ patch versions remain compatible.
   default on CPU and accelerators. Default L-BFGS fits to 500 steps in
   complex128 and apply the fit's loss and gradient tolerances to both native
   solvers. Compile JAX L-BFGS readouts on the first fit for a layout.
+  Restore mixed canonical form after each pure MPS fit at a gate-local or
+  chain-midpoint center. Pass `center_site` to select the center explicitly.
   Add a 1D transverse-field Ising
   comparison against global FIT and exact propagation, with trust-region
   refiners and optional Hessian-vector product budgets. Add a local-first

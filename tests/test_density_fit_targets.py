@@ -28,6 +28,42 @@ def _circuit():
     return gates
 
 
+def _assert_canonical_center(state, center):
+    for site in range(state.L):
+        tensor = state[site]
+        if site == center:
+            np.testing.assert_allclose(np.linalg.norm(ar.to_numpy(tensor.data)), 1., atol=2e-12)
+            continue
+        neighbor = site + (1 if site < center else -1)
+        bond = state.bond(site, neighbor)
+        matrix = ar.to_numpy(tensor.transpose(*[ix for ix in tensor.inds if ix != bond], bond).data)
+        matrix = matrix.reshape(-1, matrix.shape[-1])
+        np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(matrix.shape[1]), atol=2e-12)
+
+
+@pytest.mark.parametrize("solver", ["dmrg", "scipy-L-BFGS-B", "torch-lbfgs", "jax-lbfgs"])
+def test_density_fit_canonicalizes_after_each_mpo_step(solver):
+    state = qtn.MPS_rand_state(5, 2, dtype="complex128", seed=59)
+    step = qtn.MPO_rand(5, 2, dtype="complex128", seed=61)
+    if solver == "torch-lbfgs":
+        torch = pytest.importorskip("torch")
+        state.apply_to_arrays(torch.as_tensor)
+        step.apply_to_arrays(torch.as_tensor)
+    elif solver != "dmrg":
+        pytest.importorskip("jax")
+    fit = DensityFit(2, patch_size=2, solver=solver, n_steps=2, contraction_opt="greedy",
+                     initial_guess="previous")
+    for requested, expected in ((None, 2), (1, 1)):
+        exact = ar.to_numpy(step.to_dense()) @ ar.to_numpy(state.to_dense())
+        exact /= np.linalg.norm(exact)
+        state, info = fit.run(state, step, center_site=requested, return_info=True)
+        assert info["center_site"] == expected
+        assert state.max_bond() == 2
+        assert info["fidelity"] == pytest.approx(abs(np.vdot(exact, ar.to_numpy(state.to_dense())))**2, abs=2e-12)
+        assert info["reused_loss_layout"] is (requested is not None)
+        _assert_canonical_center(state, expected)
+
+
 @pytest.mark.parametrize("scope", ["touching", "all"])
 def test_density_fit_gate_window_matches_dense_loss_and_keeps_exterior(scope):
     pytest.importorskip("jax")
@@ -51,6 +87,8 @@ def test_density_fit_gate_window_matches_dense_loss_and_keeps_exterior(scope):
     assert info["density_error"] == pytest.approx(error, abs=2e-12)
     assert 0. < info["density_error"] < info["initial_density_error"]
     assert info["gate_window"] == (2, 5)
+    assert info["center_site"] == 3
+    _assert_canonical_center(result, 3)
     assert info["window_patch_scope"] == scope
     assert info["window_patch_count"] == len(active)
     assert result.max_bond() <= 3
@@ -733,6 +771,9 @@ def test_density_fit_adaptive_retries_first_rejected_gate_after_fit(mode, monkey
     assert replay_options == [(1, "guess-src") if mode is None else (None, None)] * 4
     assert first["gate_indices"] == (0, 1)
     assert last["gate_indices"] == (2,)
+    assert first["fit"]["center_site"] == 4
+    assert last["fit"]["center_site"] == info["center_site"] == 3
+    _assert_canonical_center(result, 3)
     assert info["gate_indices"] == (0, 1, 2)
     assert info["reference_max_bond"] == 4
     assert first["reference_replay"]["next_gate_fidelity"] < info["min_local_fidelity"]

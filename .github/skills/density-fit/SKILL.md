@@ -73,6 +73,12 @@ for changes to reference replay or chain layouts.
 
 ## Solver work and validation
 
+- Return normalized pure MPS fits in mixed canonical form. Move the center
+  to the rightmost site of the last accepted gate, or the chain midpoint
+  for an MPO step, unless the caller supplies `center_site`. Keep window
+  gauge changes inside the active span. Recenter between joint solves and
+  after the final solve so an L-BFGS history uses consistent coordinates.
+  During one-site sweeps, move the center with the active tensor.
 - Separate time steps from optimizer iterations. For trust-region fits
   count value/gradient calls and Hessian-vector products. For joint DMRG
   count directional passes and retries. Its history records accepted passes.

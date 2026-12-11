@@ -37,6 +37,15 @@ specified bond cap. The exact target for compression keeps the MPO and MPS as
 separate layers. A bounded zip-up guess and ordinary FIT initialize the solve.
 Autodiff then updates the candidate tensors at fixed ranks.
 
+Each pure MPS fit starts in mixed canonical form and restores that gauge
+after optimizing. The center tensor carries the normalization. A full MPO
+step uses chain site `L // 2`. A gate batch uses the rightmost site of the
+last applied gate, including the last accepted gate in an adaptive batch.
+Pass `center_site=i` to `run` to select a zero-based chain site. For a fixed
+gate window the site must be inside that window. `info["center_site"]`
+reports the chosen center. During all-tensor L-BFGS updates the coordinates
+stay fixed, and one-site DMRG moves its center with the active tensor.
+
 ```python
 import quimb.tensor as qtn
 

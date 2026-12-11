@@ -57,6 +57,14 @@ def _nonnegative(value, name):
     return value
 
 
+def _validate_center_site(site, length):
+    if site is not None:
+        site = normalize_integer(site, name="center_site")
+        if not 0 <= site < length:
+            raise ValueError("center_site must be a site in the MPS chain.")
+    return site
+
+
 def _reference_accuracy(target, target_norm, densities, patches, comparison, read_densities, optimize):
     """Measure how much the fit targets change at a larger replay cap."""
     panels = dict(zip(patches, densities))
@@ -705,7 +713,8 @@ class DensityFit:
     def run(self, state, mpo=None, *, gates=None, reference_max_bond=None, adjoint=False,
             return_info=False, rdm_targets=None, global_target=None, gate_window=None,
             reference_rdms=None, reference_mode=None, reference_check_max_bond=None,
-            gate_batching="auto", min_local_fidelity=None, max_batch_infidelity=None, gate_order=None):
+            gate_batching="auto", min_local_fidelity=None, max_batch_infidelity=None, gate_order=None,
+            center_site=None):
         """Fit a post-step state or externally computed RDMs.
 
         Supply an evolution MPO or a sequence of numerical unitary qubit
@@ -749,6 +758,12 @@ class DensityFit:
         ``gate_window="all"`` uses the same frozen exterior and retains all
         configured patches. This RDM-only MPS mode uses the gradient solver
         with fixed window ranks and cached exterior contractions.
+
+        The MPS starts and ends each joint solve in mixed canonical form.
+        ``center_site`` selects its zero-based chain site. The default is the
+        rightmost site of the last applied gate in a batch, or the chain
+        midpoint for MPO and state-only fits. Diagnostics report it as
+        ``info["center_site"]``.
         """
         if gate_batching not in ("auto", "whole", "adaptive"):
             raise ValueError("gate_batching must be 'auto', 'whole', or 'adaptive'.")
@@ -779,7 +794,7 @@ class DensityFit:
                 adaptive_options["reference_mode"] = reference_mode
             return self.run_adaptive(
                 state, gates, reference_max_bond=reference_max_bond, adjoint=adjoint,
-                return_info=return_info, **adaptive_options,
+                return_info=return_info, center_site=center_site, **adaptive_options,
             )
         if adaptive_options:
             raise ValueError("min_local_fidelity, max_batch_infidelity, and gate_order "
@@ -810,6 +825,9 @@ class DensityFit:
                                  "reference_rdms=True and return_info=True.")
         density_mpo = isinstance(state, qtn.MatrixProductOperator)
         _validate_network(state, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState)
+        if density_mpo and center_site is not None:
+            raise ValueError("center_site requires a pure MPS input.")
+        center_site = _validate_center_site(center_site, state.L)
         input_backend = ar.infer_backend(state.tensors[0].data)
         dmrg = isinstance(self.solver, str) and self.solver.strip().lower() == "dmrg"
         scalar_eligible = not (density_mpo or self.warmup_sweeps or rdm_targets is not None)
@@ -908,11 +926,15 @@ class DensityFit:
             mapped_gates = ((array, _chain_support(sites, self._coordinate_to_site, "gate sites", allow_scalar=True))
                             for array, sites in gates)
             gates = _prepare_qubit_gates(state.L, mapped_gates, adjoint=adjoint)
+            if center_site is None and gates:
+                center_site = max(gates[-1][1])
             if gate_window is not None:
                 if not gates:
                     raise ValueError("gate_window requires a nonempty gate batch.")
                 start = min(min(sites) for _, sites in gates)
                 stop = max(max(sites) for _, sites in gates) + 1
+                if not start <= center_site < stop:
+                    raise ValueError("center_site must lie inside the active gate window.")
                 if gate_window == "touching":
                     target_patches = tuple(
                         patch for patch in target_patches if any(start <= i < stop for i in patch)
@@ -936,7 +958,9 @@ class DensityFit:
                 else:
                     rdm_targets = {}
             if gate_window is not None:
-                result, info = self._run_gate_window(state, gates, (start, stop), target_patches, rdm_targets)
+                result, info = self._run_gate_window(
+                    state, gates, (start, stop), target_patches, rdm_targets, center_site,
+                )
                 info.update(
                     gate_window=(start, stop), window_patch_scope=gate_window, window_patch_count=len(target_patches),
                     local_target_source=("supplied_rdms" if supplied_rdms else
@@ -944,6 +968,8 @@ class DensityFit:
                     global_target_source=None,
                 )
                 return (result, info) if return_info else result
+        if not density_mpo and center_site is None:
+            center_site = state.L // 2
         reference_replay, comparison = None, None
         if reference_max_bond is not None:
             report_replay = reference_rdms and return_info
@@ -1057,6 +1083,7 @@ class DensityFit:
                 result, info = self._fit(target, active_patches, refine_patches, measured,
                                          tuple(term[1] for term in observables), observable_references,
                                          guess=guess, density_mpo=density_mpo,
+                                         center_site=center_site,
                                          rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
                                          dmrg_tolerances=dmrg_tolerances, reference_comparison=comparison,
                                          replica_target=replica_target, replica_target_name=replica_target_name)
@@ -1086,7 +1113,7 @@ class DensityFit:
 
     def run_adaptive(self, state, gates, *, min_local_fidelity=0.999995, max_batch_infidelity=5e-6,
                      reference_max_bond=None, reference_mode="dmrg", gate_order="input", adjoint=False,
-                     return_info=False):
+                     return_info=False, center_site=None):
         """Fit gate prefixes sized by the capped replay's compression fidelity.
 
         The same full gate list can be supplied to
@@ -1106,6 +1133,8 @@ class DensityFit:
         preserves the requested execution order. With ``return_info=True``,
         each batch reports the original gate indices, replay diagnostics,
         and its DensityFit loss information.
+        ``center_site`` overrides the center selected from the last accepted
+        gate of each batch.
         """
         from ..operators.circuit_lightcone import _prepare_qubit_gates
         from ..optimizers.mps.reference import _build_mps_reference_prefix
@@ -1127,6 +1156,7 @@ class DensityFit:
         if cap < 1:
             raise ValueError("reference_max_bond must be positive.")
         _validate_network(state, qtn.MatrixProductState)
+        center_site = _validate_center_site(center_site, state.L)
         if any(state.phys_dim(site) != 2 for site in range(state.L)):
             raise TypeError("Adaptive gate fitting requires a qubit MPS input.")
         if self._coordinate_to_site is not None and state.L != len(self._coordinate_to_site):
@@ -1163,17 +1193,19 @@ class DensityFit:
                 raise ValueError(f"Gate {indices[offset]} fails the replay fidelity limits at the start of a batch "
                                  f"(local fidelity {replay['next_gate_fidelity']:.8g}, "
                                  f"batch infidelity {replay['next_batch_infidelity']:.8g}, reference cap {cap}).")
-            result, fit_info = self.run(result, global_target=reference, return_info=True)
             end = offset + accepted
+            batch_center = max(scheduled[end - 1][1]) if center_site is None else center_site
+            result, fit_info = self.run(result, global_target=reference, return_info=True, center_site=batch_center)
             if return_info:
                 batches.append({"gate_indices": indices[offset:end], "reference_replay": replay, "fit": fit_info})
             offset = end
         if return_info:
             return result, {"batches": tuple(batches), "gate_indices": indices, "reference_max_bond": cap,
+                            "center_site": batches[-1]["fit"]["center_site"] if batches else None,
                             "min_local_fidelity": min_local_fidelity, "max_batch_infidelity": max_batch_infidelity}
         return result
 
-    def _run_gate_window(self, state, gates, window, patches, rdm_targets):
+    def _run_gate_window(self, state, gates, window, patches, rdm_targets, center_site):
         from ..operators.circuit_lightcone import _convert_gate
 
         context, convert = _working_arrays(state, (state,), complex_required=True, dtype=self._fit_dtype())
@@ -1215,7 +1247,7 @@ class DensityFit:
                     targets = tuple(map(to_solver, targets))
                 result, info, layout = _fit_window(
                     seed, window, patches, targets, self.contraction_opt, optimizer, self.density_weight,
-                    self._gate_window_layout,
+                    self._gate_window_layout, center_site=center_site,
                 )
                 if restore_arrays is not None:
                     result.apply_to_arrays(restore_arrays)
@@ -1248,10 +1280,12 @@ class DensityFit:
                 contraction_opt=self.contraction_opt, return_info=return_info,
             )
 
-    def _initial_candidate(self, target, guess, density_mpo, target_norm, patches, target_densities, read_densities):
+    def _initial_candidate(self, target, guess, density_mpo, target_norm, patches, target_densities, read_densities,
+                           center_site):
         """Build the capped seed and apply optional fixed-rank RDM warm-up."""
         optimize = self.contraction_opt
         trace_scale = target_norm
+        current_center = None
         if guess is not None:
             if density_mpo:
                 for tag in guess.site_tags:
@@ -1282,6 +1316,7 @@ class DensityFit:
             fit.run_eff(n_iter=self.fit_sweeps, block_size=2, max_bond=self.max_bond,
                         cutoff=0.0, collect_split_diagnostics=False)
             guess = fit.p
+            current_center = fit.final_center_site
         guess.exponent = 0.0
         if density_mpo:
             guess = _real_mpo_guess(guess, self.max_bond, optimize)
@@ -1312,12 +1347,17 @@ class DensityFit:
                 guess, patches, local_targets, optimize=optimize, density_mpo=density_mpo,
                 n_sweeps=self.warmup_sweeps, evaluate=warmup_error,
             )
-        for tensor in guess:
-            tensor.modify(left_inds=None)
+            if len(warmup_errors) > 1:
+                current_center = guess.L - 1 if len(warmup_errors) % 2 == 0 else 0
+        if center_site is not None:
+            guess.canonicalize_(center_site, cur_orthog=current_center)
+        else:
+            for tensor in guess:
+                tensor.modify(left_inds=None)
         return guess, warmup_errors
 
     def _fit(self, target, patches, refine_patches, operators, observable_weights, observable_references, *,
-             guess, density_mpo, rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None,
+             guess, density_mpo, center_site, rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None,
              reference_comparison=None, replica_target=None, replica_target_name="scalar patch target"):
         optimize = self.contraction_opt
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
@@ -1392,7 +1432,7 @@ class DensityFit:
             )
 
         guess, warmup_errors = self._initial_candidate(
-            target, guess, density_mpo, normalization, patches, target_densities, read_densities,
+            target, guess, density_mpo, normalization, patches, target_densities, read_densities, center_site,
         )
         patch_data = target_densities
         unpack_replica_target = None
@@ -1427,6 +1467,11 @@ class DensityFit:
                 import jax
 
         initial, skeleton = qtn.pack(guess)
+        # A parameter update can invalidate any isometry of the seed.
+        # Only the original candidate has authoritative gauge metadata.
+        if center_site is not None:
+            for tensor in skeleton:
+                tensor.modify(left_inds=None)
         local_first = self.local_slack is not None
         guess_layout = _network_layout(guess)
         layout = (target_layout, backend, local_first, density_constrained, constraint_count, guess_layout)
@@ -1497,6 +1542,7 @@ class DensityFit:
         if not all(map(isfinite, start)) or start[3] <= 0:
             raise FloatingPointError("The DensityFit initial guess has invalid norm or loss.")
         result, end, history = guess, start, []
+        result_center = center_site
         solver_reason = None
         local_terms, local_arrays = start, initial
         constrained = bool(bounds)
@@ -1516,6 +1562,8 @@ class DensityFit:
                 evaluate=evaluate_sweep, start=start, density_mpo=density_mpo,
                 observables=tuple(zip(operators, weights, target_values)), replica_targets=replica_sweep_targets,
             )
+            if history:
+                result_center = result.L - 1 if len(history) % 2 else 0
         elif self.n_steps and (patches or operators or global_enabled) and (not constrained or not feasible(start)):
             # Callers can replace solver options between fits on the same layout.
             if traced_parts is not None:
@@ -1543,6 +1591,7 @@ class DensityFit:
                     local_terms, local_arrays = terms, arrays
             elif valid and total(terms) <= total(start):
                 result, end = qtn.unpack(arrays, skeleton), terms
+                result_center = None
         if constrained and not (all(map(isfinite, end)) and end[3] > 0 and feasible(end)):
             errors = tuple(sqrt(error) if error >= 0 else float("nan") for error in end[4:])
             raise RuntimeError(f"DensityFit found no feasible fit. Patch error={end[1]:.6g}, expectation errors={errors}.")
@@ -1558,6 +1607,11 @@ class DensityFit:
                 refine_bounds = tuple((_LossWithData(fn, data), bound) for fn, bound in zip(constraint_losses, bounds))
             final, end = local_arrays, local_terms
             refine_history, refine_reason = [], None
+            result = guess if local_arrays is initial else qtn.unpack(local_arrays, skeleton)
+            if center_site is not None and result is not guess:
+                result.canonicalize_(center_site, cur_orthog=None)
+                local_arrays = final = result.get_params()
+            result_center = center_site
             if refine_steps and has_refine_objective and refine_score(end, global_weight) > 0.:
                 arrays, refine_history, refine_reason = _refine_density_fit(
                     local_arrays, _LossWithData(refine_loss, data), refine_bounds, n_steps=refine_steps,
@@ -1567,9 +1621,15 @@ class DensityFit:
                         and (terms[1] <= limit if local_first else feasible(terms))
                         and refine_score(terms, global_weight) < refine_score(end, global_weight)):
                     final, end = arrays, terms
-            result = qtn.unpack(final, skeleton)
-        normalization = end[3] if density_mpo else sqrt(end[3])
-        result[0].modify(data=result[0].data / normalization)
+                    result = qtn.unpack(final, skeleton)
+                    result_center = None
+        if center_site is None:
+            core, normalization = result[0], end[3]
+        else:
+            result.canonicalize_(center_site, cur_orthog=result_center)
+            core = result[center_site]
+            normalization = ar.do("linalg.norm", core.data)
+        core.modify(data=core.data / normalization, left_inds=None)
         info = {
             "initial_loss": total(start),
             "loss": total(end),
@@ -1582,6 +1642,8 @@ class DensityFit:
             "reused_loss_layout": reused,
             "warmup_density_errors": warmup_errors,
         }
+        if center_site is not None:
+            info["center_site"] = center_site
         if reference_accuracy is not None:
             info["reference_accuracy"] = reference_accuracy
         if global_enabled:
