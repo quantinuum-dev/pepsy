@@ -1,11 +1,13 @@
 """One-site joint RDM, global, and observable sweeps for DensityFit."""
 
 from collections import OrderedDict
+from functools import cache
 from math import isfinite, prod, sqrt
 
 import autoray as ar
 import quimb.tensor as qtn
 
+from ._density_objective import _swap_replica_windows
 from ._density_patch_batch import _PatchContractions
 from ._density_warmup import _inner, _PatchEnvironments, _patches_by_site
 
@@ -52,6 +54,76 @@ class _SweepPatchEnvironments(_PatchEnvironments):
                 self._half_cache[key] = half
                 self._half_bytes += size
         return half
+
+
+class _SweepReplicaEnvironments(_PatchEnvironments):
+    """Use traced exterior boundaries and keep patch legs inside replicas."""
+
+    def at_center(self, site):
+        targets = self.patches_by_site[site]
+        if not targets:
+            return None
+        bra_tag, ket_center, bra_center = (qtn.rand_uuid() for _ in range(3))
+
+        @cache
+        def layer(i):
+            ket, bra = self._layer(i, False)
+            bra.add_tag(bra_tag)
+            if i == site:
+                ket = ket.copy()
+                ket.add_tag(ket_center)
+                bra.add_tag(bra_center)
+            return ket, bra
+
+        contractions = []
+        for patch, target in targets:
+            start, stop = min(patch), max(patch)
+            boundary = (tensor for tensor in (self.left[start], self.right[stop + 1]) if tensor is not None)
+            tensors = (tensor for i in range(start, stop + 1) for tensor in layer(i))
+            window = qtn.TensorNetwork((*tensors, *boundary))
+            # The canonical center is normalized at every trial, so the
+            # candidate needs no additional norm factor in these windows.
+            candidate = window, tuple(self.state.site_ind(i) for i in patch), bra_tag
+            purity = _center_replica(candidate, candidate, ket_center, bra_center, copies=2)
+            cross = _center_replica(candidate, target, ket_center, bra_center, copies=1)
+            contractions.append((purity, cross))
+
+        def evaluate(data, derivative):
+            # The target purity is constant over the local line search.
+            value = gradient = 0.
+            for purity, cross in contractions:
+                p = _contract_center_replica(purity, data, self.optimize, derivative)
+                c = _contract_center_replica(cross, data, self.optimize, derivative)
+                if derivative:
+                    # Either bra in the purity gives the same contribution.
+                    # Closing the open bra also recovers the scalar value.
+                    value += _inner(data, p - 2 * c)
+                    gradient += 2 * (p - c)
+                else:
+                    value += (p - 2 * c).real
+            return value, gradient
+
+        return evaluate
+
+
+def _center_replica(first, second, ket_tag, bra_tag, *, copies):
+    """Separate varying center cores from the fixed tensors of a replica."""
+    a, b = _swap_replica_windows(first, second)
+    varying = (a[ket_tag], a[bra_tag])
+    if copies == 2:
+        varying += (b[ket_tag], b[bra_tag])
+    ids = {id(tensor) for tensor in varying}
+    fixed = tuple(tensor for tensor in (*a.tensors, *b.tensors) if id(tensor) not in ids)
+    return fixed, tuple(tensor.inds for tensor in varying)
+
+
+def _contract_center_replica(replica, data, optimize, derivative):
+    fixed, inds = replica
+    conjugate = data.conj()
+    cores = tuple(qtn.Tensor(data if i % 2 == 0 else conjugate, inds=indices)
+                  for i, indices in enumerate(inds) if not (derivative and i == 1))
+    return qtn.tensor_contract(*fixed, *cores, optimize=optimize, output_inds=inds[1] if derivative else (),
+                               preserve_tensor=True, drop_tags=True).data
 
 
 def _read_sweep_densities(state, patches, optimize, *, density_mpo=False):
@@ -184,31 +256,40 @@ def _step_mps(state, site, patch_env, overlap_env, observables, patch_weight, gl
     if not isfinite(normal) or normal <= 0.:
         return False, float("inf")
     unit = center.data / normal
-    windows = tuple(patch_env._windows(site, patch_env.patches_by_site[site])) if patch_env else ()
-    if not windows and overlap_env is None and not observables:
+    scalar_env = isinstance(patch_env, _SweepReplicaEnvironments)
+    scalar_patch = patch_env.at_center(site) if scalar_env else None
+    windows = (tuple(patch_env._windows(site, patch_env.patches_by_site[site]))
+               if patch_env is not None and not scalar_env else ())
+    if scalar_patch is None and not windows and overlap_env is None and not observables:
         return False, 0.
     patches = (_PatchContractions(windows, center, tuple(patch_env.bra_inds[ix] for ix in center.inds),
                                   patch_env.optimize) if windows else None)
     overlap = overlap_env.effective(site) if overlap_env else None
     actions = tuple((env.effective(site), weight, reference) for env, weight, reference in observables)
 
-    def local_terms(data):
-        residuals = patches.residuals(data, data.conj()) if patches else ()
+    def local_terms(data, *, derivative=False):
+        if scalar_patch is not None:
+            patch_value, patch_gradient = scalar_patch(data, derivative)
+        elif patches:
+            residuals = patches.residuals(data, data.conj())
+            patch_value = sum(_inner(r, r) for r in residuals)
+            # Opening one bra gives half the Wirtinger gradient of the squared residual.
+            patch_gradient = 2 * patches.gradient(data, residuals) if derivative else 0.
+        else:
+            patch_value = patch_gradient = 0.
         amplitude = ar.do("sum", overlap * data) if overlap is not None else 0.
-        value = patch_weight * sum(_inner(r, r) for r in residuals) - global_weight * abs(amplitude)**2
+        value = patch_weight * patch_value - global_weight * abs(amplitude)**2
         applied = tuple(action(data) for action, _, _ in actions)
         deltas = tuple(ar.do("sum", data.conj() * projected) - reference
                        for projected, (_, _, reference) in zip(applied, actions))
         value += sum(weight * abs(delta)**2 for delta, (_, weight, _) in zip(deltas, actions))
-        return value, residuals, amplitude, applied, deltas
+        return value, patch_gradient, amplitude, applied, deltas
 
-    value, residuals, amplitude, applied, deltas = local_terms(unit)
+    value, patch_gradient, amplitude, applied, deltas = local_terms(unit, derivative=True)
     error = float(value)
     if not isfinite(error):
         return False, float("inf")
-    # The RDM term depends on the center and its conjugate. Its Wirtinger
-    # gradient has twice the contribution of the opened bra contraction.
-    gradient = 2 * patch_weight * patches.gradient(unit, residuals) if patches else 0.
+    gradient = patch_weight * patch_gradient
     if overlap is not None:
         gradient = gradient - global_weight * amplitude * overlap.conj()
     # A general MPO contributes through both the operator and its adjoint.
@@ -277,11 +358,13 @@ def _step_mpo(state, site, patch_env, overlap_env, observables, patch_weight, gl
 
 
 def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize, n_sweeps,
-                      density_weight, global_weight, ftol, gtol, evaluate, start, density_mpo=False, observables=()):
+                      density_weight, global_weight, ftol, gtol, evaluate, start, density_mpo=False, observables=(),
+                      replica_targets=None):
     """Keep only sweeps that improve the full weighted objective."""
     layers = None if target is None else _overlap_layers(state, target, target_norm, density_mpo=density_mpo)
     update = _step_mpo if density_mpo else _step_mps
-    by_site = _patches_by_site(state.L, patches, targets)
+    patch_environments = _SweepPatchEnvironments if replica_targets is None else _SweepReplicaEnvironments
+    by_site = _patches_by_site(state.L, patches, targets if replica_targets is None else replica_targets)
     patch_weight = density_weight / max(1, len(patches))
     if density_mpo:
         observable_layers = tuple(_overlap_layers(state, op, 1., density_mpo=True) for op, _, _ in observables)
@@ -302,7 +385,7 @@ def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize,
         # retries. Only moving boundaries are written during each attempt.
         for damping in (1., .25, .0625):
             trial = state.copy()
-            patch_env = (_SweepPatchEnvironments(trial, by_site, optimize, density_mpo, rightward, previous_patch)
+            patch_env = (patch_environments(trial, by_site, optimize, density_mpo, rightward, previous_patch)
                          if patches or density_mpo else None)
             overlap_env = (_OverlapEnvironments(trial, layers, optimize, rightward, previous_overlap)
                            if layers is not None else None)

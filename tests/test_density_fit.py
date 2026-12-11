@@ -1,5 +1,6 @@
 """Dense references for pure MPS and density MPO fits."""
 
+from contextlib import nullcontext
 from unittest.mock import Mock
 
 import numpy as np
@@ -12,7 +13,7 @@ from pepsy.operators import ClusterLattice, FirstDegreeMPO, MPOProductTerm
 pytestmark = [pytest.mark.optional, pytest.mark.integration, pytest.mark.mps]
 
 
-def test_density_fit_default_contraction_planner_uses_disk_cache(tmp_path, monkeypatch):
+def test_density_fit_default_contraction_planner_uses_parallel_disk_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     build = Mock()
     monkeypatch.setattr("pepsy.fitting.density.build_optimizer", build)
@@ -20,7 +21,10 @@ def test_density_fit_default_contraction_planner_uses_disk_cache(tmp_path, monke
     assert DensityFit(2).contraction_opt is build.return_value
     assert DensityFit(2, contraction_opt="greedy").contraction_opt == "greedy"
     build.assert_called_once_with(
-        directory=str(tmp_path / "pepsy" / "cotengra" / "density-fit"),
+        directory=str(tmp_path / "pepsy" / "cotengra" / "density-fit" / "parallel-256"),
+        parallel=True,
+        max_repeats=256,
+        max_time=None,
     )
 
 
@@ -58,6 +62,7 @@ def test_density_fit_fixed_mpo_expectation_with_rdms_only(solver, density_mpo):
         ("scipy", {"method": "trust-krylov"}, None),
         ("scipy-L-BFGS-B", {}, None),
         ("scipy", {}, 0.0),
+        ("torch-lbfgs", {}, None),
         ("jax-lbfgs", {}, None),
         ("nlopt", {}, None),
     ],
@@ -80,6 +85,51 @@ def test_density_fit_tolerance_defaults_preserve_overrides_and_aliases():
                           ftol=1e-8, gtol=0.0, contraction_opt="greedy")
     assert override.solver_options == {"ftol": 1e-8, "gtol": 0.0}
     assert options == {"ftol_rel": 0.0, "xtol_rel": 1e-5}
+
+
+def test_density_fit_top_level_gtol_overrides_torch_native_option():
+    fit = DensityFit(2, solver="torch-lbfgs", solver_options={"tolerance_grad": .1},
+                     gtol=1e-6, contraction_opt="greedy")
+    assert fit.solver_options["gtol"] == 1e-6
+    assert "tolerance_grad" not in fit.solver_options
+
+
+@pytest.mark.parametrize("solver, options, steps", [
+    ("torch-lbfgs", {}, 500),
+    ("jax-lbfgs", {}, 500),
+    ("scipy-L-BFGS-B", {}, 500),
+    ("scipy", {"method": "L-BFGS-B"}, 500),
+    ("scipy", {}, 100),
+    ("dmrg", {}, 100),
+])
+def test_density_fit_lbfgs_default_budget(solver, options, steps):
+    kwargs = dict(solver=solver, solver_options=options, contraction_opt="greedy")
+    assert DensityFit(2, **kwargs).n_steps == steps
+    assert DensityFit(2, n_steps=0, **kwargs).n_steps == 0
+    assert DensityFit(2, n_steps=3, **kwargs).n_steps == 3
+
+
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+@pytest.mark.parametrize("dtype", ["auto", "complex64"])
+def test_native_lbfgs_uses_requested_precision_on_gate_batches(backend, dtype):
+    library = pytest.importorskip(backend)
+    if backend == "jax":
+        pytest.importorskip("optax")
+        convert = library.numpy.asarray
+    else:
+        convert = library.as_tensor
+    state = qtn.MPS_computational_state("000", dtype="complex64")
+    state.apply_to_arrays(convert)
+    gate = np.array([[np.cos(.25), -1j * np.sin(.25)], [-1j * np.sin(.25), np.cos(.25)]], dtype=np.complex64)
+    fit = DensityFit(2, patches=((1,),), solver=f"{backend}-lbfgs", n_steps=1,
+                     initial_guess="previous", contraction_opt="greedy", dtype=dtype)
+    result, info = fit.run(state, gates=[(gate, (1,))], reference_mode="direct", return_info=True)
+
+    expected_dtype = "complex128" if dtype == "auto" else "complex64"
+    assert all(str(tensor.data.dtype).split(".")[-1] == expected_dtype for tensor in result)
+    assert all(str(tensor.data.dtype).split(".")[-1] == "complex64" for tensor in state)
+    assert info["gate_indices"] == (0,)
+    assert info["batches"][0]["fit"]["loss"] < info["batches"][0]["fit"]["initial_loss"]
 
 
 @pytest.mark.parametrize("density_mpo", [False, True], ids=["mps", "density-mpo"])
@@ -115,6 +165,300 @@ def _density(vector, patch, length):
     return block @ block.conj().T
 
 
+@pytest.mark.parametrize("reference_max_bond", [None, 2], ids=["layered", "capped"])
+def test_density_fit_scalar_patches_match_dense_torch_lbfgs(reference_max_bond, monkeypatch):
+    torch = pytest.importorskip("torch")
+    state = qtn.MPS_rand_state(5, 2, dtype="complex128", seed=98)
+    step = qtn.MPO_rand(5, 2, dtype="complex128", seed=99)
+    observable = qtn.MPO_rand(5, 2, dtype="complex128", seed=100)
+    target = _normalized(step.to_dense() @ state.to_dense())
+    for net in (state, step, observable):
+        net.apply_to_arrays(torch.as_tensor)
+    patches = ((4, 1), (2, 3, 4), (0, 1, 2, 3, 4))
+    options = dict(patches=patches, initial_guess="previous", contraction_opt="greedy",
+                   density_weight=2., global_weight=.4, observables=((observable, 1.3),),
+                   n_steps=4, solver="torch-lbfgs",
+                   solver_options={"max_iter": 2, "line_search_fn": "strong_wolfe"})
+    run_options = dict(reference_max_bond=reference_max_bond, return_info=True)
+    dense, dense_info = DensityFit(2, rdm_loss="dense", **options).run(state, step, **run_options)
+
+    read = DensityFit._read_mps_densities
+
+    def norm_only(candidate, supports, optimize):
+        assert supports == ()
+        return read(candidate, supports, optimize)
+
+    contractions = set()
+    contract = qtn.TensorNetwork.contract
+
+    def record(network, tags=..., *args, **kwargs):
+        if network.num_tensors in (6 * state.L, 8 * state.L):
+            assert tags is all and not network.outer_inds()
+            assert kwargs["optimize"] == "greedy"
+            contractions.add(network.num_tensors // state.L)
+        return contract(network, tags, *args, **kwargs)
+
+    monkeypatch.setattr(DensityFit, "_read_mps_densities", staticmethod(norm_only))
+    monkeypatch.setattr(qtn.TensorNetwork, "contract", record)
+    scalar, info = DensityFit(2, **options).run(state, step, **run_options)
+    assert contractions == {6, 8}
+    assert scalar[0].data.dtype == torch.complex128
+    vector = scalar.to_dense().numpy().ravel()
+    expected = np.mean([np.linalg.norm(_density(vector, patch, 5) - _density(target, patch, 5)) ** 2
+                        for patch in patches])
+    assert info["density_error"] == pytest.approx(expected, rel=0., abs=1e-12)
+    for key in ("initial_loss", "loss", "fidelity", "density_error", "observable_error"):
+        assert info[key] == pytest.approx(dense_info[key], rel=0., abs=1e-11)
+    assert info["loss"] < info["initial_loss"]
+    np.testing.assert_allclose(scalar.to_dense().numpy(), dense.to_dense().numpy(), rtol=0., atol=1e-11)
+
+
+def test_density_fit_scalar_cached_layout_reads_fresh_targets():
+    pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=20)
+    patch = (2, 0, 3)
+    fit = DensityFit(2, patches=(patch,), rdm_loss="scalar", initial_guess="previous", n_steps=0,
+                     contraction_opt="greedy", global_weight=0.)
+    for seed, bond in ((21, 2), (22, 3), (23, 2)):
+        step = qtn.MPO_rand(4, bond, dtype="complex128", seed=seed)
+        fitted, info = fit.run(state, step, return_info=True)
+        target = _normalized(step.to_dense() @ state.to_dense())
+        vector = _normalized(fitted.to_dense())
+        expected = np.linalg.norm(_density(vector, patch, 4) - _density(target, patch, 4)) ** 2
+        assert info["density_error"] == pytest.approx(expected, rel=0., abs=1e-12)
+        assert info["reused_loss_layout"] == (seed == 23)
+
+
+def test_density_fit_jax_lbfgs_compiles_readouts_on_first_fit(monkeypatch):
+    jax = pytest.importorskip("jax")
+    from pepsy.fitting import density as module
+
+    traces = {"target": 0, "candidate": 0}
+    target_readout = module._target_readout
+    loss_parts = module._loss_parts
+
+    def track(function, name):
+        def read(params, *args):
+            if isinstance(next(iter(params.values())), jax.core.Tracer):
+                traces[name] += 1
+            return function(params, *args)
+
+        return read
+
+    def make_readout(*args, **kwargs):
+        return track(target_readout(*args, **kwargs), "target")
+
+    def make_parts(*args, **kwargs):
+        parts, *other = loss_parts(*args, **kwargs)
+        return track(parts, "candidate"), *other
+
+    optimizer = Mock()
+    optimizer.return_value.run.side_effect = lambda params_init, loss_fn: Mock(
+        params=params_init, history=[], convergence_reason="test",
+    )
+    monkeypatch.setattr(module, "_target_readout", make_readout)
+    monkeypatch.setattr(module, "_loss_parts", make_parts)
+    monkeypatch.setattr(module, "GradientOptimizer", optimizer)
+
+    state = qtn.MPS_rand_state(3, 2, dtype="complex64", seed=10)
+    fit = DensityFit(2, patches=((0, 1),), solver="jax-lbfgs", n_steps=1,
+                     initial_guess="previous", contraction_opt="greedy")
+    for seed in (11, 12):
+        step = qtn.MPO_rand(3, 2, dtype="complex64", seed=seed)
+        fitted, info = fit.run(state, step, return_info=True)
+        assert fitted[0].data.dtype == np.dtype("complex128")
+        assert info["reused_loss_layout"] == (seed == 12)
+        assert traces == {"target": 1, "candidate": 1}
+
+
+def test_torch_lbfgs_reuses_replica_program_with_fresh_targets_and_weights(monkeypatch):
+    from pepsy.fitting import density
+
+    torch = pytest.importorskip("torch")
+    state = qtn.MPS_rand_state(8, 2, dtype="complex128", seed=61)
+    observable = qtn.MPO_product_operator([np.diag([1., -1.])] * state.L)
+    state.apply_to_arrays(torch.as_tensor)
+    observable.apply_to_arrays(torch.as_tensor)
+    options = dict(
+        patches=((1, 2), (3, 4), (5, 6)), initial_guess="previous", contraction_opt="greedy",
+        n_steps=2, solver="torch-lbfgs", observables=((observable, .2),),
+        solver_options={"lr": .4, "max_iter": 2, "line_search_fn": "strong_wolfe"},
+    )
+    fit = DensityFit(2, **options)
+    builds = []
+    trace = density._trace_replica_loss
+
+    def record(*args):
+        builds.append(True)
+        return trace(*args)
+
+    monkeypatch.setattr(density, "_trace_replica_loss", record)
+    for seed, rank, weight, expected_builds in ((62, 3, 1., 1), (63, 2, 2., 2), (64, 3, .7, 2)):
+        target = qtn.MPS_rand_state(8, rank, dtype="complex128", seed=seed)
+        target.apply_to_arrays(torch.as_tensor)
+        fit.density_weight = weight
+        fitted, info = fit.run(state, global_target=target, return_info=True)
+        dense, expected = DensityFit(2, density_weight=weight, rdm_loss="dense", **options).run(
+            state, global_target=target, return_info=True,
+        )
+        assert len(builds) == expected_builds
+        assert info["loss"] < info["initial_loss"]
+        for key in ("initial_loss", "loss", "density_error", "observable_error", "fidelity"):
+            assert info[key] == pytest.approx(expected[key], rel=0., abs=1e-11)
+        torch.testing.assert_close(fitted.to_dense(), dense.to_dense(), rtol=0., atol=1e-11)
+
+
+@pytest.mark.parametrize("batching", ["whole", "adaptive"])
+@pytest.mark.parametrize("solver", ["torch-lbfgs", "dmrg"])
+def test_density_fit_scalar_gate_batches_use_closed_cotengra_contractions(batching, solver, monkeypatch):
+    import cotengra as ctg
+
+    from pepsy.fitting._density_patch_batch import _PatchContractions
+    from pepsy.fitting.density import _read_sweep_densities
+    from pepsy.operators import CircuitLightCone
+
+    torch = pytest.importorskip("torch")
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    state.apply_to_arrays(torch.as_tensor)
+    x = np.array([[0., 1.], [1., 0.]])
+    half_x = np.cos(.2) * np.eye(2) - 1j * np.sin(.2) * x
+    gates = [(half_x, (0,))]
+    gates.extend((np.cos(angle) * np.eye(4) + 1j * np.sin(angle) * np.kron(x, x), sites)
+                 for angle, sites in zip((.31, .42, .25), ((5, 0), (4, 1), (3, 2))))
+    planner = ctg.GreedyOptimizer()
+    options = dict(patches=((5, 0), (4, 1, 3), tuple(range(state.L))), initial_guess="previous",
+                   contraction_opt=planner, n_steps=2, solver=solver)
+    run_options = dict(gates=gates, reference_max_bond=4, reference_mode="direct", return_info=True)
+    if batching == "whole":
+        run_options["gate_batching"] = "whole"
+    dense, dense_info = DensityFit(1, rdm_loss="dense", **options).run(state, **run_options)
+
+    read = DensityFit._read_mps_densities
+
+    def guard_dense_readout(readout):
+        def norm_only(candidate, supports, optimize):
+            assert supports == ()
+            return readout(candidate, supports, optimize)
+        return norm_only
+
+    def reject_lightcone(*args, **kwargs):
+        pytest.fail("Scalar gate fits should not form dense circuit RDMs.")
+
+    closed_contractions = []
+    contract = qtn.TensorNetwork.contract
+
+    def record(network, tags=..., *args, **kwargs):
+        if network.num_tensors == 4 * state.L:
+            assert tags is all and not network.outer_inds()
+            assert kwargs["optimize"] is planner
+            closed_contractions.append(network.num_tensors)
+        return contract(network, tags, *args, **kwargs)
+
+    monkeypatch.setattr(DensityFit, "_read_mps_densities", staticmethod(guard_dense_readout(read)))
+    monkeypatch.setattr("pepsy.fitting.density._read_sweep_densities", guard_dense_readout(_read_sweep_densities))
+    monkeypatch.setattr(CircuitLightCone, "_from_prepared_gates", reject_lightcone)
+    monkeypatch.setattr(_PatchContractions, "residuals", reject_lightcone)
+    monkeypatch.setattr(qtn.TensorNetwork, "contract", record)
+    scalar, info = DensityFit(1, **options).run(state, **run_options)
+
+    assert closed_contractions
+    if batching == "adaptive":
+        assert len(info["batches"]) > 1
+        assert info["gate_indices"] == dense_info["gate_indices"] == tuple(range(len(gates)))
+        pairs = [(batch["fit"], dense_batch["fit"])
+                 for batch, dense_batch in zip(info["batches"], dense_info["batches"], strict=True)]
+    else:
+        pairs = [(info, dense_info)]
+    for scalar_fit, dense_fit in pairs:
+        for key in ("initial_loss", "loss", "density_error", "fidelity"):
+            assert scalar_fit[key] == pytest.approx(dense_fit[key], rel=0., abs=1e-10)
+    fidelity = abs(np.vdot(scalar.to_dense().numpy(), dense.to_dense().numpy())) ** 2
+    assert fidelity == pytest.approx(1., abs=1e-11)
+
+
+def test_density_fit_scalar_gate_options_require_a_shared_reference():
+    state = qtn.MPS_computational_state("00", dtype="complex128")
+    gates = [(np.eye(2), (0,))]
+    fit = DensityFit(1, rdm_loss="scalar", contraction_opt="greedy", n_steps=0)
+
+    with pytest.raises(ValueError, match="requires an evolution MPO or a shared MPS reference"):
+        fit.run(state, gates=gates, reference_rdms=False)
+    with pytest.raises(ValueError, match="reference_check_max_bond requires rdm_loss='dense'"):
+        fit.run(state, gates=gates, reference_rdms=True, reference_check_max_bond=8, return_info=True)
+    warmup = DensityFit(1, rdm_loss="scalar", warmup_sweeps=1, contraction_opt="greedy")
+    with pytest.raises(ValueError, match="requires warmup_sweeps=0"):
+        warmup.run(state, gates=(), gate_batching="adaptive")
+
+
+@pytest.mark.parametrize("backend, traced", [("torch", False), ("torch", True), ("jax", True)])
+def test_batched_replica_traces_match_loop_value_and_gradient(backend, traced, monkeypatch):
+    from pepsy.backends.config import _ensure_dense_backend_dispatch
+    from pepsy.fitting import _density_objective as objective
+
+    state = qtn.MPS_rand_state(8, 2, dtype="complex128", seed=51)
+    reference = qtn.MPS_rand_state(8, 3, dtype="complex128", seed=52)
+    patches = ((1, 2), (3, 4), (6, 5))
+    if backend == "torch":
+        library = pytest.importorskip("torch")
+        convert = library.as_tensor
+        precision = nullcontext()
+    else:
+        library = pytest.importorskip("jax")
+        convert = library.numpy.asarray
+        precision = library.enable_x64()
+
+    _ensure_dense_backend_dispatch(backend)
+    with precision:
+        for network in (state, reference):
+            network.apply_to_arrays(convert)
+        candidate_cores, candidate_shell = qtn.pack(state)
+        fixed = objective._ReplicaWindows.from_state(reference, patches, "greedy")
+        target_cores, unpack_target = fixed.pack()
+        data = candidate_cores, target_cores, fixed.norm
+        map_calls = []
+        vmap = library.vmap
+
+        def record(*args, **kwargs):
+            map_calls.append(True)
+            return vmap(*args, **kwargs)
+
+        monkeypatch.setattr(library, "vmap", record)
+
+        def loss(core, candidate_cores, target_cores, norm, *, batch):
+            trial = qtn.unpack(candidate_cores, candidate_shell)
+            trial[3].modify(data=core)
+            windows = objective._ReplicaWindows.from_state(trial, patches, "greedy")
+            target_windows = tuple(map(unpack_target(target_cores, norm).window, patches))
+            pairs = tuple((windows.window(patch), target) for patch, target in zip(patches, target_windows))
+            if batch:
+                return sum(objective._replica_traces(pairs, "greedy", {}))
+            return sum(objective._replica_trace(left, right, "greedy") for left, right in pairs)
+
+        core = state[3].data
+        if backend == "torch":
+            core = core.detach().clone().requires_grad_()
+            unbatched = loss(core, *data, batch=False)
+            if traced:
+                def batched_loss(params, *args):
+                    return loss(params[0], *args, batch=True)
+
+                batched = objective._trace_replica_loss(batched_loss, (core,), data)(data)((core,))
+            else:
+                batched = loss(core, *data, batch=True)
+            values = [unbatched, batched]
+            gradients = [library.autograd.grad(value, core)[0].detach().numpy() for value in values]
+            values = [float(value.detach()) for value in values]
+        else:
+            unbatched, batched = [library.jit(library.value_and_grad(lambda x, b=batch: loss(x, *data, batch=b)))
+                                 for batch in (False, True)]
+            v1, g1 = unbatched(core)
+            v2, g2 = batched(core)
+            values, gradients = [v1, v2], [g1, g2]
+    assert map_calls
+    np.testing.assert_allclose(values[0], values[1], rtol=0., atol=2e-13)
+    np.testing.assert_allclose(gradients[0], gradients[1], rtol=0., atol=2e-12)
+
+
 def test_density_fit_local_only_accepts_batched_rdm_readouts():
     jnp = pytest.importorskip("jax.numpy")
     state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=57)
@@ -127,7 +471,7 @@ def test_density_fit_local_only_accepts_batched_rdm_readouts():
         matrices = [_density(vector, patch, 4) for patch in patches]
         return norm, jnp.stack(matrices) / norm
 
-    fit = DensityFit(1, patches=regions, global_weight=0, n_steps=3, contraction_opt="greedy")
+    fit = DensityFit(1, patches=regions, global_weight=0, n_steps=3, contraction_opt="greedy", rdm_loss="dense")
     fit._read_mps_densities = batched_read
     fitted, info = fit.run(state, mpo, return_info=True)
 
@@ -151,8 +495,9 @@ def test_density_fit_matches_dense_reference_on_geometry_patches():
     step = mpo.to_dense().copy()
     target = _normalized(step @ source)
 
-    fit = DensityFit(2, patches=patches, observables=[(operator, 1.5)],
-                     density_weight=6, n_steps=8)
+    global_weight, density_weight, observable_weight = .7, 6., 1.5
+    fit = DensityFit(2, patches=patches, observables=[(operator, observable_weight)],
+                     global_weight=global_weight, density_weight=density_weight, n_steps=8)
     fitted, info = fit.run(state, mpo, return_info=True)
     vector = fitted.to_dense().reshape(-1)
     density_error = np.mean([
@@ -160,16 +505,22 @@ def test_density_fit_matches_dense_reference_on_geometry_patches():
         for patch in patches
     ])
     dense_op = operator.to_dense()
-    observable_error = 1.5 * abs(np.vdot(vector, dense_op @ vector)
-                                 - np.vdot(target, dense_op @ target)) ** 2
+    evolved = step @ source
+    reference = np.vdot(evolved, dense_op @ evolved) / np.vdot(evolved, evolved)
+    observable_error = observable_weight * abs(np.vdot(vector, dense_op @ vector) - reference) ** 2
+    fidelity = abs(np.vdot(target, vector)) ** 2
 
     assert fitted.max_bond() <= 2
     assert fitted.site_tag_id == state.site_tag_id
     assert isinstance(fitted[0].data, np.ndarray)
     np.testing.assert_allclose(np.linalg.norm(vector), 1, atol=1e-12)
-    np.testing.assert_allclose(info["fidelity"], abs(np.vdot(target, vector)) ** 2, atol=1e-12)
+    np.testing.assert_allclose(info["fidelity"], fidelity, atol=1e-12)
     np.testing.assert_allclose(info["density_error"], density_error, atol=1e-12)
     np.testing.assert_allclose(info["observable_error"], observable_error, atol=1e-12)
+    np.testing.assert_allclose(
+        info["loss"], global_weight * (1. - fidelity) + density_weight * density_error + observable_error,
+        atol=1e-12,
+    )
     assert info["loss"] < info["initial_loss"] - 1e-5
     np.testing.assert_array_equal(state.to_dense(), source)
     np.testing.assert_array_equal(mpo.to_dense(), step)
@@ -288,21 +639,27 @@ def test_density_fit_runs_multiple_higher_order_mpo_steps(method):
                                    atol=1e-12)
 
 
-@pytest.mark.parametrize("method", ["L-BFGS-B", "trust-ncg"])
-def test_density_fit_torch_preserves_backend_and_fixed_rank(method):
+@pytest.mark.parametrize("method, dtype, expected", [
+    ("L-BFGS-B", "auto", "complex128"),
+    ("L-BFGS-B", None, "complex64"),
+    ("L-BFGS-B", "complex64", "complex64"),
+    ("trust-ncg", "auto", "complex64"),
+])
+def test_density_fit_torch_preserves_backend_and_fixed_rank(method, dtype, expected):
     torch = pytest.importorskip("torch")
     state = qtn.MPS_rand_state(4, 3, dtype="complex64", seed=95)
     state.apply_to_arrays(torch.as_tensor)
     mpo = qtn.MPO_rand(4, 2, dtype="complex64", seed=3)
-    fitted, info = DensityFit(2, n_steps=5, solver_options={"method": method}).run(
+    fitted, info = DensityFit(2, n_steps=5, solver_options={"method": method}, dtype=dtype).run(
         state, mpo, return_info=True,
     )
 
-    assert fitted[0].data.dtype == torch.complex64
+    assert fitted[0].data.dtype == getattr(torch, expected)
     assert fitted[0].data.device == state[0].data.device
     assert fitted.max_bond() <= 2
     assert info["loss"] < info["initial_loss"]
-    torch.testing.assert_close(fitted.to_dense().norm(), torch.tensor(1.0))
+    norm = fitted.to_dense().norm()
+    torch.testing.assert_close(norm, norm.new_tensor(1.0))
 
 
 def test_density_fit_recovers_global_fidelity_within_local_budget():

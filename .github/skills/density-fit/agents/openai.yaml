@@ -1,4 +1,4 @@
 interface:
   display_name: "DensityFit"
-  short_description: "Check DensityFit targets, solvers, and BCH MPOs"
-  default_prompt: "Use $density-fit to validate a DensityFit step, including its RDM targets and any BCH energy penalty."
+  short_description: "Check DensityFit targets, contractions, and solvers"
+  default_prompt: "Use $density-fit to validate a DensityFit step, including its patch contractions, solver, and any BCH energy penalty."

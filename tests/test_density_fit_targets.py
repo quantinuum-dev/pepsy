@@ -167,7 +167,9 @@ def test_density_fit_gate_list_uses_mapped_sites_and_independent_reference(adjoi
 
     fit = DensityFit(2, mapper=mapper, patches=coordinate_patches, n_steps=0,
                      initial_guess="previous", contraction_opt="greedy")
-    fitted, info = fit.run(state, gates=coordinate_gates, reference_max_bond=8, adjoint=adjoint, return_info=True)
+    fitted, info = fit.run(
+        state, gates=coordinate_gates, reference_rdms=False, reference_max_bond=8, adjoint=adjoint, return_info=True,
+    )
 
     assert fit.patches == patches
     assert fitted.max_bond() <= 2
@@ -179,7 +181,7 @@ def test_density_fit_gate_list_uses_mapped_sites_and_independent_reference(adjoi
     assert info["local_target_source"] == "circuit_lightcone"
     assert info["global_target_source"] == "compressed_reference"
 
-    _, local = fit.run(state, gates=coordinate_gates, adjoint=adjoint, return_info=True)
+    _, local = fit.run(state, gates=coordinate_gates, reference_rdms=False, adjoint=adjoint, return_info=True)
     assert local["density_error"] == pytest.approx(error, abs=2e-12)
     assert "fidelity" not in local
 
@@ -196,7 +198,7 @@ def test_density_fit_replays_wide_gates_with_declared_axis_order():
     exact = _evolve(state.to_dense().ravel(), gates, state.L)
     fit = DensityFit(4, patches=((4, 0, 1), (2,)), n_steps=0, contraction_opt="greedy")
 
-    result, info = fit.run(state, gates=gates, reference_max_bond=4, return_info=True)
+    result, info = fit.run(state, gates=gates, reference_rdms=False, reference_max_bond=4, return_info=True)
 
     assert abs(np.vdot(exact, result.to_dense().ravel()))**2 == pytest.approx(1., abs=2e-12)
     assert info["initial_fidelity"] == pytest.approx(1., abs=2e-12)
@@ -301,7 +303,7 @@ def test_density_fit_rejects_inconsistent_evolution_or_map():
         fit.run(state, gates=[], reference_max_bond=2, global_target=state)
     with pytest.raises(ValueError, match="same number of sites"):
         fit.run(qtn.MPS_computational_state("00"), gates=[])
-    with pytest.raises(TypeError, match="require an MPS"):
+    with pytest.raises(TypeError, match="requires an open-boundary bosonic MatrixProductState"):
         fit.run(qtn.MPO_identity(4), gates=[])
     with pytest.raises(ValueError, match="outside the mapper"):
         fit.run(state, gates=[(np.eye(2), ((2, 0),))])
@@ -320,7 +322,7 @@ def test_joint_dmrg_sweeps_match_dense_mps_cost(evolution, monkeypatch):
     patches = ((3, 0), (4, 1, 2), (5,))
     if evolution == "gates":
         gates = _circuit()
-        run_options = {"gates": gates, "reference_max_bond": 4}
+        run_options = {"gates": gates, "reference_rdms": False, "reference_max_bond": 4}
         exact = _evolve(before, gates, 6)
         reference = build_mps_reference(state, gates, max_bond=4, contraction_opt="greedy").to_dense().ravel()
     else:
@@ -618,7 +620,7 @@ def test_density_fit_uses_one_capped_gate_reference_for_both_losses(mode, monkey
         state, gates, max_bond=4, mode=mode, contraction_opt="greedy", return_info=True,
     )
     target = reference.to_dense().ravel()
-    result, info = fit.run(state, gates=gates, reference_rdms=True, reference_mode=mode, return_info=True)
+    result, info = fit.run(state, gates=gates, gate_batching="whole", reference_mode=mode, return_info=True)
 
     np.testing.assert_array_equal(state.to_dense().ravel(), before)
     assert result.max_bond() == 1
@@ -661,10 +663,19 @@ def test_density_fit_uses_one_capped_gate_reference_for_both_losses(mode, monkey
     np.testing.assert_allclose(checked.to_dense(), result.to_dense(), atol=2e-12)
 
 
-def test_gate_reference_reports_final_compression_without_replay_events():
+def test_gate_reference_reports_final_compression_without_replay_events(monkeypatch):
     state = qtn.MPS_rand_state(6, 3, dtype="complex128", seed=60)
+    norm = qtn.MatrixProductState.norm
+    optimizers = []
+
+    def record_norm(mps, *args, **kwargs):
+        optimizers.append(kwargs.get("optimize"))
+        return norm(mps, *args, **kwargs)
+
+    monkeypatch.setattr(qtn.MatrixProductState, "norm", record_norm)
     reference, info = build_mps_reference(state, [], max_bond=2, contraction_opt="greedy", return_info=True)
 
+    assert optimizers == ["greedy"]
     fidelity = abs(np.vdot(state.to_dense().ravel(), reference.to_dense().ravel()) / state.norm())**2
     assert reference.max_bond() == 2
     assert info["local_fidelities"] == ()
@@ -683,7 +694,7 @@ def test_density_fit_whole_block_replay_fidelity_is_invariant_under_small_gauge_
     loss = 6e-7
     gate = np.sqrt(1. - loss) * np.eye(4) + 1j * np.sqrt(loss) * flip_pair
     fit = DensityFit(1, solver="dmrg", n_steps=0, contraction_opt="greedy")
-    options = dict(gates=[(gate, (0, 1))], reference_rdms=True, reference_mode="direct",
+    options = dict(gates=[(gate, (0, 1))], gate_batching="whole", reference_mode="direct",
                    reference_max_bond=1, return_info=True)
 
     _, ordinary = fit.run(state, **options)
@@ -716,7 +727,7 @@ def test_density_fit_adaptive_retries_first_rejected_gate_after_fit(mode, monkey
 
     monkeypatch.setattr(MpsOptimizer, "run", record_replay_options)
     mode_options = {} if mode is None else {"reference_mode": mode}
-    result, info = fit.run_adaptive(state, iter(gates), return_info=True, **mode_options)
+    result, info = fit.run(state, gates=iter(gates), gate_batching="adaptive", return_info=True, **mode_options)
     first, last = info["batches"]
     assert first["reference_replay"]["mode"] == (mode or "dmrg")
     assert replay_options == [(1, "guess-src") if mode is None else (None, None)] * 4
@@ -784,33 +795,35 @@ def test_density_fit_adaptive_ignores_roundoff_for_exact_replay(dtype, backend, 
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
 def test_density_fit_adaptive_limits_product_of_local_fidelities(dtype):
     state = qtn.MPS_computational_state("00", dtype=dtype)
-    local_loss = 6e-7
-    atol = max(2e-12, np.finfo(dtype).eps / 2)
+    local_loss = 2e-6
+    atol = max(2e-12, 2 * np.finfo(dtype).eps)
     x = np.array([[0., 1.], [1., 0.]])
     weak_gate = np.sqrt(1. - local_loss) * np.eye(4) + 1j * np.sqrt(local_loss) * np.kron(x, x)
-    gates = [(weak_gate, (0, 1)), (weak_gate, (0, 1))]
+    gates = [(weak_gate, (0, 1))] * 3
     fit = DensityFit(1, patches=((0, 1),), solver="dmrg", n_steps=0, contraction_opt="greedy")
     options = dict(reference_max_bond=1, reference_mode="direct", return_info=True)
 
-    _, info = fit.run_adaptive(state, gates, **options)
+    _, info = fit.run(state, gates=gates, **options)
     first, second = info["batches"]
-    assert info["max_batch_infidelity"] == 1e-6
-    assert first["gate_indices"] == (0,)
-    assert second["gate_indices"] == (1,)
+    assert info["max_batch_infidelity"] == 5e-6
+    assert info["min_local_fidelity"] == 0.999995
+    assert first["gate_indices"] == (0, 1)
+    assert second["gate_indices"] == (2,)
     first_replay = first["reference_replay"]
     assert first_replay["next_gate_fidelity"] > info["min_local_fidelity"]
     assert first_replay["next_batch_infidelity"] > info["max_batch_infidelity"]
-    expected_trial_loss = local_loss * (2. - local_loss)
+    expected_trial_loss = 1. - (1. - local_loss)**3
     assert first_replay["next_batch_infidelity"] == pytest.approx(expected_trial_loss, abs=atol)
     for batch in (first, second):
         replay = batch["reference_replay"]
-        assert replay["cumulative_fidelity"] == pytest.approx(1. - local_loss, abs=atol)
-        assert replay["cumulative_infidelity"] == pytest.approx(local_loss, abs=atol)
+        expected_fidelity = (1. - local_loss)**len(batch["gate_indices"])
+        assert replay["cumulative_fidelity"] == pytest.approx(expected_fidelity, abs=atol)
+        assert replay["cumulative_infidelity"] == pytest.approx(1. - expected_fidelity, abs=atol)
     assert second["reference_replay"]["next_batch_infidelity"] is None
 
-    _, relaxed = fit.run_adaptive(state, gates, max_batch_infidelity=2e-6, **options)
+    _, relaxed = fit.run_adaptive(state, gates, max_batch_infidelity=7e-6, **options)
     batch, = relaxed["batches"]
-    assert batch["gate_indices"] == (0, 1)
+    assert batch["gate_indices"] == (0, 1, 2)
     assert batch["reference_replay"]["cumulative_infidelity"] == pytest.approx(expected_trial_loss, abs=atol)
 
 
@@ -832,7 +845,7 @@ def test_density_fit_adaptive_cupy_rechecks_real_loss_near_roundoff(sites):
     options = dict(reference_mode="direct", reference_max_bond=1, return_info=True)
 
     with pytest.raises(ValueError, match="Gate 0 fails the replay fidelity limits"):
-        fit.run_adaptive(state, [(gate, sites)], **options)
+        fit.run_adaptive(state, [(gate, sites)], max_batch_infidelity=1e-6, **options)
 
     _, info = fit.run_adaptive(state, [(gate, sites)], max_batch_infidelity=2e-6, **options)
     batch, = info["batches"]
@@ -859,8 +872,8 @@ def test_density_fit_adaptive_mountain_order_preserves_diagonal_and_nondiagonal_
     gates = [(zz, (4, 0)), (zz, (0, 1)), (x, (0,)), (zz, (3, 0)), (zz, (4, 2)), (x, (4,))]
     fit = DensityFit(4, patches=((4, 0, 2),), solver="dmrg", n_steps=0, contraction_opt="greedy")
 
-    result, info = fit.run_adaptive(state, gates, gate_order="mountain", reference_mode="direct", adjoint=adjoint,
-                                    return_info=True)
+    result, info = fit.run(state, gates=gates, gate_batching="adaptive", gate_order="mountain",
+                           reference_mode="direct", adjoint=adjoint, return_info=True)
     indices = info["gate_indices"]
     assert sorted(indices) == list(range(len(gates)))
     assert len(info["batches"]) == 1
@@ -876,6 +889,20 @@ def test_density_fit_adaptive_mountain_order_preserves_diagonal_and_nondiagonal_
         directed = gates
     exact = _evolve(vec, directed, state.L)
     assert abs(np.vdot(exact / np.linalg.norm(exact), result.to_dense().ravel())) ** 2 == pytest.approx(1., abs=2e-12)
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    ({"gate_batching": "per-gate"}, "gate_batching must be"),
+    ({"gate_batching": "adaptive"}, "requires gates"),
+    ({"gate_batching": "adaptive", "gates": (), "rdm_targets": {}}, "builds full-chain batch targets"),
+    ({"gate_batching": "adaptive", "gates": (), "reference_rdms": False}, "Use whole-block batching"),
+    ({"gate_batching": "whole", "gates": (), "gate_order": "mountain"}, "require gate_batching='adaptive'"),
+])
+def test_density_fit_rejects_incompatible_gate_batching_options(options, message):
+    state = qtn.MPS_computational_state("00", dtype="complex128")
+    fit = DensityFit(1, contraction_opt="greedy")
+    with pytest.raises(ValueError, match=message):
+        fit.run(state, **options)
 
 
 @pytest.mark.parametrize("mode", ["direct", "dmrg"])
@@ -896,7 +923,7 @@ def test_density_fit_replays_wide_gate_with_custom_site_tags(mode, adaptive):
     if adaptive:
         result = fit.run_adaptive(state, [(gate, support)], reference_mode=mode, gate_order="mountain", adjoint=True)
     else:
-        result = fit.run(state, gates=[(gate, support)], reference_rdms=True, reference_mode=mode, adjoint=True)
+        result = fit.run(state, gates=[(gate, support)], gate_batching="whole", reference_mode=mode, adjoint=True)
 
     expected = _evolve(before, [(gate.conj().T, sites)], state.L)
     fidelity = abs(np.vdot(expected / np.linalg.norm(expected), result.to_dense().ravel())) ** 2
@@ -924,7 +951,7 @@ def test_density_fit_default_seed_directly_compresses_mps_reference(automatic):
 
     target_options = {"reference_max_bond": 4} if automatic else {"global_target": reference}
     fit = DensityFit(2, patches=patches, n_steps=0, contraction_opt="greedy")
-    result, info = fit.run(state, gates=gates, return_info=True, **target_options)
+    result, info = fit.run(state, gates=gates, reference_rdms=False, return_info=True, **target_options)
 
     assert result.max_bond() == 2
     np.testing.assert_allclose(result.to_dense().ravel(), expected, atol=2e-12)
@@ -996,7 +1023,7 @@ def test_cupy_density_fit_keeps_preparation_on_cuda(autodiff_backend, density_mp
     else:
         state = qtn.MPS_rand_state(6, 2, dtype=dtype, seed=27)
         gates = [(cp.asarray(gate, dtype=dtype), support) for gate, support in _circuit()]
-        run_options = {"gates": gates, "reference_max_bond": 4}
+        run_options = {"gates": gates, "reference_rdms": False, "reference_max_bond": 4}
         patches, chi = ((0, 3), (1, 4)), 2
     state.apply_to_arrays(cp.asarray)
     device = state[0].data.__dlpack_device__()
@@ -1044,13 +1071,22 @@ def test_cupy_density_fit_keeps_preparation_on_cuda(autodiff_backend, density_mp
 
 
 @pytest.mark.parametrize("mpo_input", [False, True])
-def test_compressed_reference_preserves_source_and_order(mpo_input):
+def test_compressed_reference_preserves_source_and_order(mpo_input, monkeypatch):
     state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=13)
     before = state.to_dense().copy()
     if mpo_input:
         operator = qtn.MPO_rand(6, 2, dtype="complex128", seed=19)
         original_operator = operator.to_dense().copy()
+        gate_with_submpo = qtn.MatrixProductState.gate_with_submpo_
+        optimizers = []
+
+        def record_compression(mps, *args, **kwargs):
+            optimizers.append(kwargs.get("optimize"))
+            return gate_with_submpo(mps, *args, **kwargs)
+
+        monkeypatch.setattr(qtn.MatrixProductState, "gate_with_submpo_", record_compression)
         reference = build_mps_reference(state, mpo=operator, max_bond=4, contraction_opt="greedy")
+        assert optimizers == ["greedy"]
         exact = original_operator @ before
         np.testing.assert_array_equal(operator.to_dense(), original_operator)
     else:
@@ -1171,6 +1207,38 @@ def test_mpo_local_targets_survive_independent_mps_reference():
     expected = np.mean([np.linalg.norm(_rdm(vector, p, 4) - _rdm(target.ravel(), p, 4)) ** 2 for p in patches])
     assert info["density_error"] == pytest.approx(expected, abs=1e-12)
     assert info["local_target_source"] == "evolution_mpo"
+
+
+@pytest.mark.parametrize("patches", [(), ((3, 0),)])
+def test_mpo_weighted_expectation_keeps_all_layers_with_capped_reference(patches, monkeypatch):
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=43)
+    step = qtn.MPO_rand(4, 2, dtype="complex128", seed=44)
+    z = np.diag([1., -1.])
+    observable = qtn.MPO_product_operator((z, np.eye(2), np.eye(2), z))
+    weight, fixed_weight, fixed_reference = .7, .3, -.4
+    fit = DensityFit(2, patches=patches, initial_guess="previous", solver="dmrg", n_steps=0,
+                     observables=((observable, weight), (observable, fixed_weight, fixed_reference)),
+                     contraction_opt="greedy")
+    contract = qtn.TensorNetwork.contract
+    layered_calls = []
+
+    def track_contraction(network, tags=all, *args, **kwargs):
+        if network.num_tensors == 5 * state.L:
+            layered_calls.append((tags, kwargs.get("optimize")))
+        return contract(network, tags, *args, **kwargs)
+
+    monkeypatch.setattr(qtn.TensorNetwork, "contract", track_contraction)
+    result, info = fit.run(state, step, reference_max_bond=1, return_info=True)
+
+    evolved = (step.to_dense() @ state.to_dense()).ravel()
+    dense_observable = observable.to_dense()
+    expected = np.vdot(evolved, dense_observable @ evolved) / np.vdot(evolved, evolved)
+    fitted = result.to_dense().ravel()
+    measured = np.vdot(fitted, dense_observable @ fitted)
+    error = weight * abs(expected - measured)**2 + fixed_weight * abs(fixed_reference - measured)**2
+    assert info["global_target_source"] == "compressed_reference"
+    assert info["observable_error"] == pytest.approx(error, abs=2e-12)
+    assert layered_calls == [(all, fit.contraction_opt)]
 
 
 def test_independent_target_gradient_matches_finite_difference(monkeypatch):

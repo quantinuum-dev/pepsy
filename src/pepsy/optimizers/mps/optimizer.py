@@ -118,8 +118,10 @@ from ...fitting.local import FIT
 from ..._internal.cutoff import dtype_auto_cutoff, resolve_fit_rtol
 from ..._internal.random import fit_random_array
 from ..._internal.quimb import (
+    quimb_1d_compression_function,
     quimb_1d_compression_method_available as _quimb_compression_method_available,  # noqa: F401
     quimb_1d_compression_cutoff_mode as _quimb_compression_cutoff_mode,
+    quimb_callable_option_supported,
     run_seeded_quimb as _run_seeded_quimb,
     quimb_fit_guess_method,
     require_quimb_1d_compression_method as _require_quimb_compression_method,
@@ -545,8 +547,6 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             # product-state bonds. Match the dense-gate path and let the
             # projector fit run without that gauge.
             opts["canonize"] = False
-        if method == "direct":
-            return opts
         # Quimb's ``auto`` paths already choose their own contraction tree.
         # Only forward an explicit optimizer so this wrapper does not turn a
         # harmless default into an unsupported nested contraction option.
@@ -557,6 +557,11 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             "auto",
             "auto-hq",
         }:
+            return opts
+        if method == "direct" and (
+            self.backend not in {"numpy", "jax", "torch", "cupy"}
+            or not quimb_callable_option_supported(quimb_1d_compression_function(method), "optimize")
+        ):
             return opts
         opts["optimize"] = optimize
         return opts

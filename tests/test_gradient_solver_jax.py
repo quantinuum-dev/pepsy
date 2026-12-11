@@ -18,6 +18,50 @@ def test_native_jax_rejects_nonfinite_gradient():
         )
 
 
+@pytest.mark.parametrize("options, reason", [
+    ({"ftol_rel": 0., "xtol_rel": 2.1}, "gradient_tol"),
+    ({"lr": .1, "ftol_rel": .9, "gtol": 0.}, "ftol"),
+])
+def test_jax_lbfgs_accepts_density_fit_tolerance_aliases(options, reason):
+    pytest.importorskip("optax")
+    result = GradientOptimizer(
+        solver="jax-lbfgs", n_steps=3, options=options,
+    ).run(params_init={"x": jnp.array(1.)}, loss_fn=lambda p: p["x"] ** 2)
+
+    assert result.convergence_reason == reason
+    if reason == "gradient_tol":
+        assert result.final_loss == 1.
+    else:
+        assert 0. < result.final_loss < 1.
+
+
+def test_jax_lbfgs_reuses_compilation_with_fresh_target_and_step_budget():
+    pytest.importorskip("optax")
+    traces = []
+
+    def loss(params, target):
+        traces.append(target.shape)
+        return jnp.sum((params["x"] - target) ** 2)
+
+    initial = {"x": jnp.zeros(1)}
+    options = {"lr": .25, "scan_steps": 1, "gtol": 0., "min_steps": 2}
+
+    def run(target, steps):
+        objective = gradient._LossWithData(loss, (jnp.asarray([target]),))
+        return GradientOptimizer(solver="jax-lbfgs", n_steps=steps, options=options).run(
+            params_init=initial, loss_fn=objective,
+        )
+
+    first = run(1.25, 1)
+    trace_count = len(traces)
+    second = run(-2., 2)
+
+    assert trace_count > 0 and len(traces) == trace_count
+    assert len(first.history) == 1 and len(second.history) == 2
+    assert first.params["x"][0] > 0. and second.params["x"][0] < 0.
+    assert second.final_loss == pytest.approx(float((second.params["x"][0] + 2.) ** 2))
+
+
 def test_native_jax_invalid_loss_does_not_update_parameters():
     pytest.importorskip("optax")
     result = GradientOptimizer(

@@ -1,6 +1,6 @@
 ---
 name: density-fit
-description: 'Implement, review, or profile Pepsy DensityFit workflows for MPS and density MPO evolution, exact patch RDMs, BCH energy MPOs and observable penalties, contraction paths, and weighted or constrained solvers.'
+description: 'Implement, review, or profile Pepsy DensityFit workflows for MPS and density MPO evolution, exact patch RDMs and scalar losses, BCH and observable MPOs, contraction paths, and weighted or constrained solvers.'
 ---
 
 # DensityFit
@@ -85,3 +85,48 @@ for changes to reference replay or chain layouts.
   or `tests/test_lightcone_backends.py`. For changed numerical behavior,
   run the affected selection with `python -m pytest -q -o addopts=''`
   and include the appropriate dense and backend checks.
+
+## Scalar patch losses and gate batching
+
+- The default `rdm_loss="auto"` selects scalar contractions for pure MPS
+  gradient and DMRG fits with an evolution MPO or shared MPS reference and
+  `warmup_sweeps=0`. Set `rdm_loss="dense"` to benchmark matrix readouts.
+- Pass the full gate list to `DensityFit.run` for adaptive batching. Each
+  new gate must preserve the local and cumulative replay fidelity floor
+  of 0.999995. Use `gate_batching="whole"` for one shared reference or
+  `reference_rdms=False` for exact circuit patch targets.
+- Keep $W|\psi\rangle$ layered. Evaluate the Frobenius loss from the two
+  purities and cross trace. Trace within each copy outside the patch and
+  exchange bra connections inside it. Each network is closed and uses the
+  fit's Cotengra planner. Reuse fixed target purities and traced exteriors
+  within the fit. In DMRG, use the directional boundaries and open only the
+  active bra core when computing a gradient. Keep external MPO expectations
+  as a single five-layer contraction and retain separate global, patch, and
+  observable weights.
+- For Torch L-BFGS, reuse the traced operations chosen by Cotengra across
+  compatible evolution fits. Bind fresh targets at each fit and prepare
+  target-only intermediates outside optimizer closures. Check the loss and
+  gradient against dense partial traces on a small complex case.
+- Batch replica contractions only when index connectivity, operand order,
+  and shapes match. Retain the scalar Cotengra path and use `torch.vmap`
+  or `jax.vmap` on the fit's device. Keep sliced trees on their scalar
+  paths. Measure compile and warm value-and-gradient time separately.
+- Reuse one `DensityFit` for repeated steps. Pass target tensors and weights
+  as runtime inputs so native JAX L-BFGS can reuse its compiled line-search
+  scan and first-fit readouts across compatible fits. Start each fit with
+  fresh optimizer state.
+- DensityFit L-BFGS defaults to 500 steps in `complex128` with `ftol=1e-12`
+  and `gtol=1e-9`. Use `dtype=None` to infer precision from the inputs.
+  For native Torch, `max_iter` controls the inner iterations. Either the
+  relative loss check or gradient tolerance can end the outer solve.
+  Count objective evaluations when comparing line searches.
+  [Batched L-BFGS measurements](../../../docs/development/notes/2026-12-11-density-fit-batched-lbfgs.md)
+- Count both the number of connected supports and their MPS chain spans.
+  Fixed-rank sitewise work grows with span. The eight-layer target purity
+  can carry $(\chi\kappa)^4$ elements across a virtual cut. Report cold path
+  search and warm fit times separately along with bond ranks, peak memory,
+  line-search settings, and the change in loss.
+- If Torch L-BFGS stalls with `initial_guess="previous"`, compare a
+  normalized right-canonical copy at the same rank and verify the initial
+  physical loss. Measure step size and inner iterations on that seed.
+  [Square-lattice measurements](../../../docs/development/notes/2026-12-11-density-fit-scalar-grids.md)

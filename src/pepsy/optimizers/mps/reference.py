@@ -48,12 +48,15 @@ def _reference_context(state):
     return nullcontext()
 
 
-def _normalize_reference(state):
+def _normalize_reference(state, contraction_opt):
     state.exponent = 0.
-    norm = float(abs(state.norm()))
-    if not isfinite(norm) or norm <= 0:
+    norm = abs(state.norm(optimize=contraction_opt))
+    value = float(norm)
+    if not isfinite(value) or value <= 0:
         raise ValueError("The global reference must have finite positive norm.")
-    state.normalize()
+    # Reuse the validated norm so Quimb does not contract it again with its own planner.
+    last = state[-1]
+    last.modify(data=last.data / norm)
 
 
 def _reference_overlap_fidelity(candidate, target, optimize, *, roundoff):
@@ -139,7 +142,7 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
                 before_final_cap = result.copy()
                 before_final_cap.exponent = 0.
             result.compress(max_bond=max_bond, cutoff=0.)
-        _normalize_reference(result)
+        _normalize_reference(result, contraction_opt)
         if not return_info:
             return result
         final_cap_fidelity = None
@@ -238,7 +241,7 @@ def _build_mps_reference_prefix(state, gates, *, max_bond, mode, contraction_opt
             accepted += 1
         else:
             reference = optimizer.p
-        _normalize_reference(reference)
+        _normalize_reference(reference, contraction_opt)
     return reference, accepted, {
         "mode": mode,
         "max_bond": max_bond,

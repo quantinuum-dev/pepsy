@@ -76,7 +76,7 @@ energy.apply_to_arrays(infer_backend_converter_from_sample(psi[0].data))
 e0 = float(qtn.expec_TN_1D(psi.H, energy, psi).real)
 fit = DensityFit(chi, solver="dmrg", n_steps=4, observables=((energy, energy_weight, e0),))
 for _ in range(n_time_steps):
-    psi, info = fit.run(psi, gates=gates, reference_max_bond=2 * chi, return_info=True)
+    psi, info = fit.run(psi, gates=gates, reference_rdms=False, reference_max_bond=2 * chi, return_info=True)
 ```
 
 The finite-order effective energy is approximately conserved by the

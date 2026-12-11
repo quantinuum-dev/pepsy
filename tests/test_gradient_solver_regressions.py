@@ -34,6 +34,64 @@ def test_native_torch_rejects_nonfinite_gradient(solver):
         )
 
 
+@pytest.mark.parametrize("min_steps", [0, 3])
+def test_torch_lbfgs_stops_at_its_initial_gradient_tolerance(min_steps):
+    result = GradientOptimizer(solver="torch-lbfgs", n_steps=500, options={"min_steps": min_steps}).run(
+        params_init={"x": torch.tensor(0., dtype=torch.float64)},
+        loss_fn=lambda p: p["x"].square(),
+    )
+    assert result.convergence_reason == "gradient_tol"
+    assert len(result.history) == max(1, min_steps)
+    assert result.final_loss == 0.
+
+
+@pytest.mark.parametrize("key", ["gtol", "xtol_rel"])
+def test_torch_lbfgs_uses_gradient_tolerance_and_respects_native_override(key):
+    initial = {"x": torch.tensor(1., dtype=torch.float64)}
+
+    def loss(params):
+        return params["x"].square()
+
+    loose = GradientOptimizer(solver="torch-lbfgs", n_steps=2, options={key: 2.1}).run(
+        params_init=initial, loss_fn=loss,
+    )
+    assert loose.convergence_reason == "gradient_tol"
+    assert loose.final_loss == 1.
+
+    strict = GradientOptimizer(
+        solver="torch-lbfgs", n_steps=2, options={key: 2.1, "tolerance_grad": 0.},
+    ).run(params_init=initial, loss_fn=loss)
+    assert strict.final_loss < loose.final_loss
+
+
+@pytest.mark.parametrize("key", ["ftol", "ftol_rel"])
+def test_torch_lbfgs_relative_loss_tolerance_stops_outer_updates(key):
+    initial = {"x": torch.tensor(1., dtype=torch.float64)}
+
+    def loss(params):
+        return params["x"].square()
+
+    def solve(tolerance):
+        return GradientOptimizer(
+            solver="torch-lbfgs", n_steps=4, options={"lr": .1, "max_iter": 1, key: tolerance},
+        ).run(params_init=initial, loss_fn=loss)
+
+    loose, disabled = solve(.2), solve(0.)
+    assert loose.convergence_reason == "ftol"
+    assert loose.final_loss == pytest.approx(.81)
+    assert disabled.history[1] == pytest.approx(.81)
+    assert disabled.final_loss < loose.final_loss
+
+
+def test_torch_lbfgs_checks_gradient_before_accepting_ftol():
+    with pytest.raises(FloatingPointError, match="gradient"):
+        GradientOptimizer(solver="torch-lbfgs", n_steps=3,
+                          options={"lr": 2., "max_iter": 1, "ftol": 2.}).run(
+            params_init={"x": torch.tensor(1., dtype=torch.float64)},
+            loss_fn=lambda p: p["x"].sqrt(),
+        )
+
+
 @pytest.mark.parametrize("solver", ["nlopt", "fd-nlopt"])
 @pytest.mark.parametrize("invalid", ["vector", "complex"])
 def test_nlopt_does_not_swallow_loss_contract_errors(solver, invalid):

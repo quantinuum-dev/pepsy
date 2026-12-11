@@ -28,9 +28,19 @@ patch versions remain compatible.
 
 - **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
   geometry-aware patch density matrices, and selected observable penalties.
-  Reuse ordinary FIT, Cotengra contraction paths, and compiled JAX host-solver
-  derivatives across compatible steps. Share partial left and right
-  contractions across MPS patch readouts by default.
+  Reuse ordinary FIT, Cotengra contraction paths, compiled JAX host-solver
+  derivatives, and the native JAX L-BFGS scan across compatible steps.
+  Keep recent tensor layouts available across adaptive batches. Share
+  partial left and right contractions across MPS patch readouts by default.
+  Default to the scalar Frobenius objective for pure MPS gradient and DMRG
+  fits with evolution-derived tensor-network targets and no warm-up. Keep
+  two-copy networks closed and reuse the Torch L-BFGS contraction program
+  across compatible fits with fresh targets.
+  `rdm_loss="dense"` selects matrix readouts explicitly.
+  Batch matching scalar contractions with `torch.vmap` and `jax.vmap` by
+  default on CPU and accelerators. Default L-BFGS fits to 500 steps in
+  complex128 and apply the fit's loss and gradient tolerances to both native
+  solvers. Compile JAX L-BFGS readouts on the first fit for a layout.
   Add a 1D transverse-field Ising
   comparison against global FIT and exact propagation, with trust-region
   refiners and optional Hessian-vector product budgets. Add a local-first
@@ -70,8 +80,10 @@ patch versions remain compatible.
   solver when every objective term is disabled. Batch RDM validation and
   Hermitian-basis conversion on the array backend, reuse overlapping
   one-site window layers, and refine feasible fits under explicit bounds.
-  Use Pepsy's standard contraction search settings and persist the default
-  DensityFit planner's paths across runs.
+  Search 256 trials in parallel with Pepsy's default DensityFit contraction
+  planner and persist the resulting paths across runs.
+  Keep weighted observable targets on the exact MPO-applied MPS when using
+  a capped reference for global overlap.
   Accept `OneDMap` for coordinate supports, unitary `gates=` in `DensityFit.run`,
   and an optional capped global reference from either evolution input.
   Default gate references to one-site DMRG replay with `guess-src` initialization.
@@ -79,8 +91,11 @@ patch versions remain compatible.
   RDM targets. Default its cap to four times the fit cap and report local
   replay compression fidelities for DMRG and direct replay. An optional
   larger-cap replay reports the change in overlap and patch RDM targets.
-  Add adaptive DensityFit gate batches with a local replay fidelity floor
-  and a cumulative batch infidelity budget of `1e-6` by default.
+  Default full gate lists in `DensityFit.run` to adaptive batching with a
+  local and cumulative replay fidelity floor of `0.999995`. Use
+  `gate_batching="whole"` to fit once or `reference_rdms=False` for exact
+  circuit patch targets. Default to closed scalar patch contractions on
+  gradient and DMRG fits with shared MPS references.
   Check single-precision replay near the fidelity limits using double-precision
   overlaps. Establish a canonical starting norm for whole-block and adaptive
   replay on NumPy and CuPy.

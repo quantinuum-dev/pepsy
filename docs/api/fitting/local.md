@@ -46,7 +46,14 @@ from pepsy.fitting import DensityFit
 # psi is a dense open-boundary MPS.
 W = H.exp(-1j * dt, order=3).to_mpo()
 O_mpo = O.to_mpo()
-fit = DensityFit(max_bond=32, patch_size=3, observables=[(O_mpo, 1.0)])
+lambda_global, lambda_rdm, lambda_ext = 1.0, 4.0, 2.0
+fit = DensityFit(
+    max_bond=32,
+    patch_size=3,
+    global_weight=lambda_global,
+    density_weight=lambda_rdm,
+    observables=[(O_mpo, lambda_ext)],
+)
 for _ in range(n_steps):
     psi, info = fit.run(psi, W, return_info=True)
     measured = qtn.expec_TN_1D(psi.H, O_mpo, psi).real
@@ -57,17 +64,27 @@ the objective is
 
 $$
 \mathcal L(v)=
-{\color{blue}\gamma\bigl(1-|\langle\phi|v\rangle|^2\bigr)}
-+{\color{purple}\frac{\lambda}{|\mathcal A|}\sum_{A\in\mathcal A}
+{\color{blue}\lambda_{\rm global}\bigl(1-|\langle\phi|v\rangle|^2\bigr)}
++{\color{purple}\frac{\lambda_{\rm RDM}}{|\mathcal A|}\sum_{A\in\mathcal A}
     \|\rho_A(\phi)-\rho_A(v)\|_F^2}
-+\sum_j w_j|g_j-\langle G_j\rangle_v|^2.
++\sum_j \lambda_{{\rm ext},j}\,|g_j-\langle v|G_j|v\rangle|^2.
 $$
 
-Here $\gamma$ is `global_weight` (default one), $\lambda$ is `density_weight`,
-and `observables` holds the MPOs $G_j$ and their nonnegative weights. Use
-`(mpo, weight)` to set $g_j=\langle G_j\rangle_\phi$ from the post-step target.
-Use `(mpo, weight, reference)` to supply a fixed $g_j$, for example the
-initial energy for an entire trajectory. `run` and `observables` accept
+Set $\lambda_{\rm global}$ with `global_weight`, $\lambda_{\rm RDM}$ with
+`density_weight`, and each $\lambda_{{\rm ext},j}$ separately with
+`observables=[(G_j, weight_j), ...]`. For `run(psi, W)`, the automatic
+reference for an external MPO $G_j$ is
+
+$$
+g_j = \frac{\langle\psi|W^\dagger G_j W|\psi\rangle}
+           {\langle\psi|W^\dagger W|\psi\rangle}.
+$$
+
+DensityFit contracts the MPS and MPO layers together in one network. For
+an MPO step on an MPS, $g_j$ uses that exact action even when the global
+overlap uses a separate reference. Use `(mpo, weight, reference)` to
+supply a fixed $g_j$, such as the initial energy for an entire trajectory.
+`run` and `observables` accept
 compiled Quimb MPOs and `FirstDegreeMPO` objects. Compile once when reusing
 an operator across steps. To also protect an instantaneous rate of change,
 add `H.commutator(O).scale(1j).to_mpo()` as another observable.
@@ -90,6 +107,62 @@ and branched shapes when the lattice admits them. The contractions reuse left an
 environments and cache the post-step targets for that call. The returned
 diagnostics include fidelity, density error, weighted observable error and
 loss before and after the autodiff refinement.
+
+### Scalar patch contractions
+
+The default `rdm_loss="auto"` uses scalar contractions for pure MPS fits
+with an evolution MPO or a shared MPS reference and `warmup_sweeps=0`.
+This covers `solver="dmrg"` and gradient solvers. With Torch-backed tensors, use
+`DensityFit(8, patch_size=10, solver="torch-lbfgs")`. Set `rdm_loss="dense"`
+to form patch matrices. Set `rdm_loss="scalar"` to require closed contractions.
+
+$$
+\|\rho_A-\sigma_A\|_F^2
+= \operatorname{Tr}(\rho_A^2)+\operatorname{Tr}(\sigma_A^2)
+  -2\operatorname{Tr}(\rho_A\sigma_A).
+$$
+
+Here $\rho_A$ is from the normalized $W|\psi\rangle$ or the shared MPS
+reference, and $\sigma_A$ is from the normalized candidate $|v\rangle$.
+Each trace uses two copies.
+Outside $A$, join the bra to the ket within each copy. On $A$, join the
+bra to the other copy's ket. This gives a closed network with no open RDM
+indices. With an evolution MPO the target purity, cross term, and candidate
+purity use eight, six, and four layers inside the patch window. With a shared
+MPS reference, each term uses four layers. The target environments and
+purities are computed once per fit. Each contraction uses the fit's
+configured planner. On a cache miss the default Cotengra planner uses a
+budget of 256 parallel trials without a time cap. Local targets from an
+evolution MPO continue to use $W|\psi\rangle$ when the global overlap uses
+a separate or capped reference.
+Torch L-BFGS caches its contraction program across compatible fits by
+default. Fresh targets enter the program at each step, and target-only
+intermediates are computed once per fit. Unconstrained joint fits share
+the program between loss checks and optimizer closures. By default,
+`torch.vmap` and `jax.vmap` batch
+matching closed replica networks over the same Cotengra path on CPU and
+accelerators. A sliced contraction keeps its own path and memory bound.
+
+L-BFGS fits default to `n_steps=500`. For native Torch and JAX this is the
+outer iteration limit. The default tolerances are `ftol=1e-12` and
+`gtol=1e-9`. Either tolerance can end the fit early. `ftol=0` disables the
+relative loss check. Torch's `solver_options["max_iter"]` sets its inner
+budget. Set `n_steps`, `ftol`, and `gtol` to override the defaults.
+L-BFGS prepares and fits tensors in `complex128` by default. Pass
+`dtype="complex64"` to request single precision or `dtype=None` to infer
+precision from the inputs. The fit returns tensors on the input backend
+and device in its working precision.
+The [solver reference](../solvers/gradient.md#default-options-and-overrides)
+describes the native thresholds and aliases.
+The scalar formula can lose precision through cancellation near zero loss,
+especially with single-precision tensors.
+
+Whole-block and adaptive gate fits build shared capped MPS references by
+default. The adaptive mode builds one per accepted batch. Exact circuit
+light-cone RDMs, supplied patch matrices, density MPO fits, RDM warm-up,
+and `reference_check_max_bond` use the dense path. See
+[one-step contraction cost](#one-step-contraction-cost) for the trade-off
+between patch width and virtual bond dimension.
 
 ### Joint TDVP with patch RDM rates
 
@@ -207,8 +280,10 @@ enforced bound. `refinement_history`, `refinement_solver_reason`, and
 
 Use `solver="dmrg"` to optimize the weighted RDM, global, and observable losses by
 alternating one-site sweeps on the input backend. Each update uses cached
-overlap, patch, and observable environments. Patches with matching contraction shapes
-are contracted together. Pure MPS updates take a projected descent step
+overlap, patch, and observable environments. With scalar patch loss, the update
+contracts a closed patch network for trial values and opens only the active
+bra core for the analytic gradient. The dense path batches patches with
+matching contraction shapes. Pure MPS updates take a projected descent step
 at a unit-norm canonical center. DensityFit evaluates the full weighted
 loss after every pass, including patches outside the updated sites. It retries a rejected
 pass with smaller steps and keeps the last accepted state if the retries
@@ -312,12 +387,13 @@ Explicit bounds and `local_slack` are alternative modes.
 
 The default contraction planner is a single reusable Cotengra optimizer from
 [Pepsy's planner builder](../tensors/contractions.md#reusable-path-optimization).
-It inherits `parallel="auto"`, `max_repeats=256`, and `max_time="rate:7e8"`
-from the builder. Paths are stored under
-`$XDG_CACHE_HOME/pepsy/cotengra/density-fit`, with `~/.cache` as the fallback
-cache root.
+Each cache miss uses `parallel=True`, `max_repeats=256`, and `max_time=None`
+to search the full trial budget. Paths are stored under
+`$XDG_CACHE_HOME/pepsy/cotengra/density-fit/parallel-256`, with `~/.cache`
+as the fallback cache root.
 Pass `contraction_opt` to reuse an existing planner or choose a strategy such
-as `"greedy"`. The backward environment sweep uses that same planner.
+as `"greedy"`. Target preparation, the fit, and the environment sweeps use
+the same planner.
 
 Weighted fits default to SciPy `trust-ncg` with an initial trust
 radius of `0.01` and a budget of `n_steps=100` iterations. DensityFit supplies
@@ -340,13 +416,21 @@ stage uses `trust-constr`. The first-stage objective determines the bound
 for the second stage.
 Dense JAX and Torch inputs retain their backend. Each call builds its
 targets from fresh data, and the MPO and input MPS are fixed during autodiff.
-The JAX SciPy and NLopt paths reuse compiled derivatives when the tensor
-layout and patch supports are unchanged. The MPO tensors, input MPS,
-observable tensors, target values, and weights enter the compiled loss as
-fresh data. On a repeated layout, JAX also reuses the compiled target and
-candidate readouts. The candidate readout returns all four real diagnostics
-in one transfer. `reused_loss_layout` reports whether the call reused the
-previous layout.
+The JAX SciPy and NLopt paths reuse compiled derivatives across compatible
+fits. Native `jax-lbfgs` reuses its compiled value-and-gradient function
+and line-search scan. The tensor layout, patch supports, dtype, device,
+and static solver settings determine compatibility. The MPO tensors,
+input MPS, observable tensors, target values, and weights enter the loss
+as fresh data. Each fit initializes fresh L-BFGS history. Changing the
+outer step budget reuses the same compiled scan.
+
+Reuse the same `DensityFit` instance across evolution steps. It keeps four
+recent loss and target layouts so an adaptive batch can revisit a previous
+rank profile. For native JAX L-BFGS the first fit compiles the solver and
+JAX-backed readouts. Subsequent steps with compatible tensor layouts reuse
+both sets of programs.
+The candidate readout returns the real diagnostics in one transfer.
+`reused_loss_layout` reports a hit in the loss layout cache.
 
 Full-chain MPS fits share partial left and right contractions across
 the candidate's patches. This computes the same normalized RDMs and can
@@ -387,7 +471,7 @@ to_device = backend_cupy(device=0, dtype="complex128")
 psi.apply_to_arrays(to_device)
 gates = [(to_device(gate), sites) for gate, sites in gates]
 fit = DensityFit(chi, patches=patches, autodiff_backend="jax")
-psi = fit.run(psi, gates=gates, reference_max_bond=2 * chi)
+psi = fit.run(psi, gates=gates)
 ```
 
 Use the same CUDA device for the CuPy state, gates, supplied targets, and
@@ -491,9 +575,9 @@ can still occur in a fixed-rank density MPO.
 
 ### Independent local RDMs and global MPS reference
 
-`DensityFit.run(..., gates=gates)` evaluates exact circuit RDMs for a dense
-qubit MPS. Pass `reference_max_bond` to also replay the step with `MpsOptimizer`
-and use its capped MPS as the global reference. Gate references default to
+Set `reference_rdms=False` with `gates=` to evaluate exact circuit RDMs for
+a qubit MPS in one fit. Pass `reference_max_bond` to also replay the step
+with `MpsOptimizer` and use its capped MPS as the global reference. Gate references default to
 one-site DMRG with `guess-src` initialization. With no reference,
 the gate-list fit uses local RDMs alone. `adjoint=True` reverses the gate list
 and adjoints each gate. Supply one evolution input using `gates=` or `mpo=`.
@@ -513,7 +597,7 @@ from pepsy.tensors import OneDMap
 
 mapper = OneDMap(Lx, Ly, mode="snake")
 fit = DensityFit(chi, mapper=mapper, patches=patches_xy, warmup_sweeps=2)
-psi, info = fit.run(psi, gates=gates_xy, reference_max_bond=2 * chi,
+psi, info = fit.run(psi, gates=gates_xy, reference_rdms=False, reference_max_bond=2 * chi,
                     return_info=True)
 ```
 
@@ -525,14 +609,16 @@ reports `compressed_reference` when those targets enter the fit.
 
 ### One capped MPS for both targets
 
-Use `reference_rdms=True` to build one normalized MPS
-$\widetilde\phi_{4\chi}\approx U\psi$ and read every configured target RDM
-from it. The fitter uses the reference MPS and its RDMs for all loss
-evaluations. Gate replay runs once before the fit.
+Use `gate_batching="whole"` to replay the full list and fit once. When
+DensityFit builds its own targets, the normalized MPS
+$\widetilde\phi_{4\chi}\approx U\psi$ supplies both the global and patch
+targets. `reference_rdms=True` also selects that shared reference explicitly.
 
 ```python
 fit = DensityFit(chi, patches=patches)
-psi, info = fit.run(psi, gates=gates, reference_rdms=True, return_info=True)
+psi, info = fit.run(
+    psi, gates=gates, gate_batching="whole", return_info=True,
+)
 ```
 
 The default replay is one-site DMRG with `guess-src` initialization. Use
@@ -566,7 +652,8 @@ calibrate how that sensitivity relates to target accuracy.
 
 ### Adaptive gate batches
 
-`run_adaptive` multiplies the local retained-norm fidelities in the
+Pass the full gate list to `run`. The default `gate_batching="auto"` uses
+adaptive batching and multiplies the local retained-norm fidelities in the
 current batch. A trial gate ends the batch if its compression misses the
 local fidelity floor or would raise $1-\prod_i F_i$ above
 `max_batch_infidelity`. DensityFit fits a new bond-$\chi$ MPS to the
@@ -577,15 +664,25 @@ normalized overlap. The checked fidelity enters the batch product and its
 diagnostics. Initial cap compression also uses a double-precision overlap.
 Losses within the numerical resolution of these measurements count as zero.
 
+Each accepted reference supplies the enabled global overlap, patch RDMs,
+and automatic weighted expectation targets for its batch. An observable
+with an explicit expectation reference keeps that value across batches.
+The `n_steps` limit applies to each batch fit.
+
 ```python
 fit = DensityFit(chi, patches=patches)
-psi, info = fit.run_adaptive(
-    psi, gates, max_batch_infidelity=1e-6, gate_order="mountain", return_info=True,
-)
+psi, info = fit.run(psi, gates=gates, return_info=True)
 ```
 
-The defaults are a batch infidelity budget of `1e-6`, a local fidelity
-floor of `0.99999`, and a replay cap of `4 * chi`. Replay uses one-site DMRG
+`gate_batching="adaptive"` and `run_adaptive(psi, gates, ...)` select the
+same batching explicitly. When batching is unspecified, exact circuit
+RDMs, supplied targets, gate windows, and larger-cap target checks select
+one whole-block fit. Gradient and DMRG solvers use [closed patch
+contractions](#scalar-patch-contractions) by default for shared references.
+
+The local compression fidelity and the product within each batch must
+both reach `0.999995` by default. This sets `max_batch_infidelity=5e-6`.
+The replay cap defaults to `4 * chi`. Replay uses one-site DMRG
 with `guess-src` initialization in input order.
 Use `reference_mode="direct"` for direct replay. `gate_order="mountain"`
 uses the MPS frontier scheduler on the existing chain. Disjoint gates and
@@ -747,8 +844,9 @@ Here local targets come from uncompressed `W @ psi`; global agreement uses
 With only a global reference, local RDMs are read from that reference.
 Reading local RDMs from the evolution MPO requires its output to have a
 finite, positive norm for an MPS or trace for a density MPO.
-Soft-observable and unspecified expectation references are read from the
-selected global reference when one is supplied.
+For an MPS evolved by an MPO, automatic weighted observable references
+come from the uncompressed MPO action. Other automatic expectation
+references are read from the selected global reference when supplied.
 With supplied RDMs alone, use fixed references in `observables` or
 `expectation_constraints`.
 The candidate's site tags and physical index convention are preserved when
@@ -797,11 +895,22 @@ its MPS chain interval. Write $Q=N+\sum_A w_A{\color{purple}4^{\ell_A}}$.
 | Candidate overlap with the layered MPO action | $O(N\chi^2\kappa(2\chi+\kappa))$ | $O(\chi^2\kappa)$ |
 | Candidate overlap with a capped reference | $O(N\chi\chi'(\chi+\chi'))$ | $O(\chi\chi')$ |
 
-The table describes valid contraction orders for pure MPSs. A chosen
+The RDM rows describe `rdm_loss="dense"`. The table gives valid contraction
+orders for pure MPSs. A chosen
 Cotengra tree can have different work and peak storage. The frontiers
 describe individual contractions. Peak step memory also includes saved
 targets, environments, and solver intermediates. Each saved qubit RDM
 uses $4^{\ell_A}$ complex elements.
+
+With `rdm_loss="scalar"`, there is no $4^{\ell_A}$ RDM output. A
+sitewise contraction of each trace takes work linear in the chain interval
+$w_A$ at fixed virtual ranks and physical dimensions. For two copies with
+effective bond dimensions $B_1$ and $B_2$, the frontier between sites has
+at most $B_1^2 B_2^2$ elements. For target purity this can be as large as
+$(\chi\kappa)^4$. Dense RDMs can therefore be cheaper for short patches
+with large virtual bonds. Cotengra searches for a contraction tree for the
+actual network and dimensions. Total patch work also depends on how many
+supports the selected geometry enumerates.
 
 The Ising light cone prepares exact patch targets independently of $\chi'$.
 For equal-width patches of size $\ell$, fixing each of the $4^\ell$ ket/bra

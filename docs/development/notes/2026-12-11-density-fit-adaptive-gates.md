@@ -20,9 +20,9 @@ and $t|J|=2$, respectively, used in the [capped reference accuracy study](2026-1
 Each run applies one complete Strang block with $\Delta t |J|=0.25$.
 The fit uses direct reference replay on NumPy complex128, greedy
 contractions and one DMRG iteration per fit. These comparisons used a
-per-compression threshold of 0.99999. Set `max_batch_infidelity=1.0` to
-reproduce that policy. The whole-block baseline uses a single bond-64
-reference.
+per-compression threshold of 0.99999. Use `min_local_fidelity=0.99999` and
+`max_batch_infidelity=1.0` to reproduce that policy. The whole-block
+baseline uses a single bond-64 reference.
 
 | Lattice | Replay schedule | Gates per fit | Worst accepted compression fidelity | Final ket infidelity | Final mean squared patch RDM error |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -57,7 +57,7 @@ A 40-gate two-qubit circuit at full rank produced apparent per-gate
 infidelity of up to about six machine epsilons in NumPy DMRG and nine in
 CuPy direct replay. The initial roundoff policy treated a CuPy direct loss
 within sixteen machine epsilons as zero. On `complex64`, that also hid a
-true loss of $1.5\times10^{-6}$ under the default $10^{-6}$ budget.
+true loss of $1.5\times10^{-6}$ under the original $10^{-6}$ budget.
 
 Single-precision estimates near unity, the local fidelity floor, or the
 batch budget now trigger a double-precision overlap with the lazy exact
@@ -79,3 +79,26 @@ environment used Cotengra 0.8.5.dev2+g6d7f7578b and Symmray 0.5.1.dev5+g2105c828
 [Autoray](https://github.com/jcmgray/autoray) ·
 [Cotengra changelog](https://cotengra.readthedocs.io/en/latest/changelog.html) ·
 [Symmray arrays](https://symmray.readthedocs.io/en/latest/abelian_arrays.html).
+
+## Four-period check with the default budget
+
+The saved 4×4 bond-16 input evolves from $t|J|=1$ to $2$ with 96 three-site
+patches and weights $(1,4)$. All arms use a bond-64 reference, one-site DMRG
+replay with an SRC guess, and greedy contractions on NumPy complex128.
+The whole-block arm uses four directional sweeps per fit. The adaptive
+arms use one sweep per fit and the then-default batch infidelity budget of
+$10^{-6}$. All final errors use exact Strang evolution of the same input MPS.
+
+| Schedule | Fits per period | Total fit sweeps | Replay and fit time over four periods | Final ket infidelity | Final patch RDM error | Final $\lvert\Delta\langle M_Z^2\rangle\rvert$ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whole block | 1 | 16 | 9.70 s | 0.196876 | 0.005214 | 0.059034 |
+| Adaptive, input order | 5 | 20 | 13.69 s | 0.226785 | 0.008301 | 0.063387 |
+| Adaptive, mountain | 4 | 16 | 11.77 s | 0.224118 | 0.008263 | 0.061351 |
+
+Both adaptive schedules applied every gate once and met the replay fidelity
+limits on all four periods. Both kept the same partition at each period,
+with batch sizes $(35,4,4,4,17)$ in input order and $(12,14,12,26)$ in
+mountain order. The whole-block fit had the lowest final errors and elapsed
+time at the same 16 accepted sweeps as mountain order. The adaptive replay
+budget controls compression of the batch reference. Each subsequent fit to
+bond 16 also affects agreement with the exact trajectory.

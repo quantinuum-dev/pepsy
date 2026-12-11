@@ -141,6 +141,15 @@ evaluation. NumPy/scalar conversion remains supported. Choose `lbfgs` or
 - Torch/JAX first-order solvers and Torch L-BFGS use Pepsy's default
   `lr=0.01`, with other unspecified controls supplied by Torch/Optax.
 
+Native Torch and JAX L-BFGS accept `ftol_rel` as an alias for `ftol` and
+`xtol_rel` as an alias for `gtol`. For Torch, `gtol` supplies the native
+maximum absolute gradient threshold. Set `tolerance_grad` in solver options
+to override that threshold. Both solvers use `ftol` for the relative loss
+decrease across outer steps. The test scales the tolerance by the maximum
+of one and the magnitudes of the two losses. `ftol=0` disables that check.
+With a positive `ftol`, Torch sets its inner `tolerance_change` to the
+smaller of `ftol` and `1e-9` unless you supply `tolerance_change` explicitly.
+
 These are numerical defaults, not automatic tuning to a particular objective.
 Removing explicit tolerances or learning rates can change a run's stopping
 point and convergence history. For example, a deliberately stricter SciPy run
@@ -182,9 +191,11 @@ trials, stopping decisions and best-state tracking stay on the JAX device.
 The runner JIT-compiles chunks of `scan_steps=50` updates and transfers only
 scalar diagnostics and history at chunk boundaries. `run()` is a synchronous
 Python entry point; it is not itself an outer-JIT-compatible or implicitly
-differentiable solve. Every call initializes a fresh optimizer state, including
-when targets or penalty multipliers change between calls. Compilation is local
-to a solve; reuse across separate `run()` calls is not guaranteed.
+differentiable solve. Every call initializes a fresh optimizer state.
+`DensityFit` supplies fresh targets as array inputs to a stable loss
+function. Compatible fits reuse the compiled value-and-gradient function and
+line-search scan, including when the outer iteration budget changes. A direct
+`GradientOptimizer.run()` call with its own loss function compiles for that solve.
 
 Complex parameters use real/imaginary JAX coordinates. Objectives receive and
 results retain each leaf's original shape, dtype and device, including mixed

@@ -37,7 +37,7 @@ def run(backend, autodiff_backend=None):
     psi = qtn.MPS_computational_state("0" * len(lattice.sites), dtype="complex128")
     psi.apply_to_arrays(to_backend)
     for step in range(3):
-        psi, info = fit.run(psi, gates=gates, reference_max_bond=2 * chi, return_info=True)
+        psi, info = fit.run(psi, gates=gates, reference_rdms=False, reference_max_bond=2 * chi, return_info=True)
         print(f"backend={backend} step={step + 1} bond={psi.max_bond()} "
               f"RDM_error={info['density_error']:.6g} "
               f"reference_fidelity={info['fidelity']:.6g}")

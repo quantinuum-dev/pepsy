@@ -1,6 +1,6 @@
 """Fit a pure MPS or density MPO with local density and observable controls."""
 
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache, partial
@@ -11,6 +11,7 @@ from pathlib import Path
 import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
+from quimb.utils import tree_map
 
 from .._internal.quimb import quimb_fit_guess_method, run_seeded_quimb
 from .._internal.validation import is_strict_integer, normalize_integer, normalize_integer_tuple
@@ -28,13 +29,17 @@ from ._density_mpo import (
     _restore_mpo,
 )
 from ._density_objective import (
+    _ReplicaWindows,
+    _expectations,
     _loss_parts,
     _network_layout,
     _norm_and_densities,
     _read_target,
+    _replica_purities,
     _square_norm,
     _target_readout,
     _trace_and_densities,
+    _trace_replica_loss,
 )
 from ._density_refine import _recover_global_fit, _refine_density_fit
 from ._density_warmup import _run_one_site_warmup
@@ -105,6 +110,27 @@ def _with_fit_tolerances(options, *, ftol=None, gtol=None):
     return options
 
 
+def _uses_lbfgs(solver, options):
+    if not isinstance(solver, str) or solver.strip().lower() == "dmrg":
+        return False
+    try:
+        backend, shortcut = _resolve_solver(solver)
+    except ValueError:
+        return False
+    if backend in ("torch-lbfgs", "jax-lbfgs"):
+        return True
+    if backend.removeprefix("fd-") in ("scipy", "nlopt"):
+        if shortcut is not None and "method" not in options:
+            method = options.get("algorithm", shortcut)
+        else:
+            method = options.get("algorithm", options.get("optimizer")) or options.get("method")
+        if method is None or str(method).strip().upper().replace("-", "_") in {
+            "LBFGS", "L_BFGS", "L_BFGS_B", "LD_LBFGS",
+        }:
+            return True
+    return False
+
+
 def _chain_support(sites, coordinate_to_site, name, *, allow_scalar=False):
     if coordinate_to_site is None or is_strict_integer(sites):
         return normalize_integer_tuple(sites, name=name, allow_scalar=allow_scalar)
@@ -172,7 +198,7 @@ def _jax_precision(dtype):
         yield
 
 
-def _working_arrays(state, networks, *, complex_required=False, preserve_numpy=False):
+def _working_arrays(state, networks, *, complex_required=False, preserve_numpy=False, dtype=None):
     sample = state.tensors[0].data
     backend = ar.infer_backend(sample)
     arrays = tuple(tensor.data for tn in networks for tensor in tn)
@@ -180,7 +206,10 @@ def _working_arrays(state, networks, *, complex_required=False, preserve_numpy=F
         ar.infer_backend(array) not in {"numpy", backend} for array in arrays
     ):
         raise TypeError("DensityFit requires dense NumPy, JAX, Torch or CuPy networks on a common backend.")
-    dtype = np.result_type(*(ar.get_dtype_name(array) for array in arrays), np.float32)
+    if dtype is None:
+        dtype = np.result_type(*(ar.get_dtype_name(array) for array in arrays), np.float32)
+    else:
+        dtype = np.dtype(dtype)
     if complex_required:
         dtype = np.result_type(dtype, np.complex64)
     if backend == "numpy" and preserve_numpy:
@@ -413,7 +442,9 @@ class DensityFit:
     chooses ``'guess-zipup'`` or ``'guess-src'`` before the ``fit_sweeps``
     two-site passes. An explicit strategy selects the FIT initializer.
     Autodiff refines the tensors at fixed ranks against the cached targets. Weighted fits default
-    to SciPy trust-NCG with up to 100 iterations. First-stage solvers receive
+    to SciPy trust-NCG with up to 100 iterations. L-BFGS fits default to 500
+    steps and ``complex128`` working precision. Use ``dtype=None`` to infer
+    precision from the inputs, or set ``dtype='complex64'`` explicitly. First-stage solvers receive
     ``ftol=1e-12`` and ``gtol=1e-9`` by default. ``n_steps=0`` evaluates the
     initial candidate.
     NumPy inputs use JAX for optimization and return NumPy arrays. Native
@@ -432,9 +463,14 @@ class DensityFit:
     runs the RDM fit alone. ``initial_guess='previous'`` starts from the input
     state, and ``lattice`` selects connected shapes in its site order.
     ``warmup_sweeps`` adds fixed-rank one-site RDM passes before autodiff.
-    Full-chain MPS fits share partial left and right contractions across
-    the candidate's patch RDMs. Set ``reuse_rdm_environments=False`` to
-    contract each patch independently.
+    Dense full-chain MPS readouts share partial left and right contractions
+    across the candidate's patch RDMs. Set ``reuse_rdm_environments=False``
+    to contract those matrices independently.
+    The default ``rdm_loss='auto'`` uses scalar patch contractions for MPS
+    fits with an evolution MPO or shared MPS reference and
+    ``warmup_sweeps=0``. This evaluates the Frobenius loss using two copies
+    of each state without forming the patch matrices. Use ``rdm_loss='dense'``
+    for matrix readouts or ``rdm_loss='scalar'`` to require closed contractions.
     ``global_weight`` scales global agreement; zero omits its contractions
     and diagnostics. ``run(..., global_target=...)`` accepts a separate
     reference without changing supplied RDMs or evolution-MPO local targets.
@@ -452,21 +488,29 @@ class DensityFit:
 
     def __init__(
         self, max_bond, *, patches=None, patch_size=3, density_weight=1.0,
-        observables=(), fit_sweeps=2, n_steps=100, solver="scipy",
+        observables=(), fit_sweeps=2, n_steps=None, solver="scipy",
         solver_options=None, contraction_opt=None, local_slack=None,
         density_tolerance=None, expectation_constraints=(),
         initial_guess=None, lattice=None, refine_patch_size=None, refine_patches=None, refine_steps=None,
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
-        fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True,
+        fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True, rdm_loss="auto", dtype="auto",
     ):
+        if rdm_loss not in ("auto", "dense", "scalar"):
+            raise ValueError("rdm_loss must be 'auto', 'dense', or 'scalar'.")
+        self.rdm_loss = rdm_loss
+        if dtype is not None and dtype != "auto":
+            dtype = np.dtype(dtype).name
+            if dtype not in ("complex64", "complex128"):
+                raise ValueError("dtype must be 'auto', None, 'complex64', or 'complex128'.")
+        self.dtype = dtype
         self.max_bond = normalize_integer(max_bond, name="max_bond")
         self.patch_size = normalize_integer(patch_size, name="patch_size")
         self.fit_sweeps = normalize_integer(fit_sweeps, name="fit_sweeps")
-        self.n_steps = normalize_integer(n_steps, name="n_steps")
+        n_steps = None if n_steps is None else normalize_integer(n_steps, name="n_steps")
         self.warmup_sweeps = normalize_integer(warmup_sweeps, name="warmup_sweeps")
         if self.warmup_sweeps < 0:
             raise ValueError("warmup_sweeps must be nonnegative.")
-        if min(self.max_bond, self.patch_size, self.fit_sweeps) < 1 or self.n_steps < 0:
+        if min(self.max_bond, self.patch_size, self.fit_sweeps) < 1 or (n_steps is not None and n_steps < 0):
             raise ValueError("max_bond, patch_size and fit_sweeps must be positive and n_steps nonnegative.")
         self.mapper = mapper
         self._coordinate_to_site = None
@@ -535,21 +579,36 @@ class DensityFit:
             raise ValueError("autodiff_backend must be None, 'jax', or 'torch'.")
         self.autodiff_backend = autodiff_backend
         self.solver_options = _with_fit_tolerances(solver_options, ftol=ftol, gtol=gtol)
+        if gtol is not None and isinstance(solver, str) and solver.strip().lower() == "torch-lbfgs":
+            self.solver_options.pop("tolerance_grad", None)
         # Keep the local-first initializer's solver. A different local
         # optimum changes the error bound for its constrained second stage.
         default_method = not any(self.solver_options.get(key) for key in ("method", "algorithm", "optimizer"))
         if self.local_slack is None and default_method and isinstance(solver, str) and solver.strip().lower() == "scipy":
             self.solver_options["method"] = "trust-ncg"
             self.solver_options.setdefault("initial_trust_radius", 0.01)
+        if n_steps is None:
+            n_steps = 500 if _uses_lbfgs(solver, self.solver_options) else 100
+        self.n_steps = n_steps
         if contraction_opt is None:
             cache_root = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").expanduser()
+            # Keep full-budget paths in a cache separate from the earlier rate-limited search.
             contraction_opt = build_optimizer(
-                directory=str(cache_root / "pepsy" / "cotengra" / "density-fit"),
+                directory=str(cache_root / "pepsy" / "cotengra" / "density-fit" / "parallel-256"),
+                parallel=True,
+                max_repeats=256,
+                max_time=None,
             )
         self.contraction_opt = contraction_opt
-        self._target_layout = None
-        self._loss_layout = None
+        # Adaptive batches can revisit an earlier rank profile.
+        self._target_layouts = OrderedDict()
+        self._loss_layouts = OrderedDict()
         self._gate_window_layout = None
+
+    def _fit_dtype(self):
+        if self.dtype == "auto":
+            return "complex128" if _uses_lbfgs(self.solver, self.solver_options) else None
+        return self.dtype
 
     def tdvp_step(self, state, hamiltonian, dt, *, derivative="contraction",
                   cg_rtol=None, cg_maxiter=100, return_info=False):
@@ -645,19 +704,30 @@ class DensityFit:
 
     def run(self, state, mpo=None, *, gates=None, reference_max_bond=None, adjoint=False,
             return_info=False, rdm_targets=None, global_target=None, gate_window=None,
-            reference_rdms=False, reference_mode=None, reference_check_max_bond=None):
+            reference_rdms=None, reference_mode=None, reference_check_max_bond=None,
+            gate_batching="auto", min_local_fidelity=None, max_batch_infidelity=None, gate_order=None):
         """Fit a post-step state or externally computed RDMs.
 
         Supply an evolution MPO or a sequence of numerical unitary qubit
-        gates ``(array, sites)``. Gate lists act on MPSs. A gate list computes
-        exact patch targets unless ``rdm_targets`` is supplied.
+        gates ``(array, sites)``. The default ``gate_batching="auto"``
+        selects adaptive batching for an ordinary gate list. Each accepted
+        batch uses its capped replay for both overlap and patch targets.
+        ``min_local_fidelity``,
+        ``max_batch_infidelity``, and ``gate_order`` configure
+        :meth:`run_adaptive`. Its diagnostics are in ``info["batches"]``.
+
+        Set ``gate_batching="whole"`` to fit once after the gate list.
+        ``reference_rdms=False`` uses exact circuit patch targets.
+        Exact patch targets, external targets, fixed windows, and larger-cap
+        checks select whole-block fitting when batching is unspecified.
         ``reference_max_bond`` builds a compressed global MPS reference from
         the supplied evolution and is an alternative to ``global_target``.
         Gate reference replay defaults to one-site DMRG with ``"guess-src"``.
 
-        With ``reference_rdms=True``, replay the gates into one MPS capped at
-        four times ``max_bond`` by default. Use that MPS for both the global
-        overlap and all patch targets. ``reference_mode`` can select
+        A whole-block gate fit uses one shared MPS reference by default
+        when it builds its own targets. ``reference_rdms=True`` explicitly
+        selects that reference, capped at four times ``max_bond`` by default.
+        ``reference_mode`` can select
         ``"dmrg"`` or ``"direct"`` for a gate reference. With
         ``return_info=True``, the shared reference path includes replay
         compression fidelities in ``info["reference_replay"]``.
@@ -680,12 +750,46 @@ class DensityFit:
         configured patches. This RDM-only MPS mode uses the gradient solver
         with fixed window ranks and cached exterior contractions.
         """
+        if gate_batching not in ("auto", "whole", "adaptive"):
+            raise ValueError("gate_batching must be 'auto', 'whole', or 'adaptive'.")
+        if gates is not None and mpo is not None:
+            raise ValueError("Supply either gates or mpo for the evolution step.")
+        separate_targets = any(value is not None for value in (rdm_targets, global_target, gate_window))
+        exact_gate_rdms = reference_rdms is not None and not reference_rdms
+        adaptive_eligible = gates is not None and not (
+            separate_targets or exact_gate_rdms or reference_check_max_bond is not None
+        )
+        if gate_batching == "auto":
+            gate_batching = "adaptive" if adaptive_eligible else "whole"
+        adaptive_options = {
+            name: value for name, value in (
+                ("min_local_fidelity", min_local_fidelity),
+                ("max_batch_infidelity", max_batch_infidelity),
+                ("gate_order", gate_order),
+            ) if value is not None
+        }
+        if gate_batching == "adaptive":
+            if gates is None:
+                raise ValueError("Adaptive gate batching requires gates.")
+            if not adaptive_eligible:
+                raise ValueError("Adaptive gate batching builds full-chain batch targets. "
+                                 "Use whole-block batching with reference_rdms=False, rdm_targets, "
+                                 "global_target, gate_window, or reference_check_max_bond.")
+            if reference_mode is not None:
+                adaptive_options["reference_mode"] = reference_mode
+            return self.run_adaptive(
+                state, gates, reference_max_bond=reference_max_bond, adjoint=adjoint,
+                return_info=return_info, **adaptive_options,
+            )
+        if adaptive_options:
+            raise ValueError("min_local_fidelity, max_batch_infidelity, and gate_order "
+                             "require gate_batching='adaptive'.")
         if gate_window not in (None, "touching", "all"):
             raise ValueError("gate_window must be None, 'touching', or 'all'.")
         if gate_window is not None and gates is None:
             raise ValueError("gate_window requires a nonempty gate batch.")
-        if gates is not None and mpo is not None:
-            raise ValueError("Supply either gates or mpo for the evolution step.")
+        if reference_rdms is None:
+            reference_rdms = gates is not None and not separate_targets
         if reference_rdms:
             if gates is None or rdm_targets is not None or gate_window is not None:
                 raise ValueError("reference_rdms requires gates and supplies the full-chain RDM targets.")
@@ -708,6 +812,19 @@ class DensityFit:
         _validate_network(state, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState)
         input_backend = ar.infer_backend(state.tensors[0].data)
         dmrg = isinstance(self.solver, str) and self.solver.strip().lower() == "dmrg"
+        scalar_eligible = not (density_mpo or self.warmup_sweeps or rdm_targets is not None)
+        shared_reference = reference_rdms or (gates is None and global_target is not None)
+        scalar_target = mpo is not None or shared_reference
+        scalar_rdms = self.rdm_loss == "scalar" or (
+            self.rdm_loss == "auto" and scalar_eligible and scalar_target and reference_check_max_bond is None
+        )
+        if self.rdm_loss == "scalar":
+            if not scalar_eligible:
+                raise ValueError("rdm_loss='scalar' requires an MPS, warmup_sweeps=0, and tensor-network targets.")
+            if not scalar_target:
+                raise ValueError("rdm_loss='scalar' requires an evolution MPO or a shared MPS reference.")
+            if reference_check_max_bond is not None:
+                raise ValueError("reference_check_max_bond requires rdm_loss='dense'.")
         dmrg_tolerances = None
         if dmrg:
             options = _with_fit_tolerances(self.solver_options)
@@ -809,7 +926,13 @@ class DensityFit:
                 distinct_patches = tuple(dict.fromkeys(target_patches))
                 if distinct_patches:
                     cone = CircuitLightCone._from_prepared_gates(state.L, gates, distinct_patches, self.contraction_opt)
-                    rdm_targets = cone(state)
+                    fit_dtype = self._fit_dtype()
+                    if fit_dtype is None:
+                        rdm_targets = cone(state)
+                    else:
+                        context, convert = _working_arrays(state, (state,), preserve_numpy=True, dtype=fit_dtype)
+                        with context:
+                            rdm_targets = cone(_prepare(state, convert))
                 else:
                     rdm_targets = {}
             if gate_window is not None:
@@ -841,7 +964,8 @@ class DensityFit:
         # randomized compressor cannot generate sketches on JAX.
         numpy_src = input_backend == "numpy" and self.fit_init_strategy == "guess-src"
         context, convert = _working_arrays(state, (state, *operators, *references),
-                                           complex_required=density_mpo or explicit_local, preserve_numpy=numpy_src or dmrg)
+                                           complex_required=density_mpo or explicit_local,
+                                           preserve_numpy=numpy_src or dmrg, dtype=self._fit_dtype())
         _ensure_dense_backend_dispatch(input_backend)
         with context:
             source = _prepare(state, convert)
@@ -866,18 +990,31 @@ class DensityFit:
                 target = source if step is None else source.gate_with_op_lazy(step)
                 guess = source.copy() if seed_previous else None
                 bases = ()
+            replica_target = target if scalar_rdms and target_patches and step is not None else None
+            replica_target_name = "evolution MPO local target" if step is not None else "scalar patch target"
             if rdm_targets is not None:
                 rdm_targets = _prepare_rdm_targets(
                     rdm_targets, target_patches, dimensions, convert, bases=bases,
                     working_backend=ar.infer_backend(source.tensors[0].data), coordinate_to_site=self._coordinate_to_site,
                 )
             if global_target is not None:
-                # Preserve circuit/MPO local targets even when the global
-                # reference was compressed more aggressively or independently.
-                if rdm_targets is None and step is not None and target_patches:
+                read_evolution_rdms = not scalar_rdms and rdm_targets is None and bool(target_patches)
+                read_evolution_observables = not density_mpo and None in observable_references
+                if step is not None and (read_evolution_rdms or read_evolution_observables):
+                    # The capped reference replaces the overlap target. Read
+                    # RDMs and implicit weighted MPO expectations from W|psi>.
                     read = _trace_and_densities if density_mpo else self._read_mps_densities
-                    normalization, rdm_targets = read(target, target_patches, self.contraction_opt)
-                    _validate_target_normalization(normalization, density_mpo, "evolution MPO local target")
+                    read_patches = target_patches if read_evolution_rdms else ()
+                    normalization, evolution_densities = read(target, read_patches, self.contraction_opt)
+                    target_name = "evolution MPO local target" if read_evolution_rdms else "evolution MPO observable target"
+                    _validate_target_normalization(normalization, density_mpo, target_name)
+                    if read_evolution_rdms:
+                        rdm_targets = evolution_densities
+                    if read_evolution_observables:
+                        observable_references = _expectations(
+                            target, measured[:len(observables)], normalization, self.contraction_opt,
+                            references=observable_references,
+                        )
                 reference = _prepare(global_target, convert)
                 _align_site_tags(reference, source.site_tag_id)
                 if density_mpo:
@@ -890,6 +1027,8 @@ class DensityFit:
                 else:
                     _align_site_indices(reference, source.site_ind_id)
                     target = reference
+                    if scalar_rdms and target_patches and step is None:
+                        replica_target = reference
                     if self.initial_guess is None:
                         guess = reference.copy()
             if comparison is not None:
@@ -919,7 +1058,8 @@ class DensityFit:
                                          tuple(term[1] for term in observables), observable_references,
                                          guess=guess, density_mpo=density_mpo,
                                          rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
-                                         dmrg_tolerances=dmrg_tolerances, reference_comparison=comparison)
+                                         dmrg_tolerances=dmrg_tolerances, reference_comparison=comparison,
+                                         replica_target=replica_target, replica_target_name=replica_target_name)
                 if restore_arrays is not None:
                     result.apply_to_arrays(restore_arrays)
             if density_mpo:
@@ -944,10 +1084,13 @@ class DensityFit:
             info["reference_accuracy"]["check_max_bond"] = reference_check_max_bond
         return (result, info) if return_info else result
 
-    def run_adaptive(self, state, gates, *, min_local_fidelity=0.99999, max_batch_infidelity=1e-6,
+    def run_adaptive(self, state, gates, *, min_local_fidelity=0.999995, max_batch_infidelity=5e-6,
                      reference_max_bond=None, reference_mode="dmrg", gate_order="input", adjoint=False,
                      return_info=False):
         """Fit gate prefixes sized by the capped replay's compression fidelity.
+
+        The same full gate list can be supplied to
+        ``run(state, gates=gates, gate_batching="adaptive")``.
 
         Accept a gate while every compression retains at least
         ``min_local_fidelity`` and one minus the product stays at or below
@@ -967,6 +1110,8 @@ class DensityFit:
         from ..operators.circuit_lightcone import _prepare_qubit_gates
         from ..optimizers.mps.reference import _build_mps_reference_prefix
 
+        if self.rdm_loss == "scalar" and self.warmup_sweeps:
+            raise ValueError("rdm_loss='scalar' requires warmup_sweeps=0.")
         min_local_fidelity = _nonnegative(min_local_fidelity, "min_local_fidelity")
         if not 0 < min_local_fidelity <= 1:
             raise ValueError("min_local_fidelity must be in (0, 1].")
@@ -1004,7 +1149,8 @@ class DensityFit:
         batches = []
         result = state if scheduled else state.copy()
         while offset < len(scheduled):
-            context, convert = _working_arrays(result, (result,), complex_required=complex_gates, preserve_numpy=True)
+            context, convert = _working_arrays(result, (result,), complex_required=complex_gates,
+                                               preserve_numpy=True, dtype=self._fit_dtype())
             with context:
                 source = _prepare(result, convert)
                 remaining = (scheduled[i] for i in range(offset, len(scheduled)))
@@ -1030,7 +1176,7 @@ class DensityFit:
     def _run_gate_window(self, state, gates, window, patches, rdm_targets):
         from ..operators.circuit_lightcone import _convert_gate
 
-        context, convert = _working_arrays(state, (state,), complex_required=True)
+        context, convert = _working_arrays(state, (state,), complex_required=True, dtype=self._fit_dtype())
         input_backend = ar.infer_backend(state.tensors[0].data)
         optimizer = GradientOptimizer(
             solver=self.solver, options=_with_fit_tolerances(self.solver_options), n_steps=self.n_steps,
@@ -1086,7 +1232,8 @@ class DensityFit:
         # Replay on the input backend, before NumPy inputs are converted to
         # JAX for the fit. Compressed replay and its tensor gauge depend on
         # the backend even when the reference represents the same state.
-        context, convert = _working_arrays(state, networks, complex_required=complex_gates, preserve_numpy=True)
+        context, convert = _working_arrays(state, networks, complex_required=complex_gates,
+                                           preserve_numpy=True, dtype=self._fit_dtype())
         with context:
             source = _prepare(state, convert)
             if mpo is not None:
@@ -1171,7 +1318,7 @@ class DensityFit:
 
     def _fit(self, target, patches, refine_patches, operators, observable_weights, observable_references, *,
              guess, density_mpo, rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None,
-             reference_comparison=None):
+             reference_comparison=None, replica_target=None, replica_target_name="scalar patch target"):
         optimize = self.contraction_opt
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
         # An evolution target can have multiple tensors per site. Shared
@@ -1190,6 +1337,8 @@ class DensityFit:
               and read_densities is _norm_and_densities):
             read_densities = _read_sweep_densities
         compiled_readout = backend == "jax" and bool(patches or operators or density_mpo or global_enabled)
+        compile_on_first_fit = (self.n_steps > 0 and isinstance(self.solver, str)
+                                and self.solver.strip().lower() == "jax-lbfgs")
         if compiled_readout:
             import jax
 
@@ -1208,24 +1357,31 @@ class DensityFit:
             tol ** 2 for _, _, tol in self.expectation_constraints
         )
         all_patches = patches + refine_patches
-        target_layout = (patches, refine_patches, id(optimize), backend, density_mpo, read_densities,
+        replica_layout = None if replica_target is None else _network_layout(replica_target)
+        target_layout = (patches, refine_patches, id(optimize), backend, density_mpo, read_densities, replica_layout,
                          _network_layout(target), global_enabled, rdm_targets is not None,
                          tuple(_network_layout(op) for op in operators))
-        cached_target = self._target_layout
-        read_patches = all_patches if rdm_targets is None else ()
+        read_patches = all_patches if rdm_targets is None and replica_target is None else ()
         # Read local targets separately from the optional global overlap data.
         # Local-only mode omits the density-target Hilbert--Schmidt norm and
         # candidate-target global overlap, including in diagnostics.
-        if compiled_readout and cached_target is not None and cached_target[0] == target_layout:
-            target_norm, target_densities, target_values = cached_target[1](read_params, operator_params, references)
+        cached_target = self._target_layouts.get(target_layout) if compiled_readout else None
+        reuse_target = cached_target is not None
+        if reuse_target:
+            self._target_layouts.move_to_end(target_layout)
+        elif compiled_readout:
+            read_target = _target_readout(read_skeleton, operator_skeletons, read_patches, optimize,
+                                          density_mpo, read_target_densities, global_enabled)
+            cached_target = self._target_layouts[target_layout] = jax.jit(read_target)
+            if len(self._target_layouts) > 4:
+                self._target_layouts.popitem(last=False)
+
+        if cached_target is not None and (reuse_target or compile_on_first_fit):
+            target_norm, target_densities, target_values = cached_target(read_params, operator_params, references)
         else:
             target_norm, target_densities, target_values = _read_target(
                 target, operators, read_patches, optimize, references, density_mpo, read_target_densities, global_enabled,
             )
-            if compiled_readout:
-                read_target = _target_readout(read_skeleton, operator_skeletons, read_patches, optimize,
-                                              density_mpo, read_target_densities, global_enabled)
-                self._target_layout = (target_layout, jax.jit(read_target))
         if rdm_targets is not None:
             target_densities = rdm_targets
         normalization = _validate_target_normalization(target_norm[0] if density_mpo else target_norm, density_mpo)
@@ -1238,6 +1394,16 @@ class DensityFit:
         guess, warmup_errors = self._initial_candidate(
             target, guess, density_mpo, normalization, patches, target_densities, read_densities,
         )
+        patch_data = target_densities
+        unpack_replica_target = None
+        replica_sweep_targets = None
+        if replica_target is not None:
+            windows = _ReplicaWindows.from_state(replica_target, all_patches, optimize)
+            _validate_target_normalization(windows.norm, False, replica_target_name)
+            replica_arrays, unpack_replica_target = windows.pack()
+            patch_data = (replica_arrays, windows.norm, _replica_purities(windows, all_patches, optimize))
+            if dmrg_tolerances is not None:
+                replica_sweep_targets = tuple(windows.window(patch) for patch in patches)
         if to_solver is not None:
             # Keep target construction, compression and warm-up on the input
             # backend. Transfer their fixed data together before autodiff.
@@ -1251,7 +1417,10 @@ class DensityFit:
                 return to_solver(value) if hasattr(value, "shape") else value
 
             target_norm = tuple(map(move_scalar, target_norm)) if density_mpo else move_scalar(target_norm)
-            target_densities = tuple(map(to_solver, target_densities))
+            if unpack_replica_target is None:
+                patch_data = tuple(map(to_solver, patch_data))
+            else:
+                patch_data = tree_map(move_scalar, patch_data)
             target_values = tuple(map(move_scalar, target_values))
             backend = ar.infer_backend(guess.tensors[0].data)
             if backend == "jax":
@@ -1265,28 +1434,58 @@ class DensityFit:
         def make_parts(shell):
             return _loss_parts(
                 shell, target_skeleton, operator_skeletons, patches, refine_patches, optimize, local_first,
-                density_constrained, constraint_count, density_mpo, read_densities,
+                density_constrained, constraint_count, density_mpo, read_densities, unpack_replica_target,
             )
 
-        cached = self._loss_layout
-        reused = cached is not None and cached[0] == layout
+        cached = self._loss_layouts.get(layout)
+        reused = cached is not None
         if reused:
-            _, parts, loss, local_error, refine_loss, refine_score, constraint_losses, compiled_parts = cached
+            self._loss_layouts.move_to_end(layout)
+            parts, loss, local_error, refine_loss, refine_score, constraint_losses, compiled_parts, traces = cached
         else:
             parts, loss, local_error, refine_loss, refine_score, constraint_losses = make_parts(skeleton)
             compiled_parts = None
+            traces = {}
             if backend == "jax" and (compiled_readout or to_solver is not None):
                 compiled_parts = jax.jit(lambda params, *args: jax.numpy.stack(parts(params, *args)))
-            self._loss_layout = (layout, parts, loss, local_error, refine_loss, refine_score,
-                                 constraint_losses, compiled_parts)
-        data = (target_params, operator_params, target_norm, target_densities, target_values,
+            self._loss_layouts[layout] = (parts, loss, local_error, refine_loss, refine_score,
+                                          constraint_losses, compiled_parts, traces)
+            if len(self._loss_layouts) > 4:
+                self._loss_layouts.popitem(last=False)
+        data = (target_params, operator_params, target_norm, patch_data, target_values,
                 density_weight, weights, bounds, global_weight)
+        torch_replica_fit = (
+            dmrg_tolerances is None and unpack_replica_target is not None and backend == "torch"
+            and _resolve_solver(self.solver)[0] == "torch-lbfgs"
+        )
 
         def total(terms):
             return global_weight * terms[0] + density_weight * terms[1] + terms[2]
 
+        def bind_trace(function):
+            signature = tuple((type(x), getattr(x, "shape", ()), getattr(x, "dtype", None), getattr(x, "device", None))
+                              for x in ar.tree_iter((initial, data)))
+            bind = traces.get(signature)
+            if bind is None:
+                bind = _trace_replica_loss(function, initial, data)
+                traces.clear()
+                traces[signature] = bind
+            return bind(data)
+
+        traced_parts = None
+        if torch_replica_fit and self.n_steps and not (bounds or local_first):
+            def packed_parts(params, *arguments):
+                terms = parts(params, *arguments)
+                # Pack the terms into one output and cast absent terms to the norm's dtype.
+                unit = terms[3].to(ar.get_lib_fn("torch", "ones_like"))
+                return ar.do("stack", tuple(term if hasattr(term, "shape") else unit * term for term in terms))
+
+            traced_parts = bind_trace(packed_parts)
+
         def evaluate(params):
-            if compiled_parts is not None and (reused or rdm_targets is not None):
+            if traced_parts is not None:
+                return tuple(traced_parts(params).detach().tolist())
+            if compiled_parts is not None and (compile_on_first_fit or reused or rdm_targets is not None):
                 return tuple(jax.device_get(compiled_parts(params, *data)).tolist())
             return tuple(map(to_float, parts(params, *data)))
 
@@ -1315,14 +1514,21 @@ class DensityFit:
                 optimize=optimize, n_sweeps=self.n_steps, density_weight=density_weight,
                 global_weight=global_weight if global_enabled else 0., ftol=dmrg_tolerances[0], gtol=dmrg_tolerances[1],
                 evaluate=evaluate_sweep, start=start, density_mpo=density_mpo,
-                observables=tuple(zip(operators, weights, target_values)),
+                observables=tuple(zip(operators, weights, target_values)), replica_targets=replica_sweep_targets,
             )
         elif self.n_steps and (patches or operators or global_enabled) and (not constrained or not feasible(start)):
             # Callers can replace solver options between fits on the same layout.
+            if traced_parts is not None:
+                def objective(params):
+                    return total(traced_parts(params))
+            elif torch_replica_fit:
+                objective = bind_trace(loss)
+            else:
+                objective = _LossWithData(loss, data)
             solve = GradientOptimizer(
                 solver=self.solver, options=_with_fit_tolerances(self.solver_options),
                 n_steps=self.n_steps,
-            ).run(params_init=initial, loss_fn=_LossWithData(loss, data))
+            ).run(params_init=initial, loss_fn=objective)
             arrays, history, solver_reason = solve.params, solve.history, solve.convergence_reason
             terms = evaluate(arrays)
             valid = all(map(isfinite, terms)) and terms[3] > 0

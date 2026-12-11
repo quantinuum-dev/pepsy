@@ -1,6 +1,7 @@
 """Normalized tensor-network readouts and differentiable DensityFit objectives."""
 
 from math import prod, sqrt
+from threading import Lock
 
 import autoray as ar
 import quimb.tensor as qtn
@@ -53,6 +54,155 @@ def _overlap_and_densities(overlap, state, patches, optimize, bra_tag, *, normal
     return scalar, tuple(densities)
 
 
+class _ReplicaWindows:
+    """A layered norm and the traced exteriors of its patch windows."""
+
+    def __init__(self, network, left, right, norm, site_inds, layer_tags):
+        self.network = network
+        self.left = left
+        self.right = right
+        self.norm = norm
+        self.site_inds = site_inds
+        self.layer_tags = layer_tags
+
+    @classmethod
+    def from_state(cls, state, patches, optimize):
+        layer_tags = (qtn.rand_uuid(), qtn.rand_uuid())
+        network = state.make_norm(mangle_append=True, layer_tags=layer_tags)
+        left, right, norm = _window_environments(network, patches, optimize)
+        starts, stops = sorted(set(map(min, patches))), sorted(set(map(max, patches)))
+        return cls(network, {i: left[i] for i in starts if i},
+                   {i: right[i] for i in stops if i < state.L - 1}, norm, state.site_inds, layer_tags)
+
+    def window(self, patch):
+        start, stop = min(patch), max(patch)
+        ket_tag, bra_tag = self.layer_tags
+        tags = self.network.site_tags[start:stop + 1]
+        window = self.network.select(tags, which="any", virtual=False)
+        # Normalize each copy before contracting its second moment.
+        if start:
+            exterior = self.left[start].copy()
+            exterior.modify(data=exterior.data / self.norm)
+            window |= exterior
+        else:
+            scale = ar.do("sqrt", self.norm)
+            for tag in (ket_tag, bra_tag):
+                tensor = window.select((tags[0], tag)).tensors[0]
+                tensor.modify(data=tensor.data / scale)
+        if stop in self.right:
+            window |= self.right[stop]
+        return window, tuple(self.site_inds[i] for i in patch), bra_tag
+
+    def pack(self):
+        # Only the layout lives in the cached loss. Every fit supplies its
+        # own target cores, traced exteriors, norm and purities as arguments.
+        left_sites, right_sites = tuple(self.left), tuple(self.right)
+        pieces = (self.network, *self.left.values(), *self.right.values())
+        arrays, skeletons = zip(*(qtn.pack(piece) for piece in pieces))
+        site_inds, layer_tags = self.site_inds, self.layer_tags
+        split = len(left_sites)
+
+        def unpack(params, norm):
+            network, *exteriors = (qtn.unpack(raw, shell) for raw, shell in zip(params, skeletons))
+            return _ReplicaWindows(network, dict(zip(left_sites, exteriors[:split])),
+                                   dict(zip(right_sites, exteriors[split:])), norm, site_inds, layer_tags)
+
+        return arrays, unpack
+
+
+def _swap_replica_windows(first, second):
+    """Join the physical ports of two patch networks for a product trace."""
+    a, a_physical, a_bra = first
+    b, b_physical, b_bra = second
+    fresh = {ix: qtn.rand_uuid() for ix in b.ind_map}
+    a = a.copy()
+    b = b.reindex(fresh)
+    swapped = dict(zip(a_physical, (fresh[ix] for ix in b_physical)))
+    a.select(a_bra).reindex_(swapped)
+    b.select(b_bra).reindex_({right: left for left, right in swapped.items()})
+    return a, b
+
+
+def _replica_trace(first, second, optimize):
+    """Trace the product of two patches by swapping their bra connections."""
+    a, b = _swap_replica_windows(first, second)
+    return (a | b).contract(all, optimize=optimize).real
+
+
+def _replica_traces(pairs, optimize, plans):
+    """Map matching closed replica networks over one scalar Cotengra path."""
+    if len(pairs) < 2:
+        return tuple(_replica_trace(first, second, optimize) for first, second in pairs)
+    sample = pairs[0][0][0].tensors[0].data
+    backend = ar.infer_backend(sample)
+    traced_torch = backend == "autoray.lazy" and sample.backend == "torch"
+    if backend not in ("torch", "jax") and not traced_torch:
+        return tuple(_replica_trace(first, second, optimize) for first, second in pairs)
+    from cotengra import array_contract_tree
+
+    groups = {}
+    for index, (first, second) in enumerate(pairs):
+        a, b = _swap_replica_windows(first, second)
+        tensors = (*a.tensors, *b.tensors)
+        labels = {}
+        inputs = tuple(tuple(labels.setdefault(ix, len(labels)) for ix in t.inds) for t in tensors)
+        shapes = tuple(t.shape for t in tensors)
+        groups.setdefault((inputs, shapes), []).append((index, a, b, tuple(t.data for t in tensors)))
+
+    values = [None] * len(pairs)
+    for key, group in groups.items():
+        if len(group) > 1 and key not in plans:
+            inputs, shapes = key
+            tree = array_contract_tree(inputs, (), shapes=shapes, optimize=optimize)
+            # Bound the input stack and contraction workspace. Keep sliced
+            # trees on their scalar path to preserve the planner's memory bound.
+            elements = max(sum(map(prod, shapes)), tree.peak_size())
+            limit = 1 if tree.sliced_inds else max(1, (1 << 20) // elements)
+            plans[key] = tree, limit
+        tree, limit = plans.get(key, (None, 1))
+        for start in range(0, len(group), limit):
+            chunk = group[start:start + limit]
+            if len(chunk) == 1:
+                index, a, b, _ = chunk[0]
+                values[index] = (a | b).contract(all, optimize=optimize).real
+                continue
+            arrays = tuple(row[3] for row in chunk)
+            results = _map_replica_expression(tree, arrays, backend)
+            for slot, (index, _, _, _) in enumerate(chunk):
+                values[index] = results[slot].real
+    return tuple(values)
+
+
+def _map_replica_expression(tree, arrays, backend):
+    args, axes = [], []
+    for column in zip(*arrays):
+        if all(value is column[0] for value in column):
+            args.append(column[0])
+            axes.append(None)
+        else:
+            args.append(ar.do("stack", column, axis=0))
+            axes.append(0)
+    contract = tree.get_contractor()
+    if all(axis is None for axis in axes):
+        return (contract(*args),) * len(arrays)
+    if backend == "jax":
+        from jax import vmap
+
+        return vmap(contract, in_axes=tuple(axes))(*args)
+
+    from torch import vmap
+
+    mapped = vmap(contract, in_dims=tuple(axes))
+    if backend == "autoray.lazy":
+        # Execute vmap on real Torch tensors when the traced closure runs.
+        return args[0].to(mapped, args=tuple(args), deps=tuple(args), shape=(len(arrays),))
+    return mapped(*args)
+
+
+def _replica_purities(windows, patches, optimize):
+    return tuple(_replica_trace(window, window, optimize) for window in map(windows.window, patches))
+
+
 def _trace_and_densities(state, patches, optimize):
     """Trace identity coordinates and leave retained RDM coefficients open."""
     # A site has d**2 basis coefficients and Tr(B_0) = sqrt(d).
@@ -98,7 +248,7 @@ def _mpo_expectations(state, operators, trace, optimize, references=None):
 
 
 def _square_norm(array):
-    return ar.do("sum", (array.conj() * array).real)
+    return ar.do("sum", (ar.do("conj", array) * array).real)
 
 
 def _trace_normalized_overlap(ket, bra, ket_trace, bra_trace, optimize):
@@ -150,10 +300,72 @@ def _target_readout(target_skeleton, operator_skeletons, patches, optimize, dens
     return read
 
 
+def _trace_replica_loss(loss, params, data):
+    """Trace a Torch contraction program with candidate and target inputs."""
+    from autoray import lazy
+
+    def variable(value):
+        return None if value is None else lazy.Variable(getattr(value, "shape", ()), backend="torch")
+
+    variables = ar.tree_map(variable, params)
+    target_inputs = ar.tree_map(variable, data)
+    with lazy.shared_intermediates():
+        objective = loss(variables, *target_inputs)
+    target_variables = tuple(x for x in ar.tree_iter(target_inputs) if x is not None)
+
+    # Prepare target-only intermediates once per fit. The closure program
+    # starts from those intermediates and evaluates the moving candidate.
+    moving = set(ar.tree_iter(variables))
+    fixed = set(target_variables)
+    cut = {}
+    replacements = {}
+
+    def replace(value):
+        return replacements.get(value, value) if isinstance(value, lazy.LazyArray) else value
+
+    for node in lazy.ascend(objective):
+        if any(dep in moving for dep in node.deps):
+            moving.add(node)
+            for dep in node.deps:
+                if dep in fixed and dep.deps and dep not in cut:
+                    cut[dep] = replacements[dep] = variable(dep)
+            if any(dep in replacements for dep in node.deps):
+                replacements[node] = node.to(
+                    node.fn, args=ar.tree_map(replace, node.args), kwargs=ar.tree_map(replace, node.kwargs),
+                    deps=tuple(map(replace, node.deps)),
+                )
+        elif any(dep in fixed for dep in node.deps):
+            fixed.add(node)
+
+    def output(array):
+        return array
+
+    # Keep the returned arrays live if one cut node also feeds another.
+    prepare = lazy.Function(target_variables, tuple(node.to(output) for node in cut)) if cut else None
+    program = lazy.Function((variables, target_variables, tuple(cut.values())), replace(objective))
+    lock = Lock()
+
+    def bind(current_data):
+        targets = tuple(x for x in ar.tree_iter(current_data) if x is not None)
+        with lock:
+            prepared = prepare(targets) if prepare is not None else ()
+
+        def evaluate(current_params):
+            # Autoray's Function mutates its runtime locals during evaluation.
+            with lock:
+                return program(current_params, targets, prepared)
+
+        return evaluate
+
+    return bind
+
+
 def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches, refine_patches, optimize,
-                local_first, density_constrained, constraint_count, density_mpo, read_densities):
+                local_first, density_constrained, constraint_count, density_mpo, read_densities,
+                unpack_replica_target=None):
     all_patches = patches + refine_patches
     n_local = len(patches)
+    replica_plans = {}
 
     def mean_error(densities, target_densities):
         if hasattr(densities, "shape") and hasattr(target_densities, "shape"):
@@ -165,11 +377,36 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             error = sum(_square_norm(a - b) for a, b in zip(densities, target_densities))
         return error / max(1, len(densities))
 
-    def local_error(params, _target, _operators, _norm, target_densities, _values, _weight, _weights, _bounds,
+    def patch_errors(candidate, active_patches, target_data, *, start=0, split=None):
+        split = len(active_patches) if split is None else split
+        if not active_patches:
+            norm, _ = read_densities(candidate, (), optimize)
+            return norm, 0., 0.
+        if unpack_replica_target is None:
+            norm, densities = read_densities(candidate, active_patches, optimize)
+            references = target_data[start:start + len(active_patches)]
+            return norm, mean_error(densities[:split], references[:split]), mean_error(
+                densities[split:], references[split:],
+            )
+
+        target_arrays, target_norm, purities = target_data
+        target = unpack_replica_target(target_arrays, target_norm)
+        fitted = _ReplicaWindows.from_state(candidate, active_patches, optimize)
+        windows = tuple((fitted.window(patch), target.window(patch)) for patch in active_patches)
+        traces = _replica_traces(tuple(pair for w, ref in windows for pair in ((w, w), (w, ref))),
+                                 optimize, replica_plans)
+        errors = []
+        for i, purity in enumerate(purities[start:start + len(active_patches)]):
+            error = purity + traces[2 * i] - 2 * traces[2 * i + 1]
+            # Independent contractions can round an exactly zero error negative.
+            errors.append(ar.do("clip", error, 0., None, like=error))
+        return fitted.norm, sum(errors[:split]) / max(1, split), sum(errors[split:]) / max(1, len(errors) - split)
+
+    def local_error(params, _target, _operators, _norm, patch_data, _values, _weight, _weights, _bounds,
                     _global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
-        _, densities = read_densities(candidate, patches, optimize)
-        return mean_error(densities, target_densities[:n_local])
+        _, error, _ = patch_errors(candidate, patches, patch_data)
+        return error
 
     def match_dtype(candidate, target_params):
         if density_mpo:
@@ -204,11 +441,10 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         values = expect(candidate, operators, norm, optimize)
         return tuple(_square_norm(value - reference) for value, reference in zip(values, target_values[start:stop]))
 
-    def parts(params, target_params, operator_params, target_norm, target_densities, target_values,
+    def parts(params, target_params, operator_params, target_norm, patch_data, target_values,
               _density_weight, weights, _bounds, _global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
-        norm, densities = read_densities(candidate, all_patches, optimize)
-        density_error = mean_error(densities[:n_local], target_densities[:n_local])
+        norm, density_error, refinement_error = patch_errors(candidate, all_patches, patch_data, split=n_local)
         distance = 0.
         if target_skeleton is not None:
             target = qtn.unpack(target_params, target_skeleton)
@@ -217,27 +453,24 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         observable_error = sum(weight * error for weight, error in zip(weights, errors))
         terms = (distance, density_error, observable_error, norm, *errors[len(weights):])
         if refine_patches:
-            terms += (mean_error(densities[n_local:], target_densities[n_local:]),)
+            terms += (refinement_error,)
         return terms
 
     def refine_score(terms, global_weight):
         return (terms[-1] if refine_patches else global_weight * terms[0]) + terms[2]
 
-    def refine_loss(params, target_params, operator_params, target_norm, target_densities, target_values,
+    def refine_loss(params, target_params, operator_params, target_norm, patch_data, target_values,
                     _density_weight, weights, _bounds, global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
-        norm, densities = read_densities(candidate, refine_patches, optimize)
-        score = 0.
-        if refine_patches:
-            score = mean_error(densities, target_densities[n_local:])
-        elif target_skeleton is not None:
+        norm, score, _ = patch_errors(candidate, refine_patches, patch_data, start=n_local)
+        if not refine_patches and target_skeleton is not None:
             target = qtn.unpack(target_params, target_skeleton)
             score = global_weight * global_error(candidate, target, norm, target_norm, target_params)
         errors = measure(candidate, operator_params, norm, target_values, 0, len(weights))
         return score + sum(weight * error for weight, error in zip(weights, errors))
 
     def expectation_constraint(offset):
-        def expectation_error(params, _target, operator_params, _norm, _densities, target_values,
+        def expectation_error(params, _target, operator_params, _norm, _patch_data, target_values,
                               _density_weight, weights, _bounds, _global_weight):
             candidate = qtn.unpack(params, candidate_skeleton)
             norm, _ = read_densities(candidate, (), optimize)
@@ -247,13 +480,13 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         return expectation_error
 
     if density_constrained or constraint_count:
-        def loss(params, _target, operator_params, _norm, target_densities, target_values,
+        def loss(params, _target, operator_params, _norm, patch_data, target_values,
                  _density_weight, weights, bounds, _global_weight):
             candidate = qtn.unpack(params, candidate_skeleton)
-            norm, densities = read_densities(candidate, patches if density_constrained else (), optimize)
+            norm, density_error, _ = patch_errors(candidate, patches if density_constrained else (), patch_data)
             errors = measure(candidate, operator_params, norm, target_values, len(weights), len(operator_params))
             if density_constrained:
-                errors = (mean_error(densities, target_densities[:n_local]), *errors)
+                errors = (density_error, *errors)
             # Aim slightly inside the bounds so finite solver tolerances
             # can still produce a point that passes the exact checks below.
             return sum(ar.do("clip", error / limit - .95, 0., None, like=error) ** 2
@@ -262,10 +495,10 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         def loss(params, *data):
             return data[5] * local_error(params, *data)
     else:
-        def loss(params, target_params, operator_params, target_norm, target_densities, target_values,
+        def loss(params, target_params, operator_params, target_norm, patch_data, target_values,
                  density_weight, weights, bounds, global_weight):
             distance, density_error, observable_error, _ = parts(
-                params, target_params, operator_params, target_norm, target_densities, target_values,
+                params, target_params, operator_params, target_norm, patch_data, target_values,
                 density_weight, weights, bounds, global_weight,
             )
             return global_weight * distance + density_weight * density_error + observable_error

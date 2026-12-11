@@ -18,3 +18,13 @@ and backend dispatch code was reused.
 [Autoray](https://github.com/jcmgray/autoray) ·
 [Symmray arrays](https://symmray.readthedocs.io/en/latest/abelian_arrays.html) ·
 [Symmray](https://github.com/jcmgray/symmray)
+
+## Full-budget parallel search on 2026-12-11
+
+DensityFit now asks Pepsy's builder for `parallel=True`, `max_repeats=256`,
+and `max_time=None`. The `parallel-256` subdirectory gives this policy a
+persistent cache for its own paths. The same optimizer is passed to the
+layered MPO target contractions, candidate contractions, environment
+sweeps, and direct capped-reference compression and normalization. The
+reference reuses the norm from that contraction to rescale its last core.
+[DensityFit API](../../api/fitting/local.md#explicit-patch-and-expectation-bounds)

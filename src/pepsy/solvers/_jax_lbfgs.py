@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from numbers import Integral
 
 import numpy as np
@@ -13,15 +14,129 @@ def _positive_integer(value, name):
     return int(value)
 
 
+def _finite_tree(jax, jnp, tree):
+    return jnp.all(jnp.stack([jnp.all(jnp.isfinite(x)) for x in jax.tree.leaves(tree)]))
+
+
+def _eligible(jnp, value, controls):
+    return jnp.isfinite(value) & (
+        (value >= -controls["best_neg_tol"]) if controls["assume_nonnegative"] else True
+    )
+
+
+def _build_program(loss_fn, dtypes, *, lr, scan_steps, memory_size, linesearch_options, optimizer_options,
+                   ftol, gtol, controls):
+    from jax.experimental import checkify
+
+    from .gradient import _require_jax, _require_optax
+
+    jax, jnp = _require_jax()
+    optax = _require_optax()
+    controls = dict(controls)
+    optimizer = optax.lbfgs(
+        learning_rate=lr, memory_size=memory_size,
+        linesearch=optax.scale_by_zoom_linesearch(**dict(linesearch_options)), **dict(optimizer_options),
+    )
+    complex_keys = {name for name, dtype in dtypes if jnp.issubdtype(dtype, jnp.complexfloating)}
+
+    def unpack(p):
+        return {name: (jax.lax.complex(*p[name]) if name in complex_keys else p[name][0]).astype(dtype)
+                for name, dtype in dtypes}
+
+    def raw_objective(p, data):
+        value = jnp.asarray(loss_fn(unpack(p), *data))
+        if value.ndim != 0:
+            raise ValueError("loss_fn must return a scalar")
+        # Record errors in trial losses without a host round trip per line search.
+        checkify.check(jnp.isfinite(value.imag) & (jnp.abs(value.imag) <= 1e-10),
+                       "loss_fn returned a complex loss; expected a real scalar")
+        return value.real
+
+    def chunk(carry, data, working_dtype, max_steps):
+        def objective(p):
+            return raw_objective(p, data).astype(working_dtype)
+
+        def scan_step(carry, _):
+            def perform(c):
+                x, state, v, g, best_x, best_v, last, step, _, evaluations = c
+                step = step + 1
+                gnorm = optax.global_norm(g)
+                converged = (gnorm <= gtol) & (step >= controls["min_steps"])
+
+                def update(_):
+                    updates, new_state = optimizer.update(
+                        g, state, x, value=v, grad=g, value_fn=objective,
+                    )
+                    new_x = optax.apply_updates(x, updates)
+                    # Optax zoom caches the value and derivative at exactly
+                    # new_x, including its fallback when Wolfe conditions fail.
+                    new_v = optax.tree.get(new_state, "value")
+                    new_g = optax.tree.get(new_state, "grad")
+                    info = optax.tree.get(new_state, "info")
+                    valid_grad = _finite_tree(jax, jnp, new_g)
+                    # A finite working coordinate can overflow when cast back
+                    # to a user's lower-precision parameter dtype.
+                    finite = jnp.isfinite(new_v) & _finite_tree(jax, jnp, unpack(new_x))
+                    accept = finite & valid_grad & (new_v <= v)
+                    # Prefer the latest equal-loss point: rounding can hide
+                    # genuine gradient progress near a large constant offset.
+                    replace_best = accept & _eligible(jnp, new_v, controls) & (new_v <= best_v)
+                    significant = replace_best & (new_v < best_v - controls["min_improve"])
+                    bx = jax.tree.map(lambda a, b: jnp.where(replace_best, a, b), new_x, best_x)
+                    bv = jnp.where(replace_best, new_v, best_v)
+                    last_new = jnp.where(significant, step, last)
+                    # A curvature failure can still supply a decreasing point;
+                    # retain that point but expose the unsuccessful search.
+                    failed = (info.decrease_error > 0) | (info.curvature_error > 0) | ~accept
+                    stop = jnp.where(failed, 3, 0)
+                    if ftol > 0:
+                        scale = jnp.maximum(1., jnp.maximum(jnp.abs(v), jnp.abs(new_v)))
+                        close = v - new_v <= ftol * scale
+                        # A zero fallback step after a failed search is not
+                        # loss convergence when its derivative is still large.
+                        stop = jnp.where(close & accept & ~failed, 2, stop)
+                    stop = jnp.where((optax.global_norm(new_g) <= gtol) & accept, 1, stop)
+                    stop = jnp.where((step < controls["min_steps"]) & (stop <= 2), 0, stop)
+                    if controls["patience"] is not None:
+                        stale = (step - last_new >= controls["patience"])
+                        stop = jnp.where(stale & (step >= controls["min_steps"]) & (stop == 0), 4, stop)
+                    stop = jnp.where(finite & ~valid_grad, 5, stop)
+                    xx = jax.tree.map(lambda a, b: jnp.where(accept, a, b), new_x, x)
+                    gg = jax.tree.map(lambda a, b: jnp.where(accept, a, b), new_g, g)
+                    return (xx, new_state, jnp.where(accept, new_v, v), gg, bx, bv,
+                            last_new, step, stop.astype(step.dtype),
+                            evaluations + info.num_linesearch_steps.astype(evaluations.dtype))
+
+                out = jax.lax.cond(
+                    converged,
+                    lambda _: (x, state, v, g, best_x, best_v, last, step, jnp.int32(1), evaluations),
+                    update, None,
+                )
+                return out, (v, jnp.bool_(True))
+
+            return jax.lax.cond(
+                (carry[8] == 0) & (carry[7] < max_steps), perform,
+                lambda c: (c, (c[2], jnp.bool_(False))), carry,
+            )
+
+        return jax.lax.scan(scan_step, carry, None, length=scan_steps)
+
+    evaluate = jax.jit(checkify.checkify(jax.value_and_grad(raw_objective)))
+    advance = jax.jit(checkify.checkify(chunk), static_argnums=2)
+    return optimizer.init, unpack, evaluate, advance
+
+
+_cached_program = lru_cache(maxsize=8)(_build_program)
+
+
 def run_jax_lbfgs(params_init, loss_fn, *, lr, solver_options, n_steps,
                   log_every, progress, opt_desc, progress_callback):
     """Run compiled chunks; only scalar diagnostics/history cross to the host."""
     from tqdm.auto import tqdm
 
-    from .gradient import _pop_common_controls, _require_jax, _require_optax
+    from .gradient import _LossWithData, _pop_common_controls, _pop_lbfgs_tolerances, _require_jax, _require_optax
 
     jax, jnp = _require_jax()
-    from jax.experimental import checkify
 
     optax = _require_optax()
     for capability in ("lbfgs", "scale_by_zoom_linesearch", "tree"):
@@ -46,21 +161,13 @@ def run_jax_lbfgs(params_init, loss_fn, *, lr, solver_options, n_steps,
     )
     scan_steps = _positive_integer(options.pop("scan_steps", 50), "scan_steps")
     memory_size = _positive_integer(options.pop("memory_size", 10), "memory_size")
-    gtol = float(options.pop("gtol", 1e-6))
-    ftol = float(options.pop("ftol", 0.0))
-    for name, value in (("gtol", gtol), ("ftol", ftol)):
-        if not np.isfinite(value) or value < 0:
-            raise ValueError(f"{name} must be finite and nonnegative")
+    ftol, gtol = _pop_lbfgs_tolerances(options, default_gtol=1e-6)
     linesearch_options = dict(options.pop("linesearch_options", {}))
     linesearch_options.setdefault("max_linesearch_steps", 20)
     linesearch_options["max_linesearch_steps"] = _positive_integer(
         linesearch_options["max_linesearch_steps"], "max_linesearch_steps",
     )
     linesearch_options.setdefault("initial_guess_strategy", "one")
-    optimizer = optax.lbfgs(
-        learning_rate=lr, memory_size=memory_size,
-        linesearch=optax.scale_by_zoom_linesearch(**linesearch_options), **options,
-    )
     params = {name: jnp.asarray(value) for name, value in params_init.items()}
     if not params:
         return params, [], float("nan"), float("nan"), "empty_params", 0
@@ -70,46 +177,46 @@ def run_jax_lbfgs(params_init, loss_fn, *, lr, solver_options, n_steps,
     if len(devices) != 1:
         raise ValueError("jax-lbfgs parameters must share one device")
 
+    dtypes = tuple((name, value.dtype) for name, value in params.items())
+    settings = dict(
+        lr=lr, scan_steps=scan_steps, memory_size=memory_size,
+        linesearch_options=tuple(sorted(linesearch_options.items())),
+        optimizer_options=tuple(sorted(options.items())), ftol=ftol, gtol=gtol,
+        controls=tuple((key, controls[key]) for key in (
+            "min_steps", "min_improve", "patience", "assume_nonnegative", "best_neg_tol",
+        )),
+    )
+    build_program, data = _build_program, ()
+    if isinstance(loss_fn, _LossWithData):
+        # Reuse only objectives that supply current target arrays as inputs.
+        loss_fn, data = loss_fn.function, loss_fn.data
+        try:
+            hash((loss_fn, dtypes, tuple(settings.items())))
+        except TypeError:
+            pass
+        else:
+            build_program = _cached_program
+    initialize, unpack, evaluate, advance = build_program(loss_fn, dtypes, **settings)
+
     # Real coordinates avoid complex secant/conjugation conventions. The
     # objective still receives each parameter in its original dtype.
-    complex_keys = {name for name, x in params.items() if jnp.iscomplexobj(x)}
     coordinates = {
-        name: (x.real, x.imag) if name in complex_keys else (x,)
+        name: (x.real, x.imag) if jnp.iscomplexobj(x) else (x,)
         for name, x in params.items()
     }
 
-    def finite_tree(tree):
-        return jnp.all(jnp.stack([jnp.all(jnp.isfinite(x))
-                                  for x in jax.tree.leaves(tree)]))
-
-    if not bool(finite_tree(coordinates)):
+    if not bool(_finite_tree(jax, jnp, coordinates)):
         raise FloatingPointError("jax-lbfgs requires finite initial parameters")
-
-    def unpack(p):
-        return {name: (jax.lax.complex(*x) if name in complex_keys else x[0]).astype(params[name].dtype)
-                for name, x in p.items()}
-
-    def raw_objective(p):
-        value = jnp.asarray(loss_fn(unpack(p)))
-        if value.ndim != 0:
-            raise ValueError("loss_fn must return a scalar")
-        # checkify also records violations in rejected line-search trials,
-        # without a Python callback or device synchronization per trial.
-        checkify.check(jnp.isfinite(value.imag) & (jnp.abs(value.imag) <= 1e-10),
-                       "loss_fn returned a complex loss; expected a real scalar")
-        return value.real
-
-    value_grad = jax.value_and_grad(raw_objective)
 
     def checked_error(error):
         message = error.get()
         if message is not None:
             raise ValueError(message)
 
-    error, (value, grad) = jax.jit(checkify.checkify(value_grad))(coordinates)
+    error, (value, grad) = evaluate(coordinates, data)
     checked_error(error)
 
-    if np.isfinite(float(value)) and not bool(finite_tree(grad)):
+    if np.isfinite(float(value)) and not bool(_finite_tree(jax, jnp, grad)):
         raise FloatingPointError("jax-lbfgs encountered a nonfinite gradient")
     if not np.isfinite(float(value)):
         return params, [float(value)], float("inf"), float(value), "invalid_objective", 1
@@ -124,92 +231,18 @@ def run_jax_lbfgs(params_init, loss_fn, *, lr, solver_options, n_steps,
     grad = jax.tree.map(lambda x: x.astype(working_dtype), grad)
     value = value.astype(working_dtype)
 
-    def objective(p):
-        return raw_objective(p).astype(working_dtype)
-
-    def eligible(v):
-        return jnp.isfinite(v) & (
-            (v >= -controls["best_neg_tol"]) if controls["assume_nonnegative"] else True
-        )
-
     # carry: point, optimizer, cached value/gradient, best point/value,
     # last significant improvement, completed steps, stop code, eval count.
-    carry = (coordinates, optimizer.init(coordinates), value, grad, coordinates,
-             jnp.where(eligible(value), value, jnp.inf), jnp.int32(0),
+    carry = (coordinates, initialize(coordinates), value, grad, coordinates,
+             jnp.where(_eligible(jnp, value, controls), value, jnp.inf), jnp.int32(0),
              jnp.int32(0), jnp.int32(0), jnp.int32(1))
 
-    def chunk(carry):
-        def scan_step(carry, _):
-            def perform(c):
-                x, state, v, g, best_x, best_v, last, step, _, evaluations = c
-                step = step + 1
-                gnorm = optax.global_norm(g)
-                converged = (gnorm <= gtol) & (step >= controls["min_steps"])
-
-                def update(_):
-                    updates, new_state = optimizer.update(
-                        g, state, x, value=v, grad=g, value_fn=objective,
-                    )
-                    new_x = optax.apply_updates(x, updates)
-                    # Optax zoom caches the value and derivative at exactly
-                    # new_x, including its fallback when Wolfe conditions fail.
-                    new_v = optax.tree.get(new_state, "value")
-                    new_g = optax.tree.get(new_state, "grad")
-                    info = optax.tree.get(new_state, "info")
-                    valid_grad = finite_tree(new_g)
-                    # A finite working coordinate can overflow when cast back
-                    # to a user's lower-precision parameter dtype.
-                    finite = jnp.isfinite(new_v) & finite_tree(unpack(new_x))
-                    accept = finite & valid_grad & (new_v <= v)
-                    # Prefer the latest equal-loss point: rounding can hide
-                    # genuine gradient progress near a large constant offset.
-                    replace_best = accept & eligible(new_v) & (new_v <= best_v)
-                    significant = replace_best & (new_v < best_v - controls["min_improve"])
-                    bx = jax.tree.map(lambda a, b: jnp.where(replace_best, a, b), new_x, best_x)
-                    bv = jnp.where(replace_best, new_v, best_v)
-                    last_new = jnp.where(significant, step, last)
-                    # A curvature failure can still supply a decreasing point;
-                    # retain that point but expose the unsuccessful search.
-                    failed = (info.decrease_error > 0) | (info.curvature_error > 0) | ~accept
-                    stop = jnp.where(failed, 3, 0)
-                    if ftol > 0:
-                        close = jnp.abs(v - new_v) <= ftol * jnp.maximum(1., jnp.abs(v))
-                        # A zero fallback step after a failed search is not
-                        # loss convergence when its derivative is still large.
-                        stop = jnp.where(close & accept & ~failed, 2, stop)
-                    stop = jnp.where((optax.global_norm(new_g) <= gtol) & accept, 1, stop)
-                    stop = jnp.where((step < controls["min_steps"]) & (stop <= 2), 0, stop)
-                    if controls["patience"] is not None:
-                        stale = (step - last_new >= controls["patience"])
-                        stop = jnp.where(stale & (step >= controls["min_steps"]) & (stop == 0), 4, stop)
-                    stop = jnp.where(finite & ~valid_grad, 5, stop)
-                    xx = jax.tree.map(lambda a, b: jnp.where(accept, a, b), new_x, x)
-                    gg = jax.tree.map(lambda a, b: jnp.where(accept, a, b), new_g, g)
-                    return (xx, new_state, jnp.where(accept, new_v, v), gg, bx, bv,
-                            last_new, step, stop.astype(step.dtype),
-                            evaluations + info.num_linesearch_steps.astype(evaluations.dtype))
-
-                out = jax.lax.cond(
-                    converged,
-                    lambda _: (x, state, v, g, best_x, best_v, last, step, jnp.int32(1), evaluations),
-                    update, None,
-                )
-                return out, (v, jnp.bool_(True))
-
-            return jax.lax.cond(
-                (carry[8] == 0) & (carry[7] < controls["max_steps"]), perform,
-                lambda c: (c, (c[2], jnp.bool_(False))), carry,
-            )
-
-        return jax.lax.scan(scan_step, carry, None, length=scan_steps)
-
-    compiled_chunk = jax.jit(checkify.checkify(chunk))
     history = []
     bar = tqdm(total=controls["max_steps"], desc=opt_desc or "jax-lbfgs",
                disable=not progress, leave=False)
     try:
         while True:
-            error, (carry, (values, active)) = compiled_chunk(carry)
+            error, (carry, (values, active)) = advance(carry, data, working_dtype, controls["max_steps"])
             checked_error(error)
             values, active, stop, steps = jax.device_get((values, active, carry[8], carry[7]))
             for measured in values[active]:

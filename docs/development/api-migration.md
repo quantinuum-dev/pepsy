@@ -3,6 +3,21 @@
 Use the owning namespaces and canonical imports below. This does not imply
 that every optimizer mode, default, or supported Python version is unchanged.
 
+## Unreleased DensityFit defaults
+
+`DensityFit.run(psi, gates=gates)` now uses adaptive batching and a shared
+MPS reference per batch. Use `gate_batching="whole"` to fit once to a shared
+reference or `reference_rdms=False` to keep a single fit with exact circuit
+patch targets. Pure-MPS gradient and one-site DMRG fits with a shared
+reference default to closed scalar patch contractions. Use `rdm_loss="dense"`
+for matrix readouts. [DensityFit gate guide](../api/fitting/local.md#adaptive-gate-batches)
+
+L-BFGS defaults to `n_steps=500`, `ftol=1e-12`, `gtol=1e-9`, and `complex128`
+working precision. Set `dtype=None` to infer precision from the inputs.
+Keep the same `DensityFit` instance to reuse compatible Torch contraction
+programs and JAX compiled solvers across evolution steps.
+[DensityFit solver guide](../api/fitting/local.md#scalar-patch-contractions)
+
 ## Upgrading from 0.5.0 to 0.6.0
 
 Version 0.6.0 collects the post-0.5.0 changes under the

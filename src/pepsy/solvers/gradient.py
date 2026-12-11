@@ -386,12 +386,19 @@ def _clone_param_state(params_run: Mapping[str, torch.Tensor]) -> dict[str, torc
 
 
 def _check_finite_torch_gradients(parameters):
+    device_checks = {}
     for parameter in parameters:
         grad = parameter.grad
         if grad is not None:
             values = grad.coalesce().values() if grad.is_sparse else grad
-            if not torch.isfinite(values).all():
+            finite = torch.isfinite(values).all()
+            if finite.device.type != "cpu":
+                device_checks.setdefault(finite.device, []).append(finite)
+            elif not finite:
                 raise FloatingPointError("loss_fn produced a non-finite gradient")
+    # Synchronize once per accelerator instead of once per MPS core.
+    if any(not torch.stack(checks).all() for checks in device_checks.values()):
+        raise FloatingPointError("loss_fn produced a non-finite gradient")
 
 
 def _restore_param_state(params_run: dict[str, torch.Tensor], state: Mapping[str, torch.Tensor]) -> None:
@@ -599,6 +606,13 @@ def _as_nonnegative_float(value: Any, *, key: str) -> float:
     if not np.isfinite(out) or out < 0.0:
         raise ValueError(f"{key} must be finite and >= 0")
     return out
+
+
+def _pop_lbfgs_tolerances(options, *, default_gtol):
+    """Read the shared L-BFGS tolerances, consuming both option spellings."""
+    ftol = _as_nonnegative_float(options.pop("ftol", options.pop("ftol_rel", 0.0)), key="ftol")
+    gtol = _as_nonnegative_float(options.pop("gtol", options.pop("xtol_rel", default_gtol)), key="gtol")
+    return ftol, gtol
 
 
 def _format_pbar_postfix(
@@ -825,6 +839,12 @@ def _run_torch_solver(
         default_bad_max=5,
         default_penalty=1e20,
     )
+    ftol = 0.0
+    if solver_name == "torch-lbfgs":
+        ftol, gtol = _pop_lbfgs_tolerances(options, default_gtol=1e-7)
+        options.setdefault("tolerance_grad", gtol)
+        if ftol > 0:
+            options.setdefault("tolerance_change", min(ftol, 1e-9))
     for key in (
         "method",
         "algorithm",
@@ -885,7 +905,9 @@ def _run_torch_solver(
         _clip_params_to_bounds()
     optimizer = optimizer_cls(param_list, lr=lr, **options)
 
+    lbfgs_state = None
     if isinstance(optimizer, torch.optim.LBFGS):
+        lbfgs_state = optimizer.state[param_list[0]]
         # torch.optim.LBFGS._gather_flat_grad uses .view(-1) which fails for
         # complex tensors (stride incompatibility). Patch it to use .reshape(-1).
         def _patched_gather_flat_grad(self_lbfgs):
@@ -923,12 +945,14 @@ def _run_torch_solver(
     last_improve_step = 0
     eval_counter = {"value": 0}
     last_step_evals = 0
+    previous_loss = None
 
     for step in step_iter:
         optimizer.zero_grad(set_to_none=True)
         eval_counter["value"] += 1
         loss = _scalar_real_loss(loss_fn(params_run))
         if not torch.isfinite(loss):
+            previous_loss = None
             bad_consecutive += 1
             loss_value = controls["penalty_on_bad"]
             history.append(loss_value)
@@ -959,16 +983,22 @@ def _run_torch_solver(
             best_params = _clone_param_state(params_run)
             last_improve_step = step + 1
 
-        if max_step_norm is not None:
-            prev_flat = torch.nn.utils.parameters_to_vector(param_list).detach()
-
         loss.backward()
         _check_finite_torch_gradients(param_list)
+        if (ftol > 0.0 and previous_loss is not None and step >= controls["min_steps"]
+                and 0.0 <= previous_loss - loss_value <= ftol * max(1.0, abs(previous_loss), abs(loss_value))):
+            convergence_reason = "ftol"
+            break
+        previous_loss = loss_value
+
+        if max_step_norm is not None:
+            prev_flat = torch.nn.utils.parameters_to_vector(param_list).detach()
         if grad_clip_value is not None:
             torch.nn.utils.clip_grad_value_(param_list, float(grad_clip_value))
         if grad_clip_norm is not None:
             torch.nn.utils.clip_grad_norm_(param_list, float(grad_clip_norm))
-        if isinstance(optimizer, torch.optim.LBFGS):
+        gradient_converged = False
+        if lbfgs_state is not None:
             # LBFGS calls _gather_flat_grad() using the current grads BEFORE calling
             # the closure, so fix contiguity here as well as inside the closure.
             for _p in param_list:
@@ -985,7 +1015,13 @@ def _run_torch_solver(
                     if isinstance(_p, torch.Tensor) and _p.grad is not None and not _p.grad.is_contiguous():
                         _p.grad.data = _p.grad.data.contiguous()
                 return _l
+            previous_iterations = lbfgs_state.get("n_iter", 0)
             optimizer.step(_closure)
+            # Native L-BFGS increments n_iter on entry to its inner loop.
+            # A positive inner budget with no entry means its initial
+            # gradient check already accepted the current point.
+            gradient_converged = (optimizer.param_groups[0]["max_iter"] > 0
+                                  and lbfgs_state.get("n_iter") == previous_iterations)
         else:
             optimizer.step()
 
@@ -1030,6 +1066,9 @@ def _run_torch_solver(
             ))
         if progress_callback is not None and (step_num % log_every == 0):
             progress_callback(step_num, loss_value)
+        if gradient_converged and not controls["angle_wrap"] and step_num >= controls["min_steps"]:
+            convergence_reason = "gradient_tol"
+            break
         if controls["patience"] is not None and step_num >= controls["min_steps"]:
             if (step_num - last_improve_step) >= controls["patience"]:
                 convergence_reason = "patience"
