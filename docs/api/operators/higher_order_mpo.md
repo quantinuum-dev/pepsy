@@ -65,7 +65,9 @@ print(plan.summary())
 Automaton-built first-degree MPOs expose exact transition blocks. Persistent
 `history_storage="block_sparse"` higher-order results expose the blocks that
 survive the analytical history passes. Dense MPOs without source transition
-metadata use a conservative all-pairs upper bound.
+metadata represent all virtual pairs as a lazy sequence per site. Counts and
+summary metadata use the virtual dimensions directly. Inspecting an individual
+pair constructs its block record on demand.
 
 ```python
 import numpy as np

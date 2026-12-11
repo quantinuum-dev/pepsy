@@ -114,6 +114,40 @@ def test_automaton_block_plan_is_structural_and_inspectable():
     )
 
 
+def test_dense_block_plan_builds_only_requested_pairs(monkeypatch):
+    """A dense plan computes counts without allocating each virtual pair."""
+    construct_block = MPOBlock.__post_init__
+    requested = []
+
+    def record_block(block):
+        requested.append(block.recipe)
+        construct_block(block)
+
+    monkeypatch.setattr(MPOBlock, "__post_init__", record_block)
+    bond = 128
+    hamiltonian = FirstDegreeMPO(
+        [
+            np.broadcast_to(0.0, (left, right, 2, 2))
+            for left, right in ((1, bond), (bond, bond), (bond, 1))
+        ],
+        degree=2,
+    )
+    plan = hamiltonian.block_plan
+    assert plan.summary()["block_counts"] == (bond, bond**2, bond)
+    assert requested == []
+
+    blocks = plan.blocks(1)
+    assert blocks[bond].left_state == plan.bond_states[1][1]
+    assert blocks[-1].right_state == plan.bond_states[2][-1]
+    assert blocks[:2][1].physical_shape == (2, 2)
+    assert requested == [
+        ("compiled-block", 1, 0),
+        ("compiled-block", bond - 1, bond - 1),
+        ("compiled-block", 0, 0),
+        ("compiled-block", 0, 1),
+    ]
+
+
 def test_higher_order_block_plan_matches_persistent_sparse_blocks():
     """Higher-order plans describe stored sparse blocks after history rewiring."""
     hamiltonian = _two_term_mpo()

@@ -6,16 +6,14 @@ site and how a consumer can identify the corresponding local block.  This is
 the small inspectable layer between symbolic MPO compilation and backend
 materialization.
 
-The plan is deliberately conservative for dense tensors: when no structural
-transition information is available, every virtual pair is listed.  This is a
-safe upper bound, rather than a claim that every listed numerical block is
-nonzero.  Sparse virtual tensors and automata provide exact structural block
-lists.
+For dense tensors without transition information, the plan represents every
+virtual pair as a conservative upper bound. Sparse virtual tensors and
+automata provide exact structural block lists.
 """
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from numbers import Integral
 from types import MappingProxyType
@@ -165,6 +163,41 @@ class MPOBlock:
 
 
 @dataclass(frozen=True)
+class _DenseSiteBlocks(Sequence):
+    """Represent a site's Cartesian block grid without allocating every pair."""
+
+    left_states: tuple
+    right_states: tuple
+    left_charges: tuple
+    right_charges: tuple
+    physical_shape: tuple[int, int] | None
+
+    def __len__(self):
+        return len(self.left_states) * len(self.right_states)
+
+    def __getitem__(self, index):
+        positions = range(len(self))[index]
+        if isinstance(positions, range):
+            return tuple(self[position] for position in positions)
+        left, right = divmod(positions, len(self.right_states))
+        left_charge = self.left_charges[left]
+        right_charge = self.right_charges[right]
+        charge = (
+            None if left_charge is None and right_charge is None
+            else (left_charge, right_charge)
+        )
+        return MPOBlock(
+            self.left_states[left],
+            self.right_states[right],
+            recipe=("compiled-block", left, right),
+            charge=charge,
+            physical_shape=self.physical_shape,
+            left_charge=left_charge,
+            right_charge=right_charge,
+        )
+
+
+@dataclass(frozen=True)
 class MPOChargeValidationReport:
     """Report for structural and optional native MPO charge validation."""
 
@@ -205,14 +238,14 @@ class MPOBlockPlan:
     """Inspectable symbolic block structure for an open-boundary MPO.
 
     ``bond_states`` has one tuple per virtual cut, including the two singleton
-    boundary cuts. ``site_blocks`` has one tuple per physical site.  The plan
-    contains no local numerical arrays and can therefore be shared safely by
-    NumPy, Torch, CuPy, and JAX evaluations of the same topology.
+    boundary cuts. ``site_blocks`` has one sequence per physical site. Dense
+    Cartesian grids generate individual blocks on access. The plan contains
+    no local numerical arrays and can be shared across numerical backends.
     """
 
     length: int
     bond_states: tuple[tuple[Hashable, ...], ...]
-    site_blocks: tuple[tuple[MPOBlock, ...], ...]
+    site_blocks: tuple[Sequence[MPOBlock], ...]
     kind: str = "compiled"
     metadata: Mapping = field(default_factory=dict)
 
@@ -234,11 +267,19 @@ class MPOBlockPlan:
             raise ValueError("MPO block plans need singleton boundary cuts.")
         object.__setattr__(self, "bond_states", bond_states)
 
-        site_blocks = tuple(tuple(blocks) for blocks in self.site_blocks)
+        site_blocks = tuple(self.site_blocks)
         if len(site_blocks) != length:
             raise ValueError("site_blocks must contain one entry per site.")
         normalized_blocks = []
         for site, blocks in enumerate(site_blocks):
+            if isinstance(blocks, _DenseSiteBlocks):
+                if (
+                    blocks.left_states != bond_states[site]
+                    or blocks.right_states != bond_states[site + 1]
+                ):
+                    raise ValueError(f"site {site} dense block states do not match its bonds.")
+                normalized_blocks.append(blocks)
+                continue
             left_states = set(bond_states[site])
             right_states = set(bond_states[site + 1])
             checked = []
@@ -483,58 +524,40 @@ class MPOBlockPlan:
         for site, array in enumerate(arrays):
             left_levels = levels[site]
             right_levels = levels[site + 1]
-            left_positions = {
-                level.label: tuple(
-                    position
-                    for position, candidate in enumerate(left_levels)
-                    if candidate.label == level.label
-                )
-                for level in left_levels
-            }
-            right_positions = {
-                level.label: tuple(
-                    position
-                    for position, candidate in enumerate(right_levels)
-                    if candidate.label == level.label
-                )
-                for level in right_levels
-            }
+            shape = getattr(array, "shape", ())
+            physical_shape = (
+                tuple(int(size) for size in shape[-2:]) if len(shape) >= 4 else None
+            )
             sparse_blocks = getattr(array, "blocks", None)
             if isinstance(sparse_blocks, Mapping):
                 pairs = tuple(sorted(sparse_blocks, key=repr))
-                recipes = {
-                    pair: ("stored-block", int(pair[0]), int(pair[1]))
-                    for pair in pairs
-                }
+                recipe = "stored-block"
+            elif structural_transitions is None:
+                site_blocks.append(_DenseSiteBlocks(
+                    bond_states[site],
+                    bond_states[site + 1],
+                    tuple(level.charge for level in left_levels),
+                    tuple(level.charge for level in right_levels),
+                    physical_shape,
+                ))
+                continue
             else:
-                pairs = None
-                recipes = {}
-                if structural_transitions is not None:
-                    allowed = structural_transitions[site]
-                    pairs = tuple(
-                        (left_position, right_position)
-                        for left_label, left_positions_for_label in left_positions.items()
-                        for right_label, right_positions_for_label in right_positions.items()
-                        if (left_label, right_label) in allowed
-                        for left_position in left_positions_for_label
-                        for right_position in right_positions_for_label
-                    )
-                if pairs is None:
-                    pairs = tuple(
-                        (left_position, right_position)
-                        for left_position in range(len(left_levels))
-                        for right_position in range(len(right_levels))
-                    )
-                recipes = {
-                    pair: ("compiled-block", int(pair[0]), int(pair[1]))
-                    for pair in pairs
-                }
-            shape = getattr(array, "shape", ())
-            physical_shape = (
-                tuple(int(size) for size in shape[-2:])
-                if len(shape) >= 4
-                else None
-            )
+                allowed = structural_transitions[site]
+                left_positions = {}
+                right_positions = {}
+                for position, level in enumerate(left_levels):
+                    left_positions.setdefault(level.label, []).append(position)
+                for position, level in enumerate(right_levels):
+                    right_positions.setdefault(level.label, []).append(position)
+                pairs = (
+                    (left, right)
+                    for left_label, left_group in left_positions.items()
+                    for right_label, right_group in right_positions.items()
+                    if (left_label, right_label) in allowed
+                    for left in left_group
+                    for right in right_group
+                )
+                recipe = "compiled-block"
             blocks = []
             for left_position, right_position in pairs:
                 left_charge = left_levels[left_position].charge
@@ -547,7 +570,7 @@ class MPOBlockPlan:
                 blocks.append(MPOBlock(
                     bond_states[site][left_position],
                     bond_states[site + 1][right_position],
-                    recipe=recipes[(left_position, right_position)],
+                    recipe=(recipe, int(left_position), int(right_position)),
                     charge=charge,
                     physical_shape=physical_shape,
                     left_charge=left_charge,
