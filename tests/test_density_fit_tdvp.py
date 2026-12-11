@@ -6,6 +6,7 @@ import quimb.tensor as qtn
 from scipy.linalg import expm
 
 from pepsy.fitting import DensityFit
+from pepsy.operators import ClusterLattice
 
 
 pytestmark = [pytest.mark.mps, pytest.mark.integration]
@@ -119,6 +120,33 @@ def test_density_fit_tdvp_bond_cap_validates_before_evolution():
         fit.tdvp_step(state, mpo, .1)
 
 
+@pytest.mark.parametrize("derivative", ["contraction", "autodiff"])
+def test_density_fit_tdvp_is_invariant_under_hamiltonian_bond_renaming(derivative):
+    if derivative == "autodiff":
+        pytest.importorskip("jax")
+    state = qtn.MPS_rand_state(3, 2, dtype="complex128", seed=31, site_ind_id="Q{}", site_tag_id="S{}")
+    _, mpo = _hamiltonian(3)
+    colliding = mpo.reindex({mpo.bond(0, 1): state.site_ind(0)})
+    fit = DensityFit(2, patches=((0, 2),), contraction_opt="greedy")
+
+    expected = fit.tdvp_step(state, mpo, .025, derivative=derivative)
+    result = fit.tdvp_step(state, colliding, .025, derivative=derivative)
+
+    np.testing.assert_allclose(result.to_dense(), expected.to_dense(), atol=2e-12, rtol=0.)
+    assert result.site_tag_id == state.site_tag_id
+    assert colliding.bond(0, 1) == state.site_ind(0)
+
+
+def test_density_fit_tdvp_rejects_missing_connected_patches():
+    state = qtn.MPS_computational_state("010")
+    mpo = qtn.MPO_ham_ising(3, bx=.3)
+    lattice = ClusterLattice.from_edges(3, ((0, 1),))
+    fit = DensityFit(1, lattice=lattice, patch_size=3, contraction_opt="greedy")
+
+    with pytest.raises(ValueError, match="no connected density patches"):
+        fit.tdvp_step(state, mpo, .025)
+
+
 def test_density_fit_tdvp_rejects_redundant_schmidt_padding():
     state = qtn.MPS_computational_state("0101", dtype="complex128")
     padded = qtn.MPS_computational_state("0101", dtype="complex128")
@@ -135,7 +163,8 @@ def test_density_fit_tdvp_rejects_redundant_schmidt_padding():
 def test_density_fit_tdvp_skips_patch_solve_for_ordinary_tdvp():
     state = qtn.MPS_computational_state("01")
     mpo = qtn.MPO_ham_ising(2, bx=.3)
-    fit = DensityFit(1, density_weight=0., contraction_opt="greedy")
+    lattice = ClusterLattice.from_edges(2, ())
+    fit = DensityFit(1, lattice=lattice, density_weight=0., contraction_opt="greedy")
     result, info = fit.tdvp_step(state, mpo, .02, return_info=True)
     assert info["initial_stage"]["cg_iterations"] == info["midpoint_stage"]["cg_iterations"] == 0
     assert info["midpoint_stage"]["initial_loss"] == info["midpoint_stage"]["loss"]

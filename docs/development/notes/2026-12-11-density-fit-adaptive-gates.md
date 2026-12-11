@@ -50,3 +50,32 @@ Symmray 0.5.1.dev5+g2105c828f. [Quimb changelog](https://quimb.readthedocs.io/en
 [Cotengra changelog](https://cotengra.readthedocs.io/en/latest/changelog.html),
 [Symmray arrays](https://symmray.readthedocs.io/en/latest/abelian_arrays.html),
 [Symmray](https://github.com/jcmgray/symmray).
+
+## Fidelity near working precision
+
+A 40-gate two-qubit circuit at full rank produced apparent per-gate
+infidelity of up to about six machine epsilons in NumPy DMRG and nine in
+CuPy direct replay. The initial roundoff policy treated a CuPy direct loss
+within sixteen machine epsilons as zero. On `complex64`, that also hid a
+true loss of $1.5\times10^{-6}$ under the default $10^{-6}$ budget.
+
+Single-precision estimates near unity, the local fidelity floor, or the
+batch budget now trigger a double-precision overlap with the lazy exact
+gate target. The overlap resolves a genuine truncation in this range even
+when the retained-norm ratio has comparable rounding error. Double
+precision keeps its norm-based roundoff threshold. The initial cap loss
+uses the normalized overlap of the two cap states in double precision.
+
+Both replay paths now start NumPy and CuPy from a full canonical sweep.
+The approximate isometry scan could miss a small scale change after a
+fit or virtual-bond rescaling and bias the initial norm. For a two-site
+direct reference the same ket reported losses of $5.96\times10^{-7}$ and
+$6.56\times10^{-6}$ before the fix.
+
+The changes use the installed Quimb 1.15.0 canonicalization and lazy gate
+application APIs and Autoray 0.8.4 dtype dispatch. The validation
+environment used Cotengra 0.8.5.dev2+g6d7f7578b and Symmray 0.5.1.dev5+g2105c828f.
+[Quimb 1D reference](https://quimb.readthedocs.io/en/latest/autoapi/quimb/tensor/tn1d/core/index.html) ·
+[Autoray](https://github.com/jcmgray/autoray) ·
+[Cotengra changelog](https://cotengra.readthedocs.io/en/latest/changelog.html) ·
+[Symmray arrays](https://symmray.readthedocs.io/en/latest/abelian_arrays.html).

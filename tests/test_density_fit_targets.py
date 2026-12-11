@@ -673,6 +673,28 @@ def test_gate_reference_reports_final_compression_without_replay_events():
     assert .0 < fidelity < .999
 
 
+def test_density_fit_whole_block_replay_fidelity_is_invariant_under_small_gauge_rescale():
+    state = qtn.MPS_computational_state("00", dtype="complex64")
+    rescaled = state.copy()
+    scale = np.float32(1. - 3e-6)
+    rescaled[0].modify(data=rescaled[0].data * scale)
+    rescaled[1].modify(data=rescaled[1].data / scale)
+    flip_pair = np.kron([[0., 1.], [1., 0.]], [[0., 1.], [1., 0.]])
+    loss = 6e-7
+    gate = np.sqrt(1. - loss) * np.eye(4) + 1j * np.sqrt(loss) * flip_pair
+    fit = DensityFit(1, solver="dmrg", n_steps=0, contraction_opt="greedy")
+    options = dict(gates=[(gate, (0, 1))], reference_rdms=True, reference_mode="direct",
+                   reference_max_bond=1, return_info=True)
+
+    _, ordinary = fit.run(state, **options)
+    _, regauged = fit.run(rescaled, **options)
+
+    ordinary_fidelity, = ordinary["reference_replay"]["local_fidelities"]
+    regauged_fidelity, = regauged["reference_replay"]["local_fidelities"]
+    assert 1. - ordinary_fidelity == pytest.approx(loss, abs=3e-8)
+    assert regauged_fidelity == pytest.approx(ordinary_fidelity, abs=3e-8)
+
+
 @pytest.mark.parametrize("mode", [None, "direct"], ids=["default-dmrg", "direct"])
 def test_density_fit_adaptive_retries_first_rejected_gate_after_fit(mode, monkeypatch):
     state = qtn.MPS_computational_state("000000", dtype="complex128")
@@ -723,9 +745,47 @@ def test_density_fit_adaptive_retries_first_rejected_gate_after_fit(mode, monkey
     np.testing.assert_array_equal(state.to_dense().ravel(), before)
 
 
-def test_density_fit_adaptive_limits_product_of_local_fidelities():
-    state = qtn.MPS_computational_state("00", dtype="complex128")
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize("backend,mode", [
+    ("numpy", "direct"),
+    ("numpy", "dmrg"),
+    pytest.param("cupy", "direct", marks=pytest.mark.optional),
+])
+def test_density_fit_adaptive_ignores_roundoff_for_exact_replay(dtype, backend, mode):
+    state = qtn.MPS_computational_state("00", dtype=dtype)
+    if backend == "cupy":
+        cp = pytest.importorskip("cupy")
+        try:
+            if not cp.cuda.runtime.getDeviceCount():
+                pytest.skip("CuPy CUDA device unavailable")
+        except cp.cuda.runtime.CUDARuntimeError as exc:
+            pytest.skip(str(exc))
+        state.apply_to_arrays(cp.asarray)
+    flip_pair = np.kron([[0., 1.], [1., 0.]], [[0., 1.], [1., 0.]])
+    angles = np.random.default_rng(1907).uniform(.1, .8, 40)
+    gates = [(np.cos(a) * np.eye(4) + 1j * np.sin(a) * flip_pair, (0, 1)) for a in angles]
+    fit = DensityFit(2, solver="dmrg", n_steps=0, contraction_opt="greedy")
+
+    result, info = fit.run_adaptive(state, gates, reference_mode=mode, min_local_fidelity=1.,
+                                   max_batch_infidelity=0., return_info=True)
+
+    batch, = info["batches"]
+    assert batch["gate_indices"] == tuple(range(len(gates)))
+    assert batch["reference_replay"]["cumulative_infidelity"] == 0.
+    angle = angles.sum()
+    expected = np.array([np.cos(angle), 0., 0., 1j * np.sin(angle)])
+    assert ar.infer_backend(result[0].data) == backend
+    actual = ar.to_numpy(result.to_dense()).ravel().astype("complex128")
+    actual /= np.linalg.norm(actual)
+    np.testing.assert_allclose(actual, expected * np.exp(1j * np.angle(np.vdot(expected, actual))),
+                               atol=max(2e-12, 8 * np.finfo(dtype).eps), rtol=0.)
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_density_fit_adaptive_limits_product_of_local_fidelities(dtype):
+    state = qtn.MPS_computational_state("00", dtype=dtype)
     local_loss = 6e-7
+    atol = max(2e-12, np.finfo(dtype).eps / 2)
     x = np.array([[0., 1.], [1., 0.]])
     weak_gate = np.sqrt(1. - local_loss) * np.eye(4) + 1j * np.sqrt(local_loss) * np.kron(x, x)
     gates = [(weak_gate, (0, 1)), (weak_gate, (0, 1))]
@@ -741,17 +801,53 @@ def test_density_fit_adaptive_limits_product_of_local_fidelities():
     assert first_replay["next_gate_fidelity"] > info["min_local_fidelity"]
     assert first_replay["next_batch_infidelity"] > info["max_batch_infidelity"]
     expected_trial_loss = local_loss * (2. - local_loss)
-    assert first_replay["next_batch_infidelity"] == pytest.approx(expected_trial_loss, abs=2e-12)
+    assert first_replay["next_batch_infidelity"] == pytest.approx(expected_trial_loss, abs=atol)
     for batch in (first, second):
         replay = batch["reference_replay"]
-        assert replay["cumulative_fidelity"] == pytest.approx(1. - local_loss, abs=2e-12)
-        assert replay["cumulative_infidelity"] == pytest.approx(local_loss, abs=2e-12)
+        assert replay["cumulative_fidelity"] == pytest.approx(1. - local_loss, abs=atol)
+        assert replay["cumulative_infidelity"] == pytest.approx(local_loss, abs=atol)
     assert second["reference_replay"]["next_batch_infidelity"] is None
 
     _, relaxed = fit.run_adaptive(state, gates, max_batch_infidelity=2e-6, **options)
     batch, = relaxed["batches"]
     assert batch["gate_indices"] == (0, 1)
-    assert batch["reference_replay"]["cumulative_infidelity"] == pytest.approx(expected_trial_loss, abs=2e-12)
+    assert batch["reference_replay"]["cumulative_infidelity"] == pytest.approx(expected_trial_loss, abs=atol)
+
+
+@pytest.mark.optional
+@pytest.mark.parametrize("sites", [(0, 1), (2, 0, 1)])
+def test_density_fit_adaptive_cupy_rechecks_real_loss_near_roundoff(sites):
+    cp = pytest.importorskip("cupy")
+    try:
+        if not cp.cuda.runtime.getDeviceCount():
+            pytest.skip("CuPy CUDA device unavailable")
+    except cp.cuda.runtime.CUDARuntimeError as exc:
+        pytest.skip(str(exc))
+    state = qtn.MPS_computational_state("000", dtype="complex64")
+    state.apply_to_arrays(cp.asarray)
+    size = 2 ** len(sites)
+    loss = 1.5e-6
+    gate = np.sqrt(1. - loss) * np.eye(size) + 1j * np.sqrt(loss) * np.eye(size)[::-1]
+    fit = DensityFit(1, solver="dmrg", n_steps=0, contraction_opt="greedy")
+    options = dict(reference_mode="direct", reference_max_bond=1, return_info=True)
+
+    with pytest.raises(ValueError, match="Gate 0 fails the replay fidelity limits"):
+        fit.run_adaptive(state, [(gate, sites)], **options)
+
+    _, info = fit.run_adaptive(state, [(gate, sites)], max_batch_infidelity=2e-6, **options)
+    batch, = info["batches"]
+    assert batch["reference_replay"]["cumulative_infidelity"] == pytest.approx(loss, abs=2e-12)
+
+
+def test_density_fit_adaptive_initial_cap_rechecks_real_loss_near_roundoff():
+    loss = 2e-7
+    ket = np.array([np.sqrt(1. - loss), 0., 0., np.sqrt(loss)], dtype="float32")
+    state = qtn.MatrixProductState.from_dense(ket, dims=(2, 2), cutoff=0.)
+    fit = DensityFit(1, solver="dmrg", n_steps=0, contraction_opt="greedy")
+
+    with pytest.raises(ValueError, match="Initial MPS compression exceeds the replay fidelity limits"):
+        fit.run_adaptive(state, [(np.eye(2), (0,))], reference_mode="direct", reference_max_bond=1,
+                         max_batch_infidelity=1e-7)
 
 
 @pytest.mark.parametrize("adjoint", [False, True])

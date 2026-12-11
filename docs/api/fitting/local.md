@@ -124,7 +124,8 @@ JAX or Torch to linearize the normalized patch readout. NumPy inputs use
 JAX for autodiff and return NumPy arrays. CuPy autodiff uses the configured
 `autodiff_backend` through DLPack. Both paths use a matrix-free
 conjugate-gradient correction to $u_0$. Set `density_weight=0` for ordinary
-TDVP.
+TDVP. With a positive density weight, automatic lattice patch selection
+raises an error if the lattice has no connected patches of the requested size.
 
 Each explicit midpoint stage recomputes the targets at its own state.
 MPS rank retraction preserves the input bond profile up to `max_bond`.
@@ -570,6 +571,11 @@ current batch. A trial gate ends the batch if its compression misses the
 local fidelity floor or would raise $1-\prod_i F_i$ above
 `max_batch_infidelity`. DensityFit fits a new bond-$\chi$ MPS to the
 accepted prefix and retries the gate with a fresh batch budget.
+For single-precision replay, retained-norm estimates near unity or either
+limit are checked against the gate-applied state with a double-precision
+normalized overlap. The checked fidelity enters the batch product and its
+diagnostics. Initial cap compression also uses a double-precision overlap.
+Losses within the numerical resolution of these measurements count as zero.
 
 ```python
 fit = DensityFit(chi, patches=patches)

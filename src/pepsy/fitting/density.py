@@ -564,7 +564,8 @@ class DensityFit:
         With active patches, each stage starts from ordinary TDVP and corrects
         all site velocities in one conjugate-gradient solve. ``global_weight``
         scores the ket-velocity error and ``density_weight`` scores the mean
-        squared patch RDM rate error.
+        squared patch RDM rate error. A positive density weight requires any
+        lattice-selected patch size to yield connected patches.
         The default derivative uses explicit mixed-layer contractions.
         Set ``derivative="autodiff"`` to apply the same patch Jacobian and its
         real transpose with JAX or Torch. ``cg_rtol`` and ``cg_maxiter`` control
@@ -595,6 +596,8 @@ class DensityFit:
                           tuple(state.phys_dim(i) for i in range(state.L)))
 
         patches = _patch_supports(state.L, self.patch_size, self.patches, self.lattice)
+        if self.density_weight and self.lattice is not None and self.patches is None and not patches:
+            raise ValueError("The lattice has no connected density patches of the requested size.")
         patches = patches if self.density_weight else ()
         if not (self.global_weight or patches):
             raise ValueError("TDVP requires a positive ket weight or an active patch loss.")
@@ -614,6 +617,9 @@ class DensityFit:
             stack.enter_context(context)
             state = _prepare(state, convert)
             hamiltonian = _prepare(hamiltonian, convert, normalize=False)
+            _align_site_tags(hamiltonian, state.site_tag_id)
+            # MPO application reuses the state's physical names for its outputs.
+            _rename_colliding_bonds(hamiltonian, set(state.outer_inds()))
             dtype = ar.get_dtype_name(state.tensors[0].data)
             if autodiff and backend == "cupy":
                 context, to_solver, restore = _cupy_autodiff(self.autodiff_backend or "torch", dtype)
@@ -949,6 +955,8 @@ class DensityFit:
         and retry the rejected gate in a fresh batch. References default to
         a cap of ``4 * max_bond`` and one-site DMRG with ``"guess-src"``
         initialization. A gate that fails at the start of a batch raises.
+        Single-precision fidelities near unity or either limit are checked
+        using a double-precision overlap with the applied gate target.
 
         Set ``gate_order="mountain"`` to use the chain-aware scheduler on
         disjoint gates and pairs of exactly diagonal gates. ``"input"``

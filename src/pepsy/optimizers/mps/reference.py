@@ -5,14 +5,17 @@ from copy import deepcopy
 from math import isfinite
 
 import autoray as ar
+import numpy as np
 import quimb.tensor as qtn
 
 from ..._internal.validation import normalize_integer
 from ...backends.config import _ensure_dense_backend_dispatch
 from ...operators import FirstDegreeMPO
+from ...tensors.observables import tn_fidelity
 
 
 _ONE_SITE_DMRG_OPTIONS = {"fit_block_size": 1, "fit_init_strategy": "guess-src"}
+_DOUBLE_EPS = float(np.finfo(np.float64).eps)
 
 
 def _owned_reference_optimizer(state, gates, max_bond, mode, contraction_opt):
@@ -27,8 +30,14 @@ def _owned_reference_optimizer(state, gates, max_bond, mode, contraction_opt):
     # otherwise overflow norm diagnostics.
     owned.exponent = 0.
     _ensure_dense_backend_dispatch(ar.infer_backend(owned.tensors[0].data))
-    return MpsOptimizer(owned, gates, chi=max_bond, mode=mode, ind_id=state.site_ind_id,
-                        contraction_opt=contraction_opt)
+    optimizer = MpsOptimizer(owned, gates, chi=max_bond, mode=mode, ind_id=state.site_ind_id,
+                             contraction_opt=contraction_opt)
+    if optimizer.info_c and optimizer.backend in {"numpy", "cupy"}:
+        # The isometry scan can accept a slightly rescaled core and bias the
+        # starting norm. Establish the center by a full sweep for either replay path.
+        optimizer.info_c["cur_orthog"] = None
+        optimizer._ensure_tracked_center()
+    return optimizer
 
 
 def _reference_context(state):
@@ -45,6 +54,41 @@ def _normalize_reference(state):
     if not isfinite(norm) or norm <= 0:
         raise ValueError("The global reference must have finite positive norm.")
     state.normalize()
+
+
+def _reference_overlap_fidelity(candidate, target, optimize, *, roundoff):
+    """Resolve small losses from normalized overlaps of diagnostic copies."""
+    sample = candidate.tensors[0].data
+    dtype = np.result_type(ar.get_dtype_name(sample), ar.get_dtype_name(target.tensors[0].data), np.float64).name
+    context = nullcontext()
+    if ar.infer_backend(sample) == "jax":
+        import jax
+
+        if not jax.config.x64_enabled:
+            enable_x64 = getattr(jax, "enable_x64", None)
+            if enable_x64 is None:
+                from jax.experimental import enable_x64
+            context = enable_x64()
+
+    # Metal lacks double precision. Only the diagnostic copies move to the host.
+    host_overlap = getattr(getattr(sample, "device", None), "type", None) == "mps"
+
+    def promote(array):
+        if host_overlap:
+            return np.asarray(ar.to_numpy(array), dtype=dtype)
+        return ar.astype(array, dtype)
+
+    with context:
+        candidate, target = candidate.copy(), target.copy()
+        candidate.apply_to_arrays(promote)
+        target.apply_to_arrays(promote)
+        fidelity = float(tn_fidelity(candidate, target, contraction_opt=optimize))
+    if not isfinite(fidelity):
+        raise FloatingPointError("MPS replay overlap produced an invalid fidelity.")
+    # State-vector roundoff enters the overlap loss quadratically. Keep only
+    # that resolution and the rounding of the double-precision contractions.
+    resolution = max(roundoff**2, 16 * _DOUBLE_EPS)
+    return 1. if 1. - fidelity <= resolution else fidelity
 
 
 def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
@@ -100,10 +144,8 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
             return result
         final_cap_fidelity = None
         if before_final_cap is not None:
-            from ...tensors.observables import tn_fidelity
-
-            fidelity = tn_fidelity(result, before_final_cap, contraction_opt=contraction_opt)
-            final_cap_fidelity = min(float(fidelity), 1.)
+            eps = float(np.finfo(ar.get_dtype_name(before_final_cap.tensors[0].data)).eps)
+            final_cap_fidelity = _reference_overlap_fidelity(result, before_final_cap, contraction_opt, roundoff=4 * eps)
     events = optimizer.get_norm_events()
     return result, {
         "mode": mode,
@@ -117,6 +159,7 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
 def _build_mps_reference_prefix(state, gates, *, max_bond, mode, contraction_opt, min_local_fidelity,
                                 max_batch_infidelity):
     """Replay through the last accepted gate and return the exact gate count."""
+    eps = float(np.finfo(ar.get_dtype_name(state.tensors[0].data)).eps)
     initial_cap_fidelity = None
     cumulative_infidelity = 0.
     if (state.max_bond() or 1) > max_bond:
@@ -126,14 +169,21 @@ def _build_mps_reference_prefix(state, gates, *, max_bond, mode, contraction_opt
         initial_cap_fidelity = initial["final_cap_fidelity"]
         if initial_cap_fidelity is not None:
             cumulative_infidelity = 1. - initial_cap_fidelity
-            if (not isfinite(initial_cap_fidelity) or initial_cap_fidelity < min_local_fidelity
-                    or cumulative_infidelity > max_batch_infidelity):
+            if initial_cap_fidelity < min_local_fidelity or cumulative_infidelity > max_batch_infidelity:
                 raise ValueError("Initial MPS compression exceeds the replay fidelity limits at the reference cap.")
 
     optimizer = _owned_reference_optimizer(state, (), max_bond, mode, contraction_opt)
     options = {"cutoff": 0.}
+    # Squared norm ratios near one inherit rounding from both norms. One-site
+    # DMRG also computes a variational fit before measuring its retained norm.
+    roundoff = 4 * eps
     if mode == "dmrg":
         options.update(_ONE_SITE_DMRG_OPTIONS)
+        roundoff = 8 * eps
+    elif optimizer.backend == "cupy":
+        # CUDA direct replay's decompositions and reductions can introduce
+        # more drift than the CPU path, even at the full available rank.
+        roundoff = 16 * eps
     accepted = 0
     local_fidelities = []
     next_gate_fidelity = None
@@ -150,12 +200,34 @@ def _build_mps_reference_prefix(state, gates, *, max_bond, mode, contraction_opt
                                for event in optimizer.norm_events[event_start:])
             if any(value is None or not isfinite(value) for value in fidelities):
                 raise FloatingPointError("Adaptive MPS replay produced an invalid compression fidelity.")
+            if eps <= _DOUBLE_EPS:
+                fidelities = tuple(1. if 1. - value <= roundoff else value for value in fidelities)
             gate_fidelity = min(fidelities, default=1.)
             # Accumulate 1 - product(F) directly to retain precision when
             # the batch product is close to one.
             trial_infidelity = cumulative_infidelity
             for fidelity in fidelities:
                 trial_infidelity += (1. - trial_infidelity) * (1. - fidelity)
+            if eps > _DOUBLE_EPS and fidelities and (
+                1. - gate_fidelity <= roundoff
+                or abs(gate_fidelity - min_local_fidelity) <= roundoff
+                or abs(trial_infidelity - max_batch_infidelity) <= roundoff
+            ):
+                # A norm ratio this close to unity or an active limit cannot
+                # resolve the decision in single precision. Keep the exact gate
+                # action lazy and contract the overlap in double precision.
+                if len(gate) == 3:
+                    _, submpo, sites = gate
+                    target = optimizer._build_lazy_submpo_target(before_gate, submpo, sites)
+                else:
+                    array, sites = gate
+                    target = before_gate.gate(array, sites, contract=False)
+                gate_fidelity = _reference_overlap_fidelity(
+                    optimizer.p, target, contraction_opt, roundoff=roundoff,
+                )
+                del target
+                fidelities = (gate_fidelity,)
+                trial_infidelity = cumulative_infidelity + (1. - cumulative_infidelity) * (1. - gate_fidelity)
             if gate_fidelity < min_local_fidelity or trial_infidelity > max_batch_infidelity:
                 reference = before_gate
                 next_gate_fidelity = gate_fidelity

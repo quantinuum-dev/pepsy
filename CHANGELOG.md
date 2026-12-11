@@ -23,6 +23,8 @@ patch versions remain compatible.
 - **DensityFit TDVP:** evolve an open MPS from a Hamiltonian MPO with a joint
   fixed-rank tangent solve, patch RDM rate penalties, and explicit midpoint
   integration. Select explicit contractions or autodiff for the patch Jacobian.
+  Handle Hamiltonian MPO bond names that collide with MPS physical indices.
+  Report when a requested lattice patch size yields no connected patches.
 
 - **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
   geometry-aware patch density matrices, and selected observable penalties.
@@ -79,6 +81,9 @@ patch versions remain compatible.
   larger-cap replay reports the change in overlap and patch RDM targets.
   Add adaptive DensityFit gate batches with a local replay fidelity floor
   and a cumulative batch infidelity budget of `1e-6` by default.
+  Check single-precision replay near the fidelity limits using double-precision
+  overlaps. Establish a canonical starting norm for whole-block and adaptive
+  replay on NumPy and CuPy.
   Optionally schedule disjoint and exactly diagonal gates on the MPS chain.
   Preserve custom MPS site tags when replaying gates on three or more sites.
   Initialize the variational MPS by directly compressing its global MPS reference.
