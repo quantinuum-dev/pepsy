@@ -595,6 +595,84 @@ def test_gate_reference_uses_dmrg_guess_src_defaults():
     np.testing.assert_allclose(reference.to_dense().ravel(), expected / np.linalg.norm(expected), atol=2e-12)
 
 
+@pytest.mark.parametrize("mode", [None, "direct"], ids=["default-dmrg", "direct"])
+def test_density_fit_uses_one_capped_gate_reference_for_both_losses(mode, monkeypatch):
+    def reject_lightcone(*args, **kwargs):
+        pytest.fail("Reference RDMs must come from the replay MPS.")
+
+    monkeypatch.setattr(CircuitLightCone, "_from_prepared_gates", reject_lightcone)
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    gates = []
+    for site, angle in enumerate((.31, .42, .25)):
+        c, s = np.cos(angle), np.sin(angle)
+        gate = np.array([[c, 0., 0., 1j * s], [0., 1., 0., 0.],
+                         [0., 0., 1., 0.], [1j * s, 0., 0., c]])
+        gates.append((gate, (5 - site, site)))
+    patches = ((5, 0), (4, 1), (3, 2), (0, 4, 2))
+    density_weight, global_weight = 1.3, .6
+    fit = DensityFit(1, patches=patches, solver="dmrg", n_steps=2,
+                     density_weight=density_weight, global_weight=global_weight, contraction_opt="greedy")
+    before = state.to_dense().ravel().copy()
+    exact = _evolve(before, gates, state.L)
+    reference, replay = build_mps_reference(
+        state, gates, max_bond=4, mode=mode, contraction_opt="greedy", return_info=True,
+    )
+    target = reference.to_dense().ravel()
+    result, info = fit.run(state, gates=gates, reference_rdms=True, reference_mode=mode, return_info=True)
+
+    np.testing.assert_array_equal(state.to_dense().ravel(), before)
+    assert result.max_bond() == 1
+    assert reference.max_bond() == 4
+    assert replay["mode"] == (mode or "dmrg")
+    assert replay["max_bond"] == 4
+    np.testing.assert_allclose(info["reference_replay"]["local_fidelities"], replay["local_fidelities"], atol=2e-12)
+    local_fidelities = replay["local_fidelities"]
+    assert len(local_fidelities) == len(gates)
+    assert 0. < min(local_fidelities) < .99
+    assert replay["cumulative_fidelity"] == pytest.approx(np.prod(local_fidelities), abs=2e-12)
+    assert replay["final_cap_fidelity"] is None
+    assert info["local_target_source"] == info["global_target_source"] == "compressed_reference"
+    np.testing.assert_allclose(result.norm(), 1., atol=2e-12)
+    out = result.to_dense().ravel()
+    density_error = np.mean([np.linalg.norm(_rdm(target, p, state.L) - _rdm(out, p, state.L))**2 for p in patches])
+    exact_error = np.mean([np.linalg.norm(_rdm(exact, p, state.L) - _rdm(out, p, state.L))**2 for p in patches])
+    fidelity = abs(np.vdot(target, out))**2
+    assert abs(density_error - exact_error) > 1e-3
+    assert info["density_error"] == pytest.approx(density_error, abs=2e-12)
+    assert info["fidelity"] == pytest.approx(fidelity, abs=2e-12)
+    assert info["loss"] == pytest.approx(density_weight * density_error + global_weight * (1 - fidelity), abs=2e-12)
+
+    checked, checked_info = fit.run(
+        state, gates=gates, reference_rdms=True, reference_mode=mode, reference_check_max_bond=8, return_info=True,
+    )
+    check_errors = [np.linalg.norm(_rdm(target, p, state.L) - _rdm(exact, p, state.L))**2 for p in patches]
+    worst = int(np.argmax(check_errors))
+    accuracy = checked_info["reference_accuracy"]
+    assert accuracy["worst_patch"] == patches[worst]
+    assert {key: value for key, value in accuracy.items() if key != "worst_patch"} == pytest.approx({
+        "infidelity": 1 - abs(np.vdot(exact, target))**2,
+        "reference_bond": 4,
+        "check_bond": 8,
+        "check_max_bond": 8,
+        "density_error": np.mean(check_errors),
+        "max_patch_error": check_errors[worst],
+    }, abs=2e-12)
+    assert checked_info["loss"] == pytest.approx(info["loss"], abs=2e-12)
+    np.testing.assert_allclose(checked.to_dense(), result.to_dense(), atol=2e-12)
+
+
+def test_gate_reference_reports_final_compression_without_replay_events():
+    state = qtn.MPS_rand_state(6, 3, dtype="complex128", seed=60)
+    reference, info = build_mps_reference(state, [], max_bond=2, contraction_opt="greedy", return_info=True)
+
+    fidelity = abs(np.vdot(state.to_dense().ravel(), reference.to_dense().ravel()) / state.norm())**2
+    assert reference.max_bond() == 2
+    assert info["local_fidelities"] == ()
+    assert info["cumulative_fidelity"] is None
+    assert info["final_cap_fidelity"] == pytest.approx(fidelity, abs=2e-12)
+    assert .0 < fidelity < .999
+
+
 @pytest.mark.parametrize("automatic", [False, True], ids=["supplied", "automatic"])
 def test_density_fit_default_seed_directly_compresses_mps_reference(automatic):
     pytest.importorskip("jax")

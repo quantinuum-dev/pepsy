@@ -52,6 +52,30 @@ def _nonnegative(value, name):
     return value
 
 
+def _reference_accuracy(target, target_norm, densities, patches, comparison, read_densities, optimize):
+    """Measure how much the fit targets change at a larger replay cap."""
+    panels = dict(zip(patches, densities))
+    check_norm, check_panels = read_densities(comparison, tuple(panels), optimize)
+    check_norm = _validate_target_normalization(check_norm, False, "larger MPS reference")
+    overlap = target.make_overlap(comparison, layer_tags=None).contract(all, optimize=optimize)
+    amplitude = to_float(abs(overlap)) / sqrt(target_norm) / sqrt(check_norm)
+    errors = tuple(_square_norm(a - b) for a, b in zip(panels.values(), check_panels))
+    report = {
+        "infidelity": max(0., 1. - amplitude**2),
+        "reference_bond": target.max_bond() or 1,
+        "check_bond": comparison.max_bond() or 1,
+        "density_error": None,
+        "max_patch_error": None,
+        "worst_patch": None,
+    }
+    if errors:
+        errors = ar.to_numpy(ar.do("stack", errors))
+        worst = int(errors.argmax())
+        report.update(density_error=float(errors.mean()), max_patch_error=float(errors[worst]),
+                      worst_patch=tuple(panels)[worst])
+    return report
+
+
 def _observable_terms(observables):
     for op, weight, *target in observables:
         if len(target) > 1:
@@ -583,7 +607,8 @@ class DensityFit:
         return (result, info) if return_info else result
 
     def run(self, state, mpo=None, *, gates=None, reference_max_bond=None, adjoint=False,
-            return_info=False, rdm_targets=None, global_target=None, gate_window=None):
+            return_info=False, rdm_targets=None, global_target=None, gate_window=None,
+            reference_rdms=False, reference_mode=None, reference_check_max_bond=None):
         """Fit a post-step state or externally computed RDMs.
 
         Supply an evolution MPO or a sequence of numerical unitary qubit
@@ -592,6 +617,17 @@ class DensityFit:
         ``reference_max_bond`` builds a compressed global MPS reference from
         the supplied evolution and is an alternative to ``global_target``.
         Gate reference replay uses MpsOptimizer's DMRG defaults.
+
+        With ``reference_rdms=True``, replay the gates into one MPS capped at
+        four times ``max_bond`` by default. Use that MPS for both the global
+        overlap and all patch targets. ``reference_mode`` can select
+        ``"dmrg"`` or ``"direct"`` for a gate reference. With
+        ``return_info=True``, the shared reference path includes replay
+        compression fidelities in ``info["reference_replay"]``.
+        Set ``reference_check_max_bond`` above the replay cap to build a
+        comparison MPS with the same gates and report their overlap and
+        patch errors in ``info["reference_accuracy"]``. The comparison
+        measures sensitivity to the cap, with the original MPS as the target.
 
         ``rdm_targets`` maps the configured short and refinement patches to
         normalized density matrices in each patch's declared site order.
@@ -613,10 +649,24 @@ class DensityFit:
             raise ValueError("gate_window requires a nonempty gate batch.")
         if gates is not None and mpo is not None:
             raise ValueError("Supply either gates or mpo for the evolution step.")
+        if reference_rdms:
+            if gates is None or rdm_targets is not None or gate_window is not None:
+                raise ValueError("reference_rdms requires gates and supplies the full-chain RDM targets.")
+            if reference_max_bond is None:
+                reference_max_bond = 4 * self.max_bond
+        if reference_mode is not None and (
+            reference_mode not in ("dmrg", "direct") or gates is None or reference_max_bond is None
+        ):
+            raise ValueError("reference_mode must be 'dmrg' or 'direct' and requires a gate reference.")
         if reference_max_bond is not None:
             reference_max_bond = normalize_integer(reference_max_bond, name="reference_max_bond")
             if reference_max_bond < 1 or global_target is not None or (gates is None and mpo is None):
                 raise ValueError("reference_max_bond must be positive, requires gates or mpo, and replaces global_target.")
+        if reference_check_max_bond is not None:
+            reference_check_max_bond = normalize_integer(reference_check_max_bond, name="reference_check_max_bond")
+            if not reference_rdms or not return_info or reference_check_max_bond <= reference_max_bond:
+                raise ValueError("reference_check_max_bond must exceed the reference cap and requires "
+                                 "reference_rdms=True and return_info=True.")
         density_mpo = isinstance(state, qtn.MatrixProductOperator)
         _validate_network(state, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState)
         input_backend = ar.infer_backend(state.tensors[0].data)
@@ -686,7 +736,10 @@ class DensityFit:
             raise ValueError("RDM-first fitting, a patch bound, and one-site warm-up require active density patches.")
         supplied_rdms = rdm_targets is not None
         has_reference = global_target is not None or reference_max_bond is not None
-        explicit_local = supplied_rdms or gates is not None
+        # Leave the RDM data unset for the shared reference so _fit reads it
+        # from the same MPS it uses for the global overlap.
+        circuit_rdms = gates is not None and not reference_rdms
+        explicit_local = supplied_rdms or circuit_rdms
         global_enabled = bool(self.global_weight and (not explicit_local or steps or has_reference))
         if (explicit_local and not steps and not has_reference
                 and (None in observable_references or any(ref is None for _, ref, _ in constraints))):
@@ -714,7 +767,7 @@ class DensityFit:
                         raise ValueError("No configured patches touch the gate window.")
             # For up to four sites the exact window ranks are bounded by
             # four times a boundary rank. Use light cones on wider spans.
-            if not supplied_rdms and (gate_window is None or stop - start > 4):
+            if not supplied_rdms and circuit_rdms and (gate_window is None or stop - start > 4):
                 # Patches shared by both fit stages need only one readout.
                 distinct_patches = tuple(dict.fromkeys(target_patches))
                 if distinct_patches:
@@ -731,11 +784,22 @@ class DensityFit:
                     global_target_source=None,
                 )
                 return (result, info) if return_info else result
+        reference_replay, comparison = None, None
         if reference_max_bond is not None:
-            global_target = self._evolution_reference(
+            report_replay = reference_rdms and return_info
+            replay = self._evolution_reference(
                 state, gates, operators[0] if steps else None, reference_max_bond, adjoint=adjoint,
+                mode=reference_mode, return_info=report_replay,
             )
-        references = () if global_target is None else (global_target,)
+            if report_replay:
+                global_target, reference_replay = replay
+            else:
+                global_target = replay
+        if reference_check_max_bond is not None:
+            comparison = self._evolution_reference(
+                state, gates, None, reference_check_max_bond, adjoint=adjoint, mode=reference_mode, return_info=False,
+            )
+        references = tuple(ref for ref in (global_target, comparison) if ref is not None)
         # Keep a NumPy SRC guess on NumPy, including on Quimb versions whose
         # randomized compressor cannot generate sketches on JAX.
         numpy_src = input_backend == "numpy" and self.fit_init_strategy == "guess-src"
@@ -791,6 +855,10 @@ class DensityFit:
                     target = reference
                     if self.initial_guess is None:
                         guess = reference.copy()
+            if comparison is not None:
+                comparison = _prepare(comparison, convert)
+                _align_site_tags(comparison, source.site_tag_id)
+                _align_site_indices(comparison, source.site_ind_id)
             solver_context, to_solver, restore_arrays = nullcontext(), None, None
             first_solve = self.n_steps and (active_patches or measured or global_enabled)
             if input_backend == "cupy" and not dmrg and (first_solve or self.refine_steps):
@@ -814,7 +882,7 @@ class DensityFit:
                                          tuple(term[1] for term in observables), observable_references,
                                          guess=guess, density_mpo=density_mpo,
                                          rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
-                                         dmrg_tolerances=dmrg_tolerances)
+                                         dmrg_tolerances=dmrg_tolerances, reference_comparison=comparison)
                 if restore_arrays is not None:
                     result.apply_to_arrays(restore_arrays)
             if density_mpo:
@@ -826,12 +894,17 @@ class DensityFit:
                     result[site].modify(tags=source[site].tags)
         if input_backend == "numpy":
             result.apply_to_arrays(ar.to_numpy)
-        info.update(local_target_source=("supplied_rdms" if supplied_rdms else "circuit_lightcone" if gates is not None else
+        info.update(local_target_source=("compressed_reference" if reference_rdms else
+                                         "supplied_rdms" if supplied_rdms else "circuit_lightcone" if gates is not None else
                                          "evolution_mpo" if steps else
                                          "supplied_reference" if global_target is not None else "state"),
                     global_target_source=("compressed_reference" if reference_max_bond is not None else
                                           "supplied_reference" if global_target is not None else
                                           "evolution_mpo" if steps else "state") if global_enabled else None)
+        if reference_replay is not None:
+            info["reference_replay"] = reference_replay
+        if reference_check_max_bond is not None:
+            info["reference_accuracy"]["check_max_bond"] = reference_check_max_bond
         return (result, info) if return_info else result
 
     def _run_gate_window(self, state, gates, window, patches, rdm_targets):
@@ -885,7 +958,7 @@ class DensityFit:
         self._gate_window_layout = layout
         return result, info
 
-    def _evolution_reference(self, state, gates, mpo, max_bond, *, adjoint):
+    def _evolution_reference(self, state, gates, mpo, max_bond, *, adjoint, mode, return_info):
         from ..operators.circuit_lightcone import _convert_gate
         from ..optimizers.mps import build_mps_reference
 
@@ -924,7 +997,8 @@ class DensityFit:
                     )
                     replay_gates.append(("submpo", submpo, sites))
             return build_mps_reference(
-                source, replay_gates, mpo=mpo, max_bond=max_bond, contraction_opt=self.contraction_opt,
+                source, replay_gates, mpo=mpo, max_bond=max_bond, mode=mode,
+                contraction_opt=self.contraction_opt, return_info=return_info,
             )
 
     def _initial_candidate(self, target, guess, density_mpo, target_norm, patches, target_densities, read_densities):
@@ -996,7 +1070,8 @@ class DensityFit:
         return guess, warmup_errors
 
     def _fit(self, target, patches, refine_patches, operators, observable_weights, observable_references, *,
-             guess, density_mpo, rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None):
+             guess, density_mpo, rdm_targets=None, global_enabled=True, to_solver=None, dmrg_tolerances=None,
+             reference_comparison=None):
         optimize = self.contraction_opt
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
         # An evolution target can have multiple tensors per site. Shared
@@ -1054,6 +1129,11 @@ class DensityFit:
         if rdm_targets is not None:
             target_densities = rdm_targets
         normalization = _validate_target_normalization(target_norm[0] if density_mpo else target_norm, density_mpo)
+        reference_accuracy = None
+        if reference_comparison is not None:
+            reference_accuracy = _reference_accuracy(
+                target, normalization, target_densities, all_patches, reference_comparison, read_densities, optimize,
+            )
 
         guess, warmup_errors = self._initial_candidate(
             target, guess, density_mpo, normalization, patches, target_densities, read_densities,
@@ -1196,6 +1276,8 @@ class DensityFit:
             "reused_loss_layout": reused,
             "warmup_density_errors": warmup_errors,
         }
+        if reference_accuracy is not None:
+            info["reference_accuracy"] = reference_accuracy
         if global_enabled:
             if density_mpo:
                 info.update(initial_hilbert_schmidt_error=start[0], hilbert_schmidt_error=end[0])

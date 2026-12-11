@@ -522,6 +522,47 @@ supports both pure MPS and density MPO inputs. For automatic preparation,
 `local_target_source` reports `circuit_lightcone` and `global_target_source`
 reports `compressed_reference` when those targets enter the fit.
 
+### One capped MPS for both targets
+
+Use `reference_rdms=True` to build one normalized MPS
+$\widetilde\phi_{4\chi}\approx U\psi$ and read every configured target RDM
+from it. The fitter uses the reference MPS and its RDMs for all loss
+evaluations. Gate replay runs once before the fit.
+
+```python
+fit = DensityFit(chi, patches=patches)
+psi, info = fit.run(psi, gates=gates, reference_rdms=True,
+                    reference_mode="direct", return_info=True)
+```
+
+The default replay is `"dmrg"`. Both methods use a cap of `4 * chi`
+unless you set `reference_max_bond`. Both target sources report
+`compressed_reference` when their loss terms are active.
+The same objective is available for a prepared MPS via
+`fit.run(psi, global_target=reference)`.
+
+The `reference_replay` record contains the replay mode and cap,
+`local_fidelities` (one retained-norm fidelity per compression event),
+and their product in `cumulative_fidelity`. Ranks already within the
+cap after replay give `final_cap_fidelity=None`. If an additional cap
+compression occurs, that field gives its normalized overlap fidelity.
+These diagnostics measure individual compression steps. The accuracy of
+the final reference depends on its gates and input state.
+
+Add `reference_check_max_bond=8 * chi` to the call above to replay the same
+batch at a larger cap and report how much the targets change. The fit
+still uses the original reference. In `info["reference_accuracy"]`,
+`infidelity` is one minus the squared overlap of the two normalized
+references. `density_error` is the mean squared Frobenius difference over
+the unique patches used by the fit. `max_patch_error` and `worst_patch`
+give the largest difference and its chain sites. The report also gives the
+realized bond dimensions and requested comparison cap.
+
+Compare the RDM disagreement with `info["density_error"]`, which measures
+the fit's patch error against its target. The larger-cap check measures
+sensitivity to the replay cap. Exact checks on affordable systems can
+calibrate how that sensitivity relates to target accuracy.
+
 ### Gate-window RDM fits
 
 For a small unitary batch, `gate_window="touching"` fits only the MPS tensors
@@ -648,6 +689,8 @@ with a direct guess. The `mpo=` input defaults to `direct`. Use `mode` and
 The reference accuracy depends on the cap and compression settings.
 References are detached fixed data, including for non-leaf Torch inputs.
 Canceling stored positive scale factors are removed before normalization.
+`return_info=True` returns the reference and the
+[replay diagnostics](#one-capped-mps-for-both-targets).
 
 For an affordable evolution MPO `W`, the existing layered route remains:
 

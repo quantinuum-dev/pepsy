@@ -73,6 +73,10 @@ patch versions remain compatible.
   Accept `OneDMap` for coordinate supports, unitary `gates=` in `DensityFit.run`,
   and an optional capped global reference from either evolution input.
   Use DMRG replay with the standard `guess-src` initializer for gate references.
+  Optionally use one capped MPS for both the gate-step overlap and patch
+  RDM targets. Default its cap to four times the fit cap and report local
+  replay compression fidelities for DMRG and direct replay. An optional
+  larger-cap replay reports the change in overlap and patch RDM targets.
   Initialize the variational MPS by directly compressing its global MPS reference.
   Support `guess-zipup` and `guess-src` for FIT initialization before the RDM solve.
   Add joint one-site DMRG sweeps for gate and MPO evolution of pure MPSs.

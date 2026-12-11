@@ -13,17 +13,18 @@ from ...operators import FirstDegreeMPO
 
 
 def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
-                        contraction_opt="auto-hq", run_options=None):
+                        contraction_opt="auto-hq", run_options=None, return_info=False):
     """Replay gates or apply an MPO on an owned MPS at ``max_bond``.
 
-    The normalized result is a fixed approximate global reference for DensityFit,
-    independent of its local RDM targets. Input state and operators remain
-    unchanged. Gate streams use MpsOptimizer's existing payload conventions;
-    this helper accepts deterministic gate/sub-MPO events only.
+    The normalized result is a fixed approximate reference for DensityFit.
+    Gate streams use MpsOptimizer's payload conventions for deterministic
+    gates and sub-MPOs. Replay preserves the input state and operators.
 
     Gate replay defaults to ``"dmrg"`` with MpsOptimizer's ``"guess-src"``
     initialization. An explicit ``mpo=`` defaults to ``"direct"``. Use
     ``mode`` and ``run_options`` to select another replay policy.
+    With ``return_info=True``, also return the retained-norm fidelities
+    from the replay and the overlap fidelity of any final cap compression.
     """
     from .optimizer import MpsOptimizer
 
@@ -62,6 +63,7 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
         import torch
 
         context = torch.no_grad()
+    before_final_cap = None
     with context:
         optimizer.run(**options)
         if optimizer.mode == "perm":
@@ -70,10 +72,28 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
         # Empty streams and a routing restore can leave an initial rank above
         # the requested cap. Enforce the cap on the final state too.
         if result.L > 1 and result.max_bond() > max_bond:
+            if return_info:
+                before_final_cap = result.copy()
+                before_final_cap.exponent = 0.
             result.compress(max_bond=max_bond, cutoff=0.)
         result.exponent = 0.
         norm = float(abs(result.norm()))
         if not isfinite(norm) or norm <= 0:
             raise ValueError("The global reference must have finite positive norm.")
         result.normalize()
-    return result
+        if not return_info:
+            return result
+        final_cap_fidelity = None
+        if before_final_cap is not None:
+            from ...tensors.observables import tn_fidelity
+
+            fidelity = tn_fidelity(result, before_final_cap, contraction_opt=contraction_opt)
+            final_cap_fidelity = min(float(fidelity), 1.)
+    events = optimizer.get_norm_events()
+    return result, {
+        "mode": mode,
+        "max_bond": max_bond,
+        "local_fidelities": tuple(event["local_fidelity"] for event in events),
+        "cumulative_fidelity": events[-1]["cumulative_fidelity"] if events else None,
+        "final_cap_fidelity": final_cap_fidelity,
+    }
