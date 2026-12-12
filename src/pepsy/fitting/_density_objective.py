@@ -1,10 +1,14 @@
 """Normalized tensor-network readouts and differentiable DensityFit objectives."""
 
+from itertools import product
 from math import prod, sqrt
 from threading import Lock
 
 import autoray as ar
 import quimb.tensor as qtn
+
+
+_RDM_RESIDUAL_BLOCK_ELEMENTS = 4096
 
 
 def _window_environments(network, patches, optimize):
@@ -251,6 +255,55 @@ def _square_norm(array):
     return ar.do("sum", (ar.do("conj", array) * array).real)
 
 
+def _patch_residual_squared(first, second, optimize):
+    """Subtract normalized patch blocks before squaring to resolve small errors."""
+    def opened(window):
+        network, ket_inds, bra_tag = window
+        bra_inds = tuple(qtn.rand_uuid() for _ in ket_inds)
+        network = network.copy()
+        network.select(bra_tag).reindex_(dict(zip(ket_inds, bra_inds)))
+        return network, ket_inds + bra_inds
+
+    candidate, candidate_inds = opened(first)
+    target, target_inds = opened(second)
+    sample = candidate.tensors[0].data
+    jax_backend = ar.infer_backend(sample) == "jax"
+    output_shape = tuple(candidate.ind_size(ix) for ix in candidate_inds)
+    block_size, split = 1, len(output_shape)
+    for size in reversed(output_shape):
+        if block_size * size > _RDM_RESIDUAL_BLOCK_ELEMENTS:
+            break
+        block_size *= size
+        split -= 1
+
+    def block_error(indices):
+        if not jax_backend:
+            # Size-one slices use ordinary indexing in Autoray's Torch trace.
+            # Summing these selected axes recovers the same fixed block.
+            indices = tuple(slice(index, index + 1) for index in indices)
+        a = candidate.isel(dict(zip(candidate_inds[:split], indices))) if split else candidate
+        b = target.isel(dict(zip(target_inds[:split], indices))) if split else target
+        return _square_norm(
+            a.contract(all, output_inds=candidate_inds[split:], optimize=optimize, preserve_tensor=True).data
+            - b.contract(all, output_inds=target_inds[split:], optimize=optimize, preserve_tensor=True).data
+        )
+
+    if split == 0:
+        return block_error(())
+    sliced_shape = output_shape[:split]
+    if jax_backend:
+        from jax import lax
+
+        strides = tuple(prod(sliced_shape[i + 1:]) for i in range(split))
+
+        def accumulate(index, total):
+            indices = tuple(index // stride % size for stride, size in zip(strides, sliced_shape))
+            return total + block_error(indices)
+
+        return lax.fori_loop(0, prod(sliced_shape), accumulate, ar.do("zeros_like", sample.real.reshape(-1)[0]))
+    return sum(block_error(indices) for indices in product(*(range(size) for size in sliced_shape)))
+
+
 def _trace_normalized_overlap(ket, bra, ket_trace, bra_trace, optimize):
     # Applying the scales to the copied layers keeps their raw second
     # moments from overflowing or underflowing before normalization.
@@ -393,10 +446,13 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         target = unpack_replica_target(target_arrays, target_norm)
         fitted = _ReplicaWindows.from_state(candidate, active_patches, optimize)
         windows = tuple((fitted.window(patch), target.window(patch)) for patch in active_patches)
-        traces = _replica_traces(tuple(pair for w, ref in windows for pair in ((w, w), (w, ref))),
+        # The difference of three purities loses small errors to cancellation.
+        # Resolve the short patches used by hard or RDM-first bounds directly.
+        bounded = split if start == 0 and (density_constrained or local_first) else 0
+        errors = [_patch_residual_squared(w, ref, optimize) for w, ref in windows[:bounded]]
+        traces = _replica_traces(tuple(pair for w, ref in windows[bounded:] for pair in ((w, w), (w, ref))),
                                  optimize, replica_plans)
-        errors = []
-        for i, purity in enumerate(purities[start:start + len(active_patches)]):
+        for i, purity in enumerate(purities[start + bounded:start + len(active_patches)]):
             error = purity + traces[2 * i] - 2 * traces[2 * i + 1]
             # Independent contractions can round an exactly zero error negative.
             errors.append(ar.do("clip", error, 0., None, like=error))

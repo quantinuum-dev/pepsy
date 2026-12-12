@@ -476,9 +476,10 @@ class DensityFit:
     to contract those matrices independently.
     The default ``rdm_loss='auto'`` uses scalar patch contractions for MPS
     fits with an evolution MPO or shared MPS reference and
-    ``warmup_sweeps=0``. This evaluates the Frobenius loss using two copies
-    of each state without forming the patch matrices. Use ``rdm_loss='dense'``
-    for matrix readouts or ``rdm_loss='scalar'`` to require closed contractions.
+    ``warmup_sweeps=0``. The soft Frobenius loss uses two copies of each
+    state. Patches with an error bound use sliced, normalized residuals.
+    Use ``rdm_loss='dense'`` for matrix readouts or ``rdm_loss='scalar'``
+    to require tensor-network patch losses.
     ``global_weight`` scales global agreement; zero omits its contractions
     and diagnostics. ``run(..., global_target=...)`` accepts a separate
     reference without changing supplied RDMs or evolution-MPO local targets.
@@ -625,8 +626,9 @@ class DensityFit:
         Supply a Hermitian Hamiltonian MPO, including a compiled Pepsy
         ``FirstDegreeMPO``. The input ranks set the fixed-rank manifold and
         must fit within ``max_bond`` and have full Schmidt rank on each bond.
-        The step uses explicit midpoint with rank retraction and leaves the
-        input networks untouched.
+        The step uses explicit midpoint with rank retraction. It returns
+        a normalized MPS centered at the last site and preserves the input
+        networks.
 
         With active patches, each stage starts from ordinary TDVP and corrects
         all site velocities in one conjugate-gradient solve. ``global_weight``
@@ -1441,7 +1443,9 @@ class DensityFit:
             windows = _ReplicaWindows.from_state(replica_target, all_patches, optimize)
             _validate_target_normalization(windows.norm, False, replica_target_name)
             replica_arrays, unpack_replica_target = windows.pack()
-            patch_data = (replica_arrays, windows.norm, _replica_purities(windows, all_patches, optimize))
+            bounded = len(patches) if density_constrained or self.local_slack is not None else 0
+            purities = (None,) * bounded + _replica_purities(windows, all_patches[bounded:], optimize)
+            patch_data = (replica_arrays, windows.norm, purities)
             if dmrg_tolerances is not None:
                 replica_sweep_targets = tuple(windows.window(patch) for patch in patches)
         if to_solver is not None:

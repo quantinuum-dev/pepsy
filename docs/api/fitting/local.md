@@ -123,7 +123,8 @@ The default `rdm_loss="auto"` uses scalar contractions for pure MPS fits
 with an evolution MPO or a shared MPS reference and `warmup_sweeps=0`.
 This covers `solver="dmrg"` and gradient solvers. With Torch-backed tensors, use
 `DensityFit(8, patch_size=10, solver="torch-lbfgs")`. Set `rdm_loss="dense"`
-to form patch matrices. Set `rdm_loss="scalar"` to require closed contractions.
+to form patch matrices. Set `rdm_loss="scalar"` to require tensor-network
+patch losses.
 
 $$
 \|\rho_A-\sigma_A\|_F^2
@@ -164,7 +165,11 @@ and device in its working precision.
 The [solver reference](../solvers/gradient.md#default-options-and-overrides)
 describes the native thresholds and aliases.
 The scalar formula can lose precision through cancellation near zero loss,
-especially with single-precision tensors.
+especially with single-precision tensors. For `density_tolerance` and the
+short patches in `local_slack`, the fit subtracts matching blocks of the
+normalized target and candidate before squaring the differences. The MPO
+and MPS stay layered, and wide patches are sliced into outputs of at most
+4096 entries per block.
 
 Whole-block and adaptive gate fits build shared capped MPS references by
 default. The adaptive mode builds one per accepted batch. Exact circuit
@@ -211,6 +216,7 @@ raises an error if the lattice has no connected patches of the requested size.
 
 Each explicit midpoint stage recomputes the targets at its own state.
 MPS rank retraction preserves the input bond profile up to `max_bond`.
+The retracted MPS is normalized at its rightmost orthogonality center.
 Each stored bond must have full numerical Schmidt rank. Prepare any bond
 growth before calling this fixed-rank step. Use
 `cg_rtol` and `cg_maxiter` to control the solve. An unconverged correction

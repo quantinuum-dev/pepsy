@@ -147,8 +147,9 @@ maximum absolute gradient threshold. Set `tolerance_grad` in solver options
 to override that threshold. Both solvers use `ftol` for the relative loss
 decrease across outer steps. The test scales the tolerance by the maximum
 of one and the magnitudes of the two losses. `ftol=0` disables that check.
-With a positive `ftol`, Torch sets its inner `tolerance_change` to the
-smaller of `ftol` and `1e-9` unless you supply `tolerance_change` explicitly.
+An explicit `ftol` also sets Torch's inner `tolerance_change` to the
+smaller of `ftol` and `1e-9`, including zero. Supply `tolerance_change`
+explicitly to override the inner threshold.
 
 These are numerical defaults, not automatic tuning to a particular objective.
 Removing explicit tolerances or learning rates can change a run's stopping

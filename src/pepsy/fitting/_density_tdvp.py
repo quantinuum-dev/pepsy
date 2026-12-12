@@ -10,7 +10,7 @@ import quimb.tensor as qtn
 from ..backends.convert import to_float
 from ..optimizers.sweep._als_cg import CGFailure, solve_cg
 from ._density_mpo import _site_array
-from ._density_objective import _norm_and_densities, _overlap_and_densities
+from ._density_objective import _norm_and_densities, _overlap_and_densities, _square_norm
 
 
 def _cores(state):
@@ -33,11 +33,11 @@ def _left_matrix(core):
     return ar.do("transpose", core, (0, 2, 1)).reshape(left * dim, right)
 
 
-def _checked_normalize(state, optimize):
-    norm_sq = to_float(state.overlap(state, optimize=optimize))
+def _checked_normalize(core, norm_squared):
+    norm_sq = to_float(norm_squared)
     if not isfinite(norm_sq) or norm_sq <= 0:
         raise ValueError("DensityFit TDVP requires a finite positive MPS norm.")
-    state[0].modify(data=state[0].data / sqrt(norm_sq))
+    core.modify(data=core.data / sqrt(norm_sq))
 
 
 class _TangentSpace:
@@ -271,25 +271,27 @@ def _solve_velocity(state, hamiltonian, patches, *, derivative, global_weight, d
     return tangent, velocity, info
 
 
-def _retract(state, ranks, optimize):
+def _retract(state, ranks):
     """Round an ambient midpoint increment to the original rank profile."""
     state.right_canonicalize_()
     for site, rank in enumerate(ranks):
         state.left_compress_site(site, method="svd", max_bond=rank, cutoff=0.)
-    _checked_normalize(state, optimize)
+    # The left-to-right retraction leaves the norm on the last core.
+    center = state[state.L - 1]
+    _checked_normalize(center, _square_norm(center.data))
     return state
 
 
 def _midpoint_step(state, hamiltonian, patches, dt, *, return_info, **options):
-    _checked_normalize(state, options["optimize"])
+    _checked_normalize(state[0], state.overlap(state, optimize=options["optimize"]))
     ranks = tuple(state.bond_size(i, i + 1) for i in range(state.L - 1))
     solve = partial(_solve_velocity, hamiltonian=hamiltonian, patches=patches,
                     return_info=return_info, **options)
     initial, velocity, first = solve(state)
-    midpoint = _retract(initial.ket(velocity, base=1., scale=dt / 2), ranks, options["optimize"])
+    midpoint = _retract(initial.ket(velocity, base=1., scale=dt / 2), ranks)
     middle, velocity, second = solve(midpoint)
     # Both kets are in the ambient Hilbert space, so the midpoint velocity
     # can be added to the original state across different canonical gauges.
     result = state.add_MPS(middle.ket(velocity, scale=dt))
-    result = _retract(result, ranks, options["optimize"])
+    result = _retract(result, ranks)
     return result, (dict(initial_stage=first, midpoint_stage=second) if return_info else None)

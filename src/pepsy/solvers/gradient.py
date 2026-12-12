@@ -841,9 +841,10 @@ def _run_torch_solver(
     )
     ftol = 0.0
     if solver_name == "torch-lbfgs":
+        explicit_ftol = "ftol" in options or "ftol_rel" in options
         ftol, gtol = _pop_lbfgs_tolerances(options, default_gtol=1e-7)
         options.setdefault("tolerance_grad", gtol)
-        if ftol > 0:
+        if explicit_ftol:
             options.setdefault("tolerance_change", min(ftol, 1e-9))
     for key in (
         "method",

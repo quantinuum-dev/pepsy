@@ -109,6 +109,10 @@ for changes to reference replay or chain layouts.
   active bra core when computing a gradient. Keep external MPO expectations
   as a single five-layer contraction and retain separate global, patch, and
   observable weights.
+- For `density_tolerance` and the short-patch `local_slack` bound, subtract
+  normalized patch blocks before squaring. Slice the layered contractions
+  to limit open outputs to 4096 entries. Include a near-zero complex64
+  mismatch in hard-bound tests.
 - For Torch L-BFGS, reuse the traced operations chosen by Cotengra across
   compatible evolution fits. Bind fresh targets at each fit and prepare
   target-only intermediates outside optimizer closures. Check the loss and

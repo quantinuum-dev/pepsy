@@ -83,6 +83,19 @@ def test_torch_lbfgs_relative_loss_tolerance_stops_outer_updates(key):
     assert disabled.final_loss < loose.final_loss
 
 
+@pytest.mark.parametrize("key", ["ftol", "ftol_rel"])
+def test_torch_lbfgs_zero_ftol_disables_native_change_threshold(key):
+    initial = {"x": torch.tensor(3e-6, dtype=torch.float64)}
+
+    def solve(**options):
+        return GradientOptimizer(
+            solver="torch-lbfgs", n_steps=4, options={"lr": .5, "gtol": 1e-9, key: 0., **options},
+        ).run(params_init=initial, loss_fn=lambda p: p["x"].square())
+
+    assert solve().final_loss < 1e-24
+    assert solve(tolerance_change=1e-9).final_loss == pytest.approx(9e-12, rel=1e-12, abs=0.)
+
+
 def test_torch_lbfgs_checks_gradient_before_accepting_ftol():
     with pytest.raises(FloatingPointError, match="gradient"):
         GradientOptimizer(solver="torch-lbfgs", n_steps=3,

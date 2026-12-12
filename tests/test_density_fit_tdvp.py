@@ -94,6 +94,13 @@ def test_density_fit_tdvp_matches_dense_joint_stage(options):
     assert "keep-tag" in result[0].tags
     assert [result.bond_size(i, i + 1) for i in range(3)] == [2, 2, 2]
     assert result.norm() == pytest.approx(1., abs=1e-12)
+    for site in range(result.L - 1):
+        core = result[site]
+        bond = result.bond(site, site + 1)
+        matrix = core.transpose(*(index for index in core.inds if index != bond), bond).data
+        matrix = matrix.reshape(-1, matrix.shape[-1])
+        np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(matrix.shape[1]), atol=1e-12, rtol=0.)
+    np.testing.assert_allclose(np.linalg.norm(result[result.L - 1].data), 1., atol=1e-12, rtol=0.)
 
 
 def test_density_fit_tdvp_midpoint_is_second_order_at_full_rank():

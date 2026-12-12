@@ -43,6 +43,9 @@ patch versions remain compatible.
   solvers. Compile JAX L-BFGS readouts on the first fit for a layout.
   Restore mixed canonical form after each pure MPS fit at a gate-local or
   chain-midpoint center. Pass `center_site` to select the center explicitly.
+  Evaluate bounded RDM errors from sliced residuals to resolve small
+  differences, keep the retracted TDVP center normalized, and propagate an
+  explicit zero `ftol` to Torch L-BFGS's inner change threshold.
   Add a 1D transverse-field Ising
   comparison against global FIT and exact propagation, with trust-region
   refiners and optional Hessian-vector product budgets. Add a local-first

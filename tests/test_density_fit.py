@@ -698,6 +698,41 @@ def test_density_fit_baseline_handles_orthogonal_step(length):
     assert info["history"] == []
 
 
+@pytest.mark.parametrize(("backend", "block_elements"), [("jax", 4), ("jax", 4096), ("torch", 4)],
+                         ids=["jax-sliced", "jax-single-block", "torch-sliced"])
+def test_density_fit_scalar_bounds_resolve_small_rdm_errors(monkeypatch, backend, block_elements):
+    library = pytest.importorskip(backend)
+    from pepsy.fitting import _density_objective
+
+    monkeypatch.setattr(_density_objective, "_RDM_RESIDUAL_BLOCK_ELEMENTS", block_elements)
+    theta = 1e-4
+    state = qtn.MPS_computational_state("000", dtype="complex64")
+    solver = {}
+    if backend == "torch":
+        state.apply_to_arrays(library.as_tensor)
+        solver = dict(solver="torch-lbfgs", dtype="complex64", ftol=0.,
+                      solver_options={"lr": 1e-4, "max_iter": 4, "line_search_fn": "strong_wolfe"})
+    c, s = np.cos(theta), np.sin(theta)
+    rotation = np.array([[c, -s], [s, c]], dtype="complex64")
+    identity = np.eye(2, dtype="complex64")
+    mpo = qtn.MPO_product_operator((rotation, identity, identity))
+    patch = (2, 0)
+    fit = DensityFit(1, patches=(patch,), initial_guess="previous", global_weight=0.,
+                     density_tolerance=1e-12, n_steps=0, contraction_opt="greedy", **solver)
+
+    with pytest.raises(RuntimeError, match=r"Patch error=2e-08"):
+        fit.run(state, mpo)
+
+    fit.n_steps = 100
+    fitted, info = fit.run(state, mpo, return_info=True)
+    target = _normalized(np.asarray(mpo.to_dense(), dtype=np.complex128) @ np.asarray(state.to_dense()))
+    vector = _normalized(np.asarray(fitted.to_dense(), dtype=np.complex128))
+    error = np.linalg.norm(_density(vector, patch, state.L) - _density(target, patch, state.L))**2
+    assert info["constraints_met"]
+    assert error <= fit.density_tolerance
+    assert info["density_error"] == pytest.approx(error, abs=1e-13)
+
+
 @pytest.mark.parametrize("backend", ["jax", "torch"])
 def test_density_fit_meets_fixed_and_post_step_expectation_bounds(backend):
     library = pytest.importorskip(backend)
