@@ -49,7 +49,8 @@ stay fixed, and one-site DMRG moves its center with the active tensor.
 Set `fixed_bond_layout=True` to give every fit solver the same candidate
 bond profile. On an open $N$-qubit chain, bond $i$ has dimension
 $\min(\chi,2^i,2^{N-i})$ for $1\leq i<N$. Smaller ranks are zero-padded
-without changing the represented state. This option defaults to the chain
+without changing the represented state. The smaller end bonds let the
+canonical QR sweeps keep those dimensions. This option defaults to the chain
 midpoint for full-chain MPS fits and the active midpoint for gate windows.
 Fidelity-gated DMRG replay keeps its existing acceptance thresholds, then
 returns a state in the fixed layout. Internally capped references use their
@@ -469,8 +470,11 @@ both sets of programs.
 The candidate readout returns the real diagnostics in one transfer.
 `reused_loss_layout` reports a hit in the loss layout cache. With
 `fixed_bond_layout=True`, compatible native Torch L-BFGS fits also reuse
-the traced full-chain weighted loss, including the dense RDM path. Solver,
-dtype, device, patch, and MPO layout changes can require a new program.
+the traced full-chain weighted loss, including the dense RDM path. Torch
+executes the traced contractions and L-BFGS with eager PyTorch operations.
+Solver, dtype, device, patch, and MPO layout changes can require a new
+program. Gate replay, the switch decision, and canonicalization between
+fits run outside the compiled JAX solver.
 
 Full-chain MPS fits share partial left and right contractions across
 the candidate's patches. This computes the same normalized RDMs and can
@@ -785,7 +789,7 @@ that generate SRC sketches on NumPy, only the seed construction runs on
 the host. [Quimb SRC](https://quimb.readthedocs.io/en/latest/tensor/tensor-1d-compress.html#src)
 
 ```python
-fit = DensityFit(chi, patches=patches, fixed_bond_layout=True)
+fit = DensityFit(chi, patches=patches, solver="jax-lbfgs", fixed_bond_layout=True)
 retained = 1.0
 for _ in range(n_steps):
     psi, info = fit.run(psi, gates=gates, mps_cumulative_fidelity=retained,
@@ -793,7 +797,8 @@ for _ in range(n_steps):
     retained = info.get("mps_cumulative_fidelity")
 ```
 
-For a supplied evolution MPO, use `mpo=W` in the same loop. The carry
+Use `solver="torch-lbfgs"` with Torch tensors for the eager path. For a
+supplied evolution MPO, use `mpo=W` in the same loop. The carry
 reports the product of the per-gate or per-step fidelities while the fast
 path is active. It becomes `None` at the switch and keeps the next steps
 on DensityFit. This product is a replay diagnostic. An accepted MPO trial
