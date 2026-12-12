@@ -160,7 +160,7 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
 
 
 def _build_mps_reference_prefix(state, gates, *, max_bond, mode, contraction_opt, min_local_fidelity,
-                                max_batch_infidelity):
+                                max_batch_infidelity, starting_fidelity=1., min_cumulative_fidelity=None):
     """Replay through the last accepted gate and return the exact gate count."""
     eps = float(np.finfo(ar.get_dtype_name(state.tensors[0].data)).eps)
     initial_cap_fidelity = None
@@ -231,7 +231,11 @@ def _build_mps_reference_prefix(state, gates, *, max_bond, mode, contraction_opt
                 del target
                 fidelities = (gate_fidelity,)
                 trial_infidelity = cumulative_infidelity + (1. - cumulative_infidelity) * (1. - gate_fidelity)
-            if gate_fidelity < min_local_fidelity or trial_infidelity > max_batch_infidelity:
+            # The DMRG startup phase compares the trajectory product itself
+            # so rounding an infidelity budget cannot accept equality.
+            at_floor = (min_cumulative_fidelity is not None
+                        and starting_fidelity * (1. - trial_infidelity) <= min_cumulative_fidelity)
+            if gate_fidelity < min_local_fidelity or trial_infidelity > max_batch_infidelity or at_floor:
                 reference = before_gate
                 next_gate_fidelity = gate_fidelity
                 next_batch_infidelity = trial_infidelity

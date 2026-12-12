@@ -1,0 +1,4 @@
+interface:
+  display_name: "DmtOptimizer"
+  short_description: "Replay and validate DMT gate streams and density fits"
+  default_prompt: "Use $dmt-optimizer to validate a DmtOptimizer gate stream, its batch targets, and its patch losses."

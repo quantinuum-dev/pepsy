@@ -8,13 +8,25 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
-- **DensityFit:** add opt-in bond-capped DMRG replay before an adaptive
-  RDM fit. Switch at the first gate or MPO step below the local fidelity
-  threshold or when the running product reaches its floor. An evolution
-  MPO uses an SRC seed and three one-site sweeps.
-  Set `fixed_bond_layout=True` to stabilize candidate and capped reference
-  shapes across steps, use middle-site MPS canonicalization, and reuse
-  compatible JAX and Torch loss programs.
+- **DmtOptimizer:** add stateful gate-stream replay with the MpsOptimizer
+  constructor and queue conventions. `mode="gate-exact"` adds a configurable
+  gate-count limit per batch, exact layered global contractions, and
+  diagonal-aware RDM light cones. `mode="gate-compressed"` uses fidelity-based
+  batches of capped replay targets by default. `pepsy.fitting.DensityFit`
+  remains available for stateless fitting.
+
+- **DmtOptimizer:** default to bond-capped DMRG replay before the batched
+  RDM fit. Track the fidelity product across runs and retry the first gate
+  that would reach 0.9995 with the selected RDM mode. An evolution MPO uses
+  the same carry with an SRC seed and three one-site sweeps. Check its
+  single-precision fidelity near the floor in double precision and defer
+  a requested capped global reference to the RDM fit.
+
+- **DmtOptimizer:** use a fixed bond layout and a normalized canonical
+  center at MPS RDM fit boundaries, independently of the solver. Configure
+  a persistent center with `center_site` or use the midpoint by default.
+  Stabilize candidate and reference shapes for reuse of compatible JAX
+  compiled programs and Torch eager contraction programs.
 
 - **PEPS TDVP:** add an experimental driver for deterministic real-time
   evolution of small dense open-boundary PEPS from local Hamiltonian terms,
@@ -28,13 +40,13 @@ patch versions remain compatible.
   full bond-Gram balancing handles mixed virtual gauges. Large weakly shifted
   Torch solves use a low-rank sketch preconditioner by default.
 
-- **DensityFit TDVP:** evolve an open MPS from a Hamiltonian MPO with a joint
+- **DMT TDVP:** evolve an open MPS from a Hamiltonian MPO with a joint
   fixed-rank tangent solve, patch RDM rate penalties, and explicit midpoint
   integration. Select explicit contractions or autodiff for the patch Jacobian.
   Handle Hamiltonian MPO bond names that collide with MPS physical indices.
   Report when a requested lattice patch size yields no connected patches.
 
-- **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
+- **DmtOptimizer:** fit a pure MPS to a layered MPO step using global overlap,
   geometry-aware patch density matrices, and selected observable penalties.
   Reuse ordinary FIT, Cotengra contraction paths, compiled JAX host-solver
   derivatives, and the native JAX L-BFGS scan across compatible steps.

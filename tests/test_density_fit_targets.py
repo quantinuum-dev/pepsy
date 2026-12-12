@@ -8,11 +8,12 @@ import numpy as np
 import pytest
 import quimb.tensor as qtn
 
-from _mps_test_helpers import _dense_qubit_rdm as _rdm, _evolve_dense_qubits as _evolve
+from _mps_test_helpers import _assert_canonical_center, _dense_qubit_rdm as _rdm, _evolve_dense_qubits as _evolve
 
 from pepsy.fitting import DensityFit
 from pepsy.fitting._density_window import _WindowRDMs
 from pepsy.operators import CircuitLightCone, ClusterLattice, IsingLightCone
+from pepsy.optimizers import DmtOptimizer
 from pepsy.optimizers.mps import MpsOptimizer, build_mps_reference
 from pepsy.tensors import OneDMap
 
@@ -28,19 +29,6 @@ def _circuit():
         gate, _ = np.linalg.qr(rng.normal(size=(size, size)) + 1j * rng.normal(size=(size, size)))
         gates.append((gate, sites))
     return gates
-
-
-def _assert_canonical_center(state, center):
-    for site in range(state.L):
-        tensor = state[site]
-        if site == center:
-            np.testing.assert_allclose(np.linalg.norm(ar.to_numpy(tensor.data)), 1., atol=2e-12)
-            continue
-        neighbor = site + (1 if site < center else -1)
-        bond = state.bond(site, neighbor)
-        matrix = ar.to_numpy(tensor.transpose(*[ix for ix in tensor.inds if ix != bond], bond).data)
-        matrix = matrix.reshape(-1, matrix.shape[-1])
-        np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(matrix.shape[1]), atol=2e-12)
 
 
 @pytest.mark.parametrize("solver", ["dmrg", "scipy-L-BFGS-B", "torch-lbfgs", "jax-lbfgs"])
@@ -66,8 +54,11 @@ def test_density_fit_canonicalizes_after_each_mpo_step(solver):
         _assert_canonical_center(state, expected)
 
 
-@pytest.mark.parametrize("solver", ["dmrg", "scipy-L-BFGS-B", "torch-lbfgs", "jax-lbfgs"])
-def test_density_fit_fixed_bonds_reuse_on_fresh_mpo_targets(solver, monkeypatch):
+@pytest.mark.parametrize(("solver", "stateful"), [
+    ("dmrg", False), ("scipy-L-BFGS-B", False), ("torch-lbfgs", False), ("jax-lbfgs", False),
+    ("torch-lbfgs", True), ("jax-lbfgs", True),
+])
+def test_fixed_bonds_reuse_on_fresh_mpo_targets(solver, stateful, monkeypatch):
     state = qtn.MPS_computational_state("001010", dtype="complex128")
     steps = [qtn.MPO_rand(state.L, 2, dtype="complex128", seed=seed) for seed in (83, 89)]
     observable = qtn.MPO_identity(state.L, dtype="complex128")
@@ -106,23 +97,33 @@ def test_density_fit_fixed_bonds_reuse_on_fresh_mpo_targets(solver, monkeypatch)
                 return parts, record_loss, *rest
 
             monkeypatch.setattr(density, "_loss_parts", record_parts)
-    fit = DensityFit(4, patch_size=2, solver=solver, n_steps=1, contraction_opt="greedy",
-                     initial_guess="previous", rdm_loss="dense", fixed_bond_layout=True,
-                     observables=((observable, 0.5, 1.0),))
+    settings = dict(patch_size=2, solver=solver, n_steps=1, contraction_opt="greedy",
+                    initial_guess="previous", rdm_loss="dense", observables=((observable, 0.5, 1.0),))
+    center = 1 if stateful else 3
+    if stateful:
+        fit = DmtOptimizer(state, chi=4, center_site=center, mps_cumulative_fidelity=.9995, **settings)
+    else:
+        fit = DensityFit(4, fixed_bond_layout=True, **settings)
     for index, step in enumerate(steps):
         exact = ar.to_numpy(step.to_dense()) @ ar.to_numpy(state.to_dense())
         exact /= np.linalg.norm(exact)
-        state, info = fit.run(state, step, return_info=True)
+        if stateful:
+            state, info = fit.run(mpo=step, return_info=True)
+            assert fit.mps_cumulative_fidelity is None
+            assert info.get("mps_replay") is None
+            assert info["history"]
+        else:
+            state, info = fit.run(state, step, return_info=True)
         trace_counts.append(len(traces))
         assert state.bond_sizes() == [2, 4, 4, 4, 2]
-        assert info["center_site"] == 3
+        assert info["center_site"] == center
         assert info["reused_loss_layout"] is bool(index)
         vector = ar.to_numpy(state.to_dense()).ravel()
         assert info["fidelity"] == pytest.approx(abs(np.vdot(exact, vector))**2, abs=2e-12)
         errors = [np.linalg.norm(_rdm(vector, (i, i + 1), state.L) - _rdm(exact.ravel(), (i, i + 1), state.L))**2
                   for i in range(state.L - 1)]
         assert info["density_error"] == pytest.approx(np.mean(errors), abs=2e-12)
-        _assert_canonical_center(state, 3)
+        _assert_canonical_center(state, center)
     if solver == "torch-lbfgs":
         assert trace_counts == [1, 1]
     elif solver == "jax-lbfgs":
@@ -369,7 +370,8 @@ def test_gate_window_supports_a_one_site_chain():
 
 
 @pytest.mark.parametrize("adjoint", [False, True])
-def test_density_fit_gate_list_uses_mapped_sites_and_independent_reference(adjoint):
+@pytest.mark.parametrize("gate_mode", ["gate-compressed", "gate-exact"])
+def test_density_fit_gate_list_uses_mapped_sites_and_independent_reference(adjoint, gate_mode):
     pytest.importorskip("jax")
     mapper = OneDMap(2, 3, mode="snake-row-major")
     coordinates, _ = mapper.build()
@@ -385,9 +387,9 @@ def test_density_fit_gate_list_uses_mapped_sites_and_independent_reference(adjoi
 
     fit = DensityFit(2, mapper=mapper, patches=coordinate_patches, n_steps=0,
                      initial_guess="previous", contraction_opt="greedy")
-    fitted, info = fit.run(
-        state, gates=coordinate_gates, reference_rdms=False, reference_max_bond=8, adjoint=adjoint, return_info=True,
-    )
+    reference = {"reference_max_bond": 8} if gate_mode == "gate-compressed" else {}
+    fitted, info = fit.run(state, gates=coordinate_gates, gate_mode=gate_mode,
+                           reference_rdms=False, adjoint=adjoint, return_info=True, **reference)
 
     assert fit.patches == patches
     assert fitted.max_bond() <= 2
@@ -397,11 +399,93 @@ def test_density_fit_gate_list_uses_mapped_sites_and_independent_reference(adjoi
     assert info["density_error"] == pytest.approx(error, abs=2e-12)
     assert info["fidelity"] == pytest.approx(abs(np.vdot(exact, out))**2, abs=2e-12)
     assert info["local_target_source"] == "circuit_lightcone"
-    assert info["global_target_source"] == "compressed_reference"
+    assert info["global_target_source"] == ("compressed_reference" if reference else "layered_circuit")
 
     _, local = fit.run(state, gates=coordinate_gates, reference_rdms=False, adjoint=adjoint, return_info=True)
     assert local["density_error"] == pytest.approx(error, abs=2e-12)
     assert "fidelity" not in local
+
+
+def test_density_fit_gate_exact_fits_layered_target_and_implicit_expectation(monkeypatch):
+    rng = np.random.default_rng(83)
+    state = qtn.MPS_rand_state(5, 2, dtype="complex128", seed=18, site_tag_id="site-{}", site_ind_id="phys-{}")
+    state[2].add_tag("metadata")
+    state[0].modify(data=2. * state[0].data)
+    gates = []
+    for sites in ((4, 1, 3), (1,), (4, 0)):
+        dim = 2 ** len(sites)
+        gate, _ = np.linalg.qr(rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim)))
+        gates.append((gate, sites))
+    patches = ((4, 0, 1), (2,))
+    observable = qtn.MPO_product_operator([np.diag([1., -1.])] + [np.eye(2)] * 4)
+    before = state.to_dense().ravel()
+    exact = _evolve(before, gates, state.L)
+
+    def reject_replay(*args, **kwargs):
+        pytest.fail("gate-exact should use the layered gate target")
+
+    monkeypatch.setattr(DensityFit, "_evolution_reference", reject_replay)
+    fit = DensityFit(2, patches=patches, observables=((observable, .4),), n_steps=1,
+                     solver="dmrg", contraction_opt="greedy")
+    result, info = fit.run(state, gates=iter(gates), gate_mode="gate-exact", return_info=True)
+
+    out = result.to_dense().ravel()
+    error = np.mean([np.linalg.norm(_rdm(out, p, state.L) - _rdm(exact, p, state.L)) ** 2 for p in patches])
+    op = observable.to_dense()
+    assert info["fidelity"] == pytest.approx(abs(np.vdot(exact, out)) ** 2, abs=2e-12)
+    assert info["density_error"] == pytest.approx(error, abs=2e-12)
+    observable_error = abs(np.vdot(out, op @ out) - np.vdot(exact, op @ exact)) ** 2
+    assert info["observable_error"] == pytest.approx(.4 * observable_error, abs=2e-12)
+    assert result.max_bond() <= 2
+    assert np.linalg.norm(out) == pytest.approx(1., abs=2e-12)
+    assert result[2].tags == state[2].tags
+    np.testing.assert_array_equal(state.to_dense().ravel(), before)
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_density_fit_gate_exact_batches_use_the_previous_fit(adjoint):
+    gates = _circuit()[:5]
+    patches = ((4, 0), (5, 1, 2))
+    state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=18)
+    before = state.to_dense().ravel().copy()
+    fit = DensityFit(2, patches=patches, n_steps=0, solver="dmrg", contraction_opt="greedy")
+    result, info = fit.run(state, gates=iter(gates), gate_mode="gate-exact", gate_batch_size=2,
+                           adjoint=adjoint, return_info=True)
+
+    indices = (4, 3, 2, 1, 0) if adjoint else (0, 1, 2, 3, 4)
+    assert info["gate_indices"] == indices
+    assert info["gate_batch_size"] == 2
+    assert tuple(batch["gate_indices"] for batch in info["batches"]) == (indices[:2], indices[2:4], indices[4:])
+    expected = state
+    for batch in info["batches"]:
+        directed = [(gates[i][0].conj().T, gates[i][1]) if adjoint else gates[i] for i in batch["gate_indices"]]
+        target = _evolve(expected.to_dense().ravel(), directed, state.L)
+        expected = fit.run(expected, gates=directed, gate_mode="gate-exact", gate_batching="whole")
+        out = expected.to_dense().ravel()
+        report = batch["fit"]
+        assert report["global_target_source"] == "layered_circuit"
+        assert report["center_site"] == max(directed[-1][1])
+        assert report["fidelity"] == pytest.approx(abs(np.vdot(target, out)) ** 2, abs=2e-12)
+        error = np.mean([np.linalg.norm(_rdm(out, p, state.L) - _rdm(target, p, state.L)) ** 2 for p in patches])
+        assert report["density_error"] == pytest.approx(error, abs=2e-12)
+    assert "fidelity" not in info
+    assert result.max_bond() <= 2
+    assert abs(np.vdot(result.to_dense(), expected.to_dense())) ** 2 == pytest.approx(1., abs=2e-12)
+    np.testing.assert_array_equal(state.to_dense().ravel(), before)
+
+
+def test_density_fit_gate_exact_auto_caps_batch_size():
+    state = qtn.MPS_computational_state("0")
+    gates = [(np.array([[0., 1.], [1., 0.]]), (0,))] * 9
+    fit = DensityFit(1, n_steps=0, solver="dmrg", contraction_opt="greedy")
+    result, info = fit.run(state, gates=gates, gate_mode="gate-exact", return_info=True)
+
+    assert info["gate_batch_size"] == 8
+    assert tuple(len(batch["gate_indices"]) for batch in info["batches"]) == (8, 1)
+    np.testing.assert_allclose(result.to_dense().ravel(), [0., 1.], atol=2e-12)
+    whole, whole_info = fit.run(state, gates=gates, gate_mode="gate-exact", gate_batching="whole", return_info=True)
+    assert whole_info["fidelity"] == pytest.approx(1., abs=2e-12)
+    np.testing.assert_allclose(whole.to_dense(), result.to_dense(), atol=2e-12)
 
 
 def test_density_fit_replays_wide_gates_with_declared_axis_order():
@@ -701,6 +785,24 @@ def test_circuit_lightcone_matches_dense_and_refreshes_state():
         CircuitLightCone(2, [(np.eye(2) * .5, (0,))], [(0,)])
     with pytest.raises(ValueError, match="unitary"):
         CircuitLightCone(2, [(np.eye(2, dtype=np.float16) * .9, (0,))], [(0,)])
+
+
+@pytest.mark.parametrize("rotate_boundary", [False, True])
+def test_circuit_lightcone_prunes_diagonal_gates_beyond_patch_boundary(rotate_boundary):
+    phase = np.diag(np.exp(-.31j * np.array([1., -1., -1., 1.])))
+    x = np.array([[0., 1.], [1., 0.]])
+    rotation = np.cos(.23) * np.eye(2) - 1j * np.sin(.23) * x
+    gates = [(phase, (3, 2)), (phase, (2, 1))]
+    if rotate_boundary:
+        gates.append((rotation, (1,)))
+    gates.append((phase, (1, 0)))
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=17)
+    patch = (0,)
+    cone = CircuitLightCone(state.L, gates, (patch,), contraction_opt="greedy")
+    exact = _evolve(state.to_dense(), gates, state.L)
+
+    assert cone.cone_gate_counts == (3 if rotate_boundary else 1,)
+    np.testing.assert_allclose(cone(state)[patch], _rdm(exact, patch, state.L), atol=2e-13, rtol=0.)
 
 
 def test_ising_mps_cones_match_commuting_dense_circuit():
@@ -1208,6 +1310,15 @@ def test_density_fit_adaptive_mountain_order_preserves_diagonal_and_nondiagonal_
 
 
 @pytest.mark.parametrize(("options", "message"), [
+    ({"gate_mode": "exact"}, "gate_mode must be"),
+    ({"gate_mode": "gate-exact"}, "gate_mode requires gates"),
+    ({"gate_mode": "gate-exact", "gates": (), "gate_batching": "adaptive"}, "sized batches"),
+    ({"gate_mode": "gate-exact", "gates": (), "reference_max_bond": 2}, "layered target"),
+    ({"gate_mode": "gate-exact", "gates": (), "gate_batch_size": 0}, "gate_batch_size must be positive"),
+    ({"gate_mode": "gate-compressed", "gates": (), "gate_batch_size": 2}, "gate_batch_size requires"),
+    ({"gate_mode": "gate-exact", "gates": (), "gate_batch_size": 2, "gate_batching": "whole"},
+     "gate_batch_size requires"),
+    ({"gate_mode": "gate-exact", "gates": (), "gate_batch_size": 2, "rdm_targets": {}}, "automatic RDM targets"),
     ({"gate_batching": "per-gate"}, "gate_batching must be"),
     ({"gate_batching": "adaptive"}, "requires gates"),
     ({"gate_batching": "adaptive", "gates": (), "rdm_targets": {}}, "builds full-chain batch targets"),

@@ -12,6 +12,7 @@ its options. Import examples use the owning `pepsy` namespace; see the
 | Contract a PEPS norm or overlap | `build_bra_ket`, `BdyMPS`, `contract_boundary` | [Boundary metrics](boundary/metrics.md) |
 | Apply gates or build operators | `pepsy.operators` | [Gates](operators/gates.md), [Hamiltonians](operators/hamiltonians.md) |
 | Replay an MPS circuit | `MpsOptimizer` | [MPS](optimizers/mps.md) |
+| Replay gates with patch density fitting | `DmtOptimizer` | [DMT](optimizers/dmt.md) |
 | Prepare a thermal state | `GibbsMps` | [Gibbs MPS](optimizers/gibbs_mps.md) |
 | Evolve a PEPS | `PepsOptimizer` | [PEPS](optimizers/peps.md) |
 | Optimize PEPS boundaries | `SweepOptimizer` | [Sweeps](optimizers/sweep.md) |

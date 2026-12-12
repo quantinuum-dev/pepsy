@@ -36,6 +36,7 @@ in the [package map](package.md). The guides below explain behavior and options.
 
 - [Belief propagation](bp.md)
 - [MPS optimization](optimizers/mps.md)
+- [DMT gate-stream optimization](optimizers/dmt.md)
 - [Gibbs purified MPS](optimizers/gibbs_mps.md)
 - [MPO optimization](optimizers/mpo.md)
 - [1D and 2D-region DMT](optimizers/pauli_dmt.md)

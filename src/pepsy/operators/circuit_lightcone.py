@@ -162,14 +162,30 @@ def _convert_gate(gate, backend, convert):
     return convert(gate)
 
 
+def _is_diagonal_gate(gate):
+    # Cancellation and reordering require exact zeros, even for gates with
+    # off-diagonal entries smaller than the unitarity tolerance.
+    if ar.infer_backend(gate) == "jax":
+        from jax.core import Tracer
+
+        if isinstance(gate, Tracer):
+            # Traced values cannot determine the static contraction graph.
+            return False
+    size = 2 ** (gate.ndim // 2)
+    with _dense_backend_arrays((gate,)) as ((gate,), _, _):
+        matrix = gate.reshape(size, size)
+        return bool(ar.do("count_nonzero", matrix) == ar.do("count_nonzero", ar.do("diagonal", matrix)))
+
+
 class CircuitLightCone:
     """Compile backward light cones for a unitary qubit gate list.
 
     ``gates`` contains ``(array, sites)`` pairs in execution order. Each array
     is a matrix or an output-then-input tensor in the declared site order.
     Gates and patches use the input MPS's site order, including 2D seams.
-    Numerical gates are snapshotted and checked for unitarity: cancellation
-    outside the cone is invalid for nonunitary gates.
+    Numerical gates are snapshotted and checked for unitarity. Backward
+    propagation skips diagonal gates when their sites carry only diagonal
+    factors of the patch observable.
 
     Calls accept dense NumPy, Torch, JAX or CuPy open-boundary MPSs and return
     RDMs on the same backend/device, using the state's working precision.
@@ -205,14 +221,22 @@ class CircuitLightCone:
         return cone
 
     def _compile(self, contraction_opt, cache_dir):
+        diagonal = tuple(_is_diagonal_gate(gate) for gate, _ in self._gates)
         cones = []
         for patch in self.patches:
-            active, selected = set(patch), []
+            active, off_diagonal, selected = set(patch), set(patch), []
             for index in range(len(self._gates) - 1, -1, -1):
                 sites = self._gates[index][1]
-                if active.intersection(sites):
-                    active.update(sites)
-                    selected.append(index)
+                # A diagonal gate can enlarge the support of a backward
+                # observable, but the new sites carry only diagonal factors.
+                # Earlier diagonal gates commute on those sites and cancel.
+                required = off_diagonal if diagonal[index] else active
+                if required.isdisjoint(sites):
+                    continue
+                if not diagonal[index]:
+                    off_diagonal.update(sites)
+                active.update(sites)
+                selected.append(index)
             cones.append(tuple(reversed(selected)))
         self._cones = tuple(cones)
         self._contractions = _LightConeContractions(contraction_opt, cache_dir)
@@ -268,7 +292,7 @@ class CircuitLightCone:
             ket = source.copy()
             for index in selected:
                 gate, sites = gates[index]
-                ket.gate_(gate, sites, contract=False)
+                ket.gate_(gate, sites, contract=len(sites) == 1)
             bra_tag = qtn.rand_uuid()
             network = ket.make_norm(mangle_append=True, layer_tags=(qtn.rand_uuid(), bra_tag))
             ket_inds = tuple(ket.site_ind(site) for site in patch)

@@ -12,6 +12,14 @@ def _inner(left, right):
     return ar.do("sum", (left.conj() * right).real)
 
 
+def _right_canonicalize_for_sweep(state, *, density_mpo):
+    state.right_canonicalize_()
+    if not density_mpo:
+        # Updating the core data directly preserves tensor order for packed losses.
+        center = state[0]
+        center.modify(data=center.data / ar.do("linalg.norm", center.data), left_inds=None)
+
+
 def _patches_by_site(length, patches, targets):
     by_site = [[] for _ in range(length)]
     for patch, target in zip(patches, targets):
@@ -201,8 +209,7 @@ def _run_one_site_warmup(state, patches, targets, *, optimize, density_mpo, n_sw
     environments = None
     history = [evaluate(state)]
     checkpoint = state.copy()
-    for site in range(state.L - 1, 0, -1):
-        state.right_canonize_site(site)
+    _right_canonicalize_for_sweep(state, density_mpo=density_mpo)
     for sweep in range(n_sweeps):
         if sweep:
             checkpoint = state.copy()

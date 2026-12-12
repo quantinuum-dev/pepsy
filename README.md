@@ -25,6 +25,8 @@ Run the [MPS simulation notebook](examples/MpsMagnetization/mps_simulator.ipynb)
 or read the [MPS](docs/api/optimizers/mps.md),
 [PEPS](docs/api/optimizers/peps.md), [tree](docs/api/optimizers/tree_replay.md),
 or [stabilizer](docs/api/optimizers/stabilizer_tn.md) guide.
+Use [DmtOptimizer](docs/api/optimizers/dmt.md) for MPS gate replay with
+patch density fitting.
 
 Reuse and batch independent PEPO gate schedules with
 [prepared simple update](docs/api/operators/gates.md#prepared-dense-simple-update).

@@ -9,7 +9,7 @@ import quimb.tensor as qtn
 
 from ._density_objective import _swap_replica_windows
 from ._density_patch_batch import _PatchContractions
-from ._density_warmup import _inner, _PatchEnvironments, _patches_by_site
+from ._density_warmup import _inner, _PatchEnvironments, _patches_by_site, _right_canonicalize_for_sweep
 
 
 _HALF_CACHE_BYTES = 64 << 20
@@ -374,7 +374,7 @@ def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize,
 
     best, terms, history = state, start, []
     state = state.copy()
-    state.right_canonicalize_()
+    _right_canonicalize_for_sweep(state, density_mpo=density_mpo)
     previous_patch = previous_overlap = None
     previous_observables = (None,) * len(observables)
     for sweep in range(n_sweeps):

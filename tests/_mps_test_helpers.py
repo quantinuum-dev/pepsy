@@ -1,8 +1,22 @@
 """Shared small reference builders for MPS regression tests."""
 
 
+import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
+
+
+def _assert_canonical_center(state, center):
+    for site in range(state.L):
+        tensor = state[site]
+        if site == center:
+            np.testing.assert_allclose(np.linalg.norm(ar.to_numpy(tensor.data)), 1., atol=2e-12)
+            continue
+        neighbor = site + (1 if site < center else -1)
+        bond = state.bond(site, neighbor)
+        matrix = ar.to_numpy(tensor.transpose(*[ix for ix in tensor.inds if ix != bond], bond).data)
+        matrix = matrix.reshape(-1, matrix.shape[-1])
+        np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(matrix.shape[1]), atol=2e-12)
 
 
 def _evolve_dense_qubits(vector, gates, length):

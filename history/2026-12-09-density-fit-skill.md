@@ -6,7 +6,7 @@
 
 The [API cost section](../docs/api/fitting/local.md#one-step-contraction-cost)
 summarizes the layered MPO, capped reference, and Ising gate costs. The
-[DensityFit skill](../.github/skills/density-fit/SKILL.md) routes target,
+[DensityFit skill](../.github/skills/dmt-optimizer/SKILL.md) routes target,
 solver, and Cotengra reviews. Its catalog entry and upload manifest are
 synchronized with the maintainer router.
 

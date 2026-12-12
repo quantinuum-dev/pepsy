@@ -1,14 +1,30 @@
 ---
-name: density-fit
-description: 'Implement, review, or profile Pepsy DensityFit workflows for MPS and density MPO evolution, exact patch RDMs and scalar losses, BCH and observable MPOs, contraction paths, and weighted or constrained solvers.'
+name: dmt-optimizer
+description: 'Use, implement, or validate Pepsy DmtOptimizer and legacy DensityFit for MPS gate streams, density MPO evolution, exact patch RDMs, BCH observables, contraction paths, and constrained fits.'
 ---
 
-# DensityFit
+# DmtOptimizer
 
-Use the [fitting API](../../../docs/api/fitting/local.md#densityfit-for-pure-mps-and-density-mpos)
-for supported inputs and solvers. Compose [tensor-fitting](../tensor-fitting/SKILL.md)
-for changes to the shared FIT initializer and [mps-optimizer](../mps-optimizer/SKILL.md)
-for changes to reference replay or chain layouts.
+Use the [DMT optimizer API](../../../docs/api/optimizers/dmt.md) for stateful
+replay and the [fitting guide](../../../docs/api/fitting/local.md#densityfit-for-pure-mps-and-density-mpos)
+for loss, solver, and density MPO options. Compose [tensor-fitting](../tensor-fitting/SKILL.md)
+for the shared FIT initializer and [mps-optimizer](../mps-optimizer/SKILL.md)
+for shared stream formats, reference replay, and chain layouts.
+Use [mpo-dmt](../mpo-dmt/SKILL.md) for protected MPO truncation by SVD.
+
+## Gate-stream API
+
+- Construct `DmtOptimizer(p, gates, chi=..., mode=...)` from
+  `pepsy.optimizers`. Call `run()` to replay on the current `p`. Use
+  `set_gates` or `add_gates` to change the queue. Each successful run commits
+  the output MPS and leaves the queue available for repeated evolution.
+- The stream uses MpsOptimizer's unitary matrix pairs and symbolic gates.
+  `run(mpo=W)` supplies a separate MPS or density MPO evolution step. Use
+  `fit_step(state, ...)` or legacy `DensityFit.run(state, ...)` for an
+  explicit input and `tdvp_step(state, hamiltonian, dt)` for TDVP.
+- `optimizers/dmt/optimizer.py` owns the live state and gate queue.
+  `optimizers/dmt/_fit.py` owns target construction, batching, and solver
+  orchestration. Reuse `optimizers/mps/_streams.py` for symbolic parsing.
 
 ## Targets and site order
 
@@ -66,19 +82,22 @@ for changes to reference replay or chain layouts.
   FLOPs and peak live bytes for the tree used to execute the expression.
   Measure cold planning separately from warm contraction, and report
   process or device peak memory separately from the tree estimate.
-- Integrated `gates=` uses the fitter's planner. Standalone cones use
+- Gate replay uses the fitter's planner. Standalone cones use
   their own defaults and cache unless given `contraction_opt`. Reuse
   paths by index structure and shapes, and refresh evolving tensor data.
   Record the planner, budget, layout, and cache state with performance claims.
 
 ## Solver work and validation
 
-- Return normalized pure MPS fits in mixed canonical form. Move the center
-  to the rightmost site of the last accepted gate, or the chain midpoint
-  for an MPO step, unless the caller supplies `center_site`. Keep window
-  gauge changes inside the active span. Recenter between joint solves and
-  after the final solve so an L-BFGS history uses consistent coordinates.
-  During one-site sweeps, move the center with the active tensor.
+- Stateful MPS RDM fits default to a fixed bond profile, chain-ordered
+  cores, and mixed canonical form at the midpoint before and after solving.
+  Use the configured `center_site` across runs or a per-run override.
+  Keep this policy independent of the solver. SciPy is the default. For
+  optional one-site sweeps, normalize the center on entry and move it by
+  QR as the active site advances. Startup replay uses native ranks unless
+  a fixed layout was requested explicitly. Keep window gauge changes inside
+  the active span.
+  [Canonical RDM updates](../../../docs/api/optimizers/dmt.md#canonical-rdm-updates)
 - Separate time steps from optimizer iterations. For trust-region fits
   count value/gradient calls and Hessian-vector products. For joint DMRG
   count directional passes and retries. Its history records accepted passes.
@@ -92,7 +111,7 @@ for changes to reference replay or chain layouts.
 - Use the [cost formulas](../../../docs/api/fitting/local.md#one-step-contraction-cost)
   for bond and patch scaling. Use the linked benchmark note when measured
   work is needed. Compare fidelity to the same reference when comparing runs.
-- Start with the relevant cases in `tests/test_density_fit.py`,
+- Start with the relevant cases in `tests/test_dmt_optimizer.py`, `tests/test_density_fit.py`,
   `tests/test_density_fit_targets.py`, `tests/test_ising_lightcone.py`,
   or `tests/test_lightcone_backends.py`. For changed numerical behavior,
   run the affected selection with `python -m pytest -q -o addopts=''`
@@ -103,16 +122,25 @@ for changes to reference replay or chain layouts.
 - The default `rdm_loss="auto"` selects scalar contractions for pure MPS
   gradient and DMRG fits with an evolution MPO or shared MPS reference and
   `warmup_sweeps=0`. Set `rdm_loss="dense"` to benchmark matrix readouts.
-- Pass the full gate list to `DensityFit.run` for adaptive batching. Each
-  new gate must preserve the local and cumulative replay fidelity floor
-  of 0.999995. Use `gate_batching="whole"` for one shared reference or
-  `reference_rdms=False` for exact circuit patch targets.
-- Start with `mps_cumulative_fidelity=1.0` to try ordinary bond-capped DMRG
-  replay before DensityFit. Carry the returned value across applications.
-  Switch on a local fidelity below 0.9999 or a product at or below 0.9995.
-  Retry the rejected gate or MPO step from the accepted state. For a supplied
-  evolution MPO use an SRC seed, three one-site sweeps, and its normalized
-  layered overlap. [Fidelity-gated replay](../../../docs/api/fitting/local.md#fidelity-gated-mps-replay)
+- `mode="gate-compressed"` adapts batch boundaries to the local and
+  cumulative capped replay fidelity floors, both 0.999995 by default.
+  `mode="gate-exact"` uses consecutive batches capped at eight gates by
+  default. Set `gate_batch_size` to change the cap. Within each exact batch
+  the global contraction includes every gate, and each patch uses its own
+  backward light cone. Use `gate_batching="whole"` for one fit.
+  On the compressed path, `reference_rdms=False` selects exact patch
+  targets for a whole-block fit.
+- Stateful batched replay starts with `MpsOptimizer(mode="dmrg")` at `chi`
+  and tracks the cumulative retained fidelity across calls. When a trial
+  reaches 0.9995 or below, retry it with the selected DMT mode from the
+  last accepted state. The carry becomes `None` at the switch. Explicit
+  targets and hard bounds enter DMT directly. `mps_min_local_fidelity` can
+  impose an additional floor. For a supplied evolution MPO, use an SRC
+  seed, three one-site sweeps, and normalized layered overlap. Share the
+  carry between gate and MPO calls. Check single-precision MPO overlaps near
+  the floor in double precision. Build a capped global MPS reference from
+  the MPO after the switch when the DMT fit requests one.
+  [Fidelity-gated replay](../../../docs/api/fitting/local.md#fidelity-gated-mps-replay)
 - Keep $W|\psi\rangle$ layered. Evaluate the Frobenius loss from the two
   purities and cross trace. Trace within each copy outside the patch and
   exchange bra connections inside it. Each network is closed and uses the
@@ -133,11 +161,11 @@ for changes to reference replay or chain layouts.
   and shapes match. Retain the scalar Cotengra path and use `torch.vmap`
   or `jax.vmap` on the fit's device. Keep sliced trees on their scalar
   paths. Measure compile and warm value-and-gradient time separately.
-- Reuse one `DensityFit` for repeated steps. Pass target tensors and weights
+- Reuse one `DmtOptimizer` for repeated steps. Pass target tensors and weights
   as runtime inputs so native JAX L-BFGS can reuse its compiled line-search
   scan and first-fit readouts across compatible fits. Start each fit with
   fresh optimizer state.
-- DensityFit L-BFGS defaults to 500 steps in `complex128` with `ftol=1e-12`
+- DMT L-BFGS defaults to 500 steps in `complex128` with `ftol=1e-12`
   and `gtol=1e-9`. Use `dtype=None` to infer precision from the inputs.
   For native Torch, `max_iter` controls the inner iterations. Either the
   relative loss check or gradient tolerance can end the outer solve.

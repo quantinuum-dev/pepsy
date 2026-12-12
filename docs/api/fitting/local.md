@@ -30,9 +30,15 @@ settings. Choose `backend="jax"` for a full-chain JAX wrapper or
 `backend="torch"` for Torch; the returned wrapper snapshots the inputs and
 does not mutate `fit.p`.
 
-## DensityFit for pure MPS and density MPOs
+<a id="densityfit-for-pure-mps-and-density-mpos"></a>
 
-`DensityFit` compresses a time step $W|\psi\rangle$ into a normalized MPS at a
+## DMT fitting for pure MPS and density MPOs
+
+Use [`DmtOptimizer`](../optimizers/dmt.md) to replay a gate stream or MPO on
+a live state. The stateless `DensityFit` examples below also apply to
+`opt.fit_step(state, ...)` on a `DmtOptimizer`.
+
+The fit compresses a time step $W|\psi\rangle$ into a normalized MPS at a
 specified bond cap. The exact target for compression keeps the MPO and MPS as
 separate layers. A bounded zip-up guess and ordinary FIT initialize the solve.
 Autodiff then updates the candidate tensors at fixed ranks.
@@ -45,6 +51,10 @@ Pass `center_site=i` to `run` to select a zero-based chain site. For a fixed
 gate window the site must be inside that window. `info["center_site"]`
 reports the chosen center. During all-tensor L-BFGS updates the coordinates
 stay fixed, and one-site DMRG moves its center with the active tensor.
+Stateful `DmtOptimizer` defaults to a fixed MPS layout and a midpoint center
+between RDM fits. Set `center_site` on construction to keep a different
+center across runs. These defaults apply independently of solver selection.
+[Canonical RDM updates](../optimizers/dmt.md#canonical-rdm-updates).
 
 Set `fixed_bond_layout=True` to give every fit solver the same candidate
 bond profile. On an open $N$-qubit chain, bond $i$ has dimension
@@ -319,7 +329,8 @@ overlap, patch, and observable environments. With scalar patch loss, the update
 contracts a closed patch network for trial values and opens only the active
 bra core for the analytic gradient. The dense path batches patches with
 matching contraction shapes. Pure MPS updates take a projected descent step
-at a unit-norm canonical center. DensityFit evaluates the full weighted
+at a unit-norm canonical center and move the center after each site.
+DensityFit evaluates the full weighted
 loss after every pass, including patches outside the updated sites. It retries a rejected
 pass with smaller steps and keeps the last accepted state if the retries
 fail. The sweep preserves the candidate's bond cap.
@@ -462,9 +473,9 @@ input MPS, observable tensors, target values, and weights enter the loss
 as fresh data. Each fit initializes fresh L-BFGS history. Changing the
 outer step budget reuses the same compiled scan.
 
-Reuse the same `DensityFit` instance across evolution steps. It keeps four
-recent loss and target layouts so an adaptive batch can revisit a previous
-rank profile. For native JAX L-BFGS the first fit compiles the solver and
+Reuse the same `DmtOptimizer` or `DensityFit` instance across evolution steps.
+It keeps four recent loss and target layouts so an adaptive batch can revisit
+a previous rank profile. For native JAX L-BFGS the first fit compiles the solver and
 JAX-backed readouts. Subsequent steps with compatible tensor layouts reuse
 both sets of programs.
 The candidate readout returns the real diagnostics in one transfer.
@@ -641,6 +652,47 @@ reports `density_error`, `local_density_limit`, and `refinement_error` against
 the supplied RDMs. The output is Hermitian and trace one. Loss of positivity
 can still occur in a fixed-rank density MPO.
 
+### Exact gate targets
+
+Pass `mode="gate-exact"` to `DmtOptimizer` for consecutive batches after the
+[DMRG handoff](#fidelity-gated-mps-replay). `gate_batch_size` sets the maximum
+number of gates per batch and defaults to eight. Each batch starts from the
+preceding fitted MPS.
+
+```python
+from pepsy.optimizers import DmtOptimizer
+
+opt = DmtOptimizer(psi, gates, chi=chi, patches=patches, mode="gate-exact")
+psi, info = opt.run(gate_batch_size=4, return_info=True)
+```
+
+DensityFit attaches each batch's exact gate factors to its input MPS.
+Two-site gates use an untruncated spatial split. Wider gates use an exact
+operator factorization in chain order. The fitter contracts this layered
+network for global fidelity and implicit MPO expectation targets using every
+gate in the batch. The `max_bond` cap applies to each fitted MPS, so errors
+can accumulate between batches. With `global_weight=0` and explicit observable references,
+a local-only fit uses just the light cones unless you request a FIT seed.
+
+Each patch RDM uses a backward light cone. Disjoint gates cancel, as do
+diagonal gates acting on sites where the backward observable has only
+diagonal factors. In a commuting RZZ layer, this keeps only the gates
+incident to the active patch sites. The fit reports
+`local_target_source="circuit_lightcone"` and, when global fidelity is
+enabled, `global_target_source="layered_circuit"`. `rdm_loss="auto"`
+uses dense patch RDMs on this path.
+
+Each `info["batches"]` entry includes the original `gate_indices` in execution
+order and the corresponding `fit` diagnostics. Fidelity measures agreement
+with that batch's exact target. `adjoint=True` reverses the full execution
+order before the gates are grouped. Use `gate_batching="whole"` for a single
+exact fit. Supplying `rdm_targets` selects a whole-block fit because those
+panels describe one target state. The contraction cost within a batch also
+depends on the gates' supports and the input MPS bond dimensions.
+
+`mode="gate-compressed"` selects the default capped replay policy.
+Its adaptive batches are sized by [replay fidelity](#adaptive-gate-batches).
+
 ### Independent local RDMs and global MPS reference
 
 Set `reference_rdms=False` with `gates=` to evaluate exact circuit RDMs for
@@ -720,10 +772,10 @@ calibrate how that sensitivity relates to target accuracy.
 
 ### Adaptive gate batches
 
-Pass the full gate list to `run`. The default `gate_batching="auto"` uses
-adaptive batching and multiplies the local retained-norm fidelities in the
-current batch. A trial gate ends the batch if its compression misses the
-local fidelity floor or would raise $1-\prod_i F_i$ above
+Pass the full gate list to `run`. For `gate-compressed`, the default
+`gate_batching="auto"` uses adaptive batching and multiplies the local
+retained-norm fidelities in the current batch. A trial gate ends the batch
+if its compression misses the local fidelity floor or would raise $1-\prod_i F_i$ above
 `max_batch_infidelity`. DensityFit fits a new bond-$\chi$ MPS to the
 accepted prefix and retries the gate with a fresh batch budget.
 For single-precision replay, retained-norm estimates near unity or either
@@ -743,9 +795,9 @@ psi, info = fit.run(psi, gates=gates, return_info=True)
 ```
 
 `gate_batching="adaptive"` and `run_adaptive(psi, gates, ...)` select the
-same batching explicitly. When batching is unspecified, exact circuit
-RDMs, supplied targets, gate windows, and larger-cap target checks select
-one whole-block fit. Gradient and DMRG solvers use [closed patch
+same batching explicitly. On the compressed path, `reference_rdms=False`,
+supplied targets, gate windows, and larger-cap target checks default to one
+whole-block fit. Gradient and DMRG solvers use [closed patch
 contractions](#scalar-patch-contractions) by default for shared references.
 
 The local compression fidelity and the product within each batch must
@@ -773,37 +825,38 @@ the accuracy of the final MPS.
 
 ### Fidelity-gated MPS replay
 
-Start a trajectory with `mps_cumulative_fidelity=1.0` to try bond-`chi`
-DMRG replay before running a DensityFit objective. For a gate list, accept
-the prefix while each gate retains at least 0.9999 fidelity and the
-product across accepted gates stays above 0.9995. The first rejected gate
-starts the usual adaptive DensityFit batches. Those batches build their
-own higher-rank references and optimize the configured RDM, global, and
-observable terms.
+`DmtOptimizer` starts batched gate runs with one-site `MpsOptimizer` DMRG
+replay at `chi`. It accepts gates while the product of the retained
+fidelities stays strictly above 0.9995. The gate that reaches the floor is
+retried from the last accepted MPS using the configured DMT mode. The
+optimizer carries the fidelity product across `run()` calls and keeps
+using DMT after the switch.
 
-For an evolution MPO, use an SRC seed and three one-site DMRG sweeps.
-Evaluate the normalized overlap against the layered $U|\psi\rangle$
-and apply the same thresholds. A rejected trial retries the step with the
-configured DensityFit objective from the incoming state. On Quimb builds
-that generate SRC sketches on NumPy, only the seed construction runs on
-the host. [Quimb SRC](https://quimb.readthedocs.io/en/latest/tensor/tensor-1d-compress.html#src)
+While replay is active, each MPO step uses an SRC seed and three one-site
+DMRG sweeps at `chi`. The normalized overlap against the layered
+$U|\psi\rangle$ enters the same cumulative product as the gate stream. Single-precision overlaps
+near the handoff thresholds are checked in double precision. A rejected
+trial retries the MPO with the configured DMT objective from the incoming
+state. When requested, a capped global reference is built for the DMT fit.
+On Quimb builds that generate SRC sketches on NumPy, only the seed
+construction runs on the host. [Quimb SRC](https://quimb.readthedocs.io/en/latest/tensor/tensor-1d-compress.html#src)
 
 ```python
-fit = DensityFit(chi, patches=patches, solver="jax-lbfgs", fixed_bond_layout=True)
-retained = 1.0
+opt = DmtOptimizer(psi, gates, chi=chi, patches=patches, solver="jax-lbfgs", center_site=psi.L // 2)
 for _ in range(n_steps):
-    psi, info = fit.run(psi, gates=gates, mps_cumulative_fidelity=retained,
-                        return_info=True)
-    retained = info.get("mps_cumulative_fidelity")
+    psi, info = opt.run(return_info=True)
 ```
 
 Use `solver="torch-lbfgs"` with Torch tensors for the eager path. For a
-supplied evolution MPO, use `mpo=W` in the same loop. The carry
-reports the product of the per-gate or per-step fidelities while the fast
-path is active. It becomes `None` at the switch and keeps the next steps
-on DensityFit. This product is a replay diagnostic. An accepted MPO trial
-reports `fidelity` and `mps_replay`. DensityFit evaluates the RDM and
-observable losses when it runs the joint objective.
+supplied evolution MPO, call `opt.run(mpo=W)` in the same loop. The carry
+`mps_cumulative_fidelity` reports the retained product and becomes `None`
+after the switch. Use `mps_min_cumulative_fidelity` to set the cutoff or
+`mps_min_local_fidelity` to add a per-gate floor. Passing
+`mps_cumulative_fidelity=None` starts the optimizer in DMT.
+
+The stateless `DensityFit.run` and `DmtOptimizer.fit_step` paths opt in with
+`mps_cumulative_fidelity=1.0` and take the returned carry on later steps.
+Their default per-gate floor when replay is enabled is 0.9999.
 
 ### Gate-window RDM fits
 

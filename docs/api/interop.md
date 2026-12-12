@@ -60,8 +60,8 @@ import quimb.tensor as qtn
 from gaugy import PauliExponential
 
 from pepsy.backends import infer_backend_converter_from_sample
-from pepsy.fitting import DensityFit
 from pepsy.interop import bch_hamiltonian_mpo
+from pepsy.optimizers import DmtOptimizer
 
 # psi is the normalized initial complex128 MPS. edges and gates use its chain order.
 x_half = PauliExponential.from_pauli_terms(
@@ -74,14 +74,14 @@ energy = bch_hamiltonian_mpo((x_half, zz, x_half), psi.L, dt=dt, order=3, edges=
 energy.multiply_(1 / psi.L)
 energy.apply_to_arrays(infer_backend_converter_from_sample(psi[0].data))
 e0 = float(qtn.expec_TN_1D(psi.H, energy, psi).real)
-fit = DensityFit(chi, solver="dmrg", n_steps=4, observables=((energy, energy_weight, e0),))
+opt = DmtOptimizer(psi, gates, chi=chi, solver="dmrg", n_steps=4, observables=((energy, energy_weight, e0),))
 for _ in range(n_time_steps):
-    psi, info = fit.run(psi, gates=gates, reference_rdms=False, reference_max_bond=2 * chi, return_info=True)
+    psi, info = opt.run(reference_rdms=False, reference_max_bond=2 * chi, return_info=True)
 ```
 
 The finite-order effective energy is approximately conserved by the
 uncompressed circuit. Supply an existing MPO and its reference directly to
-the same [DensityFit energy penalty](fitting/local.md#bch-energy-penalty).
+the same [DMT energy penalty](fitting/local.md#bch-energy-penalty).
 
 ### BCH MPO construction and validation
 

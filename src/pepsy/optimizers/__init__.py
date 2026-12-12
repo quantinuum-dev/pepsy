@@ -10,6 +10,7 @@ import warnings
 
 _SYMBOL_MODULES = {
     "BoundaryChiLimitError": "._boundary_control",
+    "DmtOptimizer": ".dmt",
     "EnergyEstimate": ".energy",
     "MpsEnergyOptimizer": ".energy",
     "PepsEnergyOptimizer": ".energy",
@@ -139,6 +140,7 @@ _SYMBOL_MODULES = {
 }
 
 _SUBMODULES = (
+    "dmt",
     "energy",
     "global_opt",
     "mera",

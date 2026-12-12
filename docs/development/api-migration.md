@@ -3,7 +3,28 @@
 Use the owning namespaces and canonical imports below. This does not imply
 that every optimizer mode, default, or supported Python version is unchanged.
 
-## Unreleased DensityFit defaults
+## Unreleased DmtOptimizer API
+
+Use `DmtOptimizer` from `pepsy.optimizers` for repeated gate-stream fits.
+`DensityFit` remains available for stateless usage.
+
+```python
+from pepsy.optimizers import DmtOptimizer
+
+opt = DmtOptimizer(psi, gates, chi=chi, mode="gate-exact")
+psi, info = opt.run(gate_batch_size=4, return_info=True)
+```
+
+Use `opt.run(mpo=W)` for an MPO evolution step or `opt.fit_step(psi, ...)`
+for an explicit input. [DmtOptimizer guide](../api/optimizers/dmt.md).
+
+Stateful batched runs start with DMRG replay until the tracked fidelity
+product would reach 0.9995. Set `mps_cumulative_fidelity=None` on construction
+to start with DMT. The stateless entry point retains its opt-in replay policy.
+Pure-MPS RDM fits default to a fixed bond layout and a chain midpoint
+center at fit boundaries. Set `center_site` on construction to keep a
+different center across stateful runs. The RDM solver defaults to SciPy.
+JAX L-BFGS, Torch L-BFGS, and one-site DMRG remain selectable.
 
 `DensityFit.run(psi, gates=gates)` now uses adaptive batching and a shared
 MPS reference per batch. Use `gate_batching="whole"` to fit once to a shared

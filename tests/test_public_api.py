@@ -120,7 +120,7 @@ def test_mps_lazy_exports_preserve_implementation_identity():
         getattr(mps, "unknown_mps_export")
 
 
-@pytest.mark.parametrize("domain", ("mpo", "peps", "sweep", "tree", "tree_peps", "energy", "qmera"))
+@pytest.mark.parametrize("domain", ("dmt", "mpo", "peps", "sweep", "tree", "tree_peps", "energy", "qmera"))
 def test_optimizer_package_exports_preserve_identity_and_child_access(domain):
     """Lazy entry points resolve the same objects as their declared owners."""
     package = importlib.import_module(f"pepsy.optimizers.{domain}")
@@ -134,6 +134,17 @@ def test_optimizer_package_exports_preserve_identity_and_child_access(domain):
     assert set(exported) - {"__builtins__"} == set(package.__all__)
     with pytest.raises(AttributeError, match="no attribute"):
         getattr(package, "unknown_optimizer_export")
+
+
+def test_dmt_optimizer_keeps_the_stateless_density_fit_entry_point():
+    from pepsy.fitting import DensityFit
+    from pepsy.fitting.density import DensityFit as DirectDensityFit
+    from pepsy.optimizers import DmtOptimizer
+    from pepsy.optimizers.dmt import DmtOptimizer as DomainDmtOptimizer
+
+    assert DmtOptimizer is DomainDmtOptimizer
+    assert DensityFit is DirectDensityFit
+    assert DensityFit.run is DmtOptimizer.fit_step
 
 
 def test_root_aliases_resolve_from_canonical_namespaces():

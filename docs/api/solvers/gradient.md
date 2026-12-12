@@ -193,7 +193,7 @@ The runner JIT-compiles chunks of `scan_steps=50` updates and transfers only
 scalar diagnostics and history at chunk boundaries. `run()` is a synchronous
 Python entry point; it is not itself an outer-JIT-compatible or implicitly
 differentiable solve. Every call initializes a fresh optimizer state.
-`DensityFit` supplies fresh targets as array inputs to a stable loss
+`DmtOptimizer` supplies fresh targets as array inputs to a stable loss
 function. Compatible fits reuse the compiled value-and-gradient function and
 line-search scan, including when the outer iteration budget changes. A direct
 `GradientOptimizer.run()` call with its own loss function compiles for that solve.

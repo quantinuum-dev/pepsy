@@ -58,4 +58,4 @@ documented example ran for two gate steps.
 
 [DensityFit API](../docs/api/fitting/local.md#densityfit-for-pure-mps-and-density-mpos)
 [Gaugy interop](../docs/api/interop.md#gaugy-bch-hamiltonians)
-[DensityFit skill](../.github/skills/density-fit/SKILL.md#bch-energy-mpos-and-observable-penalties)
+[DensityFit skill](../.github/skills/dmt-optimizer/SKILL.md#bch-energy-mpos-and-observable-penalties)

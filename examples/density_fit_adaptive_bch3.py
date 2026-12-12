@@ -1,4 +1,4 @@
-"""Benchmark adaptive JAX DensityFit for an open square Ising quench."""
+"""Benchmark adaptive JAX DmtOptimizer for an open square Ising quench."""
 
 import argparse
 import json
@@ -11,11 +11,11 @@ import numpy as np
 import quimb.tensor as qtn
 from gaugy import PauliExponential
 
-from pepsy.fitting import DensityFit
 from pepsy.fitting._density_dmrg import _read_sweep_densities
-from pepsy.fitting.density import _lattice_in_chain_order, _patch_supports
 from pepsy.interop import bch_hamiltonian_mpo
 from pepsy.operators import ClusterLattice, IsingLightCone, rzz
+from pepsy.optimizers import DmtOptimizer
+from pepsy.optimizers.dmt._fit import _lattice_in_chain_order, _patch_supports
 from pepsy.tensors import OneDMap
 
 
@@ -35,7 +35,7 @@ def arguments():
     parser.add_argument("--min-local-fidelity", type=float, default=.999995)
     parser.add_argument("--max-batch-infidelity", type=float, default=5e-6)
     parser.add_argument("--rdm-from-start", action="store_true", help="Skip the bond-chi DMRG prefix")
-    parser.add_argument("--mps-min-local-fidelity", type=float, default=.9999)
+    parser.add_argument("--mps-min-local-fidelity", type=float, help="Optional per-gate DMRG replay floor")
     parser.add_argument("--mps-min-cumulative-fidelity", type=float, default=.9995)
     parser.add_argument("--rdm-loss", choices=("dense", "scalar"), default="dense")
     parser.add_argument("--planner", choices=("cached", "greedy"), default="cached")
@@ -98,30 +98,33 @@ def run(args):
     reference_energy = float(qtn.expec_TN_1D(state.H, energy, state).real) / norm
     cap = 4 * args.chi if args.reference_bond is None else args.reference_bond
     global_weight, density_weight, energy_weight = args.weights
-    fit = DensityFit(args.chi, patches=patches, n_steps=args.iterations, solver="jax-lbfgs",
-                     solver_options={"lr": .5, "scan_steps": 10},
-                     global_weight=global_weight, density_weight=density_weight,
-                     observables=((energy, energy_weight, reference_energy),), rdm_loss=args.rdm_loss,
-                     contraction_opt=None if args.planner == "cached" else "greedy",
-                     fixed_bond_layout=not args.dynamic_reference_layout)
+    optimizer = DmtOptimizer(
+        state, gates, chi=args.chi, patches=patches, n_steps=args.iterations, solver="jax-lbfgs",
+        solver_options={"lr": .5, "scan_steps": 10}, global_weight=global_weight, density_weight=density_weight,
+        observables=((energy, energy_weight, reference_energy),), rdm_loss=args.rdm_loss,
+        contraction_opt=None if args.planner == "cached" else "greedy", fixed_bond_layout=not args.dynamic_reference_layout,
+        mps_cumulative_fidelity=None if args.rdm_from_start else 1.,
+    )
     cone = IsingLightCone(n_sites, edges, patches, x_angle=args.field * args.dt / 2,
-                          zz_angle=args.coupling * args.dt, contraction_opt=fit.contraction_opt)
+                          zz_angle=args.coupling * args.dt, contraction_opt=optimizer.contraction_opt)
     emit(event="ready", setup_seconds=perf_counter() - start, gates_per_application=len(gates),
          rzz_per_application=len(edges), patch_count=len(patches), bch_bond=energy.max_bond(),
          bch_initial_energy_per_site=reference_energy, replay_cap=cap)
 
-    mps_fidelity = None if args.rdm_from_start else 1.
+    replay_options = {}
+    if args.mps_min_local_fidelity is not None:
+        replay_options["mps_min_local_fidelity"] = args.mps_min_local_fidelity
     for step in range(1, args.applications + 1):
         incoming = state
         emit(event="application_start", application=step)
         start = perf_counter()
-        state, info = fit.run_adaptive(incoming, gates, gate_order="mountain", reference_max_bond=cap,
-                                       reference_mode="direct", min_local_fidelity=args.min_local_fidelity,
-                                       max_batch_infidelity=args.max_batch_infidelity, return_info=True,
-                                       mps_cumulative_fidelity=mps_fidelity,
-                                       mps_min_local_fidelity=args.mps_min_local_fidelity,
-                                       mps_min_cumulative_fidelity=args.mps_min_cumulative_fidelity)
-        mps_fidelity = info["mps_cumulative_fidelity"]
+        state, info = optimizer.run(
+            gate_batching="adaptive", gate_order="mountain", reference_max_bond=cap,
+            reference_mode="direct", min_local_fidelity=args.min_local_fidelity,
+            max_batch_infidelity=args.max_batch_infidelity, return_info=True,
+            mps_min_cumulative_fidelity=args.mps_min_cumulative_fidelity,
+            **replay_options,
+        )
         jax.block_until_ready(tuple(state.arrays))
         seconds = perf_counter() - start
         batches = info["batches"]
@@ -163,7 +166,7 @@ def run(args):
         if args.audit_every and step % args.audit_every == 0:
             start = perf_counter()
             exact = cone(incoming)
-            _, panels = _read_sweep_densities(state, patches, fit.contraction_opt)
+            _, panels = _read_sweep_densities(state, patches, optimizer.contraction_opt)
             residuals = [jnp.sum(jnp.abs(actual - exact[patch]) ** 2) for patch, actual in zip(patches, panels)]
             exact_errors = np.asarray(jax.device_get(jnp.stack(residuals)))
             emit(event="lightcone_audit", application=step, seconds=perf_counter() - start,

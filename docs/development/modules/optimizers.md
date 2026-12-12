@@ -7,6 +7,12 @@ important downstream time-compression consumer that depends on Pepsy behavior.
 
 ## Layout
 
+- `dmt/optimizer.py` owns the `DmtOptimizer` state and unitary gate queue.
+  `dmt/_fit.py` owns circuit batching, fit targets, and solver orchestration.
+  The local surrogate objectives and contraction kernels remain under
+  `pepsy.fitting`. The legacy `pepsy.fitting.DensityFit` uses the same fit.
+  [DmtOptimizer API](../../api/optimizers/dmt.md).
+
 - `pauli_dmt.py`: `PauliDMT` local operator TEBD. Owns persistent canonical
   and trace environments through `operators._pauli_dmt`, prepares local
   transfer matrices once per evolution call, and retains bounded reports.

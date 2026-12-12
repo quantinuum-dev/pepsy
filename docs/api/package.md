@@ -23,7 +23,7 @@ Typical imports:
 ```python
 from pepsy.boundary import BdyMPS, build_bra_ket, contract_boundary
 from pepsy.operators import gate, rx, rzz
-from pepsy.optimizers import MpsOptimizer, PepsOptimizer, SweepOptimizer
+from pepsy.optimizers import DmtOptimizer, MpsOptimizer, PepsOptimizer, SweepOptimizer
 from pepsy.sampling import MpsSampler
 from pepsy.tensors import OneDMap, ps_to_mps, ps_to_peps, tn_norm
 ```
@@ -65,7 +65,7 @@ those objects are loaded. Listing names neither resolves deprecated aliases
 nor imports the corresponding numerical implementations. Accessing a symbol
 still loads its implementation and may require the relevant optional extra.
 
-The optimizer entry packages `mps`, `mpo`, `peps`, `sweep`, `tree`, `tree_peps`,
+The optimizer entry packages `dmt`, `mps`, `mpo`, `peps`, `sweep`, `tree`, `tree_peps`,
 `energy`, and `qmera` also defer their implementation imports. This allows
 geometry-only use such as:
 

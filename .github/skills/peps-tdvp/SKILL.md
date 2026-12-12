@@ -11,8 +11,8 @@ improvements. [PEPS optimizer API](../../../docs/api/optimizers/peps.md#determin
 
 Route sampled stochastic reconfiguration and TDVP to the VMC skill.
 [Pepsy VMC](../pepsy-vmc/SKILL.md).
-Route patch-RDM fitting and density MPO evolution to the fitting skill.
-[DensityFit](../density-fit/SKILL.md).
+Route patch-RDM fitting and density MPO evolution to the
+[DmtOptimizer skill](../dmt-optimizer/SKILL.md).
 
 ## Solve and contraction invariants
 

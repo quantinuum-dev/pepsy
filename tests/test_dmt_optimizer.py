@@ -1,0 +1,309 @@
+"""Stateful DMT replay on the shared unitary gate stream."""
+
+import numpy as np
+import pytest
+import quimb.tensor as qtn
+
+from _mps_test_helpers import _assert_canonical_center, _dense_qubit_rdm, _evolve_dense_qubits
+from pepsy.optimizers import DmtOptimizer, MpsOptimizer
+from pepsy.tensors import OneDMap
+
+
+pytestmark = pytest.mark.mps
+
+
+@pytest.mark.parametrize("mode", DmtOptimizer.supported_modes())
+def test_dmt_optimizer_reuses_the_gate_queue_on_the_live_state(mode):
+    state = qtn.MPS_computational_state("0000", dtype="complex128")
+    original = state.to_dense().ravel().copy()
+    angle = .31
+    h = np.array([[1., 1.], [1., -1.]]) / np.sqrt(2.)
+    rzz = np.diag(np.exp(-.5j * angle * np.array([1., -1., -1., 1.])))
+    x = np.array([[0., 1.], [1., 0.]])
+    stream = MpsOptimizer(state, [("H", 3), (("rzz", angle), (3, 0))], chi=4).gate_stream
+    opt = DmtOptimizer(state, iter(stream), chi=4, mode=mode, n_steps=0, solver="dmrg", contraction_opt="greedy")
+    assert opt.chi == 4
+    assert opt.add_gates((x, 1)) is opt
+    assert tuple(sites for _, sites in opt.gate_stream) == ((3,), (3, 0), (1,))
+    batch_options = {"gate_batch_size": 1} if mode == "gate-exact" else {"reference_mode": "direct"}
+    directed = ((h, (3,)), (rzz, (3, 0)), (x, (1,)))
+    expected = original
+    for _ in range(2):
+        expected = _evolve_dense_qubits(expected, directed, state.L)
+        result, info = opt.run(return_info=True, **batch_options)
+        assert result is opt.p
+        assert info is opt.info
+        assert info["gate_indices"] == (0, 1, 2)
+        assert info["mps_replay"]["mode"] == "dmrg"
+        assert info["batches"] == ()
+        assert abs(np.vdot(expected, opt.to_dense())) ** 2 == pytest.approx(1., abs=2e-12)
+    assert len(opt.gate_stream) == 3
+    np.testing.assert_array_equal(state.to_dense().ravel(), original)
+
+
+@pytest.mark.parametrize("mode", DmtOptimizer.supported_modes())
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_dmt_optimizer_carries_fidelity_and_retries_threshold_gate_on_dmt(mode, adjoint):
+    state = qtn.MPS_computational_state("0000", dtype="complex128")
+    x = np.array([[0., 1.], [1., 0.]])
+    loss = 2e-4
+    entangle = np.sqrt(1. - loss) * np.eye(4) + 1j * np.sqrt(loss) * np.kron(x, x)
+    gates = [(x, (0,)), (entangle, (1, 2))]
+    stream = [(entangle.conj().T, (1, 2)), gates[0]] if adjoint else gates
+    settings = dict(mode=mode, n_steps=0, solver="dmrg", contraction_opt="greedy")
+    batch_options = {"gate_batch_size": 1} if mode == "gate-exact" else {"reference_mode": "direct"}
+    opt = DmtOptimizer(state, stream, chi=1, **settings)
+
+    for count in (1, 2):
+        opt.run(adjoint=adjoint, **batch_options)
+        assert opt.info["batches"] == ()
+        assert opt.info["mps_replay"]["gate_indices"] == ((1, 0) if adjoint else (0, 1))
+        assert opt.mps_cumulative_fidelity == pytest.approx((1. - loss) ** count, abs=2e-12)
+
+    # The third trial would carry the product below 0.9995 even though
+    # each individual weak entangling gate retains about 0.9998.
+    prefix = opt.p.gate(x, (0,), contract=True)
+    suffix = [gates[-1], (x, (3,))]
+    expected = DmtOptimizer(prefix, suffix, chi=1, mps_cumulative_fidelity=None, **settings).run(**batch_options)
+    if adjoint:
+        opt.set_gates([suffix[-1], *stream])
+    else:
+        opt.add_gates(suffix[-1])
+    result, info = opt.run(adjoint=adjoint, return_info=True, **batch_options)
+    assert info["mps_replay"]["gate_indices"] == ((2,) if adjoint else (0,))
+    assert info["mps_replay"]["rejected_gate_index"] == 1
+    assert info["mps_replay"]["rejected_retained_fidelity"] == pytest.approx((1. - loss) ** 3, abs=2e-12)
+    assert tuple(i for batch in info["batches"] for i in batch["gate_indices"]) == ((1, 0) if adjoint else (1, 2))
+    assert abs(np.vdot(result.to_dense(), expected.to_dense())) ** 2 == pytest.approx(1., abs=2e-12)
+    assert opt.mps_cumulative_fidelity is None
+
+    opt.set_gates([("X", 0)]).run(**batch_options)
+    assert opt.info["mps_replay"] is None
+    assert opt.info["batches"][0]["gate_indices"] == (0,)
+    assert opt.mps_cumulative_fidelity is None
+
+
+def test_dmt_optimizer_uses_dmt_when_the_incoming_fidelity_equals_the_floor():
+    state = qtn.MPS_computational_state("00", dtype="complex128")
+    opt = DmtOptimizer(state, [("X", 0)], chi=1, mode="gate-exact", mps_cumulative_fidelity=.9995,
+                       solver="dmrg", n_steps=0, contraction_opt="greedy")
+    _, info = opt.run(return_info=True)
+    assert info["mps_replay"] is None
+    assert info["batches"][0]["gate_indices"] == (0,)
+    assert opt.mps_cumulative_fidelity is None
+
+
+@pytest.mark.parametrize("mode", DmtOptimizer.supported_modes())
+def test_dmt_optimizer_defaults_to_midpoint_with_variable_bonds(mode):
+    state = qtn.MPS_computational_state("0000", dtype="complex128")
+    opt = DmtOptimizer(state, [("X", 0)], chi=3, mode=mode, fixed_bond_layout=False,
+                       mps_cumulative_fidelity=None, n_steps=0, solver="dmrg", contraction_opt="greedy")
+    result, info = opt.run(return_info=True)
+
+    assert info["batches"][0]["fit"]["center_site"] == state.L // 2
+    _assert_canonical_center(result, state.L // 2)
+
+
+def test_dmt_optimizer_normalizes_the_canonical_seed_before_joint_solve(monkeypatch):
+    pytest.importorskip("jax")
+    from pepsy.solvers.gradient import GradientOptimizer
+
+    state = qtn.MPS_computational_state("0000", dtype="complex128")
+    state[0].modify(data=3. * state[0].data)
+    center = 1
+    run = GradientOptimizer.run
+    seed_norms = []
+
+    def record_seed_norm(self, *, params_init, **kwargs):
+        seed_norms.append(np.linalg.norm(np.asarray(params_init[center])))
+        return run(self, params_init=params_init, **kwargs)
+
+    monkeypatch.setattr(GradientOptimizer, "run", record_seed_norm)
+    opt = DmtOptimizer(state, [("H", 1)], chi=2, mode="gate-exact", center_site=center,
+                       mps_cumulative_fidelity=None, initial_guess="previous", n_steps=1,
+                       contraction_opt="greedy")
+    result = opt.run()
+
+    assert seed_norms == pytest.approx([1.], abs=2e-12)
+    _assert_canonical_center(result, center)
+    assert np.linalg.norm(state.to_dense()) == pytest.approx(3.)
+
+
+def test_dmt_optimizer_maps_a_wide_gate_stream():
+    state = qtn.MPS_computational_state("0101", dtype="complex128")
+    mapper = OneDMap(2, 2, mode="snake")
+    coordinates, _ = mapper.build()
+    sites = (3, 1, 0, 2)
+    gate = np.roll(np.eye(16), 1, axis=0)
+    opt = DmtOptimizer(state, 4, mapper=mapper, n_steps=0, solver="dmrg", contraction_opt="greedy")
+    assert opt.set_gates([(gate, tuple(coordinates[i] for i in sites))]) is opt
+    assert opt.gate_stream[0][1] == sites
+    assert opt.set_mode("gate-exact") is opt
+    out = opt.run(adjoint=True).to_dense().ravel()
+    exact = _evolve_dense_qubits(state.to_dense(), [(gate.T, sites)], state.L)
+    assert abs(np.vdot(exact, out)) ** 2 == pytest.approx(1., abs=2e-12)
+
+
+def test_dmt_optimizer_mpo_step_and_failed_stream_preserve_live_state():
+    state = qtn.MPS_computational_state("00", dtype="complex128")
+    opt = DmtOptimizer(state, 2, n_steps=0, solver="dmrg", contraction_opt="greedy")
+    assert opt.run() is opt.p
+    opt.set_gates([("X", 0)])
+    queue = opt.gate_stream
+    with pytest.raises(ValueError, match="unitary gate entries"):
+        opt.add_gates([("measure", "Z", 0)])
+    assert opt.gate_stream is queue
+
+    step = qtn.MPO_product_operator([np.eye(2), np.array([[0., 1.], [1., 0.]])])
+    p, info = opt.run(mpo=step, return_info=True)
+    np.testing.assert_allclose(p.to_dense().ravel(), [0., 1., 0., 0.], atol=2e-12)
+    assert info["global_target_source"] == "evolution_mpo"
+    assert opt.gate_stream is queue
+
+    opt.add_gates([(np.eye(2) * .5, (0,))])
+    with pytest.raises(ValueError, match="unitary gates"):
+        opt.run(mode="gate-exact", gate_batch_size=1)
+    assert opt.p is p
+    assert opt.info is info
+    assert opt.mode == "gate-compressed"
+
+
+@pytest.mark.parametrize("reference_cap", [None, 4])
+def test_dmt_optimizer_mpo_replay_switches_on_cumulative_fidelity(reference_cap, monkeypatch):
+    state = qtn.MPS_computational_state("000", dtype="complex128")
+    x = np.array([[0., 1.], [1., 0.]])
+    loss = 2e-4
+    entangler = np.sqrt(1. - loss) * np.eye(4) + 1j * np.sqrt(loss) * np.kron(x, x)
+    unitary = np.kron(x, entangler)
+    mpo = qtn.MatrixProductOperator.from_dense(unitary, dims=(2,) * state.L, cutoff=0.)
+    patches = ((0,), (1, 2))
+    settings = dict(chi=1, patches=patches, solver="dmrg", n_steps=0, contraction_opt="greedy")
+    opt = DmtOptimizer(state, **settings)
+    fit_options = dict(mpo=mpo, adjoint=True, reference_max_bond=reference_cap, return_info=True)
+    reference = opt._evolution_reference
+    built_caps = []
+
+    def record_reference(state, gates, mpo, cap, **kwargs):
+        built_caps.append(cap)
+        return reference(state, gates, mpo, cap, **kwargs)
+
+    monkeypatch.setattr(opt, "_evolution_reference", record_reference)
+    for count in (1, 2):
+        _, info = opt.run(**fit_options)
+        replay = info["mps_replay"]
+        assert replay["accepted"]
+        assert (replay["mode"], replay["fit_init_strategy"], replay["max_bond"]) == ("dmrg", "guess-src", 1)
+        assert opt.mps_cumulative_fidelity == pytest.approx((1. - loss) ** count, abs=2e-12)
+        assert built_caps == []
+
+    before = opt.p
+    result, info = opt.run(**fit_options)
+    assert not info["mps_replay"]["accepted"]
+    assert info["mps_replay"]["retained_fidelity"] == pytest.approx((1. - loss) ** 3, abs=2e-12)
+    assert opt.mps_cumulative_fidelity is None
+    assert built_caps == ([] if reference_cap is None else [reference_cap])
+    assert info["local_target_source"] == "evolution_mpo"
+    assert info["global_target_source"] == ("evolution_mpo" if reference_cap is None else "compressed_reference")
+    expected, _ = DmtOptimizer(before, mps_cumulative_fidelity=None, **settings).run(**fit_options)
+    assert abs(np.vdot(result.to_dense(), expected.to_dense())) ** 2 == pytest.approx(1., abs=2e-12)
+    target = (unitary.conj().T @ before.to_dense()).ravel()
+    error = np.mean([np.linalg.norm(_dense_qubit_rdm(result.to_dense(), p, state.L)
+                                    - _dense_qubit_rdm(target, p, state.L)) ** 2 for p in patches])
+    assert info["density_error"] == pytest.approx(error, abs=2e-12)
+
+    opt.set_gates([("X", 0)]).run()
+    assert opt.info["mps_replay"] is None
+    assert opt.info["batches"][0]["gate_indices"] == (0,)
+
+
+@pytest.mark.parametrize("loss, accepted", [(4.9998e-4, True), (5.0002e-4, False)])
+def test_dmt_optimizer_mpo_rechecks_single_precision_near_the_cutoff(loss, accepted):
+    state = qtn.MPS_computational_state("00", dtype="complex64")
+    x = np.array([[0., 1.], [1., 0.]])
+    unitary = (np.sqrt(1. - loss) * np.eye(4) + 1j * np.sqrt(loss) * np.kron(x, x)).astype("complex64")
+    mpo = qtn.MatrixProductOperator.from_dense(unitary, dims=(2, 2), cutoff=0.)
+    promoted = mpo.copy()
+    promoted.apply_to_arrays(lambda array: array.astype("complex128"))
+    target = promoted.to_dense()[:, 0]
+    fidelity = (abs(target[0]) ** 2 / np.vdot(target, target)).real
+
+    opt = DmtOptimizer(state, chi=1, solver="dmrg", n_steps=0, contraction_opt="greedy")
+    _, info = opt.run(mpo=mpo, return_info=True)
+    assert info["mps_replay"]["fidelity"] == pytest.approx(fidelity, abs=2e-11, rel=0.)
+    assert info["mps_replay"]["accepted"] is accepted
+
+
+@pytest.mark.parametrize("evolution", ["gate-exact", "gate-compressed", "mpo"])
+def test_dmt_optimizer_explicit_dmrg_keeps_fixed_bonds_and_a_canonical_center(evolution, monkeypatch):
+    from pepsy.fitting import _density_dmrg, _density_warmup
+
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    mode = "gate-compressed" if evolution == "mpo" else evolution
+    warmup_sweeps = int(evolution == "gate-exact")
+    opt = DmtOptimizer(state, [("X", 5)], chi=3, mode=mode, n_steps=2, patches=((0, 3), (1, 2)),
+                       solver="dmrg", contraction_opt="greedy", warmup_sweeps=warmup_sweeps)
+    opt.run()
+    assert opt.p.bond_sizes() == [1] * 5
+    assert opt.info["mps_replay"]["mode"] == "dmrg"
+
+    update = _density_dmrg._step_mps
+    warmup_update = _density_warmup._PatchEnvironments.update
+    bonds = [2, 3, 3, 3, 2]
+    visited = []
+    warmed = []
+
+    def check(candidate, site):
+        assert candidate.bond_sizes() == bonds
+        _assert_canonical_center(candidate, site)
+
+    def check_center(candidate, site, *args):
+        check(candidate, site)
+        result = update(candidate, site, *args)
+        check(candidate, site)
+        visited.append(site)
+        return result
+
+    def check_warmup(environment, site):
+        check(environment.state, site)
+        warmup_update(environment, site)
+        check(environment.state, site)
+        warmed.append(site)
+
+    monkeypatch.setattr(_density_dmrg, "_step_mps", check_center)
+    monkeypatch.setattr(_density_warmup._PatchEnvironments, "update", check_warmup)
+    rng = np.random.default_rng(54)
+    gate, _ = np.linalg.qr(rng.normal(size=(16, 16)) + 1j * rng.normal(size=(16, 16)))
+    if evolution == "mpo":
+        step = qtn.MatrixProductOperator.from_dense(np.kron(gate, np.eye(4)), dims=(2,) * state.L, cutoff=0.)
+        run_options = {"mpo": step}
+    else:
+        opt.set_gates([(gate, (0, 1, 2, 3))])
+        run_options = {}
+
+    for requested in (None, 1):
+        visited.clear()
+        warmed.clear()
+        fitted, info = opt.run(center_site=requested, return_info=True, **run_options)
+        assert opt.mps_cumulative_fidelity is None
+        assert visited[:state.L] == list(range(state.L))
+        assert warmed == list(range(state.L)) * warmup_sweeps
+        assert fitted.bond_sizes() == bonds
+        center = state.L // 2 if requested is None else requested
+        assert info["center_site"] == center
+        _assert_canonical_center(fitted, center)
+        fit_info = info if evolution == "mpo" else info["batches"][0]["fit"]
+        assert fit_info["reused_loss_layout"] is (requested is not None)
+
+
+def test_dmt_optimizer_default_solver_supports_gate_window_fits():
+    pytest.importorskip("jax")
+    state = qtn.MPS_computational_state("000", dtype="complex128")
+    opt = DmtOptimizer(state, [("X", 1)], chi=2, patches=((1,),), n_steps=0, contraction_opt="greedy")
+    assert opt.solver == "scipy"
+    result, info = opt.run(gate_window="touching", return_info=True)
+    assert info["gate_window"] == (1, 2)
+    assert info["center_site"] == 1
+    assert result.bond_sizes() == [2, 2]
+    _assert_canonical_center(result, 1)
+    exact = qtn.MPS_computational_state("010", dtype="complex128")
+    assert abs(np.vdot(result.to_dense(), exact.to_dense())) ** 2 == pytest.approx(1., abs=2e-12)

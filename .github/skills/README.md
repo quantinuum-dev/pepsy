@@ -36,8 +36,8 @@ the existing router instead of adding a duplicate writing skill.
 - [MPS optimizer](mps-optimizer/SKILL.md): gate replay, `dmrg`
   one-site refinement, and named `dmrg2`/`dmrg3` schedules.
 - [Tensor fitting](tensor-fitting/SKILL.md)
-- [DensityFit](density-fit/SKILL.md) for mapped RDM targets, BCH energy MPOs,
-  fit solvers, and contraction-order and step-cost analysis.
+- [DmtOptimizer](dmt-optimizer/SKILL.md) for DMT gate streams, mapped RDM
+  targets, BCH energy MPOs, and fit solvers.
 - [Tree optimizer](tree-optimizer/SKILL.md): tree replay, default one-node DMRG, unitary stabilization,
   device-aware FIT environments, opt-in CPU thread limits, and bounded histories.
 - [qMERA energy optimizer](qmera-energy-optimizer/SKILL.md)
