@@ -66,6 +66,99 @@ def test_density_fit_canonicalizes_after_each_mpo_step(solver):
         _assert_canonical_center(state, expected)
 
 
+@pytest.mark.parametrize("solver", ["dmrg", "scipy-L-BFGS-B", "torch-lbfgs", "jax-lbfgs"])
+def test_density_fit_fixed_bonds_reuse_on_fresh_mpo_targets(solver, monkeypatch):
+    state = qtn.MPS_computational_state("001010", dtype="complex128")
+    steps = [qtn.MPO_rand(state.L, 2, dtype="complex128", seed=seed) for seed in (83, 89)]
+    observable = qtn.MPO_identity(state.L, dtype="complex128")
+    traces = []
+    if solver == "dmrg":
+        state.expand_bond_dimension_(4, rand_strength=0.)
+    elif solver == "torch-lbfgs":
+        from pepsy.fitting import density
+
+        torch = pytest.importorskip("torch")
+        for network in (state, observable, *steps):
+            network.apply_to_arrays(torch.as_tensor)
+        trace = density._trace_replica_loss
+
+        def record(*args):
+            traces.append(True)
+            return trace(*args)
+
+        monkeypatch.setattr(density, "_trace_replica_loss", record)
+    else:
+        pytest.importorskip("jax")
+    fit = DensityFit(4, patch_size=2, solver=solver, n_steps=1, contraction_opt="greedy",
+                     initial_guess="previous", rdm_loss="dense", fixed_bond_layout=True,
+                     observables=((observable, 0.5, 1.0),))
+    for index, step in enumerate(steps):
+        exact = ar.to_numpy(step.to_dense()) @ ar.to_numpy(state.to_dense())
+        exact /= np.linalg.norm(exact)
+        state, info = fit.run(state, step, return_info=True)
+        assert state.bond_sizes() == [2, 4, 4, 4, 2]
+        assert info["center_site"] == 3
+        assert info["reused_loss_layout"] is bool(index)
+        vector = ar.to_numpy(state.to_dense()).ravel()
+        assert info["fidelity"] == pytest.approx(abs(np.vdot(exact, vector))**2, abs=2e-12)
+        errors = [np.linalg.norm(_rdm(vector, (i, i + 1), state.L) - _rdm(exact.ravel(), (i, i + 1), state.L))**2
+                  for i in range(state.L - 1)]
+        assert info["density_error"] == pytest.approx(np.mean(errors), abs=2e-12)
+        _assert_canonical_center(state, 3)
+    if solver == "torch-lbfgs":
+        assert len(traces) == 1
+
+
+def test_density_fit_fixed_bonds_survive_the_adaptive_transition():
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    fit = DensityFit(4, solver="dmrg", n_steps=0, contraction_opt="greedy", fixed_bond_layout=True)
+    x = np.array([[0., 1.], [1., 0.]])
+    unitaries = [(x, (0,)), (x, (5,))]
+    prefix, info = fit.run(state, gates=unitaries[:1], mps_cumulative_fidelity=1., return_info=True)
+    assert info["mps_replay"]["gate_indices"] == (0,)
+    assert info["batches"] == ()
+    assert prefix.bond_sizes() == [2, 4, 4, 4, 2]
+    _assert_canonical_center(prefix, 3)
+
+    for i, gate in enumerate(unitaries):
+        exact = _evolve(prefix.to_dense().ravel(), (gate,), prefix.L)
+        prefix, info = fit.run(prefix, gates=[gate], mps_cumulative_fidelity=.9995 if i == 0 else None,
+                               reference_max_bond=8, return_info=True)
+        assert info["mps_cumulative_fidelity"] is None
+        assert info["batches"][0]["fit"]["reused_loss_layout"] is bool(i)
+        assert prefix.bond_sizes() == [2, 4, 4, 4, 2]
+        assert abs(np.vdot(exact, prefix.to_dense().ravel())) == pytest.approx(1.)
+        _assert_canonical_center(prefix, 3)
+
+
+def test_density_fit_fixed_bonds_for_gate_window_and_single_site():
+    pytest.importorskip("jax")
+    x = np.array([[0., 1.], [1., 0.]])
+    for bits, sites in (("00", (0, 1)), ("0", (0,))):
+        state = qtn.MPS_computational_state(bits, dtype="complex128")
+        gate = (np.kron(x, x), sites) if len(sites) > 1 else (x, sites)
+        fit = DensityFit(4, n_steps=0, contraction_opt="greedy", fixed_bond_layout=True)
+        result = fit.run(state, gates=[gate], gate_window="touching")
+        assert result.bond_sizes() == ([2] if len(bits) == 2 else [])
+        np.testing.assert_allclose(result.to_dense().ravel(), _evolve(state.to_dense().ravel(), [gate], state.L),
+                                   atol=2e-12, rtol=0.)
+        _assert_canonical_center(result, len(bits) // 2)
+
+
+def test_density_fit_fixed_bonds_preserve_density_mpo_trace_and_labels():
+    local = np.array([[.6, .1j], [-.1j, .4]])
+    state = qtn.MPO_product_operator([local] * 3, site_tag_id="rho{}")
+    state[0].add_tag("boundary")
+    fit = DensityFit(5, solver="dmrg", n_steps=0, contraction_opt="greedy",
+                     initial_guess="previous", fixed_bond_layout=True)
+    result, info = fit.run(state, return_info=True)
+    assert result.bond_sizes() == [4, 4]
+    assert state.bond_sizes() == [1, 1]
+    assert "boundary" in result[0].tags
+    np.testing.assert_allclose(result.to_dense(), state.to_dense(), atol=2e-12, rtol=0.)
+    assert info["hilbert_schmidt_error"] == pytest.approx(0., abs=2e-12)
+
+
 @pytest.mark.parametrize("scope", ["touching", "all"])
 def test_density_fit_gate_window_matches_dense_loss_and_keeps_exterior(scope):
     pytest.importorskip("jax")
@@ -744,6 +837,101 @@ def test_density_fit_whole_block_replay_fidelity_is_invariant_under_small_gauge_
     regauged_fidelity, = regauged["reference_replay"]["local_fidelities"]
     assert 1. - ordinary_fidelity == pytest.approx(loss, abs=3e-8)
     assert regauged_fidelity == pytest.approx(ordinary_fidelity, abs=3e-8)
+
+
+@pytest.mark.parametrize("start_fidelity, angle", [(1., .02), (.99955, .008)])
+def test_density_fit_dmrg_prefix_retries_at_either_fidelity_limit(start_fidelity, angle):
+    state = qtn.MPS_computational_state("0000", dtype="complex128")
+    x = np.array([[0., 1.], [1., 0.]])
+    zz_flip = np.kron(x, x)
+    gate = np.cos(angle) * np.eye(4) + 1j * np.sin(angle) * zz_flip
+    fit = DensityFit(1, patch_size=2, solver="dmrg", n_steps=1, contraction_opt="greedy")
+
+    prefix, accepted = fit.run(state, gates=[(x, (0,))], mps_cumulative_fidelity=start_fidelity,
+                               return_info=True)
+    assert accepted["mps_cumulative_fidelity"] == pytest.approx(start_fidelity, abs=2e-14)
+    assert accepted["mps_replay"]["gate_indices"] == (0,)
+    assert accepted["batches"] == ()
+    _assert_canonical_center(prefix, 0)
+
+    gates = [(x, (0,)), (gate, (1, 2))]
+    result, info = fit.run_adaptive(state, gates, mps_cumulative_fidelity=start_fidelity,
+                                    reference_mode="direct", return_info=True)
+    dmrg = info["mps_replay"]
+    assert dmrg["gate_indices"] == (0,)
+    assert dmrg["rejected_gate_index"] == 1
+    assert dmrg["next_gate_fidelity"] == pytest.approx(np.cos(angle) ** 2, abs=2e-10)
+    assert dmrg["rejected_retained_fidelity"] == pytest.approx(start_fidelity * np.cos(angle) ** 2, abs=2e-10)
+    assert (dmrg["next_gate_fidelity"] < .9999) == (start_fidelity == 1.)
+    assert (dmrg["rejected_retained_fidelity"] <= .9995) == (start_fidelity != 1.)
+    assert info["mps_cumulative_fidelity"] is None
+    batch, = info["batches"]
+    assert batch["gate_indices"] == (1,)
+
+    expected, continuation = fit.run_adaptive(prefix, gates[1:], reference_mode="direct",
+                                               mps_cumulative_fidelity=info["mps_cumulative_fidelity"],
+                                               return_info=True)
+    assert continuation["mps_replay"] is None
+    assert abs(np.vdot(result.to_dense().ravel(), expected.to_dense().ravel())) ** 2 == pytest.approx(1., abs=2e-12)
+
+
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_density_fit_mpo_dmrg_uses_three_sweeps_and_retries_from_input(adjoint, monkeypatch):
+    state = qtn.MPS_computational_state("000", dtype="complex128")
+    x = np.array([[0., 1.], [1., 0.]])
+    rotate = np.cos(.1) * np.eye(2) + 1j * np.sin(.1) * x
+    mpo = qtn.MPO_product_operator([rotate, np.eye(2), np.eye(2)])
+    fit = DensityFit(1, patch_size=2, solver="dmrg", n_steps=1, contraction_opt="greedy")
+    run = MpsOptimizer.run
+    sweeps = []
+
+    def record(optimizer, **kwargs):
+        sweeps.append((kwargs["n_iter"], kwargs["fit_init_strategy"], kwargs["fit_rtol"]))
+        return run(optimizer, **kwargs)
+
+    monkeypatch.setattr(MpsOptimizer, "run", record)
+    result, accepted = fit.run(state, mpo, adjoint=adjoint, mps_cumulative_fidelity=.9998, return_info=True)
+    assert accepted["mps_replay"]["accepted"]
+    assert accepted["mps_cumulative_fidelity"] == pytest.approx(.9998, abs=2e-13)
+    expected = (mpo.to_dense().conj().T if adjoint else mpo.to_dense()) @ state.to_dense()
+    assert abs(np.vdot(result.to_dense().ravel(), expected.ravel())) ** 2 == pytest.approx(1., abs=2e-12)
+    _assert_canonical_center(result, 1)
+
+    angle = .008
+    bond_gate = np.cos(angle) * np.eye(4) + 1j * np.sin(angle) * np.kron(x, x)
+    mpo = qtn.MatrixProductOperator.from_dense(np.kron(np.eye(2), bond_gate), dims=(2,) * 3)
+    result, rejected = fit.run(state, mpo, adjoint=adjoint, mps_cumulative_fidelity=.99955, return_info=True)
+    replay = rejected["mps_replay"]
+    assert not replay["accepted"]
+    assert replay["fidelity"] == pytest.approx(np.cos(angle) ** 2, abs=2e-12)
+    assert replay["fidelity"] > .9999 and replay["retained_fidelity"] < .9995
+    assert rejected["mps_cumulative_fidelity"] is None
+    expected = fit.run(state, mpo, adjoint=adjoint)
+    assert abs(np.vdot(result.to_dense().ravel(), expected.to_dense().ravel())) ** 2 == pytest.approx(1., abs=2e-12)
+    assert sweeps == [(3, "guess-src", None)] * 2
+
+
+@pytest.mark.parametrize("backend", ["jax", "torch"])
+def test_density_fit_mpo_src_guess_keeps_native_backend(backend):
+    if backend == "jax":
+        jax = pytest.importorskip("jax")
+        with jax.enable_x64():
+            _check_native_mpo_src_guess(jax.numpy.asarray, backend)
+    else:
+        torch = pytest.importorskip("torch")
+        _check_native_mpo_src_guess(torch.as_tensor, backend)
+
+
+def _check_native_mpo_src_guess(convert, backend):
+    state = qtn.MPS_computational_state("000", dtype="complex128")
+    mpo = qtn.MPO_product_operator([np.eye(2), np.array([[0., 1.], [1., 0.]]), np.eye(2)])
+    for network in (state, mpo):
+        network.apply_to_arrays(convert)
+    fit = DensityFit(2, patch_size=2, solver="dmrg", contraction_opt="greedy")
+    result, info = fit.run(state, mpo, mps_cumulative_fidelity=1., return_info=True)
+    assert info["mps_replay"]["accepted"]
+    assert info["fidelity"] == pytest.approx(1., abs=2e-12)
+    assert all(ar.infer_backend(array) == backend for array in result.arrays)
 
 
 @pytest.mark.parametrize("mode", [None, "direct"], ids=["default-dmrg", "direct"])

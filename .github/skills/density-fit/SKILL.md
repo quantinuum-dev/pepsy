@@ -107,6 +107,12 @@ for changes to reference replay or chain layouts.
   new gate must preserve the local and cumulative replay fidelity floor
   of 0.999995. Use `gate_batching="whole"` for one shared reference or
   `reference_rdms=False` for exact circuit patch targets.
+- Start with `mps_cumulative_fidelity=1.0` to try ordinary bond-capped DMRG
+  replay before DensityFit. Carry the returned value across applications.
+  Switch on a local fidelity below 0.9999 or a product at or below 0.9995.
+  Retry the rejected gate or MPO step from the accepted state. For a supplied
+  evolution MPO use an SRC seed, three one-site sweeps, and its normalized
+  layered overlap. [Fidelity-gated replay](../../../docs/api/fitting/local.md#fidelity-gated-mps-replay)
 - Keep $W|\psi\rangle$ layered. Evaluate the Frobenius loss from the two
   purities and cross trace. Trace within each copy outside the patch and
   exchange bra connections inside it. Each network is closed and uses the

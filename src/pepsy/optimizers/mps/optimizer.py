@@ -124,6 +124,7 @@ from ..._internal.quimb import (
     quimb_callable_option_supported,
     run_seeded_quimb as _run_seeded_quimb,
     quimb_fit_guess_method,
+    quimb_src_backend_supported,
     require_quimb_1d_compression_method as _require_quimb_compression_method,
 )
 from ...tensors.observables import mps_entanglement_entropy as _mps_entanglement_entropy
@@ -1890,6 +1891,13 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             # their attainable size; otherwise the one-site phase would use a
             # different initial state from the growth phase.
             fit_guess = self._copy_fit_window_state(p, (start, stop))
+            host_src = not quimb_src_backend_supported(guess_method, p)
+            if host_src:
+                # Legacy Quimb draws SRC sketches on NumPy. Move only the seed
+                # calculation off device and keep the exact FIT target on device.
+                fit_guess.apply_to_arrays(ar.to_numpy)
+                submpo = submpo.copy()
+                submpo.apply_to_arrays(ar.to_numpy)
             opts = self._submpo_compress_opts(
                 guess_method,
                 cutoff=cutoff,
@@ -1925,6 +1933,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                     inplace_mpo=False,
                     **opts,
                 )
+            if host_src:
+                fit_guess.apply_to_arrays(self._to_state_backend)
             result["fit_guess"] = fit_guess
             result["strategy"] = (
                 selected_strategy

@@ -46,6 +46,19 @@ gate window the site must be inside that window. `info["center_site"]`
 reports the chosen center. During all-tensor L-BFGS updates the coordinates
 stay fixed, and one-site DMRG moves its center with the active tensor.
 
+Set `fixed_bond_layout=True` to give every fit solver the same candidate
+bond profile. On an open $N$-qubit chain, bond $i$ has dimension
+$\min(\chi,2^i,2^{N-i})$ for $1\leq i<N$. Smaller ranks are zero-padded
+without changing the represented state. This option defaults to the chain
+midpoint for full-chain MPS fits and the active midpoint for gate windows.
+Fidelity-gated DMRG replay keeps its existing acceptance thresholds, then
+returns a state in the fixed layout. Internally capped references use their
+replay cap. A supplied reference uses its own maximum rank.
+
+Density MPO fits use the same rule with the local operator dimensions and
+trace normalization. TDVP retains the input Schmidt ranks and returns the
+result in the middle gauge when this option is enabled.
+
 ```python
 import quimb.tensor as qtn
 
@@ -454,7 +467,10 @@ rank profile. For native JAX L-BFGS the first fit compiles the solver and
 JAX-backed readouts. Subsequent steps with compatible tensor layouts reuse
 both sets of programs.
 The candidate readout returns the real diagnostics in one transfer.
-`reused_loss_layout` reports a hit in the loss layout cache.
+`reused_loss_layout` reports a hit in the loss layout cache. With
+`fixed_bond_layout=True`, compatible native Torch L-BFGS fits also reuse
+the traced full-chain weighted loss, including the dense RDM path. Solver,
+dtype, device, patch, and MPO layout changes can require a new program.
 
 Full-chain MPS fits share partial left and right contractions across
 the candidate's patches. This computes the same normalized RDMs and can
@@ -750,6 +766,39 @@ empty gate list leaves the state at its input bond dimension. Local replay
 fidelity and the fit's fidelity to its batch reference both contribute to
 the accuracy of the final MPS.
 [One-step comparisons](../../development/notes/2026-12-11-density-fit-adaptive-gates.md)
+
+### Fidelity-gated MPS replay
+
+Start a trajectory with `mps_cumulative_fidelity=1.0` to try bond-`chi`
+DMRG replay before running a DensityFit objective. For a gate list, accept
+the prefix while each gate retains at least 0.9999 fidelity and the
+product across accepted gates stays above 0.9995. The first rejected gate
+starts the usual adaptive DensityFit batches. Those batches build their
+own higher-rank references and optimize the configured RDM, global, and
+observable terms.
+
+For an evolution MPO, use an SRC seed and three one-site DMRG sweeps.
+Evaluate the normalized overlap against the layered $U|\psi\rangle$
+and apply the same thresholds. A rejected trial retries the step with the
+configured DensityFit objective from the incoming state. On Quimb builds
+that generate SRC sketches on NumPy, only the seed construction runs on
+the host. [Quimb SRC](https://quimb.readthedocs.io/en/latest/tensor/tensor-1d-compress.html#src)
+
+```python
+fit = DensityFit(chi, patches=patches, fixed_bond_layout=True)
+retained = 1.0
+for _ in range(n_steps):
+    psi, info = fit.run(psi, gates=gates, mps_cumulative_fidelity=retained,
+                        return_info=True)
+    retained = info.get("mps_cumulative_fidelity")
+```
+
+For a supplied evolution MPO, use `mpo=W` in the same loop. The carry
+reports the product of the per-gate or per-step fidelities while the fast
+path is active. It becomes `None` at the switch and keeps the next steps
+on DensityFit. This product is a replay diagnostic. An accepted MPO trial
+reports `fidelity` and `mps_replay`. DensityFit evaluates the RDM and
+observable losses when it runs the joint objective.
 
 ### Gate-window RDM fits
 

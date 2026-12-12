@@ -8,6 +8,14 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DensityFit:** add opt-in bond-capped DMRG replay before an adaptive
+  RDM fit. Switch at the first gate or MPO step below the local fidelity
+  threshold or when the running product reaches its floor. An evolution
+  MPO uses an SRC seed and three one-site sweeps.
+  Set `fixed_bond_layout=True` to stabilize candidate and capped reference
+  shapes across steps, use middle-site MPS canonicalization, and reuse
+  compatible JAX and Torch loss programs.
+
 - **PEPS TDVP:** add an experimental driver for deterministic real-time
   evolution of small dense open-boundary PEPS from local Hamiltonian terms,
   with frozen boundary maps, matrix-free CG, and explicit midpoint steps.

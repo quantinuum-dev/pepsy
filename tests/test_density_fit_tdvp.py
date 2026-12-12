@@ -167,6 +167,17 @@ def test_density_fit_tdvp_rejects_redundant_schmidt_padding():
     assert fit.tdvp_step(state, mpo, .02).max_bond() == 1
 
 
+def test_density_fit_tdvp_fixed_layout_preserves_the_input_manifold():
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=59)
+    mpo = qtn.MPO_ham_ising(4, bx=.3)
+    settings = dict(density_weight=0., contraction_opt="greedy")
+    expected = DensityFit(4, **settings).tdvp_step(state, mpo, .02)
+    result = DensityFit(4, fixed_bond_layout=True, **settings).tdvp_step(state, mpo, .02)
+    assert result.bond_sizes() == [2, 2, 2]
+    assert result.calc_current_orthog_center() == (2, 2)
+    np.testing.assert_allclose(result.to_dense(), expected.to_dense(), atol=2e-12, rtol=0.)
+
+
 def test_density_fit_tdvp_skips_patch_solve_for_ordinary_tdvp():
     state = qtn.MPS_computational_state("01")
     mpo = qtn.MPO_ham_ising(2, bx=.3)
