@@ -468,7 +468,9 @@ class DensityFit:
     score with the fitted patch error as an upper bound. Positive slack
     permits a fractional increase. ``refine_patch_size`` or ``refine_patches``
     selects a second set of RDMs as the refinement objective. ``refine_steps=0``
-    runs the RDM fit alone. ``initial_guess='previous'`` starts from the input
+    runs the RDM fit alone. ``refine_solver='auto'`` uses NLopt MMA for
+    RDM-first refinement when installed, with SciPy ``trust-constr`` as
+    the fallback. ``initial_guess='previous'`` starts from the input
     state, and ``lattice`` selects connected shapes in its site order.
     ``warmup_sweeps`` adds fixed-rank one-site RDM passes before autodiff.
     Dense full-chain MPS readouts share partial left and right contractions
@@ -501,6 +503,7 @@ class DensityFit:
         solver_options=None, contraction_opt=None, local_slack=None,
         density_tolerance=None, expectation_constraints=(),
         initial_guess=None, lattice=None, refine_patch_size=None, refine_patches=None, refine_steps=None,
+        refine_solver="auto",
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
         fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True, rdm_loss="auto", dtype="auto",
     ):
@@ -565,6 +568,9 @@ class DensityFit:
             _chain_support(patch, self._coordinate_to_site, "refine_patch") for patch in refine_patches
         )
         self.refine_steps = None if refine_steps is None else normalize_integer(refine_steps, name="refine_steps")
+        if refine_solver not in ("auto", "mma", "trust-constr"):
+            raise ValueError("refine_solver must be 'auto', 'mma', or 'trust-constr'.")
+        self.refine_solver = refine_solver
         if (self.refine_patch_size is not None and self.refine_patch_size < 1) or self.refine_patches == ():
             raise ValueError("Refinement requires a positive patch size or a nonempty patch list.")
         if self.refine_steps is not None and self.refine_steps < 0:
@@ -1610,15 +1616,16 @@ class DensityFit:
                 refine_steps = self.n_steps
                 refine_bounds = tuple((_LossWithData(fn, data), bound) for fn, bound in zip(constraint_losses, bounds))
             final, end = local_arrays, local_terms
-            refine_history, refine_reason = [], None
+            refine_history, refine_reason, refinement_solver = [], None, None
             result = guess if local_arrays is initial else qtn.unpack(local_arrays, skeleton)
             if center_site is not None and result is not guess:
                 result.canonicalize_(center_site, cur_orthog=None)
                 local_arrays = final = result.get_params()
             result_center = center_site
             if refine_steps and has_refine_objective and refine_score(end, global_weight) > 0.:
-                arrays, refine_history, refine_reason = _refine_density_fit(
-                    local_arrays, _LossWithData(refine_loss, data), refine_bounds, n_steps=refine_steps,
+                method = "trust-constr" if self.refine_solver == "auto" and constrained else self.refine_solver
+                arrays, refine_history, refine_reason, refinement_solver = _refine_density_fit(
+                    local_arrays, _LossWithData(refine_loss, data), refine_bounds, n_steps=refine_steps, method=method,
                 )
                 terms = evaluate(arrays)
                 if (all(map(isfinite, terms)) and terms[3] > 0
@@ -1658,6 +1665,7 @@ class DensityFit:
         if local_first or constrained:
             info.update(refinement_accepted=final is not local_arrays,
                         refinement_history=refine_history,
+                        refinement_solver=refinement_solver,
                         refinement_solver_reason=refine_reason)
             if has_refine_objective:
                 info.update(local_reference_refinement_error=refine_score(local_terms, global_weight),

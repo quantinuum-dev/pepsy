@@ -83,6 +83,12 @@ for changes to reference replay or chain layouts.
   count value/gradient calls and Hessian-vector products. For joint DMRG
   count directional passes and retries. Its history records accepted passes.
   Track warm-up and constrained refinement separately.
+- RDM-first refinement defaults to NLopt MMA with autodiff gradients and
+  uses SciPy `trust-constr` when NLopt is unavailable. Compare both from
+  the same RDM-fitted seed and bound, with matched solve time. Count MMA
+  objective evaluations separately from trust-region iterations and retain
+  the best feasible candidate.
+  [4×4 comparison](../../../docs/development/notes/2026-12-11-density-fit-mma-refinement.md)
 - Use the [cost formulas](../../../docs/api/fitting/local.md#one-step-contraction-cost)
   for bond and patch scaling. Use the linked benchmark note when measured
   work is needed. Compare fidelity to the same reference when comparing runs.

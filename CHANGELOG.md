@@ -46,6 +46,8 @@ patch versions remain compatible.
   Evaluate bounded RDM errors from sliced residuals to resolve small
   differences, keep the retracted TDVP center normalized, and propagate an
   explicit zero `ftol` to Torch L-BFGS's inner change threshold.
+  Default RDM-first refinement to NLopt MMA with a SciPy `trust-constr`
+  fallback and a `refine_solver` override.
   Add a 1D transverse-field Ising
   comparison against global FIT and exact propagation, with trust-region
   refiners and optional Hessian-vector product budgets. Add a local-first

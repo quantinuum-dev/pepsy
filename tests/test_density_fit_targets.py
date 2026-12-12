@@ -1,5 +1,7 @@
 """Independent local and global targets on small 2D MPS circuits."""
 
+import sys
+
 import autoray as ar
 import cotengra as ctg
 import numpy as np
@@ -1500,8 +1502,14 @@ def test_invalid_evolution_target_is_reported_even_with_a_valid_global_reference
     np.testing.assert_allclose(result.to_dense(), state.to_dense(), atol=1e-12)
 
 
-def test_rdm_first_refinement_can_use_only_a_weighted_observable():
+@pytest.mark.parametrize(("refine_solver", "use_nlopt"), [("auto", True), ("auto", False), ("trust-constr", True)],
+                         ids=["mma-default", "scipy-fallback", "scipy-override"])
+def test_rdm_first_refinement_can_use_only_a_weighted_observable(monkeypatch, refine_solver, use_nlopt):
     pytest.importorskip("jax")
+    if use_nlopt and refine_solver == "auto":
+        pytest.importorskip("nlopt")
+    elif not use_nlopt:
+        monkeypatch.setitem(sys.modules, "nlopt", None)
     state = qtn.MPS_computational_state("00")
     x = np.fliplr(np.eye(2))
     observable = qtn.MPO_product_operator([x, np.eye(2)])
@@ -1509,18 +1517,25 @@ def test_rdm_first_refinement_can_use_only_a_weighted_observable():
     # The RDM on site 1 leaves the observable on site 0 free to improve.
     fit = DensityFit(
         1, patches=((1,),), initial_guess="previous", global_weight=0., local_slack=.1,
-        observables=[(observable, .7)], n_steps=0, refine_steps=15, contraction_opt="greedy",
+        observables=[(observable, .7)], n_steps=0, refine_steps=15, refine_solver=refine_solver,
+        contraction_opt="greedy",
     )
     result, info = fit.run(state, global_target=reference, rdm_targets={(1,): np.diag([.9, .1])},
                            return_info=True)
 
     vector = result.to_dense().ravel()
     expectation = np.vdot(vector, observable.to_dense() @ vector).real
+    expected = "mma" if use_nlopt and refine_solver == "auto" else "trust-constr"
+    assert info["refinement_solver"] == expected
     assert info["refinement_accepted"]
     assert info["density_error"] <= info["local_density_limit"]
     assert expectation > .95
     assert info["refinement_error"] == pytest.approx(.7 * (1 - expectation) ** 2, abs=1e-12)
     assert info["local_reference_refinement_error"] == pytest.approx(.7)
+    if not use_nlopt:
+        fit.refine_solver = "mma"
+        with pytest.raises(ImportError, match="requires NLopt"):
+            fit.run(state, global_target=reference, rdm_targets={(1,): np.diag([.9, .1])})
 
 
 def test_rdm_only_observables_require_a_defined_reference():
@@ -1540,9 +1555,11 @@ def test_rdm_only_observables_require_a_defined_reference():
     assert info["constraints_met"]
 
 
-@pytest.mark.parametrize("backend", ["jax", "torch"])
-def test_2d_explicit_bounds_refine_an_already_feasible_seed(backend):
+@pytest.mark.parametrize(("backend", "refine_solver"), [("jax", "auto"), ("torch", "auto"), ("jax", "mma")])
+def test_2d_explicit_bounds_refine_an_already_feasible_seed(backend, refine_solver):
     lib = pytest.importorskip(backend)
+    if refine_solver == "mma":
+        pytest.importorskip("nlopt")
     state = qtn.MPS_computational_state("000000", dtype="complex128")
     identity = np.eye(2)
     x, z = np.flip(identity, axis=0), np.diag([1., -1.])
@@ -1555,13 +1572,14 @@ def test_2d_explicit_bounds_refine_an_already_feasible_seed(backend):
     expectation_constraints = [(expected_ops[0], 0., .4), (expected_ops[1], 1., .05)]
     if backend == "torch":
         state.apply_to_arrays(lib.as_tensor)
-    fit = DensityFit(1, patches=patches, initial_guess="previous", n_steps=16,
+    fit = DensityFit(1, patches=patches, initial_guess="previous", n_steps=16, refine_solver=refine_solver,
                      density_tolerance=.01, expectation_constraints=expectation_constraints,
                      warmup_sweeps=1, contraction_opt="greedy")
 
     result, info = fit.run(state, rdm_targets=rdms, global_target=reference, return_info=True)
 
     assert info["constraints_met"] and info["refinement_accepted"]
+    assert info["refinement_solver"] == ("trust-constr" if refine_solver == "auto" else "mma")
     assert info["history"] == []  # The initial product state already meets all three bounds.
     assert info["fidelity"] > info["initial_fidelity"] + .1
     vector = np.asarray(result.to_dense()).ravel()

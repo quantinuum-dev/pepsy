@@ -251,8 +251,11 @@ $$
 {\color{purple}E_{\rm loc}(v)}\le (1+s)E_{\rm loc}(v_{\rm loc}).
 $$
 
-The second solve uses SciPy `trust-constr` with autodiff gradients and
-Hessian-vector products. The objective is global infidelity for an MPS or
+The second solve defaults to NLopt MMA with autodiff objective and constraint
+gradients. When NLopt is unavailable, the default uses SciPy `trust-constr`.
+Set `refine_solver="trust-constr"` to select its trust-region solve with
+autodiff gradients and Hessian-vector products, or `refine_solver="mma"`
+to require NLopt MMA. The objective is global infidelity for an MPS or
 squared Hilbert–Schmidt distance for a density MPO. `refine_patch_size` or
 `refine_patches` selects a larger-patch RDM objective. Optional soft
 observable penalties contribute to the second-stage score. With
@@ -278,7 +281,8 @@ state, info = fit.run(state, U, return_info=True)
 
 Omit `refine_patch_size` for global refinement. Use `refine_steps=0` for
 the RDM-only fit. Otherwise the second stage uses `refine_steps` and
-defaults to `n_steps`. `initial_guess="previous"` uses the input MPS or
+defaults to `n_steps`. This budgets objective evaluations for MMA and
+iterations for `trust-constr`. `initial_guess="previous"` uses the input MPS or
 density MPO at the requested cap. For a density MPO, the seed trace check
 uses the scale of the input density operator. Ordinary FIT initializes a
 layered evolution target. A separate global MPS reference initializes the
@@ -288,8 +292,10 @@ The first solve uses `density_weight` to scale the RDM error and honors
 for the short-patch error after each stage, and
 `local_reference_refinement_error` and `refinement_error` for the second
 objective before and after refinement. `local_density_limit` reports the
-enforced bound. `refinement_history`, `refinement_solver_reason`, and
-`refinement_accepted` describe the second solve.
+enforced bound. `refinement_solver` reports the solver actually used.
+`refinement_history`, `refinement_solver_reason`, and `refinement_accepted`
+describe the second solve.
+[4×4 MMA and trust-constr measurements](../../development/notes/2026-12-11-density-fit-mma-refinement.md)
 
 ### Joint DMRG-style sweeps
 
@@ -392,9 +398,11 @@ Compute `e0` once from the normalized initial state for a time-independent
 Hamiltonian. `None` recomputes the expectation from the selected reference.
 If the seed exceeds a bound, autodiff searches for a feasible point and
 checks candidates along the path back to the seed. With an active global
-or soft-observable objective, a feasible candidate starts a `trust-constr`
-solve of their weighted sum. The fit keeps the feasible candidate if the
-second solve finds no improvement. `n_steps` budgets each solve, and zero
+or soft-observable objective, a feasible candidate starts a constrained
+solve of their weighted sum. The default for explicit bounds is
+`trust-constr`. Use `refine_solver="mma"` to select NLopt MMA. The fit keeps
+the feasible candidate if the second solve finds no improvement.
+`n_steps` budgets each solve, and zero
 checks the seed alone. A failed feasibility search raises `RuntimeError`.
 Successful runs report `constraints_met`, the absolute `expectation_errors`
 in input order, and the same refinement diagnostics as the RDM-first mode.
@@ -427,7 +435,8 @@ override the defaults. A top-level `ftol` or `gtol` takes precedence over the
 corresponding solver option. `solver_reason` reports why the first-stage solve
 stopped. NumPy inputs use JAX internally and return NumPy.
 With `local_slack`, the first stage defaults to L-BFGS-B and the second
-stage uses `trust-constr`. The first-stage objective determines the bound
+stage defaults to MMA with SciPy `trust-constr` as the optional-dependency
+fallback. The first-stage objective determines the bound
 for the second stage.
 Dense JAX and Torch inputs retain their backend. Each call builds its
 targets from fresh data, and the MPO and input MPS are fixed during autodiff.
@@ -554,6 +563,30 @@ Reuse one `IsingLightCone` instance across steps. It shares trace intervals
 and boundary transfers across patches in each call. Exact Cotengra expressions
 are cached by the reduced network topology and operand shapes. Use
 `cone.contraction_cache_info()` to inspect expression hits and misses.
+
+For an MPS fit with a global term, pass the specialized Ising panels as
+`rdm_targets` and replay the full gate list for the global reference.
+Use the same angles and MPS site order for both. `rzz(2 * zz_angle)` uses
+the rotation convention $e^{-i\,\theta_{ZZ} Z_i Z_j}$. Build `gates` in
+execution order with the onsite half rotations on each side of the RZZ layer.
+
+```python
+from pepsy.fitting import DensityFit
+from pepsy.operators import IsingLightCone
+
+fit = DensityFit(chi, patches=patches, solver="jax-lbfgs",
+                 initial_guess="previous", local_slack=0.05)
+cone = IsingLightCone(psi.L, edges, patches, x_angle=x_angle, zz_angle=zz_angle,
+                     contraction_opt=fit.contraction_opt)
+
+for _ in range(n_steps):
+    psi, info = fit.run(psi, gates=gates, rdm_targets=cone(psi),
+                        reference_rdms=False, reference_max_bond=2 * chi,
+                        return_info=True)
+```
+
+For the adjoint of this symmetric step, negate both cone angles and pass
+`adjoint=True` with the original forward gate list.
 
 Both light-cone classes default to 256 fixed random-greedy Cotengra trials
 followed by two subtree refinements per new topology and shape. Paths persist under
