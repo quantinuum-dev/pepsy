@@ -22,7 +22,7 @@ def complete_dmt_regions(nsites, regions, *, required):
 
 
 def square_lattice_dmt_regions(
-    lx, ly, *, kind="plaquettes", mapper=None, map_mode="snake", site_order=None,
+    lx, ly, *, kind="plaquettes", mapper=None, map_mode="snake", site_order=None, periodic=False,
 ):
     """Return physical square-lattice regions as tuples of MPO site indices.
 
@@ -31,8 +31,8 @@ def square_lattice_dmt_regions(
     ``site_order`` optionally maps each MPO storage position to a logical
     site label, like ``MpsOptimizer.logical_order``. The mapper maps lattice
     coordinates to those logical labels. Without ``site_order``, mapper labels
-    are MPO positions. Only open lattice edges are generated; custom or
-    periodic regions can be supplied directly as MPO site indices.
+    are MPO positions. ``periodic=True`` wraps both physical axes. The
+    result still uses storage positions of an open-chain MPO.
     The result selects preservation constraints, not an evolution schedule.
     """
     from pepsy.tensors import OneDMap
@@ -41,6 +41,8 @@ def square_lattice_dmt_regions(
         raise ValueError("lattice dimensions must be positive integers.")
     if kind not in {"plaquettes", "triples", "l_shapes"}:
         raise ValueError("kind must be 'plaquettes', 'triples', or 'l_shapes'.")
+    if not isinstance(periodic, bool):
+        raise ValueError("periodic must be True or False.")
     if mapper is None:
         mapper = OneDMap(int(lx), int(ly), mode=map_mode)
     if not isinstance(mapper, OneDMap) or mapper.shape != (lx, ly):
@@ -60,15 +62,19 @@ def square_lattice_dmt_regions(
         indices = {coordinate: positions[logical] for coordinate, logical in indices.items()}
     regions = set()
     if kind == "plaquettes":
-        for x in range(lx - 1):
-            for y in range(ly - 1):
-                regions.add(tuple(sorted(indices[p] for p in
-                                         ((x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)))))
+        if min(lx, ly) >= 2:
+            for x in range(lx if periodic else lx - 1):
+                for y in range(ly if periodic else ly - 1):
+                    x1, y1 = (x + 1) % lx, (y + 1) % ly
+                    regions.add(tuple(sorted(indices[p] for p in ((x, y), (x1, y), (x, y1), (x1, y1)))))
     else:
         for x in range(lx):
             for y in range(ly):
-                neighbors = [(a, b) for a, b in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))
-                             if 0 <= a < lx and 0 <= b < ly]
+                adjacent = ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))
+                if periodic:
+                    neighbors = {(a % lx, b % ly) for a, b in adjacent} - {(x, y)}
+                else:
+                    neighbors = [(a, b) for a, b in adjacent if 0 <= a < lx and 0 <= b < ly]
                 for a, b in combinations(neighbors, 2):
                     if kind == "l_shapes" and (a[0] == b[0] or a[1] == b[1]):
                         continue

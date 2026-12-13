@@ -127,7 +127,8 @@ protected SVD of its target. The initializer uses the same sweep as
 [`compress_mpo_dmt`](../operators/mpo_dmt.md) in real Hermitian coordinates.
 By default it protects contiguous three-site windows. Configured `patches`,
 lattice patches, and refinement patches supply the protected regions,
-including nonconsecutive sites of a mapped plaquette. [White et al., Section III](https://arxiv.org/pdf/1707.01506)
+including nonconsecutive sites of a mapped plaquette. Explicit regions
+default to optimized truncation. [White et al., Section III](https://arxiv.org/pdf/1707.01506)
 
 ```python
 from pepsy.operators import square_lattice_dmt_regions

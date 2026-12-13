@@ -1830,7 +1830,7 @@ class PauliMPO:
 
     def compress_dmt(
         self, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density", inplace=False,
-        return_report=False, regions=None, truncation="paper", max_refinement_sweeps=8,
+        return_report=False, regions=None, truncation=None, max_refinement_sweeps=8,
         region_selection="smallest", constraint_mode="strict", constraint_weight=100., check_regions=True,
         preservation_check="raise",
     ):
@@ -1840,10 +1840,11 @@ class PauliMPO:
         specifies a complete reduced operator to preserve. ``None`` preserves
         all contiguous three-site partial traces, as in the original 1D DMT.
 
-        ``truncation='optimized'`` adds guarded fixed-border refinement with
+        ``truncation=None`` selects ``'optimized'`` for explicit regions and
+        ``'paper'`` for default chain triples. Optimized refinement uses
         at most ``max_refinement_sweeps`` alternating updates. Zero tries
         only SVD seeds. ``region_selection='min_cover'`` shares protected
-        physical strings across regions; the defaults retain paper DMT.
+        physical strings across regions.
         Cutoffs control SVD seeds; refinement may reuse rank up to the cap.
 
         ``variant='density'`` truncates connected correlations and requires
@@ -1876,7 +1877,7 @@ class PauliMPO:
     def apply_gate_dmt(
         self, gate, where, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density",
         mode="conjugate", inplace=False, return_report=False, trace_guard="auto", regions=None,
-        truncation="paper", max_refinement_sweeps=8, region_selection="smallest",
+        truncation=None, max_refinement_sweeps=8, region_selection="smallest",
         constraint_mode="strict", constraint_weight=100., check_regions=False,
         preservation_check="raise",
     ):

@@ -424,7 +424,8 @@ fit = DensityFit(
 ```
 
 Compute `e0` once from the normalized initial state for a time-independent
-Hamiltonian. `None` recomputes the expectation from the selected reference.
+Hamiltonian. With an evolution MPO, `None` takes the expectation from the
+evolved state even when a separate reference supplies the global fit target.
 If the seed exceeds a bound, autodiff searches for a feasible point and
 checks candidates along the path back to the seed. With an active global
 or soft-observable objective, a feasible candidate starts a constrained
@@ -550,7 +551,8 @@ The local basis uses the corresponding complex precision for real MPO inputs.
 
 Set `initial_guess="dmt"` to initialize a full-chain density fit with the
 protected SVD. The configured patches determine the protected regions,
-including mapped 2D plaquettes. [Protected initialization](../optimizers/dmt.md#protected-dmt-initialization).
+including mapped 2D plaquettes. Explicit regions default to optimized
+truncation. [Protected initialization](../optimizers/dmt.md#protected-dmt-initialization).
 
 ```python
 fit = DensityFit(
@@ -569,6 +571,8 @@ mean squared patch Frobenius error as for an MPS. The observable value for $G$ i
 $\operatorname{Tr}(G\rho_{\rm fit})$. `local_slack` operates on the patch
 error budget and reports `local_reference_hilbert_schmidt_error`.
 `density_tolerance` and `expectation_constraints` also accept density MPOs.
+With an evolution MPO, automatic observable references use the evolved state
+even when the global loss uses a separate reference.
 
 The MPO fit optimizes real tensors in a local Hermitian basis of dimension
 $d^2$ per site. Both representations use the same `GradientOptimizer` and

@@ -18,7 +18,8 @@ def matrix_unit_transfers(operators):
     return convert(operators)
 
 
-def prepare(representation, *, cap=32, regions=None, checked=True, preservation_check='raise'):
+def prepare(representation, *, cap=32, regions=None, checked=True, preservation_check='raise',
+            measure_errors=False):
     torch = pytest.importorskip('torch')
     rho, _, _ = product_mixture(6, rank=48, strength=.5, dtype='complex128')
     rho = PauliMPO.from_pauli_cores([torch.tensor(a) for a in rho.to_pauli_cores()])
@@ -26,7 +27,8 @@ def prepare(representation, *, cap=32, regions=None, checked=True, preservation_
                    cutoff=0., region_selection='min_cover', check_regions=checked,
                    preservation_check=preservation_check)
     if representation == 'pauli':
-        return PauliDMT(rho, max_bond=cap, diagnostics=True, **options), options, rho
+        return PauliDMT(rho, max_bond=cap, diagnostics=True, measure_errors=measure_errors,
+                        **options), options, rho
     return MpoOptimizer(rho.to_mpo(), [], chi=cap, mode='dmt', contraction_opt='greedy'), options, rho
 
 
@@ -51,7 +53,7 @@ def test_actual_loss_keeps_every_post_gate_physical_region(representation, absor
     torch.set_num_threads(1)
     with TorchLinalgConfig(cpu_svd='scipy_gesvd', quimb_split_drivers=True,
                            qr_rank_policy='native').activated():
-        run, options, initial = prepare(representation)
+        run, options, initial = prepare(representation, measure_errors=representation == 'pauli')
         before = initial.to_dense().detach().numpy()
         info = run.info_c
         ops = [torch.tensor(a, dtype=torch.complex128) for a in window.zz_transfer(4, .23)]
@@ -69,6 +71,15 @@ def test_actual_loss_keeps_every_post_gate_physical_region(representation, absor
         np.testing.assert_array_equal(initial.to_dense().detach().numpy(), before)
         assert run.info_c is info
         assert not report.preservation_errors and report.check_regions
+        if representation == 'pauli':
+            discrepancy = actual - target
+            marginal_errors = [np.linalg.norm(exact.ref.partial_trace(discrepancy, r, 6))
+                               for r in options['regions']]
+            assert report.global_hs_error == pytest.approx(np.linalg.norm(discrepancy), abs=2e-12)
+            assert report.max_local_rdm_error == pytest.approx(max(marginal_errors), abs=2e-12)
+            assert report.rms_local_rdm_error == pytest.approx(np.linalg.norm(marginal_errors) /
+                                                              np.sqrt(len(marginal_errors)), abs=2e-12)
+            assert all(b.global_hs_error is not None for b in report.bond_reports)
 
 
 @pytest.mark.parametrize('representation', ['pauli', 'mpo'])
@@ -90,6 +101,30 @@ def test_one_site_nonunitary_transfer_preserves_scale_and_failure_is_transaction
             np.testing.assert_array_equal(dense(run, representation), saved)
             assert run.info_c == info
             assert (run.report if representation == 'pauli' else run.get_dmt_reports()) == saved_report
+
+
+def test_adjacent_physical_errors_measure_relaxation_and_reset_on_one_site_transfer():
+    torch = pytest.importorskip('torch')
+    regions = ((0, 2), (1, 2, 3), (3, 4, 5))
+    _, _, initial = prepare('pauli', regions=regions)
+    run = PauliDMT(initial, max_bond=1, regions=regions, constraint_mode='relaxed',
+                   preservation_check='off', measure_errors=True)
+    before = dense(run, 'pauli')
+    u = expm(-.31j * np.kron(exact.ref.X, exact.ref.Z))
+    target = exact.apply_density(before, u, (2, 3), 6)
+    with pytest.warns(RuntimeWarning, match='constraints were relaxed'):
+        bond_report = run.apply_gate(torch.tensor(u), (2, 3))
+    delta = dense(run, 'pauli') - target
+    errors = [np.linalg.norm(exact.ref.partial_trace(delta, sites, 6)) for sites in regions]
+    assert max(errors) > 1e-6
+    for report in (bond_report, run.report):
+        assert report.max_local_rdm_error == pytest.approx(max(errors), abs=2e-12)
+        assert report.rms_local_rdm_error == pytest.approx(np.linalg.norm(errors) / np.sqrt(len(errors)), abs=2e-12)
+        assert report.global_hs_error == pytest.approx(np.linalg.norm(delta), abs=2e-12)
+    onsite = (1.3 * torch.eye(4, dtype=torch.complex128)).reshape(1, 1, 4, 4)
+    report = run.apply_transfer_mpo(1, [onsite])
+    assert report.max_local_rdm_error == report.rms_local_rdm_error == report.global_hs_error == 0.
+    assert not report.bond_reports
 
 
 def test_ordinary_interval_cache_reuses_preparation_and_invalidates_on_new_settings(monkeypatch):

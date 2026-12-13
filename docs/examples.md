@@ -25,6 +25,10 @@ contains the MPS magnetization example:
   independent local-density checks outside timing.
 - [Lattice-DMT energy transport, Fig. 2 physics](../examples/dmt_lattice_fig2.py),
   with [measured scope and reference conventions](development/notes/2026-11-20-dmt-lattice-fig2.md).
+- [Lattice-DMT Heisenberg spin transport](../examples/dmt_heisenberg_lattice.py),
+  with CPU convergence checks for spin and current profiles and fourfold symmetry.
+- [Periodic Heisenberg spin transport](../examples/dmt_heisenberg_pbc.py),
+  with four-thread CPU Torch and per-split RDM and Hilbert–Schmidt costs.
 
 For operator construction, use the [API reference](api/index.md). For
 qMERA workflows, use the examples in the [qMERA API guide](api/optimizers/qmera.md).

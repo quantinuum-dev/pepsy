@@ -1,10 +1,10 @@
-"""Optional, feasibility-checked fixed-border bond refinement."""
+"""Rank-revealing completion and guarded fixed-border bond refinement."""
 
 import autoray as ar
 import numpy as np
 
 from ._pauli_dmt import (
-    _cat, _constraints, _dag, _epsilon, _float, _norm, _refactor, _svd,
+    _ProtectedBudgetError, _cat, _constraints, _dag, _epsilon, _float, _norm, _refactor, _svd,
 )
 from .pauli_mpo import _array_like, _host_array
 
@@ -23,13 +23,87 @@ def _pinv(x, rtol, scale=0.):
     return (_dag(vh[:rank]) / s[:rank]) @ _dag(u[:, :rank])
 
 
-def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, cutoff,
-                cutoff_mode, absorb, max_sweeps):
-    """Return the best validated candidate, or None if no seed is feasible.
+def _resolved_rank(spectrum, scale, rtol):
+    """Return a numerical rank only when its nonzero subspace is resolved."""
+    values = _host_array(spectrum)
+    if not np.all(np.isfinite(values)):
+        return None
+    rank = int(np.count_nonzero(values > rtol * scale))
+    if rank and values[rank - 1] <= np.sqrt(rtol) * values[0]:
+        return None
+    return rank
 
-    Schur completion is exact only for a compatible protected border.
-    Alternating updates solve equality-constrained linear subproblems;
-    their feasible starting point remains available if a solve is unstable.
+
+def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol):
+    """Complete an arbitrary fixed border at the minimum free-block error."""
+    row, col = _dag(ql) @ m, m @ qr
+    pivot = row @ qr
+    if min(pivot.shape):
+        pu, ps, pv, _ = _svd(pivot)
+        pivot_rank = _resolved_rank(ps, norm, rtol)
+        if pivot_rank is None:
+            return None, None
+        u, v = pu[:, :pivot_rank], _dag(pv[:pivot_rank])
+        base_l = (col @ v) / ps[:pivot_rank]
+        base_r = _dag(u) @ row
+        unresolved_row = row - u @ base_r
+        unresolved_col = col - (col @ v) @ _dag(v)
+    else:
+        pivot_rank = 0
+        base_l, base_r = m[:, :0], m[:0, :]
+        unresolved_row, unresolved_col = row, col
+    schur = base_l @ base_r
+    schur_norm = _float(_norm(schur))
+    if not np.isfinite(schur_norm) or schur_norm > norm / np.sqrt(rtol):
+        return None, None
+
+    # These two off-diagonal blocks consume rank even with a singular or
+    # rectangular corner. Their spaces can absorb free-block entries.
+    unresolved_col = unresolved_col - ql @ (_dag(ql) @ unresolved_col)
+    unresolved_row = unresolved_row - (unresolved_row @ qr) @ _dag(qr)
+    left, right = m[:, :0], m[:0, :]
+    if _float(_norm(unresolved_col)) > rtol * norm:
+        l, s, _, _ = _svd(unresolved_col)
+        rank = _resolved_rank(s, norm, rtol)
+        if rank is None:
+            return None, None
+        left = l[:, :rank]
+    if _float(_norm(unresolved_row)) > rtol * norm:
+        _, s, r, _ = _svd(unresolved_row)
+        rank = _resolved_rank(s, norm, rtol)
+        if rank is None:
+            return None, None
+        right = r[:rank]
+    required_bond = pivot_rank + left.shape[1] + right.shape[0]
+    budget = max_bond - required_bond
+    if budget < 0:
+        return None, required_bond
+
+    remainder = m - schur
+    strip_row = _dag(left) @ remainder
+    strip_col = remainder @ _dag(right) - left @ (strip_row @ _dag(right))
+    if budget:
+        free = remainder - left @ strip_row - strip_col @ right
+        free = free - ql @ (_dag(ql) @ free)
+        free = free - (free @ qr) @ _dag(qr)
+        u, s, vh, _ = _svd(free, max_bond=budget, cutoff=cutoff, cutoff_mode=cutoff_mode)
+        u = u - ql @ (_dag(ql) @ u)
+        u = u - left @ (_dag(left) @ u)
+        vh = vh - (vh @ qr) @ _dag(qr)
+        vh = vh - (vh @ _dag(right)) @ right
+        candidate = _cat((base_l, left, strip_col, u * s), 1), _cat((base_r, strip_row, right, vh), 0)
+    else:
+        candidate = _cat((base_l, left, strip_col), 1), _cat((base_r, strip_row, right), 0)
+    return candidate, None
+
+
+def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
+                cutoff_mode, absorb, max_sweeps):
+    """Return the best validated candidate or raise if neither seed is feasible.
+
+    A resolved Schur completion solves the fixed-border problem at zero
+    cutoff. Alternating updates remain available for unresolved ranks and
+    can reuse rank left over by a positive cutoff.
     All matrix operations stay on the input backend/device.
     """
     rtol = max(m.shape) * _epsilon(m)
@@ -39,10 +113,14 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, cutoff,
     best_error = float('inf')
     strategy, completed = 'paper', 0
 
-    def accept(left, right, *, gauge=False):
+    def accept(left, right, *, canonical=False, gauge=False):
         nonlocal best, best_error
         if left.shape[1] > max_bond:
             return False
+        # A nearly dependent factorization can pass the direct constraint
+        # check and lose accuracy in QR. Only keep the factors we can return.
+        if not canonical:
+            left, right, _ = _refactor(left, right, absorb)
         _, _, defect = _constraints(left, right, m, lv, rv, return_normwise=True)
         error = _float(_norm(left @ right - m))
         limit = best_error + (8 * _epsilon(m) * norm if gauge else 0.)
@@ -52,41 +130,17 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, cutoff,
         return False
 
     if paper is not None:
-        accept(*paper)
+        accept(*paper, canonical=True)
 
-    # A generalized Schur baseline matches the *whole* protected border
-    # only when its row/column range conditions hold. Never infer them just
-    # from a successful pseudoinverse or an invertible-looking corner.
-    row, col = _dag(ql) @ m, m @ qr
-    pivot = row @ qr
-    if min(pivot.shape):
-        pu, ps, pv, _ = _svd(pivot)
-        values = _host_array(ps)
-        # Avoid a large, cancellation-prone completion near a singular pivot.
-        rank = int(np.count_nonzero(values > np.sqrt(rtol) * values[0]))
-        if rank <= max_bond:
-            base_l = (col @ _dag(pv[:rank])) / ps[:rank]
-            base_r = _dag(pu[:, :rank]) @ row
-            _, _, defect = _constraints(base_l, base_r, m, lv, rv, return_normwise=True)
-            if defect <= tolerance and _float(_norm(base_l @ base_r)) <= norm / np.sqrt(rtol):
-                residual = m - base_l @ base_r
-                residual = residual - ql @ (_dag(ql) @ residual)
-                residual = residual - (residual @ qr) @ _dag(qr)
-                budget = max_bond - rank
-                if budget:
-                    u, s, vh, _ = _svd(residual, max_bond=budget, cutoff=cutoff,
-                                       cutoff_mode=cutoff_mode)
-                    u = u - ql @ (_dag(ql) @ u)
-                    vh = vh - (vh @ qr) @ _dag(qr)
-                    left, right = _cat((base_l, u * s), 1), _cat((base_r, vh), 0)
-                else:
-                    left, right = base_l, base_r
-                if accept(left, right):
-                    strategy = 'schur'
+    candidate, required_bond = _schur_split(
+        m, ql, qr, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, norm=norm, rtol=rtol,
+    )
+    if candidate is not None and accept(*candidate):
+        strategy = 'schur'
 
     if best is None:
-        return None
-    if max_sweeps:
+        raise _ProtectedBudgetError(bond, ql.shape[1], qr.shape[1], max_bond, required_bond=required_bond)
+    if max_sweeps and (strategy != 'schur' or cutoff != 0.):
         left, right = best
         # Remove null factor channels, then seed available rank using free
         # residual rows. A zero/zero padding would trap alternating solves.
@@ -102,8 +156,8 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, cutoff,
             left = _cat((left, _array_like(np.zeros((m.shape[0], rows.shape[0])), m)), 1)
             right = _cat((right, rows), 0)
         # Gauge changes and rank revelation must themselves pass the guard.
-        if not accept(left, right):
-            left, right = best
+        accept(left, right, gauge=True)
+        left, right = best
         for sweep in range(max_sweeps):
             previous_error = best_error
             # delta_L G=0 and Q_L^dagger delta_L=0, G=R Q_R.
@@ -115,7 +169,7 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, cutoff,
             delta = residual @ _pinv(null @ right, rtol, _float(_norm(right))) @ null
             candidate = left + delta
             if accept(candidate, right):
-                left = candidate
+                left, right = best
             # H delta_R=0 and delta_R Q_R=0, H=Q_L^dagger L.
             h = _dag(ql) @ left
             null = identity - _pinv(h, rtol) @ h
@@ -123,17 +177,11 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, cutoff,
             residual = residual - (residual @ qr) @ _dag(qr)
             candidate = right + null @ _pinv(left @ null, rtol, _float(_norm(left))) @ residual
             if accept(left, candidate):
-                right = candidate
-            # QR prevents a poorly scaled factor gauge from accumulating.
-            gauged = _refactor(*best, absorb)
-            accept(*gauged[:2], gauge=True)
-            left, right = best
+                left, right = best
             completed = sweep + 1
             if previous_error - best_error > rtol * max(norm, previous_error):
                 strategy = strategy.split('+')[0] + '+als'
             if previous_error - best_error <= rtol * max(norm, previous_error):
                 break
-    left, right, _ = _refactor(*best, absorb)
-    if not accept(left, right, gauge=True):
-        raise FloatingPointError("DMT refinement cannot canonicalize its feasible factors at this precision.")
+    left, right = best
     return left, right, best_error, strategy, completed

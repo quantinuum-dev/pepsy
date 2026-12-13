@@ -147,8 +147,9 @@ results.
 
 ## Protected density matrix truncation (DMT)
 
-`truncation="optimized"` optionally improves the fixed-border approximation;
-`region_selection="min_cover"` jointly chooses region protection strings.
+Explicit `regions` default to optimized fixed-border truncation. Implicit
+chain triples default to `truncation="paper"`. `region_selection="min_cover"`
+jointly chooses region protection strings.
 See [controls, cutoffs and guarantees](mpo_dmt.md#optional-improved-bond-truncation).
 
 Start with the [1D and 2D DMT workflow guide](../optimizers/pauli_dmt.md)
@@ -193,9 +194,9 @@ compressed = rho.compress_dmt(max_bond=32, regions=plaquettes + l_shapes)
 ```
 
 `kind="triples"` includes both straight and L-shaped connected three-site
-regions. The helper generates open square-lattice neighborhoods; pass explicit
-MPO-site index sequences for other shapes, arbitrary ordering, or periodic
-neighbors. The mapping must match the order actually used to construct `rho`.
+regions. The helper generates open square-lattice neighborhoods by default.
+Set `periodic=True` to wrap both physical axes. Pass explicit MPO site
+sequences for other geometries. The mapping must match the order of `rho`.
 The same `regions` argument is accepted by `apply_gate_dmt` and `PauliDMT`.
 
 Preserving a region also preserves every subset by further partial tracing.

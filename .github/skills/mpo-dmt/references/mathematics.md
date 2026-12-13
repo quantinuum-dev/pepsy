@@ -175,23 +175,39 @@ $$
 X_* = S+\operatorname{SVD}_{\chi-p}(M_{22}-S).
 $$
 
-The optional `truncation="optimized"` route tests this construction in a
-generalized form. For $P=M_{11}$, the necessary compatibility checks are
+### Rectangular, singular, or incompatible corners
+
+Set $P=M_{11}$, $B=M_{12}$, $C=M_{21}$, and $S=CP^+B$. After eliminating
+the resolved part of $P$, the remaining off-diagonal pivots are
 
 $$
-{\color{blue}PP^+M_{12}=M_{12}},\qquad
-{\color{blue}M_{21}P^+P=M_{21}}.
+{\color{blue}B_0=(I-PP^+)B},\qquad {\color{blue}C_0=C(I-P^+P)}.
 $$
 
-When these hold, replace $p$ by $r_P=\operatorname{rank}P$ and
-$S$ by $M_{21}P^+M_{12}$ in the formula. Rectangular/singular corners can
-therefore qualify, but a pseudoinverse alone does not establish compatibility.
-The implementation rejects unresolved pivots and verifies the original trace
-maps before accepting a candidate. At nonzero cutoff it may retain fewer
-residual directions than the full one-cut optimum.
+Let $J_C$ project onto the complement of $\operatorname{col}(C_0)$ and
+$J_B$ onto the complement of $\operatorname{row}(B_0)$. Eliminating the
+off-diagonal pivots gives
 
-For other borders, Pepsy optionally refines factors $A=LR$, where $L$ has at
-most $\chi$ columns. With one factor fixed, updates solve a linear
+$$
+\operatorname{rank}\begin{pmatrix}P&B\\C&X\end{pmatrix}
+=r_{\min}+\operatorname{rank}(J_C(X-S)J_B),
+\qquad r_{\min}=\operatorname{rank}P+\operatorname{rank}B_0+\operatorname{rank}C_0.
+$$
+
+Set $D=M_{22}$ and $F=J_C(D-S)J_B$. At zero cutoff, keep the complementary
+blocks unchanged and use
+
+$$
+{\color{purple}X_*=D-F+\operatorname{SVD}_{\chi-r_{\min}}(F)}.
+$$
+
+The compatible-border formula follows when both off-diagonal pivots are
+zero. The optimized implementation rejects unresolved ranks and verifies
+the original trace maps before accepting the completion.
+
+For unresolved ranks or spare rank at positive cutoff, Pepsy optionally
+refines factors $A=LR$, where $L$ has at most $\chi$ columns. With one factor
+fixed, updates solve a linear
 least-squares problem inside the null space of both protected maps. For
 example, with $G=RQ_R$, $T=I-GG^+$ and $E=M-LR$,
 

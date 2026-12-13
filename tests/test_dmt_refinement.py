@@ -42,6 +42,59 @@ def test_closed_form_beats_conservative_budget_and_handles_smaller_cap():
     np.testing.assert_allclose(smaller, np.diag([1., 0., 0.]), atol=1e-14)
 
 
+def test_post_qr_preservation_failure_retains_the_feasible_paper_seed(monkeypatch):
+    from pepsy.operators import _dmt_refine
+
+    real_refactor = _dmt_refine._refactor
+
+    def failed_refactor(left, right, absorb):
+        left, right, error = real_refactor(left, right, absorb)
+        right = right.copy()
+        right[0, 0] += .01
+        return left, right, error
+
+    monkeypatch.setattr(_dmt_refine, "_refactor", failed_refactor)
+    m, v = np.diag([1., .3, .1]), np.eye(3)[:, :1]
+    paper, _ = split(m, v, v, 2)
+    candidate, report = split(m, v, v, 2, sweeps=0)
+    np.testing.assert_allclose(candidate, paper, atol=2e-13)
+    assert report.truncation_method == 'paper'
+
+
+@pytest.mark.parametrize('variant', ['density', 'operator'])
+def test_incompatible_border_has_a_rank_three_completion(variant):
+    m = np.diag([1., 0., .2, .5, .3])
+    m[1, 2], m[2, 1] = .7, .6
+    v = np.eye(5)[:, :2]
+    with pytest.raises(ValueError, match='protected budget'):
+        split(m, v, v, 3, variant=variant)
+    with pytest.raises(ValueError, match='protected budget of 3'):
+        split(m, v, v, 2, sweeps=0, variant=variant)
+    candidate, report = split(m, v, v, 3, sweeps=0, variant=variant)
+    expected = m.copy()
+    expected[3:, 3:] = 0.
+    np.testing.assert_allclose(candidate, expected, atol=2e-13)
+    assert report.truncation_method == 'schur'
+    assert np.linalg.norm(candidate - m)**2 == pytest.approx(.34)
+
+
+def fixed_border_oracle(m, p, q, cap):
+    """Dense oracle using full orthogonal complements of the two off-diagonal pivots."""
+    a, b, c, d = m[:p, :q], m[:p, q:], m[p:, :q], m[p:, q:]
+    inv = np.linalg.pinv(a)
+    b0, c0 = b - a @ inv @ b, c - c @ inv @ a
+    uc, sc, _ = np.linalg.svd(c0)
+    _, sb, vb = np.linalg.svd(b0)
+    c_rank, b_rank = np.count_nonzero(sc > 1e-12), np.count_nonzero(sb > 1e-12)
+    left, right = uc[:, c_rank:], vb[b_rank:].conj().T
+    remainder = left.conj().T @ (d - c @ inv @ b) @ right
+    u, s, vh = np.linalg.svd(remainder, full_matrices=False)
+    retained = cap - np.linalg.matrix_rank(a) - c_rank - b_rank
+    expected = m.copy()
+    expected[p:, q:] -= left @ ((u[:, retained:] * s[retained:]) @ vh[retained:]) @ right.conj().T
+    return expected
+
+
 @pytest.mark.parametrize('p,q,compatible', [(2, 2, True), (2, 3, False), (2, 2, False)])
 def test_complex_fixed_border_and_monotone_refinement(p, q, compatible):
     rng = np.random.default_rng(50 + q)
@@ -60,17 +113,14 @@ def test_complex_fixed_border_and_monotone_refinement(p, q, compatible):
     assert np.linalg.norm(best-original) <= np.linalg.norm(seed-original) + 2e-12
     assert np.linalg.norm(seed-original) <= np.linalg.norm(paper-original) + 2e-12
     assert np.linalg.norm(best-original) < .95*np.linalg.norm(paper-original)
-    assert ('schur' in report.truncation_method) == compatible
-    if compatible:
-        pblock, b, c, d = m[:p, :q], m[:p, q:], m[p:, :q], m[p:, q:]
-        base = c @ np.linalg.solve(pblock, b)
-        u, s, vh = np.linalg.svd(d-base, full_matrices=False)
-        expected = m.copy()
-        expected[p:, q:] = base + (u[:, :7-p]*s[:7-p]) @ vh[:7-p]
-        np.testing.assert_allclose(best, ul @ expected @ ur.conj().T, atol=2e-11)
+    assert report.truncation_method == 'schur'
+    assert report.refinement_sweeps == 0
+    expected = fixed_border_oracle(m, p, q, 7)
+    np.testing.assert_allclose(seed, ul @ expected @ ur.conj().T, atol=2e-11)
+    np.testing.assert_allclose(best, seed, atol=2e-11)
 
 
-def test_rectangular_compatible_corner_and_incompatible_pseudoinverse_rejection():
+def test_rectangular_corner_with_and_without_off_diagonal_pivots():
     rng = np.random.default_rng(9)
     p = np.array([[2., 0., 0.], [0., 0., 0.]])
     b = np.vstack([rng.normal(size=6), np.zeros(6)])
@@ -81,8 +131,9 @@ def test_rectangular_compatible_corner_and_incompatible_pseudoinverse_rejection(
     assert report.truncation_method == 'schur'
     m[1, 4] = 1.
     # Incompatible border: a naive pseudoinverse would corrupt this entry.
-    _, report = split(m, lv, rv, 6, sweeps=4, variant='operator')
-    assert 'schur' not in report.truncation_method
+    candidate, report = split(m, lv, rv, 6, sweeps=4, variant='operator')
+    assert report.truncation_method == 'schur'
+    np.testing.assert_allclose(candidate, fixed_border_oracle(m, 2, 3, 6), atol=2e-12)
 
 
 def test_unresolved_corner_uses_safe_seed_and_zero_corner_can_share_rank():
@@ -145,12 +196,13 @@ def test_full_sweep_preserves_noncontiguous_2d_marginals(ordinary):
     regions = square_lattice_dmt_regions(3, 2)
     original = rho.to_mpo() if ordinary else rho
     before = dense(original) if ordinary else original.to_dense()
-    options = dict(max_bond=20, regions=regions, truncation='optimized',
+    options = dict(max_bond=20, regions=regions,
                    region_selection='min_cover', max_refinement_sweeps=3, return_report=True)
     out, report = compress_mpo_dmt(original, **options) if ordinary else original.compress_dmt(**options)
     after = dense(out) if ordinary else out.to_dense()
     assert np.linalg.norm(after-before) > 1e-7
     assert max(report.final_bond_dimensions) <= 20
+    assert any(bond.truncation_method == 'schur' for bond in report.bond_reports)
     for region in regions:
         np.testing.assert_allclose(marginal(after, 6, region), marginal(before, 6, region), atol=2e-12)
 
@@ -166,7 +218,7 @@ def test_each_square_split_improves_same_target_and_preserves_regions():
         target = PauliMPO.from_pauli_cores(workspace.cores).to_dense()
         paper = _PauliDMTWorkspace(
             PauliMPO.from_pauli_cores(workspace.cores), max_bond=30, regions=regions,
-            region_selection='min_cover',
+            region_selection='min_cover', truncation='paper',
         )
         paper.split_pair(bond)
         paper_matrix = PauliMPO.from_pauli_cores(paper.cores).to_dense()
@@ -182,7 +234,7 @@ def test_each_square_split_improves_same_target_and_preserves_regions():
 def test_native_backend_preservation(backend, dtype):
     rng = np.random.default_rng(8)
     m = (rng.normal(size=(9,9)) + 1j*rng.normal(size=(9,9))).astype(dtype)
-    m[0,0] += 10
+    m[:2, :2] = [[10., 0.], [0., 0.]]
     v = np.eye(9, dtype=dtype)[:, :2]
     if backend == 'torch':
         torch = pytest.importorskip('torch')
@@ -240,13 +292,27 @@ def test_optimizer_replay_and_persistent_pauli_driver():
                                    target.partial_trace(sites, keep=True).to_dense(), atol=2e-12)
 
 
+def test_mapped_mpo_replay_shares_cache_with_an_explicit_optimized_seed():
+    mpo, _, _ = mixture(6, rank=24)
+    regions = square_lattice_dmt_regions(3, 2, kind='triples')
+    gate = np.diag(np.exp(1j * np.array([.1, .2, -.3, .1])))
+    opt = MpoOptimizer(mpo, [(gate, (2, 3))], chi=20, mode='dmt', contraction_opt='greedy')
+    opt.compress_dmt(regions=regions, truncation='optimized', cutoff=0., check_regions=False,
+                     return_report=True)
+    result = opt.run(dmt_regions=regions, dmt_diagnostics=True, cutoff=0.)
+    report, = opt.get_dmt_reports()
+    assert len(report.bond_reports) == 1
+    assert opt._dmt_canonical_cache.workspace.truncation == 'optimized'
+    assert result.max_bond() <= 20
+
+
 def test_torch_refined_protected_observable_gradient():
     torch = pytest.importorskip('torch')
     from pepsy.backends import TorchLinalgConfig
 
     rng = np.random.default_rng(2)
     matrix = rng.normal(size=(10,10)) + 1j*rng.normal(size=(10,10))
-    matrix[:2,:2] = [[10.,0.], [0.,0.]]  # incompatible corner exercises ALS
+    matrix[:2,:2] = [[10.,0.], [0.,0.]]
     m = torch.tensor(matrix, dtype=torch.complex128, requires_grad=True)
     v = torch.eye(10, dtype=torch.complex128)[:, :2]
     with TorchLinalgConfig(stabilized=True).activated():

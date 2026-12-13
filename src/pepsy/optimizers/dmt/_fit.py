@@ -32,6 +32,7 @@ from ...fitting._density_objective import (
     _ReplicaWindows,
     _expectations,
     _loss_parts,
+    _mpo_expectations,
     _network_layout,
     _norm_and_densities,
     _read_target,
@@ -1045,8 +1046,11 @@ class _DmtFit:
             _validate_network(global_target, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState,
                               dimensions)
         observables = tuple(term for term in _observable_terms(self.observables) if term[1])
-        observable_references = tuple(term[2] if len(term) == 3 else None for term in observables)
         constraints = self.expectation_constraints
+        expectation_references = (
+            tuple(term[2] if len(term) == 3 else None for term in observables)
+            + tuple(reference for _, reference, _ in constraints)
+        )
         if dmrg and (constraints or self.local_slack is not None or self.density_tolerance is not None):
             raise ValueError("solver='dmrg' supports weighted losses without hard constraints.")
         steps = () if mpo is None else (mpo,)
@@ -1084,7 +1088,7 @@ class _DmtFit:
         circuit_rdms = gates is not None and not reference_rdms
         explicit_local = supplied_rdms or circuit_rdms
         global_enabled = bool(self.global_weight and (not explicit_local or steps or has_reference))
-        implicit_expectations = None in observable_references or any(ref is None for _, ref, _ in constraints)
+        implicit_expectations = None in expectation_references
         if (explicit_local and not steps and not has_reference
                 and implicit_expectations):
             raise ValueError("Post-step observable targets require an evolution MPO or global reference; "
@@ -1252,10 +1256,9 @@ class _DmtFit:
                 )
             if global_target is not None:
                 read_evolution_rdms = not scalar_rdms and rdm_targets is None and bool(target_patches)
-                read_evolution_observables = not density_mpo and None in observable_references
-                if step is not None and (read_evolution_rdms or read_evolution_observables):
-                    # The capped reference replaces the overlap target. Read
-                    # RDMs and implicit weighted MPO expectations from W|psi>.
+                if step is not None and (read_evolution_rdms or implicit_expectations):
+                    # The separate reference replaces the global target.
+                    # RDMs and implicit expectations use the evolved state.
                     read = _trace_and_densities if density_mpo else self._read_mps_densities
                     read_patches = target_patches if read_evolution_rdms else ()
                     normalization, evolution_densities = read(target, read_patches, self.contraction_opt)
@@ -1263,10 +1266,11 @@ class _DmtFit:
                     _validate_target_normalization(normalization, density_mpo, target_name)
                     if read_evolution_rdms:
                         rdm_targets = evolution_densities
-                    if read_evolution_observables:
-                        observable_references = _expectations(
-                            target, measured[:len(observables)], normalization, self.contraction_opt,
-                            references=observable_references,
+                    if implicit_expectations:
+                        measure = _mpo_expectations if density_mpo else _expectations
+                        expectation_references = measure(
+                            target, measured, normalization, self.contraction_opt,
+                            references=expectation_references,
                         )
                 reference = _prepare(global_target, convert)
                 _align_site_tags(reference, source.site_tag_id)
@@ -1325,7 +1329,7 @@ class _DmtFit:
                     restore_arrays = ar.to_numpy
             with solver_context:
                 result, info = self._fit(target, active_patches, refine_patches, measured,
-                                         tuple(term[1] for term in observables), observable_references,
+                                         tuple(term[1] for term in observables), expectation_references,
                                          guess=guess, density_mpo=density_mpo,
                                          center_site=center_site,
                                          rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
@@ -1900,7 +1904,7 @@ class _DmtFit:
             guess.permute_arrays("lrp")
         return guess, warmup_errors
 
-    def _fit(self, target, patches, refine_patches, operators, observable_weights, observable_references, *,
+    def _fit(self, target, patches, refine_patches, operators, observable_weights, references, *,
              guess, density_mpo, center_site, rdm_targets=None, global_enabled=True, to_solver=None,
              dmrg_tolerances=None,
              reference_comparison=None, replica_target=None, replica_target_name="scalar patch target"):
@@ -1937,7 +1941,6 @@ class _DmtFit:
         global_weight = float(self.global_weight)
         density_constrained = self.density_tolerance is not None
         constraint_count = len(self.expectation_constraints)
-        references = observable_references + tuple(ref for _, ref, _ in self.expectation_constraints)
         bounds = ((self.density_tolerance,) if density_constrained else ()) + tuple(
             tol ** 2 for _, _, tol in self.expectation_constraints
         )

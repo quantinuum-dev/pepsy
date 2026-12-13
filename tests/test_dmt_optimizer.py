@@ -445,6 +445,28 @@ def test_dmt_density_mpo_single_site_replay(carry):
     np.testing.assert_allclose(result.to_dense(), np.diag([.3, .7]), atol=3e-7)
 
 
+@pytest.mark.parametrize("constrained", [False, True])
+def test_dmt_mpo_expectation_target_uses_evolved_state_with_separate_global_reference(constrained):
+    rho = qtn.MPO_product_operator([np.diag([1., 0.])])
+    step = qtn.MPO_product_operator([np.array([[0., 1.], [1., 0.]])])
+    observable = qtn.MPO_product_operator([np.diag([1., -1.])])
+    if constrained:
+        pytest.importorskip("jax")
+        settings = {"expectation_constraints": ((observable, None, 1e-8),)}
+    else:
+        settings = {"solver": "dmrg", "observables": ((observable, 1.),)}
+    opt = DmtOptimizer(rho, chi=1, initial_guess="dmt", n_steps=0, contraction_opt="greedy", **settings)
+    fitted, info = opt.run(mpo=step, global_target=rho, return_info=True)
+
+    np.testing.assert_allclose(fitted.to_dense(), np.diag([0., 1.]), atol=2e-12)
+    assert info["hilbert_schmidt_error"] == pytest.approx(2.)
+    if constrained:
+        assert info["constraints_met"]
+        assert info["expectation_errors"] == pytest.approx((0.,), abs=2e-12)
+    else:
+        assert info["initial_observable_error"] == pytest.approx(0., abs=2e-12)
+
+
 @pytest.mark.parametrize("evolution", ["gate", "mpo"])
 def test_protected_dmt_seed_preserves_evolved_plaquettes_at_a_lossy_cap(evolution):
     mapper = OneDMap(3, 2, mode="snake-row-major")

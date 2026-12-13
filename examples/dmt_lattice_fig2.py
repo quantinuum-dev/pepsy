@@ -6,7 +6,6 @@ uses Strang transfers rather than the paper's TDVP integrator.
 """
 
 import argparse
-from itertools import combinations
 import json
 from pathlib import Path
 from time import perf_counter
@@ -15,8 +14,9 @@ import traceback
 import numpy as np
 
 from pepsy.backends import TorchLinalgConfig
-from pepsy.operators import PauliMPO
+from pepsy.operators import PauliMPO, square_lattice_dmt_regions
 from pepsy.optimizers import PauliDMT
+from pepsy.tensors import OneDMap
 
 try:
     from examples.dmt_2d_window import field_transfer, zz_transfer
@@ -33,15 +33,8 @@ def problem(length=21, width=2):
         raise ValueError('Require odd length >=3 and positive width')
     n = length*width
     edges = [(x*width+y, (x+1)*width+y) for x in range(length-1) for y in range(width)]
-    neighbors = [set() for _ in range(n)]
-    for x in range(length):
-        for y in range(width):
-            j = x*width+y
-            for a,b in ((x-1,y),(x+1,y),(x,y-1),(x,y+1)):
-                if 0 <= a < length and 0 <= b < width:
-                    neighbors[j].add(a*width+b)
-    triples = {tuple(sorted((j,a,b))) for j, near in enumerate(neighbors)
-               for a,b in combinations(sorted(near),2)}
+    mapper = OneDMap(length, width, mode='row-major')
+    triples = square_lattice_dmt_regions(length, width, kind='triples', mapper=mapper)
     columns = []
     for x in range(length):
         terms = []
@@ -53,7 +46,7 @@ def problem(length=21, width=2):
             if x+1 < length:
                 terms.append((.5,(j,j+width),'ZZ'))
         columns.append(terms)
-    return dict(length=length,width=width,n=n,edges=edges,regions=tuple(sorted(triples)),
+    return dict(length=length,width=width,n=n,edges=edges,regions=triples,
                 columns=columns,initial_terms=columns[length//2],
                 normalization=width*(GX**2+GZ**2+1.))
 
@@ -108,17 +101,19 @@ def measure(run,model):
 
 def run_benchmark(*,length=21,width=2,chi=128,dt=.2,time=20.,protection='lattice',
                   dtype='float64',cpu_svd='scipy_gesdd',max_seconds=900.,output=None,
-                  check_regions=False):
+                  check_regions=False,truncation=None):
     import torch
 
     steps=round(time/dt)
     if dt<=0 or abs(steps*dt-time)>1e-9 or protection not in {'lattice','chain'}:
         raise ValueError('Require an integral number of timesteps and known protection')
+    if truncation is None:
+        truncation = 'optimized' if protection == 'lattice' else 'paper'
     torch.set_num_threads(1)
     model=problem(length,width)
     policy=TorchLinalgConfig(cpu_svd=cpu_svd,cpu_qr='scipy_pivoted',quimb_split_drivers=True)
     result=dict(length=length,width=width,chi=chi,dt=dt,requested_time=time,
-                protection=protection,dtype=dtype,backend='torch',device='cpu',
+                protection=protection,truncation=truncation,dtype=dtype,backend='torch',device='cpu',
                 cpu_svd=cpu_svd,cpu_qr='scipy_pivoted',integrator='Strang field/ZZ/field',
                 fields=dict(gx=GX,gz=GZ,eta=0.),site_order='column-major: x*width+y',
                 status='running',completed_steps=0,samples=[],step_seconds=[],
@@ -130,7 +125,7 @@ def run_benchmark(*,length=21,width=2,chi=128,dt=.2,time=20.,protection='lattice
 
     with policy.activated():
         run=PauliDMT(initial_operator(model,dtype),max_bond=chi,variant='operator',
-                     mode='heisenberg',trace_guard=False,cutoff=0.,
+                     mode='heisenberg',trace_guard=False,cutoff=0.,truncation=truncation,
                      regions=model['regions'] if protection=='lattice' else None,
                      region_selection='min_cover',check_regions=check_regions,
                      preservation_check='warn')
@@ -361,6 +356,7 @@ def main():
     parser.add_argument('--dt',type=float,default=.2)
     parser.add_argument('--time',type=float,default=20.)
     parser.add_argument('--protection',choices=['lattice','chain'],default='lattice')
+    parser.add_argument('--truncation',choices=['paper','optimized'])
     parser.add_argument('--dtype',choices=['float64','complex128'],default='float64')
     parser.add_argument('--cpu-svd',choices=['scipy_gesdd','scipy_gesvd','torch'],default='scipy_gesdd')
     parser.add_argument('--max-seconds',type=float,default=900.)

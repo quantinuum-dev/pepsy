@@ -35,7 +35,7 @@ def test_rank_aware_cover_fits_a_cap_that_the_string_cover_rejects():
     cores, _, _ = _extract_cores(rho)
     region = (0,1,3,4)
     options = dict(_cores=cores, _trace_vector=np.eye(2).reshape(-1),
-                   max_bond=2, regions=[region], diagnostics=True)
+                   max_bond=2, regions=[region], diagnostics=True, truncation='paper')
     old = _PauliDMTWorkspace(**options, region_selection='min_cover')
     with pytest.raises(ValueError, match='protected budget'):
         old.split_pair(2)

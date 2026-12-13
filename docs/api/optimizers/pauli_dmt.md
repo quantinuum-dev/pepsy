@@ -24,9 +24,10 @@ For ordinary MPO gate-stream replay, use
 [`MpoOptimizer(mode="dmt")`](mpo.md#dmt-gate-stream-replay), which applies each
 gate exactly before protected compression.
 
-Optional `truncation="optimized"` adds guarded fixed-border SVD and constrained
-bond refinement; `region_selection="min_cover"` shares protection strings
-across overlapping regions. Both retain the original defaults. See the
+Explicit regions default to `truncation="optimized"`, which uses guarded
+fixed-border SVD and constrained bond refinement. The implicit chain
+inventory defaults to `"paper"`. `region_selection="min_cover"` shares
+protection strings across overlapping regions. See the
 [controls and optimality limits](../operators/mpo_dmt.md#optional-improved-bond-truncation).
 `region_selection="rank_aware"`, `constraint_mode="relaxed"`, and
 `check_regions=False` have the same meaning for this persistent driver and
@@ -259,11 +260,30 @@ increase intermediate bonds substantially. For pairs adjacent in MPO storage,
 it does not construct the missing square-lattice edges or a 2D Trotter schedule.
 
 `kind="l_shapes"` protects L-shaped triples; `"triples"` also includes straight
-triples. `regions` **replaces** default 1D protection. Mapping modes, explicit
+triples. `periodic=True` generates regions across both physical seams.
+`regions` **replaces** default 1D protection. Mapping modes, explicit
 regions, and permuted storage via `site_order` are detailed in the
 [region contract](../operators/pauli_mpo.md#physical-lattice-regions).
 
 ## Accuracy and performance controls
+
+Set `measure_errors=True` to record physical distances to each immediate
+pre-truncation target. Inspect `max_local_rdm_error` and `rms_local_rdm_error`
+for the Frobenius errors over the protected regions, and `global_hs_error`
+for the full operator distance $\|\rho'-\rho_{\rm target}\|_F$.
+
+```python
+run = PauliDMT(rho, max_bond=64, regions=regions, measure_errors=True)
+report = run.apply_transfer_mpo(start, transfer_cores)
+print(report.max_local_rdm_error, report.global_hs_error)
+for split in report.bond_reports:
+    print(split.bond, split.max_local_rdm_error, split.global_hs_error)
+```
+
+The interval report compares its exact post-gate input with the final MPO.
+Each bond entry compares its own two-site split. For a multi-gate `evolve`
+call, use its final timestep's bond entries. Measurement is independent of
+`check_regions` and `preservation_check` and adds optional contractions.
 
 The protected data obeys, to numerical precision,
 

@@ -60,10 +60,12 @@ $$
   optimal at the retained residual rank, not over all feasible total-rank
   matrices in the box. Extra cutoffs may retain fewer residual directions.
   A conservative budget rejection does not prove mathematical infeasibility.
-- Optional `truncation="optimized"` keeps a feasible paper seed, tests a
-  compatible-border Schur SVD, then uses guarded constrained alternating
-  factor updates. Accept only feasible one-cut error improvements. General
-  convergence is local; there is no global MPO optimum certificate.
+- Explicit regions default to `truncation="optimized"`; implicit chain
+  triples default to the paper split. The optimized method keeps a feasible
+  paper seed and tests a Schur SVD that counts both off-diagonal ranks. If
+  the ranks are resolved, zero cutoff gives the fixed-border one-cut
+  optimum. Guarded alternating updates can reuse rank at positive cutoff
+  or improve the paper seed when numerical rank is unresolved.
 - `region_selection="min_cover"` minimizes physical-string count across
   crossing regions. Each product observable must have one selected endpoint;
   retain trace on both sides. This does not minimize numerical virtual rank.
@@ -98,6 +100,8 @@ Check current source and callers when API defaults or historical notes differ.
 - Keep physical region inventories explicit for mapped 2D systems. They
   replace default chain protection unless both are supplied. This is an MPO
   construction, not a proof of canonical isometries for a loopy PEPO.
+  `square_lattice_dmt_regions(..., periodic=True)` wraps the physical
+  geometry while keeping open-chain MPO storage.
 - Compare preservation with each split's current target in independent
   validation. Runtime replay defaults to bond/trace checks; full-region
   scans are opt-in. Strict standalone compression checks the original and

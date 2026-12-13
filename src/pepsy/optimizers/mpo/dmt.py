@@ -10,7 +10,7 @@ from ...operators.mpo_dmt import (
     _compress_mpo_dmt, _gate_mpo_dmt, _gate_mpo_dmt_routed, _gate_mpo_dmt_single,
     _prepare_mpo_dmt, _transfer_mpo_dmt,
 )
-from ...operators._pauli_dmt import _options
+from ...operators._pauli_dmt import _options, _resolve_truncation
 from ...operators.pauli_dmt_geometry import _normalize_regions
 from ...operators.pauli_mpo import _array_state_token
 
@@ -53,7 +53,7 @@ def _cache_options(chi, cutoff, cutoff_mode, variant, regions, diagnostics, trun
                    max_refinement_sweeps, region_selection, constraint_mode,
                    constraint_weight, check_regions, preservation_check):
     return (chi, cutoff, cutoff_mode, variant, regions, diagnostics or constraint_mode == "relaxed",
-            truncation, max_refinement_sweeps, region_selection, constraint_mode,
+            _resolve_truncation(truncation, regions), max_refinement_sweeps, region_selection, constraint_mode,
             constraint_weight, check_regions and preservation_check != "off", preservation_check)
 
 
@@ -123,7 +123,7 @@ def _promote(p, gates=()):
 
 
 def _compress(opt, candidate, *, cutoff, cutoff_mode, variant, regions, diagnostics,
-              truncation="paper", max_refinement_sweeps=8, region_selection="smallest",
+              truncation=None, max_refinement_sweeps=8, region_selection="smallest",
               constraint_mode="strict", constraint_weight=100., check_regions=True,
               preservation_check="raise"):
     # The kernel writes only after the selected verification policy accepts
@@ -168,7 +168,7 @@ def _commit(opt, candidate, *, center=None):
 
 
 def compress_current(opt, *, cutoff, cutoff_mode, variant, regions, return_report,
-                     truncation="paper", max_refinement_sweeps=8, region_selection="smallest",
+                     truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
                      preservation_check="raise"):
     regions = validate_state(opt, regions, variant)
@@ -226,7 +226,7 @@ def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cuto
 
 def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
            fidelity_samples, finite_check, regions, variant, diagnostics,
-           truncation="paper", max_refinement_sweeps=8, region_selection="smallest",
+           truncation=None, max_refinement_sweeps=8, region_selection="smallest",
            constraint_mode="strict", constraint_weight=100., check_regions=False,
            preservation_check="raise", update="canonical"):
     from tqdm.auto import tqdm

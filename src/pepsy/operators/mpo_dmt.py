@@ -73,7 +73,7 @@ def _extract_cores(mpo):
 
 def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
                      variant="density", regions=None, inplace=False, return_report=False,
-                     truncation="paper", max_refinement_sweeps=8, region_selection="smallest",
+                     truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
                      preservation_check="raise"):
     """Compress a dense, ordinary MPO while preserving local partial traces.
@@ -84,7 +84,9 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
     ``delta[ket, bra]``: no Pauli conversion or dense global matrix is used.
     Both cutoff controls default to ``'auto'``: dtype-dependent residual
     tolerance with relative singular-value thresholding. Explicit zero opts out.
-    ``truncation='optimized'`` adds guarded Schur/alternating bond refinement;
+    The default ``truncation=None`` selects guarded Schur/alternating
+    refinement with explicit regions and the paper split for chain triples.
+    Set ``'paper'`` or ``'optimized'`` to choose the method explicitly.
     ``max_refinement_sweeps=0`` tries only feasible SVD seeds. Cutoffs apply
     to seeds; refinement may reuse rank up to the cap. ``region_selection``
     can be ``'min_cover'`` to share physical protection across regions.
@@ -120,7 +122,7 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
 
 
 def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
-                      variant, regions, diagnostics, truncation="paper",
+                      variant, regions, diagnostics, truncation=None,
                       max_refinement_sweeps=8, region_selection="smallest",
                       constraint_mode="strict", constraint_weight=100., check_regions=True,
                       preservation_check="raise"):
@@ -156,7 +158,7 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
 
 
 def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
-                      variant, regions, inplace, return_report, truncation="paper",
+                      variant, regions, inplace, return_report, truncation=None,
                       max_refinement_sweeps=8, region_selection="smallest",
                       constraint_mode="strict", constraint_weight=100., check_regions=True,
                       preservation_check="raise"):
@@ -176,7 +178,7 @@ def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
 
 
 def _compress_hermitian_dmt_cores(
-    cores, *, max_bond, regions, cutoff="auto", cutoff_mode="auto", truncation="paper",
+    cores, *, max_bond, regions, cutoff="auto", cutoff_mode="auto", truncation=None,
     max_refinement_sweeps=8, region_selection="smallest", constraint_mode="strict",
     constraint_weight=100., check_regions=True, preservation_check="raise",
 ):

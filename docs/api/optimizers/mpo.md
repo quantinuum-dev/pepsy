@@ -103,8 +103,8 @@ when its settings match the next replay call.
 These dictionaries and their numerical states remain independently owned.
 
 Use `run(dmt_update="full")` to force the full-target/sweep route after every
-gate for reference comparisons. The protected SVD rule, default `"paper"`
-truncation, dtype and preservation policy are unchanged. See the
+gate for reference comparisons. Both update routes share the truncation,
+dtype and preservation policies. See the
 [cache benchmark and validation](../../development/notes/2026-11-19-dmt-canonical-cache.md).
 
 The preservation condition for every requested region is
@@ -123,6 +123,8 @@ exactness guarantee for the entire untruncated circuit trajectory.
   neighborhoods. Install a persistent layout before replay, then generate
   regions with `site_order=opt.logical_order`. Gate queues retain logical labels.
   DMT options apply per call; pass `dmt_regions` again on subsequent runs.
+- With explicit regions, the default `dmt_truncation=None` resolves to
+  `"optimized"`. It resolves to `"paper"` for implicit chain triples.
 - `dmt_variant="density"` requires resolved nonzero trace;
   `"operator"` also supports traceless/non-Hermitian operators. Positivity and
   global Hermiticity are not guaranteed by ordinary complex-basis truncation.
@@ -181,6 +183,15 @@ uncompressed Trotter and compressed trajectories. The
 [finite-size results](../../development/notes/2026-11-19-dmt-2d-dynamics.md)
 compare DMT with unconstrained variational MPO compression; per-gate marginal
 preservation and energy accuracy alone do not certify long-time local accuracy.
+
+For the infinite-temperature spin correlations in Anand et al., use
+`dmt_variant="operator"` and `square_lattice_dmt_regions(..., kind="triples")`
+with the same map as the MPO. The
+[CPU Heisenberg study](../../../examples/dmt_heisenberg_lattice.py) varies
+bond cap, timestep, and grid size. It compares spin and current profiles
+against both exact continuous time and the same uncompressed gate sequence,
+and measures fourfold symmetry on odd square grids.
+[Anand et al., Figure 1 and Appendix A](https://arxiv.org/pdf/2610.40776)
 
 For 4×4 and rectangles through 16 spins, the
 [scalable companion](../../../examples/dmt_2d_scaling.py) uses sparse

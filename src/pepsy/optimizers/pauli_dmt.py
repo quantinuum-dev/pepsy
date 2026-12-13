@@ -80,17 +80,23 @@ class PauliDMT:
     without full-region scans; explicit ``True`` also checks default triples.
     ``constraint_mode='relaxed'`` permits local-density
     changes when the protected construction cannot meet the bond cap.
-    ``truncation='optimized'`` optionally refines each fixed-border bond;
+    ``truncation=None`` selects optimized fixed-border refinement with
+    explicit regions and the paper rule for default chain triples.
     ``max_refinement_sweeps`` bounds alternating updates (zero for SVD seeds
     only). ``region_selection='min_cover'`` shares physical strings across
-    overlapping regions. The original fast rules remain the defaults.
+    overlapping regions.
+
+    Set ``measure_errors=True`` to report the peak and RMS physical RDM
+    Frobenius errors and the global Hilbert–Schmidt distance to the current
+    pre-truncation target. Measurements cover each bond and the complete
+    transfer interval. They are independent of the preservation policy.
     """
 
     def __init__(self, operator, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density",
                  mode="conjugate", diagnostics=False, trace_guard="auto", regions=None,
-                 truncation="paper", max_refinement_sweeps=8, region_selection="smallest",
+                 truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                  constraint_mode="strict", constraint_weight=100., check_regions=False,
-                 preservation_check="raise"):
+                 preservation_check="raise", measure_errors=False):
         if not isinstance(operator, PauliMPO):
             raise TypeError("operator must be a PauliMPO.")
         if mode not in {"conjugate", "heisenberg"}:
@@ -104,6 +110,7 @@ class PauliDMT:
             region_selection=region_selection,
             constraint_mode=constraint_mode, constraint_weight=constraint_weight,
             check_regions=check_regions, preservation_check=preservation_check,
+            measure_errors=measure_errors,
         )
         self.info_c = {"cur_orthog": (self._workspace.center,) * 2}
 
@@ -129,6 +136,7 @@ class PauliDMT:
         self._workspace.reports.clear()
         self._workspace.update_errors.clear()
         self._workspace.relative_density_error = None
+        self._workspace.window_errors = None
 
     @_tracks_canonical_info
     def apply_gate(self, gate, where):

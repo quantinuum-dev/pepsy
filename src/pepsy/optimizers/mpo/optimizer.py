@@ -4591,7 +4591,7 @@ class MpoOptimizer:
         dmt_regions=None,
         dmt_variant="density",
         dmt_diagnostics=False,
-        dmt_truncation="paper",
+        dmt_truncation=None,
         dmt_max_refinement_sweeps=8,
         dmt_region_selection="smallest",
         dmt_constraint_mode="strict",
@@ -4717,8 +4717,9 @@ class MpoOptimizer:
         dmt_update : {"canonical", "full"}, default="canonical"
             Reuse canonical DMT workspaces across gates and run calls.
             Full forces a complete post-gate sweep for reference comparisons.
-        dmt_truncation : {"paper", "optimized"}, default="paper"
-            Optional compatible-border SVD and constrained bond refinement.
+        dmt_truncation : {None, "paper", "optimized"}, default=None
+            Select optimized Schur refinement with explicit regions or the
+            paper split for default chain protection. A string overrides this.
         dmt_max_refinement_sweeps : int, default=8
             Alternating refinement limit; zero tries only feasible SVD seeds.
         dmt_region_selection : {"smallest", "min_cover", "rank_aware"}, default="smallest"
@@ -4828,8 +4829,9 @@ class MpoOptimizer:
 
         if self.mode == "dmt":
             from .dmt import validate_replay
-            from ...operators._pauli_dmt import _preservation_policy, _refinement_options
+            from ...operators._pauli_dmt import _preservation_policy, _refinement_options, _resolve_truncation
 
+            dmt_truncation = _resolve_truncation(dmt_truncation, dmt_regions)
             _refinement_options(dmt_truncation, dmt_max_refinement_sweeps, dmt_region_selection,
                                 dmt_constraint_mode, dmt_constraint_weight)
             if not isinstance(dmt_check_regions, bool):
@@ -4844,7 +4846,7 @@ class MpoOptimizer:
                 fit_fallback=fit_fallback, layout=layout,
             )
         elif (dmt_regions is not None or dmt_variant != "density" or dmt_diagnostics
-              or dmt_truncation != "paper" or dmt_max_refinement_sweeps != 8
+              or dmt_truncation not in (None, "paper") or dmt_max_refinement_sweeps != 8
               or dmt_region_selection != "smallest" or dmt_constraint_mode != "strict"
               or dmt_constraint_weight != 100. or dmt_check_regions is not False
               or dmt_preservation_check != "raise" or dmt_update != "canonical"):
@@ -5277,7 +5279,7 @@ class MpoOptimizer:
         fidelity_samples, finite_check, fit_target_strategy,
         mpo_method_override, compression_seed, compression_opts,
         dmt_regions=None, dmt_variant="density", dmt_diagnostics=False,
-        dmt_truncation="paper", dmt_max_refinement_sweeps=8, dmt_region_selection="smallest",
+        dmt_truncation=None, dmt_max_refinement_sweeps=8, dmt_region_selection="smallest",
         dmt_constraint_mode="strict", dmt_constraint_weight=100.,
         dmt_check_regions=False,
         dmt_preservation_check="raise",
@@ -5541,7 +5543,7 @@ class MpoOptimizer:
         return replay(self, gates, wheres, **options)
 
     def compress_dmt(self, *, cutoff="auto", cutoff_mode="auto", variant="density",
-                     regions=None, return_report=False, truncation="paper",
+                     regions=None, return_report=False, truncation=None,
                      max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
                      preservation_check="raise"):
@@ -5549,8 +5551,9 @@ class MpoOptimizer:
 
         ``regions`` are physical storage positions, including noncontiguous
         regions for mapped lattices. The default protects contiguous triples.
-        ``truncation='optimized'`` adds fixed-border SVD/alternating refinement
-        with ``max_refinement_sweeps`` updates (zero tries only SVD seeds).
+        ``truncation=None`` selects optimized refinement with explicit
+        regions and the paper split for default chain triples.
+        ``max_refinement_sweeps=0`` tries only SVD seeds.
         ``region_selection='min_cover'`` shares strings across regions.
         Auto cutoff uses the state dtype; auto mode thresholds the free
         residual spectrum relatively, leaving protected directions intact.
@@ -5575,7 +5578,7 @@ class MpoOptimizer:
 
     def apply_transfer_mpo(self, start, transfer_cores, *, absorb="auto", update="interval",
                            cutoff="auto", cutoff_mode="auto", variant="density",
-                           regions=None, return_report=False, truncation="paper",
+                           regions=None, return_report=False, truncation=None,
                            max_refinement_sweeps=8, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100.,
                            check_regions=False, preservation_check="raise"):
@@ -5589,6 +5592,7 @@ class MpoOptimizer:
         ``update='interval'`` visits affected bonds, while ``update='full'``
         performs a full protected sweep. ``absorb='auto'`` starts at the
         nearer interval endpoint.
+        ``truncation=None`` follows the same region default as ``compress_dmt``.
         An uncached oversized input is capped only after the exact action.
         Failure leaves the committed state/info/reports unchanged. Returns
         the MPO, or ``(MPO, MPODMTReport)`` when requested. Gate queues are

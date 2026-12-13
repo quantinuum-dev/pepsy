@@ -8,6 +8,21 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Pauli DMT:** add opt-in physical RDM and global Hilbert–Schmidt
+  distances for each bond split and complete transfer interval.
+
+- **Lattice MPO DMT:** select optimized truncation by default for explicit
+  regions. Add periodic plaquettes and connected triples through
+  `square_lattice_dmt_regions(..., periodic=True)`.
+
+- **MPO DMT:** use a generalized Schur completion in optimized splits. It
+  accounts for both off-diagonal protected ranks, handles singular and
+  rectangular borders, and finds the fixed-border one-cut optimum at zero
+  cutoff when the numerical ranks are resolved.
+
+- **DmtOptimizer:** evaluate implicit observable penalties and bounds on
+  the evolved state when an independent global reference is supplied.
+
 - **DmtOptimizer:** extend exact and compressed gate batches, fidelity-gated
   DMRG replay, scalar patch losses, gate-window fits, and canonical center
   control to density MPOs. Density replay uses normalized Hilbert–Schmidt

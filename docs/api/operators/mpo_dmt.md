@@ -20,6 +20,8 @@ preserve those reduced operators. Region entries are **MPO positions**;
 [`square_lattice_dmt_regions`](../optimizers/pauli_dmt.md#2d-regions-and-physically-local-gates)
 builds physical neighborhoods for a 2D lattice mapped to an MPO.
 Larger regions can require much larger protected bond budgets.
+With explicit regions the default split is optimized. With implicit chain
+triples it is the paper split. Set `truncation` to override either choice.
 
 [`complete_dmt_regions`](pauli_mpo.md#physical-lattice-regions) adds explicit
 required supports to an inventory while eliminating contained requests.
@@ -198,7 +200,7 @@ state-dependent protected ranks. Contained region requests are derived from
 their parent regions. This is a bounded search, not a global rank optimum.
 
 For small bond caps, `constraint_mode="relaxed"` first tries exact DMT and
-the compatible-border solution. If these cannot fit, a weighted SVD fallback
+the Schur completion. If these cannot fit, a weighted SVD fallback
 keeps the trace while allowing local-density errors. `constraint_weight`
 controls the weight on protected directions (default 100); it is not a direct
 plaquette-error penalty. Inspect `report.relaxed_bonds`,
@@ -233,8 +235,8 @@ compare trajectories at increasing χ to assess long-time accuracy. The
 compressor does not guarantee global positivity. CuPy execution has not been
 validated in the current environment.
 
-The existing fast method remains `truncation="paper"`. To spend more work
-reducing the error at each cut, use:
+`truncation="paper"` explicitly selects the original split. The following
+call writes out the optimized method and its alternating sweep limit:
 
 ```python
 rho_small = compress_mpo_dmt(
@@ -253,15 +255,16 @@ $$
 $$
 
 The blue border is fixed. The optimized route keeps the paper candidate,
-tries a generalized Schur SVD only when numerical range/conditioning checks
-pass, then performs equality-constrained alternating factor updates. Each
-accepted update preserves the original trace maps and cannot increase the
-one-cut error, up to floating-point roundoff. `max_refinement_sweeps=0`
-tries the SVD seeds only. A well-conditioned compatible corner gives the
-full one-cut optimum at zero cutoff; incompatible corners use local
-refinement without a global optimum certificate. A sweep is not a globally
-optimal MPO fit, and comparing complete sweeps does not inherit the one-cut
-nonincrease guarantee because their intermediate targets differ.
+then attempts a Schur completion that counts rank in both off-diagonal
+protected blocks. This covers rectangular and singular corners. When the
+ranks are numerically resolved and the completion passes the preservation
+check, zero cutoff gives the fixed-border one-cut optimum. A resolved budget
+failure reports the minimum rank of that border. Ill-conditioned cases can
+use the feasible paper seed and guarded alternating factor updates. A
+positive cutoff can also leave rank for those updates.
+`max_refinement_sweeps=0` tries the SVD seeds only. The optimality guarantee
+applies to an individual cut and its input. A sweep visits a sequence of
+different intermediate targets.
 
 Cutoffs govern the seed residual SVDs. Refinement can reuse the available
 rank up to `max_bond`; it does not impose a final spectral cutoff or discard

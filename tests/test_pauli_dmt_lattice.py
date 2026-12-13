@@ -1,6 +1,6 @@
 """Physical-region DMT checks against dense partial traces."""
 
-from itertools import product
+from itertools import combinations, product
 
 import numpy as np
 import pytest
@@ -68,6 +68,25 @@ def test_lattice_inventory_respects_mapper_and_geometry():
     assert len(square_lattice_dmt_regions(3, 3, kind='triples', mapper=mapper)) == 22
     with pytest.raises(ValueError, match='mapper'):
         square_lattice_dmt_regions(2, 3, mapper=mapper)
+
+
+def test_periodic_square_regions_include_both_seams():
+    mapper = OneDMap(4, 4, mode='folded-snake-row-major')
+    coords, positions = mapper.build()
+
+    def neighbors(a, b):
+        d = [(i - j) % 4 for i, j in zip(coords[a], coords[b])]
+        return sorted(d) in ([0, 1], [0, 3])
+
+    triples = square_lattice_dmt_regions(4, 4, mapper=mapper, kind='triples', periodic=True)
+    assert set(triples) == {sites for sites in combinations(range(16), 3)
+                            if sum(neighbors(a, b) for a, b in combinations(sites, 2)) >= 2}
+    assert len(triples) == 96
+    assert len(square_lattice_dmt_regions(4, 4, mapper=mapper, kind='l_shapes', periodic=True)) == 64
+    plaquettes = square_lattice_dmt_regions(4, 4, mapper=mapper, periodic=True)
+    assert len(plaquettes) == 16
+    assert tuple(sorted(positions[x, y] for x in (3, 0) for y in (3, 0))) in plaquettes
+    assert square_lattice_dmt_regions(2, 2, periodic=True) == ((0, 1, 2, 3),)
 
 
 @pytest.mark.parametrize('mode,site_grid', [
@@ -269,7 +288,7 @@ def test_rejected_persistent_gate_preserves_state_and_can_continue(geometric):
     initial, _, _ = product_mixture(6, rank=24, strength=.5)
     regions = square_lattice_dmt_regions(3, 2) if geometric else None
     gate = expm(-.17j * (np.kron(_P[1], _P[3]) + .37 * np.kron(_P[3], _P[1])))
-    run = PauliDMT(initial, max_bond=4, regions=regions, diagnostics=True)
+    run = PauliDMT(initial, max_bond=4, regions=regions, diagnostics=True, truncation='paper')
     run.apply_gate(gate, (0, 1))
     previous = run.state.to_dense()
     with pytest.raises(ValueError, match='protected budget'):
