@@ -4,8 +4,9 @@ from dataclasses import dataclass
 from numbers import Integral
 
 import autoray as ar
+from quimb.tensor import MatrixProductOperator, Tensor
 
-from ...backends import infer_backend_converter_from_sample
+from ...backends import infer_backend_converter_from_sample, infer_backend_signature
 from ...operators.mpo_dmt import (
     _compress_mpo_dmt, _gate_mpo_dmt, _gate_mpo_dmt_routed, _gate_mpo_dmt_single,
     _prepare_mpo_dmt, _transfer_mpo_dmt,
@@ -180,24 +181,65 @@ def _commit(opt, candidate, *, center=None):
     opt._dmt_compression_seen = True
 
 
-def compress_current(opt, *, cutoff, cutoff_mode, variant, regions, return_report,
-                     truncation=None, max_refinement_sweeps=8, region_selection="smallest",
-                     constraint_mode="strict", constraint_weight=100., check_regions=True,
-                     preservation_check="raise", measure_errors=False):
-    regions = validate_state(opt, regions, variant)
+def _compress_and_commit(opt, candidate, *, variant, regions, return_report, **options):
     candidate, report, workspace = _compress(
-        opt, opt.p.copy(), cutoff=cutoff, cutoff_mode=cutoff_mode,
-        variant=variant, regions=regions, diagnostics=return_report,
-        truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
-        region_selection=region_selection,
-        constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-        check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
+        opt, candidate, variant=variant, regions=regions, diagnostics=return_report, **options,
     )
-    _commit(opt, candidate)
+    _commit(opt, candidate, center=workspace.center)
     _remember(opt, workspace)
     opt._dmt_reports = [report] if report is not None else []
     opt._append_norm_proxy_sample(opt.p)
     return (opt.p, report) if return_report else opt.p
+
+
+def compress_current(opt, *, variant, regions, return_report, **options):
+    regions = validate_state(opt, regions, variant)
+    return _compress_and_commit(
+        opt, opt.p.copy(), variant=variant, regions=regions, return_report=return_report, **options,
+    )
+
+
+def sandwich_current(opt, operator, *, variant, regions, return_report, **options):
+    """Materialize the complete U† rho U target before any protected split."""
+    regions = validate_state(opt, regions, variant)
+    if not isinstance(operator, MatrixProductOperator):
+        raise TypeError("DMT requires U to be a Quimb MatrixProductOperator.")
+    if operator.cyclic or opt._has_symmray_data(operator):
+        raise NotImplementedError("DMT requires a dense open-boundary U.")
+    if (operator.L != opt.p.L or operator.num_tensors != operator.L
+            or tuple(operator.gen_sites_present()) != tuple(range(operator.L))):
+        raise ValueError("U must have one tensor per site on the same chain as rho.")
+
+    candidate, gate = opt.p.copy(), operator.copy()
+    backend, _, device, *_ = infer_backend_signature(candidate[0].data)
+    dimension = candidate.phys_dim(0, which="upper")
+    gate_tensors = []
+    for site in range(gate.L):
+        tensor = gate[site]
+        if not isinstance(tensor, Tensor):
+            raise ValueError("U must have one tensor per site.")
+        signature = infer_backend_signature(tensor.data)
+        if signature[0] != backend or signature[2] != device:
+            raise TypeError("U and rho must share the same array backend and device.")
+        dimensions = (mpo.phys_dim(site, which=layer)
+                      for mpo in (gate, candidate) for layer in ("upper", "lower"))
+        if any(d != dimension for d in dimensions):
+            raise ValueError("U and rho must have matching uniform square local physical dimensions.")
+        # Group only corresponding sites, and preserve rho's auxiliary tags.
+        tensor.modify(tags=(gate.site_tag(site),))
+        gate_tensors.append(tensor)
+    gate.retag_all_(candidate.site_tag_id)
+    arrays = _promote(candidate, tuple(tensor.data for tensor in gate_tensors))
+    for tensor, data in zip(gate_tensors, arrays):
+        tensor.modify(data=data)
+    candidate.gate_upper_with_op_lazy_(gate.conj(), transpose=True)
+    candidate.gate_lower_with_op_lazy_(gate)
+    for tag in candidate.site_tags:
+        candidate.contract_tags_(tag, optimize=opt.contraction_opt)
+    candidate.fuse_multibonds_()
+    return _compress_and_commit(
+        opt, candidate, variant=variant, regions=regions, return_report=return_report, **options,
+    )
 
 
 def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cutoff_mode, variant,

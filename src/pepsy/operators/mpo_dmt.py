@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 
-import numpy as np
 import autoray as ar
 from quimb.tensor import MatrixProductOperator, Tensor
 
@@ -26,7 +25,7 @@ from ._pauli_dmt import (
     _region_trace_data,
     _traced,
 )
-from .pauli_mpo import _array_like, _copy_array, _einsum, _host_array, _reshape, _transpose
+from .pauli_mpo import _copy_array, _create_like, _einsum, _reshape, _transpose, _zeros
 
 __all__ = ["compress_mpo_dmt", "compress_mpo_dmt_variational", "MPODMTReport", "MPODMTBondReport"]
 
@@ -154,7 +153,7 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
     if cutoff and cutoff_mode in {"abs", "sum1", "sum2"}:
         power = 2 if cutoff_mode == "sum2" else 1
         working_cutoff = math.exp(math.log(cutoff) - power * log_scale)
-    trace_vector = _array_like(np.eye(d).reshape(-1), cores[0])
+    trace_vector = _reshape(_create_like("eye", d, cores[0]), (-1,))
     workspace = _PauliDMTWorkspace(
         max_bond=max_bond, cutoff=working_cutoff, cutoff_mode=cutoff_mode, variant=variant,
         diagnostics=diagnostics, trace_guard=variant == "density", regions=regions,
@@ -200,12 +199,12 @@ def _compress_hermitian_dmt_cores(
     """Compress real orthonormal Hermitian cores with identity at label zero."""
     physical_dim = cores[0].shape[-1]
     d = math.isqrt(physical_dim)
-    identity = np.zeros(physical_dim)
-    identity[0] = math.sqrt(d)
+    trace_start = _create_like("ones", 1, cores[0]) * math.sqrt(d)
+    identity = ar.do("concatenate", (trace_start, _zeros((physical_dim - 1,), like=cores[0])), 0)
     workspace = _PauliDMTWorkspace(
         max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, variant="density",
         diagnostics=True, trace_guard=True, regions=regions, _cores=cores,
-        _trace_vector=_array_like(identity, cores[0]), truncation=truncation,
+        _trace_vector=identity, truncation=truncation,
         max_refinement_sweeps=max_refinement_sweeps, region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check,
@@ -312,7 +311,7 @@ def _gate_mpo_dmt_single(mpo, previous, gate, bra_gate, where):
 
     def ordered(operator):
         if operator is None:
-            return _array_like(np.eye(d), workspace.cores[0])
+            return _create_like("eye", d, workspace.cores[0])
         if tuple(operator.shape) != (d, d):
             raise ValueError(f"One-site DMT gate must have shape {(d, d)}")
         return _transpose(operator, (1, 0))
@@ -322,7 +321,7 @@ def _gate_mpo_dmt_single(mpo, previous, gate, bra_gate, where):
     workspace.move_center(site)
     value = _einsum("PQ,abQ->abP", transfer, workspace.cores[site])
     value_norm = _float(_norm(value))
-    if not np.isfinite(value_norm):
+    if not math.isfinite(value_norm):
         raise FloatingPointError("DMT produced nonfinite one-site gate data.")
     if workspace.variant == "density":
         # Exact local gates need no truncation, but the density construction
@@ -330,7 +329,7 @@ def _gate_mpo_dmt_single(mpo, previous, gate, bra_gate, where):
         left, right = workspace.environments.at(site, site + 1)
         trace = left @ _traced(value, workspace.trace_vector) @ right
         bound = _float(_norm(left)) * value_norm * _float(_norm(right))
-        if abs(_host_array(trace).item()) <= 32 * max(value.shape) * _epsilon(value) * bound:
+        if abs(trace.item()) <= 32 * max(value.shape) * _epsilon(value) * bound:
             raise ValueError("density DMT requires a numerically resolved nonzero trace.")
     workspace.cores[site] = value
     workspace.environments.invalidate(site, site + 1)
@@ -342,7 +341,7 @@ def _gate_mpo_dmt_single(mpo, previous, gate, bra_gate, where):
 
 def _mpo_gate_transfer(gate, bra_gate, where, workspace):
     d = workspace.mpo_dimension
-    identity = _array_like(np.eye(d * d), workspace.cores[0])
+    identity = _create_like("eye", d * d, workspace.cores[0])
 
     def ordered(operator):
         if operator is None:
@@ -449,7 +448,8 @@ def _gate_mpo_dmt_routed(mpo, previous, gate, bra_gate, where):
             reference.append((panel, log_scale))
     norm = _float(_norm(workspace.cores[workspace.center]))
     temporary_split(b - 1)
-    swap = _array_like(np.eye(p * p).reshape(p, p, p, p).transpose(1, 0, 2, 3), workspace.cores[0])
+    identity = _create_like("eye", p * p, workspace.cores[0])
+    swap = _transpose(_reshape(identity, (p,) * 4), (1, 0, 2, 3))
     for bond in range(b - 2, a - 1, -1):
         order[bond], order[bond + 1] = order[bond + 1], order[bond]
         remap(bond)

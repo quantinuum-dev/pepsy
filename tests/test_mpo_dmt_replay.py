@@ -154,6 +154,96 @@ def test_protected_svd_name_and_alias_produce_the_same_state():
         np.testing.assert_array_equal(dense(actual), dense(expected))
 
 
+@pytest.mark.parametrize("chi, inplace", [(2, False), (4, True)])
+def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from pepsy.operators import _pauli_dmt as kernel
+
+    rng = torch.Generator().manual_seed(77)
+    matrix = torch.randn((8, 8), dtype=torch.complex128, generator=rng)
+    unitary = torch.linalg.qr(matrix).Q
+    ket = torch.randn(8, dtype=torch.float64, generator=rng)
+    ket /= ket.norm()
+    rho = torch.outer(ket, ket)
+    operator = qtn.MatrixProductOperator.from_dense(
+        unitary, dims=[2] * 3, cutoff=0., site_tag_id="U{}",
+        upper_ind_id="out{}", lower_ind_id="in{}",
+    )
+    operator.exponent = .2
+    initial = qtn.MatrixProductOperator.from_dense(rho, dims=[2] * 3, cutoff=0.)
+    initial.exponent = -.1
+    initial[1].add_tag("density")
+    operator[1].add_tag("operator")
+    exact = (unitary.mH @ rho.to(unitary.dtype) @ unitary) * 10**.3
+    opt = MpoOptimizer(initial, chi=chi, mode="dmt", inplace=inplace, contraction_opt="greedy")
+    stages = []
+    array_split = kernel.array_split
+    compress_sweep = kernel._PauliDMTWorkspace.compress_sweep
+
+    def observe_prepare(*args, method, **kwargs):
+        if not stages:
+            assert method == "qr"
+        return array_split(*args, method=method, **kwargs)
+
+    def observe_sweep(workspace):
+        assert workspace.center == 0
+        assert max(workspace.original_bonds) > 4
+        for core in workspace.cores[1:]:
+            matrix = core.permute(0, 2, 1).reshape(core.shape[0], -1)
+            identity = torch.eye(matrix.shape[0], dtype=matrix.dtype, device=matrix.device)
+            torch.testing.assert_close(matrix @ matrix.mH, identity, atol=2e-13, rtol=0)
+        stages.append("sweep")
+        return compress_sweep(workspace)
+
+    def reject_conversion(*args, **kwargs):
+        pytest.fail("The MPO sandwich left the native Torch backend")
+
+    as_tensor = torch.as_tensor
+
+    def native_as_tensor(value, *args, **kwargs):
+        if isinstance(value, np.ndarray):
+            reject_conversion()
+        return as_tensor(value, *args, **kwargs)
+
+    monkeypatch.setattr(kernel, "array_split", observe_prepare)
+    monkeypatch.setattr(kernel._PauliDMTWorkspace, "compress_sweep", observe_sweep)
+    monkeypatch.setattr(torch.Tensor, "numpy", reject_conversion)
+    monkeypatch.setattr(torch, "from_numpy", reject_conversion)
+    monkeypatch.setattr(torch, "as_tensor", native_as_tensor)
+    original_state, original_info = opt.p, opt.info_c.copy()
+    original_cores = tuple(t.data for t in opt.p.tensors)
+    with pytest.raises(ValueError, match="truncation"):
+        opt.apply_mpo_sandwich(operator, truncation="invalid")
+    assert opt.p is original_state and opt.info_c == original_info
+    assert all(t.data is a for t, a in zip(opt.p.tensors, original_cores))
+    result, report = opt.apply_mpo_sandwich(
+        operator, regions=((0,), (1,), (2,)), cutoff=0., return_report=True,
+        constraint_mode="relaxed", check_regions=False,
+    )
+
+    assert stages == ["sweep"]
+    assert len(report.bond_reports) == 2
+    assert result.max_bond() <= chi
+    assert (result is initial) == inplace
+    assert result.exponent == pytest.approx(.3)
+    assert result[1].data.dtype == unitary.dtype
+    assert "density" in result[1].tags and "operator" not in result[1].tags
+    assert operator.site_tag_id == "U{}" and "operator" in operator[1].tags
+    assert opt.info_c["cur_orthog"] == (2, 2)
+    assert opt.get_dmt_reports() == (report,)
+    delta = result.to_dense(to_qarray=False) - exact
+    panel = delta.reshape((2,) * 6)
+    errors = torch.stack([torch.einsum(eq, panel).norm() for eq in
+                          ("abcdbc->ad", "abcadc->bd", "abcabd->cd")])
+    assert report.global_hs_error == pytest.approx(delta.norm().item(), abs=2e-12)
+    assert report.max_local_rdm_error == pytest.approx(errors.max().item(), abs=2e-12)
+    assert report.rms_local_rdm_error == pytest.approx(errors.square().mean().sqrt().item(), abs=2e-12)
+    if chi == 4:
+        torch.testing.assert_close(delta, torch.zeros_like(delta), atol=2e-13, rtol=0)
+    else:
+        assert report.global_hs_error > 1e-3
+
+
 def test_lattice_regions_follow_installed_layout_and_periodic_l_shapes():
     mapper = OneDMap(3, 3)
     opt = MpoOptimizer(qtn.MPO_identity(9), chi=16, mode="dmt", contraction_opt="greedy")

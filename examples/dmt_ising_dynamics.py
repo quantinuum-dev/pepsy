@@ -23,6 +23,7 @@ import platform
 from time import perf_counter
 import warnings
 
+import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 from scipy.linalg import expm
@@ -112,14 +113,14 @@ def sparse_hamiltonian(n, hx, hz):
                       shape=(2**n, 2**n)).tocsr()
 
 
-def mpo_cores(mpo):
+def mpo_cores(mpo, *, to_numpy=True):
     cores = []
     for j in range(mpo.L):
         bonds = ((mpo.bond(j - 1, j),) if j else ())
         bonds += ((mpo.bond(j, j + 1),) if j < mpo.L - 1 else ())
         a = mpo[j].transpose(*(bonds + (mpo.upper_ind(j), mpo.lower_ind(j)))).data
         dl = cores[-1].shape[1] if cores else 1
-        cores.append(np.asarray(a).reshape(dl, -1, 2, 2))
+        cores.append((np.asarray(a) if to_numpy else a).reshape(dl, -1, 2, 2))
     # Keep absolute trace drift visible; normalize only reported expectations.
     cores[0] = cores[0] * 10. ** mpo.exponent
     return cores
@@ -135,13 +136,17 @@ class Marginals:
 
     def __init__(self, cores):
         self.cores = cores
-        self.left = [np.ones(1, dtype=complex)]
-        for core in cores:
-            self.left.append(self.left[-1] @ np.trace(core, axis1=2, axis2=3))
+        self.traced = [ar.do("einsum", "abii->ab", core) for core in cores]
+        boundary = ar.do("ones_like", self.traced[0][0, :1])
+        if ar.infer_backend(boundary) == "numpy":
+            boundary = boundary.astype(np.result_type(boundary.dtype, complex))
+        self.left = [boundary]
+        for core in self.traced:
+            self.left.append(self.left[-1] @ core)
         self.right = [None] * (len(cores) + 1)
-        self.right[-1] = np.ones(1, dtype=complex)
+        self.right[-1] = boundary
         for j in reversed(range(len(cores))):
-            self.right[j] = np.trace(cores[j], axis1=2, axis2=3) @ self.right[j + 1]
+            self.right[j] = self.traced[j] @ self.right[j + 1]
 
     @property
     def trace(self):
@@ -150,19 +155,19 @@ class Marginals:
     def region(self, sites):
         sites = tuple(sites)
         if not sites:
-            return np.array([[self.trace]])
+            return self.left[-1].reshape(1, 1)
         a, b = min(sites), max(sites)
         value = self.left[a]
         for j in range(a, b + 1):
-            core = self.cores[j]
             if j in sites:
-                value = np.moveaxis(np.tensordot(value, core, axes=(-1, 0)), -3, -1)
+                value = ar.do("tensordot", value, self.cores[j], ((-1,), (0,)))
+                value = ar.do("moveaxis", value, -3, -1)
             else:
-                value = value @ np.trace(core, axis1=2, axis2=3)
+                value = value @ self.traced[j]
         value = value @ self.right[b + 1]
         k = len(sites)
         order = tuple(range(0, 2 * k, 2)) + tuple(range(1, 2 * k, 2))
-        return value.transpose(order).reshape(2**k, 2**k)
+        return ar.do("transpose", value, order).reshape(2**k, 2**k)
 
 
 def partial_trace(matrix, keep, n):

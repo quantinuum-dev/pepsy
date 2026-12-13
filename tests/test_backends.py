@@ -1045,7 +1045,11 @@ def test_register_torch_linalg_leaves_quimb_drivers_untouched_without_opt_in(
     assert calls == []
 
 
-def test_register_torch_linalg_passes_qr_policy_to_quimb(monkeypatch):
+@pytest.mark.parametrize(
+    'stabilized, fallback, expected',
+    [(True, 'auto', 'scipy_gesvd'), (False, 'auto', 'scipy_gesvd'), (False, 'none', 'none')],
+)
+def test_register_torch_linalg_passes_split_policy_to_quimb(monkeypatch, stabilized, fallback, expected):
     """Raw-block Quimb drivers receive the configured QR policy and tolerance."""
     pytest.importorskip("torch")
     from pepsy.backends import config, linalg_torch
@@ -1060,7 +1064,8 @@ def test_register_torch_linalg_passes_qr_policy_to_quimb(monkeypatch):
     try:
         config.register_torch_linalg(
             mode="real",
-            stabilized=True,
+            stabilized=stabilized,
+            svd_fallback=fallback,
             qr_rank_policy="error",
             qr_rank_tol_factor=3.0,
             quimb_split_drivers=True,
@@ -1068,6 +1073,7 @@ def test_register_torch_linalg_passes_qr_policy_to_quimb(monkeypatch):
 
         assert calls[0]["qr_rank_policy"] == "error"
         assert calls[0]["qr_rank_tol_factor"] == 3.0
+        assert calls[0]["svd_fallback"] == expected
     finally:
         config.reset_linalg_registrations(backend="torch")
 

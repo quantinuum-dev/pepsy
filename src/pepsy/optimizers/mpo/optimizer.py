@@ -5604,6 +5604,34 @@ class MpoOptimizer:
                 check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
             )
 
+    def apply_mpo_sandwich(self, U, *, cutoff="auto", cutoff_mode="auto", variant="density",
+                           regions=None, return_report=False, truncation=None,
+                           max_refinement_sweeps=8, region_selection="smallest",
+                           constraint_mode="strict", constraint_weight=100., check_regions=True,
+                           preservation_check="raise", measure_errors=True):
+        """Apply U† rho U exactly on the current chain, then DMT-compress it.
+
+        U is a dense open-boundary Quimb MPO in the optimizer's storage order
+        with matching physical dimensions, backend, and device. Both layers
+        are contracted before exact QR/LQ moves the orthogonality center to
+        site zero. DMT then sweeps all bonds. Error reports compare the
+        completed sweep with the exact post-sandwich target.
+
+        The current state and center are committed together after success.
+        Returns the MPO, or ``(MPO, MPODMTReport)`` with ``return_report=True``.
+        """
+        from .dmt import sandwich_current
+
+        with self._dmt_backend_context(mode="dmt"):
+            return sandwich_current(
+                self, U, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,
+                regions=regions, return_report=return_report, truncation=truncation,
+                max_refinement_sweeps=max_refinement_sweeps, region_selection=region_selection,
+                constraint_mode=constraint_mode, constraint_weight=constraint_weight,
+                check_regions=check_regions, preservation_check=preservation_check,
+                measure_errors=measure_errors,
+            )
+
     def apply_transfer_mpo(self, start, transfer_cores, *, absorb="auto", update="interval",
                            cutoff="auto", cutoff_mode="auto", variant="density",
                            regions=None, return_report=False, truncation=None,

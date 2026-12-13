@@ -7,6 +7,7 @@ or Pauli-word expansion are used by the compression kernel.
 
 from __future__ import annotations
 
+import cmath
 from copy import copy
 from dataclasses import dataclass, replace
 from itertools import product
@@ -19,12 +20,13 @@ import numpy as np
 from quimb.tensor.decomp import array_split
 
 from .._internal.cutoff import dtype_auto_cutoff
+from ..backends import to_float as _float
 from ..backends._numpy_qr import _numpy_qr_workaround
 from .pauli_mpo import (
     _array_like,
     _core_bond_dimensions,
+    _create_like,
     _einsum,
-    _host_array,
     _is_complex_array,
     _left_canonicalize_cores,
     _native_direct_sum,
@@ -167,8 +169,9 @@ def _norm(x):
     return scale * ar.do("linalg.norm", x / safe)
 
 
-def _float(x):
-    return float(np.real(_host_array(x)))
+def _rank_above(spectrum, threshold):
+    """Read only the rank, leaving the singular values on their backend."""
+    return int(ar.do("sum", spectrum > threshold))
 
 
 def _unit(x):
@@ -190,7 +193,7 @@ def _traced(core, trace_vector=None):
 
 def _trace_scalar_data(cores, trace_vector=None):
     """Fresh normalized scalar contraction, independent of cached directions."""
-    value = _array_like(np.ones(1), cores[0])
+    value = _create_like("ones", 1, cores[0])
     logarithm = ar.do("zeros_like", _norm(value))
     for core in reversed(cores):
         value = _traced(core, trace_vector) @ value
@@ -198,8 +201,8 @@ def _trace_scalar_data(cores, trace_vector=None):
         safe = ar.do("where", scale > 0, scale, ar.do("ones_like", scale))
         value = value / safe
         logarithm = logarithm + ar.do("log", safe)
-    phase, logarithm = _host_array(value).item(), _float(logarithm)
-    if not np.isfinite(phase) or not np.isfinite(logarithm):
+    phase, logarithm = value.item(), _float(logarithm)
+    if not cmath.isfinite(phase) or not math.isfinite(logarithm):
         raise FloatingPointError("DMT produced nonfinite scalar trace data.")
     return phase, logarithm
 
@@ -219,7 +222,7 @@ def _trace_fraction(cores, trace_vector=None, *, center=0):
     cannot distinguish a tiny roundoff trace from a resolved nonzero trace.
     Log scaling retains that magnitude without underflow on long chains.
     """
-    v = _array_like(np.ones(1), cores[0])
+    v = _create_like("ones", 1, cores[0])
     norm = _norm(v)
     log_scale = ar.do("zeros_like", norm)
     nonzero = norm > 0
@@ -290,7 +293,7 @@ def _basis(vectors, rtol):
     if ni:
         rest = rest - q0 @ (_dag(q0) @ rest)
     u, s, _, _ = _svd(rest)
-    rank = int(np.count_nonzero(_host_array(s) > rtol * scale))
+    rank = _rank_above(s, rtol * scale)
     q = _cat((q0, u[:, :rank]), axis=1)
     # The retained columns are independent; QR removes projection roundoff
     # without choosing a different protected subspace or a complete basis.
@@ -518,7 +521,7 @@ def _local_trace_data(cores, trace_vector=None):
     """
     n = len(cores)
     size = min(3, n)
-    one = _array_like(np.ones(1), cores[0])
+    one = _create_like("ones", 1, cores[0])
 
     def normalize(v):
         norm = _float(_norm(v))
@@ -620,7 +623,7 @@ def _region_trace_data(cores, regions, trace_vector=None):
 
     n = len(cores)
     traced = [_traced(core, trace_vector) for core in cores]
-    one = _array_like(np.ones(1), cores[0])
+    one = _create_like("ones", 1, cores[0])
     left = [(one, 0.)]
     last_start = max(min(region) for region in regions)
     first_stop = min(max(region) + 1 for region in regions)
@@ -857,7 +860,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         a, b = lv[:, :1], rv[:, :1]
         tau = _dag(a) @ m @ b
         denominator = _float(_norm(a)) * _float(_norm(m)) * _float(_norm(b))
-        if abs(_host_array(tau).item()) <= 32 * rtol * denominator or denominator == 0:
+        if abs(tau.item()) <= 32 * rtol * denominator or denominator == 0:
             raise ValueError(
                 "density DMT requires a numerically resolved nonzero trace. "
                 "Increase max_bond or precision if the trace should be nonzero; "
@@ -1024,7 +1027,7 @@ class _TraceEnvironments:
         self.trace_vector = trace_vector
         self.left = [None] * (len(cores) + 1)
         self.right = [None] * (len(cores) + 1)
-        one = _array_like(np.ones(1), cores[0])
+        one = _create_like("ones", 1, cores[0])
         self.left[0], self.right[-1] = one, one
         self.left_valid, self.right_valid = 0, len(cores)
 
@@ -1135,7 +1138,7 @@ class _PauliDMTWorkspace:
         self.diagnostics = diagnostics or constraint_mode == "relaxed"
         self.reports = []
         self.update_errors = []
-        self.eye = _array_like(np.eye(self.physical_dim), self.cores[0])
+        self.eye = _create_like("eye", self.physical_dim, self.cores[0])
         if not self.pauli_units:
             # Householder columns span matrix units with the trace direction
             # first. Appending trace to all matrix units instead is redundant:
@@ -1161,7 +1164,7 @@ class _PauliDMTWorkspace:
             a = self.cores[self.center]
             value = left @ _traced(a, _trace_vector) @ right
             bound = _float(_norm(left)) * _float(_norm(a)) * _float(_norm(right))
-            if abs(_host_array(value).item()) <= 32 * max(a.shape) * _epsilon(a) * bound:
+            if abs(value.item()) <= 32 * max(a.shape) * _epsilon(a) * bound:
                 raise ValueError(
                     "density DMT requires a numerically resolved nonzero trace. "
                     "Increase precision if the trace should be nonzero; "
@@ -1284,7 +1287,7 @@ class _PauliDMTWorkspace:
                     or ar.infer_backend(op) != ar.infer_backend(self.cores[0])
                     or ar.get_dtype_name(op) != ar.get_dtype_name(self.cores[0])):
                 raise ValueError("Transfer cores must have matching bonds, physical shape, backend and dtype.")
-            if not bool(_host_array(ar.do("all", ar.do("isfinite", op))).item()):
+            if not bool(ar.do("all", ar.do("isfinite", op))):
                 raise ValueError("Transfer cores must be finite.")
             bond = op.shape[1]
         if bond != 1:
@@ -1305,6 +1308,8 @@ class _PauliDMTWorkspace:
                         if self.monitor_trace and (len(operators) > 1 or update == 'full') else None)
         target_cores = tuple(self.cores) if self.measure_errors else None
         before = self._marginal_panels(self.cores) if self.check_regions else None
+        # Thin QR/LQ limits bonds to the dimensions supported by the cores.
+        # Keep the entire represented target for the protected splits below.
         self._factor_interval(far, near)
         self.center = near
         norm = _float(_norm(self.cores[near]))
@@ -1315,7 +1320,7 @@ class _PauliDMTWorkspace:
             a = self.cores[near]
             trace = left @ _traced(a, self.trace_vector) @ right
             bound = _float(_norm(left))*norm*_float(_norm(right))
-            if abs(_host_array(trace).item()) <= 32*max(a.shape)*_epsilon(a)*bound:
+            if abs(trace.item()) <= 32*max(a.shape)*_epsilon(a)*bound:
                 raise ValueError('density DMT requires a numerically resolved nonzero trace.')
         bonds = range(start, stop) if absorb == "right" else range(stop - 1, start - 1, -1)
         if update == 'full':

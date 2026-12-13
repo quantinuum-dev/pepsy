@@ -1,12 +1,14 @@
 """Rank-revealing completion and guarded fixed-border bond refinement."""
 
+import math
+
 import autoray as ar
-import numpy as np
 
 from ._pauli_dmt import (
-    _ProtectedBudgetError, _cat, _constraints, _dag, _epsilon, _float, _norm, _refactor, _svd,
+    _ProtectedBudgetError, _cat, _constraints, _dag, _epsilon, _float, _norm,
+    _rank_above, _refactor, _svd,
 )
-from .pauli_mpo import _array_like, _host_array
+from .pauli_mpo import _create_like, _zeros
 
 
 def _pinv(x, rtol, scale=0.):
@@ -19,17 +21,16 @@ def _pinv(x, rtol, scale=0.):
         # exact null directions inherent in constrained least squares.
         return ar.do("linalg.pinv", x, rtol=rtol, atol=rtol * scale)
     u, s, vh, _ = _svd(x)
-    rank = int(np.count_nonzero(_host_array(s) > rtol * max(scale, _float(s[0]))))
+    rank = _rank_above(s, rtol * max(scale, _float(s[0])))
     return (_dag(vh[:rank]) / s[:rank]) @ _dag(u[:, :rank])
 
 
 def _resolved_rank(spectrum, scale, rtol):
     """Return a numerical rank only when its nonzero subspace is resolved."""
-    values = _host_array(spectrum)
-    if not np.all(np.isfinite(values)):
+    if not bool(ar.do("all", ar.do("isfinite", spectrum))):
         return None
-    rank = int(np.count_nonzero(values > rtol * scale))
-    if rank and values[rank - 1] <= np.sqrt(rtol) * values[0]:
+    rank = _rank_above(spectrum, rtol * scale)
+    if rank and spectrum[rank - 1] <= math.sqrt(rtol) * spectrum[0]:
         return None
     return rank
 
@@ -54,7 +55,7 @@ def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol):
         unresolved_row, unresolved_col = row, col
     schur = base_l @ base_r
     schur_norm = _float(_norm(schur))
-    if not np.isfinite(schur_norm) or schur_norm > norm / np.sqrt(rtol):
+    if not math.isfinite(schur_norm) or schur_norm > norm / math.sqrt(rtol):
         return None, None
 
     # These two off-diagonal blocks consume rank even with a singular or
@@ -124,7 +125,7 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
         _, _, defect = _constraints(left, right, m, lv, rv, return_normwise=True)
         error = _float(_norm(left @ right - m))
         limit = best_error + (8 * _epsilon(m) * norm if gauge else 0.)
-        if np.isfinite(error) and defect <= tolerance and error <= limit:
+        if math.isfinite(error) and defect <= tolerance and error <= limit:
             best, best_error = (left, right), error
             return True
         return False
@@ -145,7 +146,7 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
         # Remove null factor channels, then seed available rank using free
         # residual rows. A zero/zero padding would trap alternating solves.
         u, s, vh, _ = _svd(left @ right)
-        rank = int(np.count_nonzero(_host_array(s) > rtol * _float(s[0])))
+        rank = _rank_above(s, rtol * s[0])
         rank = max(1, min(rank, max_bond))
         left, right = u[:, :rank] * s[:rank], vh[:rank]
         if rank < max_bond:
@@ -153,7 +154,8 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
             residual = residual - (residual @ qr) @ _dag(qr)
             _, _, rows, _ = _svd(residual, max_bond=min(max_bond - rank, min(m.shape)))
             rows = rows - (rows @ qr) @ _dag(qr)
-            left = _cat((left, _array_like(np.zeros((m.shape[0], rows.shape[0])), m)), 1)
+            padding = _zeros((m.shape[0], rows.shape[0]), like=m)
+            left = _cat((left, padding), 1)
             right = _cat((right, rows), 0)
         # Gauge changes and rank revelation must themselves pass the guard.
         accept(left, right, gauge=True)
@@ -162,7 +164,7 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
             previous_error = best_error
             # delta_L G=0 and Q_L^dagger delta_L=0, G=R Q_R.
             g = right @ qr
-            identity = _array_like(np.eye(right.shape[0]), m)
+            identity = _create_like("eye", right.shape[0], m)
             null = identity - g @ _pinv(g, rtol)
             residual = m - left @ right
             residual = residual - ql @ (_dag(ql) @ residual)

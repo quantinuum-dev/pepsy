@@ -783,7 +783,10 @@ def _install_torch_linalg_config(config):
             cpu_qr=config.cpu_qr,
             # Quimb's optional raw-block driver is the stabilized custom
             # split path even when the ordinary Autoray path is native.
-            svd_fallback=fallback if config.stabilized else "scipy_gesvd",
+            # Keep its automatic fallback, but honor any explicit policy.
+            svd_fallback=(
+                "scipy_gesvd" if config.svd_fallback == "auto" and not config.stabilized else fallback
+            ),
             qr_rank_policy=config.qr_rank_policy,
             qr_rank_tol_factor=config.qr_rank_tol_factor,
         )

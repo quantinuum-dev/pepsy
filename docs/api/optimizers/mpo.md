@@ -163,6 +163,7 @@ exactness guarantee for the entire untruncated circuit trajectory.
   MPO. Two-site RDMs share partial contractions across overlapping pairs.
   Measurement is opt-in and independent of preservation verification.
   Use `measure_errors=True` on `compress_dmt` and `apply_transfer_mpo`.
+  `apply_mpo_sandwich` measures these errors by default.
 - DMT is not an orthogonal projection. Norm-survival fidelity estimates become
   `None` after DMT until `set_mpo()` starts a new reference interval. Absolute
   norms, legacy norm proxies and historical ordinary norm events remain
@@ -236,6 +237,25 @@ undo an installed layout. Inspect `last_run_status`, `last_run_error`, and
 
 Use `finite_check` in new code. The retained `fit_finite_check` alias is
 resolved at the public call boundary; explicitly conflicting values raise.
+
+## Exact MPO sandwich followed by DMT
+
+```python
+rho, report = opt.apply_mpo_sandwich(U, regions=regions, return_report=True)
+```
+
+Pass a full open-boundary Quimb MPO `U` in the same storage order, with
+matching physical dimensions, backend, and device. Quimb attaches the two
+operator layers and contracts each site to form $U^\dagger\rho U$ exactly.
+Thin QR/LQ sets the center at site zero before the protected sweep visits
+every bond. The transient bond sizes can reach the input density bond times
+the square of the corresponding bond of `U`.
+
+The compression options match `compress_dmt`. By default the report measures
+peak and RMS RDM errors and the global Hilbert–Schmidt distance between the
+untruncated sandwich and the completed sweep. With `return_report=False`,
+retrieve the report through `opt.get_dmt_reports()`. The state and
+`info_c["cur_orthog"]` commit together after the sweep succeeds.
 
 ## Exact interval transfer maps
 

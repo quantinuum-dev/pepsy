@@ -325,6 +325,44 @@ def test_torch_refined_protected_observable_gradient():
     np.testing.assert_allclose(m.grad.detach().numpy(), expected, atol=2e-9)
 
 
+def test_torch_als_stays_native(monkeypatch):
+    torch = pytest.importorskip('torch')
+    from pepsy.backends import TorchLinalgConfig, linalg_torch
+
+    generator = torch.Generator().manual_seed(2)
+    m = torch.randn((10, 10), dtype=torch.complex128, generator=generator)
+    m[:2, :2] = torch.diag(torch.tensor([10., 2.], dtype=m.dtype))
+    v = torch.eye(10, dtype=m.dtype)[:, :2]
+
+    def reject_fallback(*args, **kwargs):
+        pytest.fail('Torch ALS left the native backend')
+
+    as_tensor = torch.as_tensor
+
+    def native_as_tensor(value, *args, **kwargs):
+        if isinstance(value, np.ndarray):
+            reject_fallback()
+        return as_tensor(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, 'numpy', reject_fallback)
+    monkeypatch.setattr(torch, 'from_numpy', reject_fallback)
+    monkeypatch.setattr(torch, 'as_tensor', native_as_tensor)
+    monkeypatch.setattr(linalg_torch, '_scipy_svd', reject_fallback)
+    policy = TorchLinalgConfig(svd_fallback='none', quimb_split_drivers=True, qr_rank_policy='native')
+    with policy.activated():
+        l, r, report = _split_scaled(
+            m, v, v, max_bond=6, cutoff=.8, cutoff_mode='rel', variant='density',
+            absorb='right', bond=0, diagnostics=True, truncation='optimized', max_refinement_sweeps=2,
+        )
+    assert report.refinement_sweeps > 0
+    assert l.shape[1] <= 6
+    assert l.device == r.device == m.device
+    assert l.dtype == r.dtype == m.dtype
+    defect = l @ r - m
+    torch.testing.assert_close(v.mH @ defect, torch.zeros_like(m[:2]), atol=2e-12, rtol=0)
+    torch.testing.assert_close(defect @ v, torch.zeros_like(m[:, :2]), atol=2e-12, rtol=0)
+
+
 @pytest.mark.parametrize('options', [{'truncation':'wrong'}, {'max_refinement_sweeps':-1},
                                     {'max_refinement_sweeps':True}, {'region_selection':'wrong'}])
 def test_options_fail_transactionally(options):

@@ -88,6 +88,11 @@ need not produce identical tensors across bases.
   **open chain**, with one tensor per site and uniform square local dimension
   $d$. Float32/64 and complex64/128 are supported. Native Symmray arrays and
   cyclic MPOs are explicitly rejected.
+- The sweep and optional alternating least-squares refinement keep their
+  numerical arrays on the input backend with a native linear algebra policy.
+  Rank decisions and reports read scalar values. For Torch,
+  `TorchLinalgConfig(svd_fallback="none")` disables the SciPy SVD fallback
+  in Quimb's registered split drivers.
 - `variant="density"` uses the connected-correlation construction and requires
   a numerically resolved nonzero trace. `variant="operator"` also supports
   traceless and non-Hermitian operators. Neither variant guarantees positivity

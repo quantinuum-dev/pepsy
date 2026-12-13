@@ -177,8 +177,16 @@ def _concatenate(values, axis):
     return ar.do("concatenate", tuple(values), axis)
 
 
+def _create_like(operation, size, like):
+    """Allocate directly on the reference backend with its dtype and device."""
+    if ar.infer_backend(like) == "cupy":
+        with like.device:
+            return ar.do(operation, size, like=like, dtype=like.dtype)
+    return getattr(ar.get_namespace(like), operation)(size)
+
+
 def _zeros(shape, *, like):
-    return _array_like(np.zeros(tuple(shape)), like)
+    return _create_like("zeros", tuple(shape), like)
 
 
 def _array_like(value, like):
