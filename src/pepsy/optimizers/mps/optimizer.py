@@ -1772,9 +1772,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         target_strategy,
     ):
         """Build an exact layered or materialized target for a sub-MPO event."""
-        start, stop = min(where), max(where)
         target = self._inherit_replay_array_kind(p.copy(), p)
-        target.canonicalize_((start, stop), info={})
 
         # Target representation and FIT initial guess are independent knobs:
         # the target must preserve the exact operator action, while the guess
@@ -1788,6 +1786,9 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             or submpo.isfermionic()
         )
         if target_strategy == "layered" and layered_supported:
+            # Replay already canonicalized p around this window. The copy has
+            # the same exterior gauges, so scanning it would only introduce
+            # one GPU synchronization per canonicality check.
             aligned_submpo = self._align_layered_submpo_tags(
                 submpo,
                 target,
@@ -1806,6 +1807,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                 "Symmray/fermionic data; use fit_target_strategy='auto' or 'mps'."
             )
 
+        target.canonicalize_((min(where), max(where)), info={})
         target.gate_with_submpo_(
             submpo,
             where=where,
@@ -1983,12 +1985,11 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         self._validate_canonical_boundary(self.p, self.mode)
         center = self.p.L // 2
         self.info_c = {}
-        # Backend tensors may be traced. Discovering isometries numerically
-        # requires Python boolean conversions; a full sweep is traceable and
-        # establishes the same authoritative center without that scan.
+        # A full sweep establishes the center without discovering isometries
+        # through Python booleans, which synchronize GPUs or break tracing.
         # Native charge blocks also cannot supply a dense ``eye(d)`` for
         # Quimb's scan: its identity needs explicit charge-index metadata.
-        cur_orthog = None if self.backend in ("jax", "torch", "symmray") else "calc"
+        cur_orthog = None if self.backend in ("jax", "torch", "cupy", "symmray") else "calc"
         self.p.canonicalize_([center], cur_orthog=cur_orthog, info=self.info_c)
         self._current_orthog(self.p)
 

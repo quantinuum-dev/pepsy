@@ -144,6 +144,57 @@ def test_window_copies_match_full_copies_for_batched_and_submpo_fit(monkeypatch)
         np.testing.assert_allclose(actual[3], expected[3], atol=1e-13)
 
 
+@pytest.mark.parametrize("span", [(0, 7), (2, 5)])
+def test_layered_submpo_fit_reuses_canonical_window(monkeypatch, span):
+    """The prepared target copy already has the exterior canonical gauges."""
+    p = _state()
+    sites = tuple(range(span[0], span[1] + 1))
+    mpo = qtn.MPO_product_operator([qu.pauli("X")] * len(sites), sites=sites, L=p.L)
+    target = p.gate_with_submpo(mpo, where=sites, method="lazy")
+    physical_inds = tuple(p.site_ind(site) for site in range(p.L))
+    expected = target.to_dense(physical_inds)
+    opt = py.MpsOptimizer(
+        p, [py.MpsOptimizer.submpo_event(mpo, sites)], chi=2, mode="dmrg",
+    )
+
+    def reject_scan(self):
+        raise AssertionError("Layered sub-MPO FIT rescanned the canonical window")
+
+    monkeypatch.setattr(qtn.MatrixProductState, "count_canonized", reject_scan)
+    fitted = opt.run(n_iter=2, fit_target_strategy="layered", fit_rtol=None)
+    np.testing.assert_allclose(fitted.to_dense(physical_inds), expected, atol=1e-10)
+
+
+@pytest.mark.parametrize("dtype, atol", [("complex64", 2e-5), ("complex128", 1e-10)])
+def test_cupy_fit_rank_growth_uses_explicit_canonicalization(monkeypatch, dtype, atol):
+    """Both initial and post-expansion gauges can be set without host scans."""
+    cp = pytest.importorskip("cupy")
+    try:
+        if not cp.cuda.runtime.getDeviceCount():
+            pytest.skip("CUDA unavailable")
+    except cp.cuda.runtime.CUDARuntimeError:
+        pytest.skip("CUDA unavailable")
+
+    p = _state()
+    sites = tuple(range(p.L))
+    mpo = qtn.MPO_product_operator([qu.pauli("X")] * p.L)
+    physical_inds = tuple(p.site_ind(site) for site in sites)
+    expected = p.gate_with_submpo(mpo, where=sites, method="lazy").to_dense(physical_inds)
+    for network in (p, mpo):
+        network.apply_to_arrays(lambda array: cp.asarray(array, dtype=dtype))
+
+    def reject_scan(self):
+        raise AssertionError("CuPy one-site FIT scanned the canonical window")
+
+    monkeypatch.setattr(qtn.MatrixProductState, "count_canonized", reject_scan)
+    opt = py.MpsOptimizer(
+        p, [py.MpsOptimizer.submpo_event(mpo, sites)], chi=4, mode="dmrg",
+    )
+    fitted = opt.run(n_iter=2, fit_init_strategy="guess-direct", fit_rtol=None)
+    assert all(isinstance(a, cp.ndarray) and a.dtype == dtype for a in fitted.arrays)
+    np.testing.assert_allclose(cp.asnumpy(fitted.to_dense(physical_inds)), expected, atol=atol)
+
+
 def test_failed_inplace_fit_restores_uncorrupted_mpo_fallback(monkeypatch):
     """An active-array write before failure must not contaminate rollback."""
     p = _state()
