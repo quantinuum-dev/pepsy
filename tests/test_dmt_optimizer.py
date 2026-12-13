@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 import quimb.tensor as qtn
 
-from _mps_test_helpers import _assert_canonical_center, _dense_qubit_rdm, _evolve_dense_qubits
+from _mps_test_helpers import _assert_canonical_center, _dense_operator_rdm, _dense_qubit_rdm, _evolve_dense_qubits
+from pepsy.operators import square_lattice_dmt_regions
 from pepsy.optimizers import DmtOptimizer, MpsOptimizer
 from pepsy.tensors import OneDMap
 
@@ -430,3 +431,66 @@ def test_dmt_density_mpo_gate_window_preserves_the_exterior_and_trace():
     dense = result.to_dense()
     np.testing.assert_allclose(dense, w @ rho.to_dense() @ w.conj().T, atol=2e-12)
     np.testing.assert_allclose(np.trace(dense), 1., atol=2e-12)
+
+
+@pytest.mark.parametrize("carry", [None, 1.])
+def test_dmt_density_mpo_single_site_replay(carry):
+    rho = qtn.MPO_product_operator([np.diag([.7, .3]).astype(np.complex64)])
+    opt = DmtOptimizer(rho, [("X", 0)], chi=1, center_site=0, dtype=None, mps_cumulative_fidelity=carry,
+                       solver="dmrg", n_steps=0, contraction_opt="greedy")
+    result, info = opt.run(reference_mode="direct", return_info=True)
+    assert result[0].data.dtype == np.complex64
+    assert info["center_site"] == 0
+    assert opt.mps_cumulative_fidelity == carry
+    np.testing.assert_allclose(result.to_dense(), np.diag([.3, .7]), atol=3e-7)
+
+
+@pytest.mark.parametrize("evolution", ["gate", "mpo"])
+def test_protected_dmt_seed_preserves_evolved_plaquettes_at_a_lossy_cap(evolution):
+    mapper = OneDMap(3, 2, mode="snake-row-major")
+    coordinates, _ = mapper.build()
+    regions = square_lattice_dmt_regions(3, 2, mapper=mapper)
+    assert regions == ((0, 1, 4, 5), (1, 2, 3, 4))
+    rng = np.random.default_rng(7)
+    factor = rng.normal(size=(64, 5)) + 1j * rng.normal(size=(64, 5))
+    rho = factor @ factor.conj().T
+    rho /= np.trace(rho)
+    state = qtn.MatrixProductOperator.from_dense(rho, dims=[2] * 6)
+    x, z = np.array([[0., 1.], [1., 0.]]), np.diag([1., -1.])
+    gate = np.cos(.19) * np.eye(4) + 1j * np.sin(.19) * np.kron(x, z)
+    w = _dense_unitary([(gate, (0, 5))], state.L)
+    evolved = w @ rho @ w.conj().T
+    gates = [(gate, (coordinates[0], coordinates[5]))] if evolution == "gate" else None
+    patches = tuple(tuple(coordinates[i] for i in region) for region in regions)
+    options = dict(
+        mode="gate-exact", mapper=mapper, patches=patches, initial_guess="dmt",
+        dmt_seed_options={"region_selection": "min_cover"},
+        solver="dmrg", n_steps=0, mps_cumulative_fidelity=None, contraction_opt="greedy",
+    )
+    fit = DmtOptimizer(state, gates, chi=32, **options)
+    run_options = {}
+    if evolution == "mpo":
+        run_options = dict(mpo=qtn.MatrixProductOperator.from_dense(w, dims=[2] * 6), global_target=state)
+    result, info = fit.run(return_info=True, **run_options)
+    dense = result.to_dense()
+    report = info["dmt_seed"]
+    assert report.check_regions
+    assert max(report.original_bond_dimensions) > 32
+    assert result.bond_sizes() == [4, 16, 32, 16, 4]
+    assert not report.preservation_errors
+    assert np.linalg.norm(dense - evolved) > .1
+    assert info["initial_density_error"] <= 2e-14
+    np.testing.assert_allclose(dense, dense.conj().T, atol=2e-12)
+    np.testing.assert_allclose(np.trace(dense), 1., atol=2e-12)
+    for region in regions:
+        np.testing.assert_allclose(_dense_operator_rdm(dense, region, 6), _dense_operator_rdm(evolved, region, 6),
+                                   atol=2e-12)
+    if evolution == "mpo":
+        assert info["global_target_source"] == "supplied_reference"
+        assert info["hilbert_schmidt_error"] == pytest.approx(np.linalg.norm(dense - rho)**2, abs=2e-12)
+        capped = DmtOptimizer(state, chi=24, **options)
+        previous = capped.p
+        with pytest.raises(ValueError, match="protected budget"):
+            capped.run(**run_options)
+        assert capped.p is previous
+        assert capped.info is None

@@ -459,7 +459,7 @@ def _trace_replica_loss(loss, params, data):
 
 def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches, refine_patches, optimize,
                 local_first, density_constrained, constraint_count, density_mpo, read_densities,
-                unpack_replica_target=None):
+                unpack_replica_target=None, *, target_dtype=None, replica_dtype=None, operator_dtypes=()):
     all_patches = patches + refine_patches
     n_local = len(patches)
     replica_plans = {}
@@ -491,9 +491,8 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         if density_mpo:
             # The layered target carries complex gate factors even though
             # the contracted Hermitian coefficients are real.
-            dtype = ar.get_dtype_name(target.network.tensors[0].data)
             candidate = candidate.copy()
-            candidate.apply_to_arrays(lambda array: ar.do("astype", array, dtype))
+            match_dtype(candidate, replica_dtype)
         fitted = _ReplicaWindows.from_state(candidate, active_patches, optimize, density_mpo=density_mpo)
         windows = tuple((fitted.window(patch), target.window(patch)) for patch in active_patches)
         # The difference of three purities loses small errors to cancellation.
@@ -514,17 +513,16 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         _, error, _ = patch_errors(candidate, patches, patch_data)
         return error
 
-    def match_dtype(candidate, target_params):
-        if density_mpo:
-            # Torch contractions require a common dtype. Optimized cores remain real.
-            dtype = ar.get_dtype_name(next(iter(target_params.values())))
-            candidate.apply_to_arrays(lambda array: ar.do("astype", array, dtype))
+    def match_dtype(candidate, dtype):
+        # Capture the dtype before tracing. Torch contractions need a common
+        # dtype even though the fit cores are real.
+        candidate.apply_to_arrays(lambda array: ar.do("astype", array, dtype))
 
-    def global_error(candidate, target, norm, target_norm, target_params):
+    def global_error(candidate, target, norm, target_norm):
         if density_mpo:
             trace, squared_norm = target_norm
             candidate_squared = _trace_normalized_overlap(candidate, candidate, norm, norm, optimize)
-            match_dtype(candidate, target_params)
+            match_dtype(candidate, target_dtype)
             overlap = _trace_normalized_overlap(target, candidate, trace, norm, optimize)
             error = squared_norm + candidate_squared - 2 * overlap
             return ar.do("clip", error, 0., None, like=error)
@@ -539,7 +537,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
 
     def measure(candidate, operator_params, norm, target_values, start, stop):
         if density_mpo and start < stop:
-            match_dtype(candidate, operator_params[start])
+            match_dtype(candidate, operator_dtypes[start])
         operators = tuple(qtn.unpack(arrays, skeleton) for arrays, skeleton in zip(
             operator_params[start:stop], operator_skeletons[start:stop],
         ))
@@ -554,7 +552,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         distance = 0.
         if target_skeleton is not None:
             target = qtn.unpack(target_params, target_skeleton)
-            distance = global_error(candidate, target, norm, target_norm, target_params)
+            distance = global_error(candidate, target, norm, target_norm)
         errors = measure(candidate, operator_params, norm, target_values, 0, len(operator_params))
         observable_error = sum(weight * error for weight, error in zip(weights, errors))
         terms = (distance, density_error, observable_error, norm, *errors[len(weights):])
@@ -571,7 +569,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         norm, score, _ = patch_errors(candidate, refine_patches, patch_data, start=n_local)
         if not refine_patches and target_skeleton is not None:
             target = qtn.unpack(target_params, target_skeleton)
-            score = global_weight * global_error(candidate, target, norm, target_norm, target_params)
+            score = global_weight * global_error(candidate, target, norm, target_norm)
         errors = measure(candidate, operator_params, norm, target_values, 0, len(weights))
         return score + sum(weight * error for weight, error in zip(weights, errors))
 

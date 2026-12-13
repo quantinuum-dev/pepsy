@@ -133,6 +133,37 @@ def _real_mpo_guess(guess, max_bond, optimize):
     )
 
 
+def _dmt_density_guess(target, max_bond, regions, optimize, options):
+    """Form the exact chain before applying protected truncation in real coordinates."""
+    from ..operators.mpo_dmt import _compress_hermitian_dmt_cores
+
+    if len({target.ind_size(ix) for ix in target.site_inds}) != 1:
+        raise ValueError("initial_guess='dmt' requires uniform local operator dimensions.")
+    if target.L == 1:
+        exact = target.copy()
+        exact.contract_tags_(exact.site_tag(0), optimize=optimize)
+    else:
+        exact = qtn.tensor_network_1d_compress(
+            target, method="direct", max_bond=None, cutoff=0., optimize=optimize,
+        )
+    exact.view_as_(qtn.MatrixProductState, L=target.L, cyclic=False,
+                   site_tag_id=target.site_tag_id, site_ind_id=target.site_ind_id)
+    if exact.exponent:
+        exact.distribute_exponent()
+    # For Hermitian targets the exact operator Schmidt ranks already suffice
+    # for real coordinates. Remove the complex gauge before the protected SVD.
+    real = _real_mpo_guess(exact, exact.max_bond() or 1, optimize)
+    cores = tuple(_site_array(real, i) for i in range(real.L))
+    cores, report = _compress_hermitian_dmt_cores(cores, max_bond=max_bond, regions=regions, **options)
+    if real.L == 1:
+        arrays = (cores[0][0, 0],)
+    else:
+        arrays = (cores[0][0], *cores[1:-1], cores[-1][:, 0])
+    guess = qtn.MatrixProductState(arrays, shape="lrp", site_tag_id=target.site_tag_id,
+                                   site_ind_id=target.site_ind_id)
+    return guess, report
+
+
 def _restore_mpo(vector, source, bases):
     """Expand the real fitted coefficients without increasing the MPO rank."""
     cores = []

@@ -22,6 +22,7 @@ from ...fitting._density_dmrg import _read_sweep_densities, _run_joint_sweeps
 from ...fitting._density_mpo import (
     _batched_qubit_mpo_densities,
     _density_window_transfers,
+    _dmt_density_guess,
     _operator_vectors,
     _rdm_coordinates,
     _real_mpo_guess,
@@ -528,6 +529,8 @@ class _DmtFit:
     selects ordinary FIT when a state target is available. ``fit_init_strategy``
     chooses ``'guess-zipup'`` or ``'guess-src'`` before the ``fit_sweeps``
     two-site passes. An explicit strategy selects the FIT initializer.
+    For a density MPO, ``initial_guess='dmt'`` uses protected SVD compression
+    on the configured patches. ``dmt_seed_options`` configures that sweep.
     Autodiff refines the tensors at fixed ranks against the cached targets. Weighted fits default
     to SciPy trust-NCG with up to 100 iterations. L-BFGS fits default to 500
     steps and ``complex128`` working precision. Use ``dtype=None`` to infer
@@ -593,7 +596,7 @@ class _DmtFit:
         refine_solver="auto",
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
         fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True, rdm_loss="auto", dtype="auto",
-        fixed_bond_layout=False,
+        fixed_bond_layout=False, dmt_seed_options=None,
     ):
         if rdm_loss not in ("auto", "dense", "scalar"):
             raise ValueError("rdm_loss must be 'auto', 'dense', or 'scalar'.")
@@ -631,13 +634,16 @@ class _DmtFit:
         self.local_slack = None if local_slack is None else _nonnegative(local_slack, "local_slack")
         if self.local_slack is not None and (not self.density_weight or self.patches == ()):
             raise ValueError("local_slack requires an active patch density loss.")
-        if initial_guess not in {None, "fit", "previous"}:
-            raise ValueError("initial_guess must be None, 'fit', or 'previous'.")
+        if initial_guess not in {None, "fit", "previous", "dmt"}:
+            raise ValueError("initial_guess must be None, 'fit', 'previous', or 'dmt'.")
+        if dmt_seed_options is not None and (initial_guess != "dmt" or not isinstance(dmt_seed_options, Mapping)):
+            raise ValueError("dmt_seed_options requires a mapping and initial_guess='dmt'.")
+        self.dmt_seed_options = dict(dmt_seed_options or {})
         if fit_init_strategy is not None:
             fit_init_strategy = str(fit_init_strategy).strip().lower().replace("_", "-")
             if fit_init_strategy not in {"guess-zipup", "guess-src"}:
                 raise ValueError("fit_init_strategy must be 'guess-zipup' or 'guess-src'.")
-            if initial_guess == "previous":
+            if initial_guess in {"previous", "dmt"}:
                 raise ValueError("fit_init_strategy requires the FIT initializer.")
             initial_guess = "fit"
         self.fit_init_strategy = fit_init_strategy or "guess-zipup"
@@ -896,6 +902,9 @@ class _DmtFit:
         if gate_mode is not None and gates is None:
             raise ValueError("gate_mode requires gates.")
         density_mpo = isinstance(state, qtn.MatrixProductOperator)
+        protected_seed = self.initial_guess == "dmt"
+        if protected_seed and (not density_mpo or gate_window is not None):
+            raise ValueError("initial_guess='dmt' requires a full-chain density MPO fit.")
         exact_gates = gate_mode == "gate-exact"
         batch_exact = exact_gates and gate_batching == "auto" and rdm_targets is None and gate_window is None
         if gate_batch_size is not None:
@@ -1141,9 +1150,9 @@ class _DmtFit:
         mps_replay = None
         try_mpo_replay = mps_cumulative_fidelity is not None and mps_cumulative_fidelity > mps_min_cumulative_fidelity
         defer_mpo_reference = try_mpo_replay and reference_max_bond is not None
-        needs_gate_state = global_enabled or implicit_expectations or self.initial_guess == "fit"
+        needs_gate_state = global_enabled or implicit_expectations or self.initial_guess in {"fit", "dmt"}
         layered_gates = scalar_circuit or (exact_gates and needs_gate_state)
-        if density_mpo and circuit_rdms and global_target is None:
+        if density_mpo and circuit_rdms and (global_target is None or protected_seed):
             layered_gates |= needs_gate_state
         if reference_max_bond is not None and not defer_mpo_reference:
             report_replay = reference_rdms and return_info
@@ -1160,12 +1169,12 @@ class _DmtFit:
                 state, gates, None, reference_check_max_bond, adjoint=adjoint, mode=reference_mode, return_info=False,
             )
         references = tuple(ref for ref in (global_target, comparison) if ref is not None)
-        # Keep a NumPy SRC guess on NumPy, including on Quimb versions whose
-        # randomized compressor cannot generate sketches on JAX.
-        numpy_src = input_backend == "numpy" and self.fit_init_strategy == "guess-src"
+        # Construct the protected seed on the input backend. Also retain
+        # NumPy for SRC on Quimb builds that generate sketches there.
+        numpy_seed = input_backend == "numpy" and (self.fit_init_strategy == "guess-src" or protected_seed)
         context, convert = _working_arrays(state, (state, *operators, *references),
                                            complex_required=density_mpo or explicit_local,
-                                           preserve_numpy=numpy_src or dmrg, dtype=self._fit_dtype())
+                                           preserve_numpy=numpy_seed or dmrg, dtype=self._fit_dtype())
         _ensure_dense_backend_dispatch(input_backend)
         with context:
             source = _prepare(state, convert)
@@ -1233,6 +1242,7 @@ class _DmtFit:
                         state, None, operators[0], reference_max_bond, adjoint=adjoint,
                         mode=reference_mode, return_info=False,
                     )
+            seed_target = target if protected_seed and (step is not None or layered_gates) else None
             replica_target = target if scalar_rdms and target_patches and (step is not None or density_mpo) else None
             replica_target_name = "evolution MPO local target" if step is not None else "scalar patch target"
             if rdm_targets is not None:
@@ -1284,6 +1294,17 @@ class _DmtFit:
                 if density_mpo:
                     comparison, _, _, _ = _operator_vectors(comparison, None, (), dimensions, convert)
                 _align_site_indices(comparison, target.site_ind_id)
+            if protected_seed:
+                from ...operators import complete_dmt_regions
+
+                # Keep the original paper policy for default chain triples.
+                regions = None
+                if self.patches is not None or self.lattice is not None or self.patch_size != 3 or refine_patches:
+                    regions = complete_dmt_regions(source.L, (), required=patches + refine_patches) or None
+                guess, seed_report = _dmt_density_guess(
+                    target if seed_target is None else seed_target,
+                    self.max_bond, regions, self.contraction_opt, self.dmt_seed_options,
+                )
             solver_context, to_solver, restore_arrays = nullcontext(), None, None
             first_solve = self.n_steps and (active_patches or measured or global_enabled)
             if input_backend == "cupy" and not dmrg and (first_solve or self.refine_steps):
@@ -1295,7 +1316,7 @@ class _DmtFit:
                     raise ValueError(f"solver={solver!r} requires a matching autodiff_backend.")
                 dtype = ar.get_dtype_name(target.tensors[0].data)
                 solver_context, to_solver, restore_arrays = _cupy_autodiff(autodiff_backend, dtype)
-            elif numpy_src and not dmrg and (first_solve or self.refine_steps):
+            elif numpy_seed and not dmrg and (first_solve or self.refine_steps):
                 import jax.numpy as jnp
 
                 solver_context = _jax_precision(ar.get_dtype_name(target.tensors[0].data))
@@ -1310,6 +1331,8 @@ class _DmtFit:
                                          rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
                                          dmrg_tolerances=dmrg_tolerances, reference_comparison=comparison,
                                          replica_target=replica_target, replica_target_name=replica_target_name)
+                if protected_seed:
+                    info["dmt_seed"] = seed_report
                 if restore_arrays is not None:
                     result.apply_to_arrays(restore_arrays)
             if density_mpo:
@@ -1385,7 +1408,7 @@ class _DmtFit:
         from ..mps.reference import _reference_overlap_fidelity
 
         guess = None
-        if mode == "direct":
+        if mode == "direct" and target.L > 1:
             guess = qtn.tensor_network_1d_compress(
                 target, method="direct", max_bond=fit.max_bond, cutoff=0., optimize=self.contraction_opt,
             )
@@ -1842,7 +1865,9 @@ class _DmtFit:
                 _, local = _trace_and_densities(target, tuple((i,) for i in range(target.L)), optimize)
                 guess = qtn.MPS_product_state(local, site_tag_id=target.site_tag_id,
                                               site_ind_id=target.site_ind_id)
-        if (self.fixed_bond_layout or self.warmup_sweeps) and not isinstance(guess, qtn.MatrixProductState):
+        if (center_site is not None or self.fixed_bond_layout or self.warmup_sweeps) and not isinstance(
+            guess, qtn.MatrixProductState,
+        ):
             guess.view_as_(qtn.MatrixProductState, L=target.L, cyclic=False,
                            site_tag_id=target.site_tag_id, site_ind_id=target.site_ind_id)
         if self.fixed_bond_layout:
@@ -2018,11 +2043,18 @@ class _DmtFit:
             read_densities = _norm_and_densities
         layout = (target_layout, backend, local_first, density_constrained, constraint_count, guess_layout,
                   read_densities)
+        density_dtypes = {}
+        if density_mpo:
+            density_dtypes["target_dtype"] = ar.get_dtype_name(target.tensors[0].data)
+            density_dtypes["operator_dtypes"] = tuple(ar.get_dtype_name(op.tensors[0].data) for op in operators)
+            if replica_target is not None:
+                density_dtypes["replica_dtype"] = ar.get_dtype_name(replica_target.tensors[0].data)
 
         def make_parts(shell):
             return _loss_parts(
                 shell, target_skeleton, operator_skeletons, patches, refine_patches, optimize, local_first,
                 density_constrained, constraint_count, density_mpo, read_densities, unpack_replica_target,
+                **density_dtypes,
             )
 
         cached = self._loss_layouts.get(layout)

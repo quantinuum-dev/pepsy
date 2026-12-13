@@ -13,6 +13,10 @@ patch versions remain compatible.
   control to density MPOs. Density replay uses normalized Hilbert–Schmidt
   fidelity and preserves unit trace.
 
+- **DmtOptimizer:** add the opt-in `initial_guess="dmt"` for full-chain
+  density MPO fits. The protected SVD seed preserves configured marginal
+  regions, including mapped 2D plaquettes, before variational fitting.
+
 - **DmtOptimizer:** add stateful gate-stream replay with the MpsOptimizer
   constructor and queue conventions. `mode="gate-exact"` adds a configurable
   gate-count limit per batch, exact layered global contractions, and

@@ -605,8 +605,8 @@ def test_density_fit_rejects_inconsistent_evolution_or_map():
         fit.run(state, gates=[], reference_max_bond=2, global_target=state)
     with pytest.raises(ValueError, match="same number of sites"):
         fit.run(qtn.MPS_computational_state("00"), gates=[])
-    with pytest.raises(TypeError, match="requires an open-boundary bosonic MatrixProductState"):
-        fit.run(qtn.MPO_identity(4), gates=[])
+    with pytest.raises(TypeError, match="requires an open-boundary bosonic MatrixProductOperator"):
+        fit.run(qtn.MPO_rand(4, 2, cyclic=True), gates=[])
     with pytest.raises(ValueError, match="outside the mapper"):
         fit.run(state, gates=[(np.eye(2), ((2, 0),))])
 

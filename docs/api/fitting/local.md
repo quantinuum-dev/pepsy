@@ -548,6 +548,10 @@ target must have positive trace. The returned MPO has unit trace and is
 Hermitian. Fixed-rank compression can produce negative eigenvalues.
 The local basis uses the corresponding complex precision for real MPO inputs.
 
+Set `initial_guess="dmt"` to initialize a full-chain density fit with the
+protected SVD. The configured patches determine the protected regions,
+including mapped 2D plaquettes. [Protected initialization](../optimizers/dmt.md#protected-dmt-initialization).
+
 ```python
 fit = DensityFit(
     max_bond=32,

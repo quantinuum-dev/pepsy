@@ -1371,6 +1371,26 @@ class _PauliDMTWorkspace:
             self.update_errors.extend(errors)
 
 
+def _compress_checked(workspace, original):
+    """Apply a protected sweep with an optional independent marginal check."""
+    trace_vector, regions = workspace.trace_vector, workspace.regions
+
+    def panels(cores):
+        if regions is None:
+            return _local_trace_data(cores, trace_vector)
+        return _region_trace_data(cores, regions, trace_vector)
+
+    before = panels(original) if workspace.check_regions else None
+    norm = _float(_norm(workspace.cores[workspace.center]))
+    workspace.compress_sweep()
+    if workspace.check_regions:
+        after = panels(workspace.cores)
+        if workspace.constraint_mode == "strict":
+            workspace.check_marginals(before, after, norm=norm)
+        else:
+            workspace.relative_density_error = _relative_density_defect(before, after)
+
+
 def _gate_transfer(gate, like, mode):
     """A local dimension-four superoperator; never embed it along the chain."""
     if mode not in {"conjugate", "heisenberg"}:
@@ -1409,18 +1429,7 @@ def compress_dmt(operator, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check,
     )
-    check_regions = workspace.check_regions
-    before = ((_local_trace_data(operator.to_pauli_cores(copy=False)) if workspace.regions is None
-               else _region_trace_data(operator.to_pauli_cores(copy=False), workspace.regions))
-              if check_regions else None)
-    norm = _float(_norm(workspace.cores[workspace.center]))
-    workspace.compress_sweep()
-    after = ((_local_trace_data(workspace.cores) if workspace.regions is None
-              else _region_trace_data(workspace.cores, workspace.regions)) if check_regions else None)
-    if constraint_mode == "strict" and check_regions:
-        workspace.check_marginals(before, after, norm=norm)
-    elif check_regions:
-        workspace.relative_density_error = _relative_density_defect(before, after)
+    _compress_checked(workspace, operator.to_pauli_cores(copy=False) if workspace.check_regions else None)
     return _finish(operator, workspace, inplace, return_report)
 
 

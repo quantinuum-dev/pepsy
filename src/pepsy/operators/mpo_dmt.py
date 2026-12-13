@@ -14,6 +14,7 @@ from ._pauli_dmt import (
     PauliDMTReport,
     _PauliDMTWorkspace,
     _ProtectedBudgetError,
+    _compress_checked,
     _epsilon,
     _float,
     _local_trace_data,
@@ -166,26 +167,34 @@ def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
         max_refinement_sweeps=max_refinement_sweeps, region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check)
-    check_regions, trace_vector = workspace.check_regions, workspace.trace_vector
-
-    def panels(values):
-        if workspace.regions is None:
-            return _local_trace_data(values, trace_vector)
-        return _region_trace_data(values, workspace.regions, trace_vector)
-
     # Extracted cores are owned; canonicalization replaced entries rather than
     # changing their arrays, so the original copy remains the exact reference.
-    before = panels(cores) if check_regions else None
-    norm = _float(_norm(workspace.cores[0]))
-    workspace.compress_sweep()
-    after = panels(workspace.cores) if check_regions else None
-    if constraint_mode == "strict" and check_regions:
-        workspace.check_marginals(before, after, norm=norm)
-    elif check_regions:
-        workspace.relative_density_error = _relative_density_defect(before, after)
+    _compress_checked(workspace, cores)
     report = _physical_report(workspace) if return_report or _retain_report(workspace) else None
     result = _write_workspace(mpo if inplace else mpo.copy(), workspace, report)
     return result, report, workspace
+
+
+def _compress_hermitian_dmt_cores(
+    cores, *, max_bond, regions, cutoff="auto", cutoff_mode="auto", truncation="paper",
+    max_refinement_sweeps=8, region_selection="smallest", constraint_mode="strict",
+    constraint_weight=100., check_regions=True, preservation_check="raise",
+):
+    """Compress real orthonormal Hermitian cores with identity at label zero."""
+    physical_dim = cores[0].shape[-1]
+    d = math.isqrt(physical_dim)
+    identity = np.zeros(physical_dim)
+    identity[0] = math.sqrt(d)
+    workspace = _PauliDMTWorkspace(
+        max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, variant="density",
+        diagnostics=True, trace_guard=True, regions=regions, _cores=cores,
+        _trace_vector=_array_like(identity, cores[0]), truncation=truncation,
+        max_refinement_sweeps=max_refinement_sweeps, region_selection=region_selection,
+        constraint_mode=constraint_mode, constraint_weight=constraint_weight,
+        check_regions=check_regions, preservation_check=preservation_check,
+    )
+    _compress_checked(workspace, cores)
+    return workspace.cores, workspace.report()
 
 
 def _physical_report(workspace):

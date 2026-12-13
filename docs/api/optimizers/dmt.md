@@ -120,5 +120,42 @@ See the [numerical fitting guide](../fitting/local.md#dmt-fitting-for-pure-mps-a
 for patch supports, observable penalties, hard bounds, solver settings,
 and dtype controls.
 
+## Protected DMT initialization
+
+Set `initial_guess="dmt"` to start a full-chain density MPO fit from the
+protected SVD of its target. The initializer uses the same sweep as
+[`compress_mpo_dmt`](../operators/mpo_dmt.md) in real Hermitian coordinates.
+By default it protects contiguous three-site windows. Configured `patches`,
+lattice patches, and refinement patches supply the protected regions,
+including nonconsecutive sites of a mapped plaquette. [White et al., Section III](https://arxiv.org/pdf/1707.01506)
+
+```python
+from pepsy.operators import square_lattice_dmt_regions
+from pepsy.optimizers import DmtOptimizer
+from pepsy.tensors import OneDMap
+
+mapper = OneDMap(3, 2, mode="snake-row-major")
+plaquettes = square_lattice_dmt_regions(3, 2, mapper=mapper)
+opt = DmtOptimizer(
+    rho, chi=32, mapper=mapper, patches=plaquettes, initial_guess="dmt",
+    dmt_seed_options={"region_selection": "min_cover"},
+    mps_cumulative_fidelity=None,
+)
+rho_fit, info = opt.run(mpo=W, return_info=True)
+```
+
+With an evolution MPO and a separate `global_target`, the sweep protects
+the marginals of the evolved state. The global fit still uses its supplied
+reference. `info["dmt_seed"]` reports the protected sweep and
+`info["initial_density_error"]` measures the seed against the fit's patch
+targets. Later updates follow the configured loss and constraints.
+
+`dmt_seed_options` accepts the protected sweep's cutoff, truncation, region
+selection, constraint, and verification settings. Strict protection raises
+when the protected budget exceeds `chi`. The initializer assembles the
+target at its uncapped ranks before that sweep. Set
+`dmt_seed_options={"constraint_mode": "relaxed"}` to allow local marginal
+error when the cap is too small.
+
 Existing stateless calls to `pepsy.fitting.DensityFit(chi).run(state, ...)`
 use the same numerical fit.
