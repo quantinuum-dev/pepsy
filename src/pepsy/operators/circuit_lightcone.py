@@ -162,6 +162,27 @@ def _convert_gate(gate, backend, convert):
     return convert(gate)
 
 
+def _density_gate_factors(gates, site_tag_id):
+    """Factor each unitary in chain order while keeping ket and bra separate."""
+    for array, sites in gates:
+        width = len(sites)
+        order = tuple(sorted(range(width), key=sites.__getitem__))
+        sites = tuple(sites[i] for i in order)
+        factors = qtn.MatrixProductOperator.from_dense(
+            ar.do("transpose", array, order + tuple(i + width for i in order)),
+            dims=(2,) * width, sites=sites, site_tag_id=site_tag_id, method="qr",
+        )
+        inner = tuple(factors.lower_ind(i) for i in sites)
+        outer = tuple(factors.upper_ind(i) for i in sites)
+        yield sites, factors, factors.conj(mangle_inner=True), inner, outer
+
+
+def _apply_density_gate(target, gate):
+    sites, ket, bra, inner, outer = gate
+    target.gate_inds_with_tn_(tuple(target.upper_ind(i) for i in sites), ket, inner, outer)
+    target.gate_inds_with_tn_(tuple(target.lower_ind(i) for i in sites), bra, inner, outer)
+
+
 def _is_diagonal_gate(gate):
     # Cancellation and reordering require exact zeros, even for gates with
     # off-diagonal entries smaller than the unitarity tolerance.
@@ -187,12 +208,12 @@ class CircuitLightCone:
     propagation skips diagonal gates when their sites carry only diagonal
     factors of the patch observable.
 
-    Calls accept dense NumPy, Torch, JAX or CuPy open-boundary MPSs and return
+    Calls accept dense NumPy, Torch, JAX or CuPy open-boundary MPSs and density MPOs and return
     RDMs on the same backend/device, using the state's working precision.
     Gates are checked and snapshotted on their input backend. Use the same
     backend for gates and state to keep all numerical contractions on device.
-    Ket and bra MPS layers remain separate; no density MPO or evolved MPS is
-    formed. Contraction expressions are reused across matching layouts while
+    Gate layers remain separate from the input tensors. Contraction expressions
+    are reused across matching layouts while
     all state-dependent numerical operands are refreshed at each call.
     The default path search uses 256 Cotengra random-greedy trials and subtree
     refinement per layout. It stores paths under the user cache directory.
@@ -267,11 +288,17 @@ class CircuitLightCone:
         return self._contractions.contract(inputs, output, arrays, costs)
 
     def __call__(self, state):
-        """Evaluate fixed circuit RDMs from the current input MPS."""
-        if (not isinstance(state, qtn.MatrixProductState) or state.L != self.n_sites
-                or state.cyclic or state.isfermionic() or state.num_tensors != state.L
-                or any(state.phys_dim(i) != 2 for i in range(state.L))):
-            raise TypeError("CircuitLightCone requires a matching open-boundary bosonic qubit MPS.")
+        """Evaluate fixed circuit RDMs from the current input state."""
+        density_mpo = isinstance(state, qtn.MatrixProductOperator)
+        if (not isinstance(state, (qtn.MatrixProductState, qtn.MatrixProductOperator))
+                or state.L != self.n_sites or state.cyclic or state.isfermionic() or state.num_tensors != state.L):
+            raise TypeError("CircuitLightCone requires a matching open-boundary bosonic qubit MPS or density MPO.")
+        legs = ("upper", "lower") if density_mpo else ()
+        dims = (state.phys_dim(i, which=leg) for i in range(state.L) for leg in legs) if density_mpo else (
+            state.phys_dim(i) for i in range(state.L)
+        )
+        if any(dim != 2 for dim in dims):
+            raise TypeError("CircuitLightCone requires qubit physical dimensions.")
         complex_required = any("complex" in ar.get_dtype_name(gate) for gate, _ in self._gates)
         with _dense_backend_arrays((tensor.data for tensor in state), complex_required=complex_required) as prepared:
             arrays, convert, tolerance = prepared
@@ -279,7 +306,31 @@ class CircuitLightCone:
             iterator = iter(arrays)
             source.apply_to_arrays(lambda _: next(iterator))
             source.exponent = 0.
-            return self._evaluate(source, convert, tolerance)
+            return self._evaluate_mpo(source, convert, tolerance) if density_mpo else self._evaluate(
+                source, convert, tolerance,
+            )
+
+    def _evaluate_mpo(self, source, convert, tolerance):
+        backend = ar.infer_backend(source.tensors[0].data)
+        gates = tuple(_density_gate_factors(
+            ((_convert_gate(gate, backend, convert), sites) for gate, sites in self._gates), source.site_tag_id,
+        ))
+        costs, result = [], {}
+        trace = self._contract(source.reindex(dict(zip(source.lower_inds, source.upper_inds))), costs).reshape(())
+        valid = _positive_real_condition(trace, tolerance)
+        for patch, selected in zip(self.patches, self._cones):
+            target = source.copy()
+            for index in selected:
+                _apply_density_gate(target, gates[index])
+            target.reindex_({target.lower_ind(i): target.upper_ind(i) for i in range(source.L) if i not in patch})
+            output = tuple(target.upper_ind(i) for i in patch) + tuple(target.lower_ind(i) for i in patch)
+            size = 2 ** len(patch)
+            result[patch], panel_valid = _normalized_rdm(self._contract(target, costs, output).reshape(size, size),
+                                                         tolerance)
+            valid = valid & panel_valid
+        _check_backend_condition(valid, "The input density MPO and light-cone RDMs must have finite positive traces.")
+        self._contractions.record(costs)
+        return result
 
     def _evaluate(self, source, convert, tolerance):
         backend = ar.infer_backend(source.tensors[0].data)

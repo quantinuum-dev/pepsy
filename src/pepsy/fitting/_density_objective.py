@@ -70,19 +70,42 @@ class _ReplicaWindows:
         self.layer_tags = layer_tags
 
     @classmethod
-    def from_state(cls, state, patches, optimize):
-        layer_tags = (qtn.rand_uuid(), qtn.rand_uuid())
-        network = state.make_norm(mangle_append=True, layer_tags=layer_tags)
-        left, right, norm = _window_environments(network, patches, optimize)
+    def from_state(cls, state, patches, optimize, *, density_mpo=False):
+        if density_mpo:
+            layer_tags = None
+            network = state
+            traced = state.isel(dict.fromkeys(state.site_inds, 0))
+            left, right, identity = _window_environments(traced, patches, optimize)
+            norm = identity * prod(sqrt(sqrt(state.ind_size(ix))) for ix in state.site_inds)
+        else:
+            layer_tags = (qtn.rand_uuid(), qtn.rand_uuid())
+            network = state.make_norm(mangle_append=True, layer_tags=layer_tags)
+            left, right, norm = _window_environments(network, patches, optimize)
         starts, stops = sorted(set(map(min, patches))), sorted(set(map(max, patches)))
         return cls(network, {i: left[i] for i in starts if i},
                    {i: right[i] for i in stops if i < state.L - 1}, norm, state.site_inds, layer_tags)
 
     def window(self, patch):
         start, stop = min(patch), max(patch)
-        ket_tag, bra_tag = self.layer_tags
         tags = self.network.site_tags[start:stop + 1]
         window = self.network.select(tags, which="any", virtual=False)
+        physical = tuple(self.site_inds[i] for i in patch)
+        if self.layer_tags is None:
+            # Retain the Hermitian coefficient ports of the patch. In the
+            # exterior, tracing selects each normalized identity coordinate.
+            kept = set(patch)
+            window.isel_({self.site_inds[i]: 0 for i in range(start, stop + 1) if i not in kept})
+            factor = prod(sqrt(sqrt(self.network.ind_size(ix)))
+                          for i, ix in enumerate(self.site_inds) if i not in kept)
+            core = window.select_tensors(tags[0])[0]
+            core.modify(data=core.data * (factor / self.norm))
+            if start:
+                window |= self.left[start]
+            if stop in self.right:
+                window |= self.right[stop]
+            return window, physical, None
+
+        ket_tag, bra_tag = self.layer_tags
         # Normalize each copy before contracting its second moment.
         if start:
             exterior = self.left[start].copy()
@@ -95,7 +118,7 @@ class _ReplicaWindows:
                 tensor.modify(data=tensor.data / scale)
         if stop in self.right:
             window |= self.right[stop]
-        return window, tuple(self.site_inds[i] for i in patch), bra_tag
+        return window, physical, bra_tag
 
     def pack(self):
         # Only the layout lives in the cached loss. Every fit supplies its
@@ -118,6 +141,12 @@ def _swap_replica_windows(first, second):
     """Join the physical ports of two patch networks for a product trace."""
     a, a_physical, a_bra = first
     b, b_physical, b_bra = second
+    if a_bra is None:
+        # A Hilbert–Schmidt product in Hermitian coordinates joins just the
+        # coefficient ports. All virtual and traced indices stay independent.
+        fresh = {ix: qtn.rand_uuid() for ix in b.ind_map}
+        fresh.update(zip(b_physical, a_physical))
+        return a, b.reindex(fresh)
     fresh = {ix: qtn.rand_uuid() for ix in b.ind_map}
     a = a.copy()
     b = b.reindex(fresh)
@@ -259,6 +288,8 @@ def _patch_residual_squared(first, second, optimize):
     """Subtract normalized patch blocks before squaring to resolve small errors."""
     def opened(window):
         network, ket_inds, bra_tag = window
+        if bra_tag is None:
+            return network, ket_inds
         bra_inds = tuple(qtn.rand_uuid() for _ in ket_inds)
         network = network.copy()
         network.select(bra_tag).reindex_(dict(zip(ket_inds, bra_inds)))
@@ -444,7 +475,12 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
 
         target_arrays, target_norm, purities = target_data
         target = unpack_replica_target(target_arrays, target_norm)
-        fitted = _ReplicaWindows.from_state(candidate, active_patches, optimize)
+        if density_mpo:
+            # The layered target carries complex gate factors even though
+            # the contracted Hermitian coefficients are real.
+            dtype = ar.get_dtype_name(target.network.tensors[0].data)
+            candidate = candidate.astype(dtype)
+        fitted = _ReplicaWindows.from_state(candidate, active_patches, optimize, density_mpo=density_mpo)
         windows = tuple((fitted.window(patch), target.window(patch)) for patch in active_patches)
         # The difference of three purities loses small errors to cancellation.
         # Resolve the short patches used by hard or RDM-first bounds directly.

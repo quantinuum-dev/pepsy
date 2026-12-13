@@ -1,7 +1,7 @@
 # DmtOptimizer
 
-`DmtOptimizer` replays a unitary gate stream on an open qubit MPS while
-fitting patch density matrices and the global state at a fixed bond cap.
+`DmtOptimizer` replays a unitary gate stream on an open qubit MPS or density
+MPO while fitting patch density matrices and the global state at a bond cap.
 Its constructor and queue follow [MpsOptimizer](mps.md).
 
 ```python
@@ -35,44 +35,47 @@ stream in reverse order.
 
 ### DMRG handoff
 
-Batched runs start by replaying individual gates with `MpsOptimizer` in
-`dmrg` mode at `chi`. The optimizer tracks the product of the retained
-fidelities across calls. A trial at or below `0.9995` is rejected. The
-selected DMT mode retries that gate from the last accepted MPS and fits
-the rest of the stream. Subsequent runs keep using DMT.
+Batched runs start with capped DMRG replay at `chi`. MPS replay uses
+`MpsOptimizer`. Density MPO replay uses three one-site sweeps in Hermitian
+coordinates and measures squared normalized Hilbert–Schmidt overlap. The
+optimizer tracks the product of retained fidelities across gate and
+evolution-MPO calls. A trial at or below `0.9995` is rejected. The selected
+DMT mode retries from the last accepted state and fits the rest of the
+stream. Subsequent runs keep using DMT.
 
 Use `mps_min_cumulative_fidelity` to change the handoff threshold. Set
 `mps_min_local_fidelity` to impose a separate per-gate floor. Use
 `mps_cumulative_fidelity=None` to start in DMT. Whole-block gate fits and
 fits with explicit targets or hard bounds start in DMT. A gate stream
-whose input already exceeds `chi` also starts in DMT. The accepted DMRG
-prefix and any triggering trial are reported in `info["mps_replay"]`.
+whose input already exceeds `chi` also starts in DMT. The existing
+`mps_*` fidelity options and `info["mps_replay"]` apply to both state
+representations.
 [Fidelity-gated replay](../fitting/local.md#fidelity-gated-mps-replay).
 
 | DMT mode after handoff | Batch policy | Fit targets |
 | --- | --- | --- |
-| `gate-compressed` (default) | Adaptive batches sized by capped replay fidelity | An MPS reference built at a separate replay cap |
+| `gate-compressed` (default) | Adaptive batches sized by capped replay fidelity | A state reference built at a separate replay cap |
 | `gate-exact` | Consecutive batches of at most `gate_batch_size`, default 8 | Exact layered global contraction and patch lightcones |
 
-Each batch starts from the preceding fitted MPS. `gate_batching="whole"`
+Each batch starts from the preceding fitted state. `gate_batching="whole"`
 fits once. Per-batch losses and gate indices are in `info["batches"]` for
 batched runs. Use `set_mode(mode)` or `run(mode=mode)` to switch policies.
 [Exact and adaptive batch options](../fitting/local.md#exact-gate-targets).
 
 ## Canonical RDM updates
 
-After the handoff, each full-chain MPS fit starts and ends in mixed canonical
-form with a normalized center. The center defaults to `L // 2`. Set
+After the handoff, full-chain fits start and end in mixed canonical form.
+Normalization lives on the center tensor. An MPS uses unit norm and a density
+MPO uses unit trace. The center defaults to `L // 2`. Set
 `center_site=i` on the optimizer to use the same zero-based site each time,
 or pass it to `run()` to override one call. A gate window uses its own
 midpoint when no center is supplied and requires the selected center to lie
 inside the window.
 
-The default RDM layout fixes tensor order, axis order, and bond dimensions
-at the physical bounds capped by `chi`. Startup replay keeps its native
-ranks by default. Use `fixed_bond_layout=False` to let the RDM candidate
-use its existing feasible ranks. The layout is independent of the solver.
-The same center selection applies with either bond layout.
+MPS RDM fits default to a fixed layout. Use `fixed_bond_layout=True` to
+opt in for density MPOs, whose physical operator dimensions determine the
+rank bounds. Startup replay keeps its native ranks by default. The layout
+and center selection are independent of the solver.
 SciPy is the fit default. JAX and Torch L-BFGS can update all cores jointly
 before restoring the gauge. Select `solver="dmrg"` to move the center during
 optional one-site sweeps. [One-site sweep objective](../fitting/local.md#joint-dmrg-style-sweeps).
@@ -96,9 +99,24 @@ the layered `W @ psi` target. The first trial that reaches the floor is
 retried from the incoming MPS with RDM fitting. A `reference_max_bond` cap
 applies to the global reference used by that fit.
 
+For a density MPO state, `W` acts by conjugation. The fit returns a
+trace-one Hermitian MPO and reports squared Hilbert–Schmidt error as
+`info["hilbert_schmidt_error"]`. An accepted replay trial reports
+`info["hilbert_schmidt_fidelity"]`. For gate batches and explicit MPO steps,
+the scalar loss contracts patch inner products in the local Hermitian
+basis. For an exact gate batch, request `rdm_loss="scalar"` to use the
+full layered gate target for these contractions. The default exact-batch
+path uses patch light cones to build RDM targets.
+
+Use `opt.run(gate_window="touching")` to fit only the chain interval spanned
+by the gates and score patches that touch it. Use `gate_window="all"` to
+score every configured patch. This weighted RDM fit uses explicit patch
+targets and keeps the exterior fixed in the window gauge.
+
 For a separately prepared state, call `opt.fit_step(state, ...)` to fit
-without updating `opt.p`. Use `opt.tdvp_step(state, hamiltonian, dt)` for
-an explicit TDVP step. See the [numerical fitting guide](../fitting/local.md#densityfit-for-pure-mps-and-density-mpos)
+without updating `opt.p`. For a pure MPS, call
+`opt.tdvp_step(state, hamiltonian, dt)` for an explicit TDVP step.
+See the [numerical fitting guide](../fitting/local.md#dmt-fitting-for-pure-mps-and-density-mpos)
 for patch supports, observable penalties, hard bounds, solver settings,
 and dtype controls.
 

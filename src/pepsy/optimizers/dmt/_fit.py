@@ -21,6 +21,7 @@ from ...backends.convert import to_float
 from ...fitting._density_dmrg import _read_sweep_densities, _run_joint_sweeps
 from ...fitting._density_mpo import (
     _batched_qubit_mpo_densities,
+    _density_window_transfers,
     _operator_vectors,
     _rdm_coordinates,
     _real_mpo_guess,
@@ -62,20 +63,26 @@ def _validate_center_site(site, length):
     if site is not None:
         site = normalize_integer(site, name="center_site")
         if not 0 <= site < length:
-            raise ValueError("center_site must be a site in the MPS chain.")
+            raise ValueError("center_site must be a site in the chain.")
     return site
 
 
-def _reference_accuracy(target, target_norm, densities, patches, comparison, read_densities, optimize):
+def _reference_accuracy(target, target_norm, densities, patches, comparison, read_densities, optimize, *, density_mpo):
     """Measure how much the fit targets change at a larger replay cap."""
     panels = dict(zip(patches, densities))
     check_norm, check_panels = read_densities(comparison, tuple(panels), optimize)
-    check_norm = _validate_target_normalization(check_norm, False, "larger MPS reference")
-    overlap = target.make_overlap(comparison, layer_tags=None).contract(all, optimize=optimize)
-    amplitude = to_float(abs(overlap)) / sqrt(target_norm) / sqrt(check_norm)
+    check_norm = _validate_target_normalization(check_norm, density_mpo, "larger replay reference")
+    if density_mpo:
+        from ...tensors.observables import tn_fidelity
+
+        fidelity = to_float(tn_fidelity(target, comparison, contraction_opt=optimize))
+    else:
+        overlap = target.make_overlap(comparison, layer_tags=None).contract(all, optimize=optimize)
+        amplitude = to_float(abs(overlap)) / sqrt(target_norm) / sqrt(check_norm)
+        fidelity = amplitude**2
     errors = tuple(_square_norm(a - b) for a, b in zip(panels.values(), check_panels))
     report = {
-        "infidelity": max(0., 1. - amplitude**2),
+        "infidelity": max(0., 1. - fidelity),
         "reference_bond": target.max_bond() or 1,
         "check_bond": comparison.max_bond() or 1,
         "density_error": None,
@@ -548,10 +555,10 @@ class _DmtFit:
     Dense full-chain MPS readouts share partial left and right contractions
     across the candidate's patch RDMs. Set ``reuse_rdm_environments=False``
     to contract those matrices independently.
-    The default ``rdm_loss='auto'`` uses scalar patch contractions for MPS
-    fits with an evolution MPO or shared MPS reference and
-    ``warmup_sweeps=0``. The soft Frobenius loss uses two copies of each
-    state. Patches with an error bound use sliced, normalized residuals.
+    The default ``rdm_loss='auto'`` uses scalar patch contractions with
+    tensor-network targets and ``warmup_sweeps=0``. The soft Frobenius loss
+    uses two copies of each state. Patches with an error bound use sliced,
+    normalized residuals.
     Use ``rdm_loss='dense'`` for matrix readouts or ``rdm_loss='scalar'``
     to require tensor-network patch losses.
     ``global_weight`` scales global agreement; zero omits its contractions
@@ -575,6 +582,7 @@ class _DmtFit:
     # both objectives, normalization, solver dispatch, and layout caching.
     _read_mps_densities = staticmethod(_norm_and_densities)
     _center_on_last_gate = True
+    _center_density_mpo = False
 
     def __init__(
         self, max_bond, *, patches=None, patch_size=3, density_weight=1.0,
@@ -822,11 +830,11 @@ class _DmtFit:
         ``gate_mode="gate-exact"`` uses consecutive batches of at most
         ``gate_batch_size`` gates (eight by default). Each batch reads patch
         RDMs from backward light cones and contracts its full gate layer for
-        the global overlap and automatic MPO expectations. The fitted MPS
+        the global overlap and automatic MPO expectations. The fitted state
         becomes the input to the next batch. ``gate_mode="gate-compressed"``
         selects the default fidelity-based replay policy.
 
-        Start optional MPS replay with ``mps_cumulative_fidelity=1.`` and
+        Start optional fidelity-gated replay with ``mps_cumulative_fidelity=1.`` and
         carry the returned value across steps. A supplied evolution MPO uses
         an SRC guess and three one-site DMRG sweeps at ``max_bond``. Accept
         that state when its normalized overlap with the layered MPO target
@@ -834,17 +842,18 @@ class _DmtFit:
         stays above the cumulative threshold. A rejected trial falls back
         to the DMT fit from the original input and returns ``None`` for the
         cumulative value. Batched gate lists use the same thresholds.
+        Density MPO fidelity is the squared normalized Hilbert–Schmidt overlap.
 
         Set ``gate_batching="whole"`` to fit once after the gate list.
         ``reference_rdms=False`` uses exact circuit patch targets.
         On the compressed path, exact patch targets, external targets, fixed
         windows, and larger-cap checks select whole-block fitting by default.
         Supplying ``rdm_targets`` also selects a whole-block exact fit.
-        ``reference_max_bond`` builds a compressed global MPS reference from
+        ``reference_max_bond`` builds a compressed global state reference from
         the supplied evolution and is an alternative to ``global_target``.
         Gate reference replay defaults to one-site DMRG with ``"guess-src"``.
 
-        A whole-block gate fit uses one shared MPS reference by default
+        A whole-block gate fit uses one shared state reference by default
         when it builds its own targets. ``reference_rdms=True`` explicitly
         selects that reference, capped at four times ``max_bond`` by default.
         ``reference_mode`` can select
@@ -852,9 +861,9 @@ class _DmtFit:
         ``return_info=True``, the shared reference path includes replay
         compression fidelities in ``info["reference_replay"]``.
         Set ``reference_check_max_bond`` above the replay cap to build a
-        comparison MPS with the same gates and report their overlap and
+        comparison with the same gates and report their overlap and
         patch errors in ``info["reference_accuracy"]``. The comparison
-        measures sensitivity to the cap, with the original MPS as the target.
+        measures sensitivity to the cap using the same incoming state.
 
         ``rdm_targets`` maps the configured short and refinement patches to
         normalized density matrices in each patch's declared site order.
@@ -867,10 +876,11 @@ class _DmtFit:
         Set ``gate_window="touching"`` to optimize only the chain interval
         spanning a gate batch and use patches that intersect that interval.
         ``gate_window="all"`` uses the same frozen exterior and retains all
-        configured patches. This RDM-only MPS mode uses the gradient solver
+        configured patches. This RDM-only mode uses the gradient solver
         with fixed window ranks and cached exterior contractions.
 
-        The MPS starts and ends each joint solve in mixed canonical form.
+        With a selected center, the state starts and ends each joint solve
+        in mixed canonical form.
         ``center_site`` selects its zero-based chain site. ``DmtOptimizer``
         and fixed layouts default to the midpoint of the chain or active
         gate window. With variable bonds, ``DensityFit`` defaults to the
@@ -885,8 +895,9 @@ class _DmtFit:
             raise ValueError("gate_mode must be 'gate-exact' or 'gate-compressed'.")
         if gate_mode is not None and gates is None:
             raise ValueError("gate_mode requires gates.")
+        density_mpo = isinstance(state, qtn.MatrixProductOperator)
         exact_gates = gate_mode == "gate-exact"
-        batch_exact = exact_gates and gate_batching == "auto" and rdm_targets is None
+        batch_exact = exact_gates and gate_batching == "auto" and rdm_targets is None and gate_window is None
         if gate_batch_size is not None:
             if not batch_exact:
                 raise ValueError("gate_batch_size requires gate_mode='gate-exact', gate_batching='auto', "
@@ -898,10 +909,11 @@ class _DmtFit:
             if gate_batching == "adaptive":
                 raise ValueError("gate-exact uses gate_batching='auto' for sized batches or 'whole' for one fit.")
             if reference_rdms or any(value is not None for value in (
-                reference_max_bond, reference_mode, reference_check_max_bond, global_target, gate_window,
+                reference_max_bond, reference_mode, reference_check_max_bond, global_target,
+                None if density_mpo else gate_window,
             )):
                 raise ValueError("gate-exact builds its own layered target and cannot use compressed references, "
-                                 "global_target, or gate_window.")
+                                 "global_target, or MPS gate windows.")
             reference_rdms = False
         mps_cumulative_fidelity, mps_min_local_fidelity, mps_min_cumulative_fidelity = _mps_replay_thresholds(
             mps_cumulative_fidelity, mps_min_local_fidelity, mps_min_cumulative_fidelity,
@@ -972,26 +984,24 @@ class _DmtFit:
             if not reference_rdms or not return_info or reference_check_max_bond <= reference_max_bond:
                 raise ValueError("reference_check_max_bond must exceed the reference cap and requires "
                                  "reference_rdms=True and return_info=True.")
-        density_mpo = isinstance(state, qtn.MatrixProductOperator)
         _validate_network(state, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState)
-        if mps_cumulative_fidelity is not None and (density_mpo or self.density_tolerance is not None
-                                                    or self.expectation_constraints):
-            raise ValueError("MPS replay requires a pure MPS fit without explicit hard bounds.")
-        if density_mpo and center_site is not None:
-            raise ValueError("center_site requires a pure MPS input.")
+        if mps_cumulative_fidelity is not None and (self.density_tolerance is not None or self.expectation_constraints):
+            raise ValueError("Fidelity-gated replay requires a fit without explicit hard bounds.")
         center_site = _validate_center_site(center_site, state.L)
         input_backend = ar.infer_backend(state.tensors[0].data)
         solver = self.solver
         dmrg = isinstance(solver, str) and solver.strip().lower() == "dmrg"
-        scalar_eligible = not (density_mpo or self.warmup_sweeps or rdm_targets is not None)
+        scalar_eligible = not (self.warmup_sweeps or rdm_targets is not None)
         shared_reference = reference_rdms or (gates is None and global_target is not None)
-        scalar_target = mpo is not None or shared_reference
+        scalar_target = mpo is not None or shared_reference or (
+            density_mpo and (gates is None or gate_window is None and self.rdm_loss == "scalar")
+        )
         scalar_rdms = self.rdm_loss == "scalar" or (
             self.rdm_loss == "auto" and scalar_eligible and scalar_target and reference_check_max_bond is None
         )
         if self.rdm_loss == "scalar":
             if not scalar_eligible:
-                raise ValueError("rdm_loss='scalar' requires an MPS, warmup_sweeps=0, and tensor-network targets.")
+                raise ValueError("rdm_loss='scalar' requires warmup_sweeps=0 and tensor-network targets.")
             if not scalar_target:
                 raise ValueError("rdm_loss='scalar' requires an evolution MPO or a shared MPS reference.")
             if reference_check_max_bond is not None:
@@ -1013,8 +1023,6 @@ class _DmtFit:
             raise ValueError("Use an input state on the requested autodiff backend, or a CuPy state.")
         if self._coordinate_to_site is not None and state.L != len(self._coordinate_to_site):
             raise ValueError("The mapper and state must have the same number of sites.")
-        if density_mpo and (gates is not None or reference_max_bond is not None):
-            raise TypeError("Gate lists and compressed reference construction require an MPS input.")
         if density_mpo:
             dimensions = tuple(state.phys_dim(i, which="upper") for i in range(state.L))
             if dimensions != tuple(state.phys_dim(i, which="lower") for i in range(state.L)):
@@ -1022,7 +1030,7 @@ class _DmtFit:
         else:
             dimensions = tuple(state.phys_dim(i) for i in range(state.L))
         if gates is not None and any(d != 2 for d in dimensions):
-            raise TypeError("Gate lists require a qubit MPS input.")
+            raise TypeError("Gate lists require a qubit MPS or density MPO input.")
         if global_target is not None:
             _validate_network(global_target, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState,
                               dimensions)
@@ -1062,7 +1070,7 @@ class _DmtFit:
         supplied_rdms = rdm_targets is not None
         has_reference = exact_gates or global_target is not None or reference_max_bond is not None
         # Leave the RDM data unset for the shared reference so _fit reads it
-        # from the same MPS it uses for the global overlap.
+        # from the same state it uses for the global overlap.
         circuit_rdms = gates is not None and not reference_rdms
         explicit_local = supplied_rdms or circuit_rdms
         global_enabled = bool(self.global_weight and (not explicit_local or steps or has_reference))
@@ -1099,7 +1107,9 @@ class _DmtFit:
                         raise ValueError("No configured patches touch the gate window.")
             # For up to four sites the exact window ranks are bounded by
             # four times a boundary rank. Use light cones on wider spans.
-            if not supplied_rdms and circuit_rdms and (gate_window is None or stop - start > 4):
+            if not supplied_rdms and circuit_rdms and not (density_mpo and scalar_rdms) and (
+                density_mpo or gate_window is None or stop - start > 4
+            ):
                 # Patches shared by both fit stages need only one readout.
                 distinct_patches = tuple(dict.fromkeys(target_patches))
                 if distinct_patches:
@@ -1124,13 +1134,20 @@ class _DmtFit:
                     global_target_source=None,
                 )
                 return (result, info) if return_info else result
-        if not density_mpo and center_site is None:
+        if center_site is None and (not density_mpo or self._center_density_mpo):
             center_site = state.L // 2
         reference_replay, comparison = None, None
         mps_replay = None
         try_mpo_replay = mps_cumulative_fidelity is not None and mps_cumulative_fidelity > mps_min_cumulative_fidelity
         defer_mpo_reference = try_mpo_replay and reference_max_bond is not None
-        layered_gates = exact_gates and (global_enabled or implicit_expectations or self.initial_guess == "fit")
+        layered_gates = (
+            exact_gates and (global_enabled or implicit_expectations or self.initial_guess == "fit")
+            or density_mpo and gates is not None and (
+                (scalar_rdms and not reference_rdms and global_target is None)
+                or (not reference_rdms and global_target is None and
+                                (global_enabled or implicit_expectations or self.initial_guess == "fit"))
+            )
+        )
         if reference_max_bond is not None and not defer_mpo_reference:
             report_replay = reference_rdms and return_info
             replay = self._evolution_reference(
@@ -1179,6 +1196,7 @@ class _DmtFit:
             if density_mpo:
                 target, measured, bases, guess = _operator_vectors(
                     target_source, step, measured, dimensions, convert, previous=seed_previous,
+                    gates=gates if layered_gates else None,
                 )
             else:
                 target = target_source if step is None else target_source.gate_with_op_lazy(step)
@@ -1187,20 +1205,30 @@ class _DmtFit:
                 guess = source.copy() if seed_previous else None
                 bases = ()
             if try_mpo_replay:
-                result, mps_replay = self._try_mps_mpo(
-                    source, step, target, center_site, mps_cumulative_fidelity,
-                    mps_min_local_fidelity, mps_min_cumulative_fidelity,
-                )
+                if density_mpo:
+                    result, mps_replay = self._try_density_mpo(
+                        source, target, bases, center_site, mps_cumulative_fidelity,
+                        mps_min_local_fidelity, mps_min_cumulative_fidelity,
+                    )
+                else:
+                    result, mps_replay = self._try_mps_mpo(
+                        source, step, target, center_site, mps_cumulative_fidelity,
+                        mps_min_local_fidelity, mps_min_cumulative_fidelity,
+                    )
                 if result is not None:
                     if input_backend == "numpy":
                         result.apply_to_arrays(ar.to_numpy)
                     info = dict(mps_replay=mps_replay, mps_cumulative_fidelity=mps_replay["retained_fidelity"],
-                                fidelity=mps_replay["fidelity"], center_site=center_site,
-                                local_target_source=None, global_target_source="evolution_mpo")
+                                center_site=center_site, local_target_source=None,
+                                global_target_source="evolution_mpo")
+                    info["hilbert_schmidt_fidelity" if density_mpo else "fidelity"] = mps_replay["fidelity"]
                     return (result, info) if return_info else result
                 if fixed_target and not self._fixed_replay_layout:
                     target_source, _ = _set_fixed_bonds(source.copy(), max(self.max_bond, source.max_bond() or 1))
-                    target = target_source.gate_with_op_lazy(step)
+                    if density_mpo:
+                        target, _, _, _ = _operator_vectors(target_source, step, (), dimensions, convert)
+                    else:
+                        target = target_source.gate_with_op_lazy(step)
                 if defer_mpo_reference:
                     # The replay trial measures the layered MPO action. The
                     # capped global reference belongs to the RDM fit only.
@@ -1208,7 +1236,7 @@ class _DmtFit:
                         state, None, operators[0], reference_max_bond, adjoint=adjoint,
                         mode=reference_mode, return_info=False,
                     )
-            replica_target = target if scalar_rdms and target_patches and step is not None else None
+            replica_target = target if scalar_rdms and target_patches and (step is not None or density_mpo) else None
             replica_target_name = "evolution MPO local target" if step is not None else "scalar patch target"
             if rdm_targets is not None:
                 rdm_targets = _prepare_rdm_targets(
@@ -1244,6 +1272,8 @@ class _DmtFit:
                     # coefficient names; align them before forming overlaps.
                     _align_site_indices(reference_vector, target.site_ind_id)
                     target = reference_vector
+                    if scalar_rdms and target_patches and step is None and not layered_gates:
+                        replica_target = reference_vector
                 else:
                     _align_site_indices(reference, source.site_ind_id)
                     target = reference
@@ -1254,7 +1284,9 @@ class _DmtFit:
             if comparison is not None:
                 comparison = _prepare(comparison, convert)
                 _align_site_tags(comparison, source.site_tag_id)
-                _align_site_indices(comparison, source.site_ind_id)
+                if density_mpo:
+                    comparison, _, _, _ = _operator_vectors(comparison, None, (), dimensions, convert)
+                _align_site_indices(comparison, target.site_ind_id)
             solver_context, to_solver, restore_arrays = nullcontext(), None, None
             first_solve = self.n_steps and (active_patches or measured or global_enabled)
             if input_backend == "cupy" and not dmrg and (first_solve or self.refine_steps):
@@ -1293,10 +1325,11 @@ class _DmtFit:
         if input_backend == "numpy":
             result.apply_to_arrays(ar.to_numpy)
         info.update(local_target_source=("compressed_reference" if reference_rdms else
-                                         "supplied_rdms" if supplied_rdms else "circuit_lightcone" if gates is not None else
+                                         "supplied_rdms" if supplied_rdms else "layered_circuit" if gates is not None
+                                         and density_mpo and scalar_rdms else "circuit_lightcone" if gates is not None else
                                          "evolution_mpo" if steps else
                                          "supplied_reference" if global_target is not None else "state"),
-                    global_target_source=("layered_circuit" if exact_gates else
+                    global_target_source=("layered_circuit" if exact_gates or layered_gates else
                                           "compressed_reference" if reference_max_bond is not None else
                                           "supplied_reference" if global_target is not None else
                                           "evolution_mpo" if steps else "state") if global_enabled else None)
@@ -1342,47 +1375,152 @@ class _DmtFit:
             return candidate, info
         return None, info
 
+    def _density_replay_fitter(self, max_bond, mode):
+        return _DmtFit(
+            max_bond, solver="dmrg", n_steps=3 if mode == "dmrg" else 0, density_weight=0., fit_sweeps=1,
+            fit_init_strategy="guess-src", contraction_opt=self.contraction_opt,
+            solver_options={"ftol": 0., "gtol": 0.},
+        )
+
+    def _density_reference_trial(self, target, fit, *, mode, center):
+        """Fit the full operator at the requested cap and measure its overlap."""
+        from ...tensors.observables import tn_fidelity
+        from ..mps.reference import _reference_overlap_fidelity
+
+        guess = None
+        if mode == "direct":
+            guess = qtn.tensor_network_1d_compress(
+                target, method="direct", max_bond=fit.max_bond, cutoff=0., optimize=self.contraction_opt,
+            )
+            guess.view_as_(qtn.MatrixProductState, L=target.L, cyclic=False,
+                           site_tag_id=target.site_tag_id, site_ind_id=target.site_ind_id)
+        candidate, _ = fit._fit(
+            target, (), (), (), (), (), guess=guess, density_mpo=True, center_site=center,
+            dmrg_tolerances=(0., 0.),
+        )
+        dtype = ar.get_dtype_name(target.tensors[0].data)
+        comparable = candidate.astype(dtype)
+        eps = float(np.finfo(dtype).eps)
+        fidelity = (_reference_overlap_fidelity(comparable, target, self.contraction_opt, roundoff=8 * eps)
+                    if eps > np.finfo(np.float64).eps else
+                    float(tn_fidelity(comparable, target, contraction_opt=self.contraction_opt)))
+        if not isfinite(fidelity):
+            raise FloatingPointError("Density MPO replay produced an invalid Hilbert–Schmidt fidelity.")
+        if 1. - fidelity <= 16 * np.finfo(np.float64).eps:
+            fidelity = 1.
+        return candidate, fidelity
+
+    def _try_density_mpo(self, source, target, bases, center, cumulative, local_floor, cumulative_floor):
+        fit = self._density_replay_fitter(self.max_bond, "dmrg")
+        candidate, fidelity = self._density_reference_trial(target, fit, mode="dmrg", center=center)
+        retained = cumulative * fidelity
+        accepted = fidelity >= local_floor and retained > cumulative_floor
+        info = dict(mode="dmrg", max_bond=self.max_bond, fit_init_strategy="guess-src", sweeps=3,
+                    fidelity=fidelity, retained_fidelity=retained, accepted=accepted,
+                    metric="hilbert_schmidt")
+        if not accepted:
+            return None, info
+        if self._fixed_replay_layout:
+            candidate, resized = _set_fixed_bonds(candidate, self.max_bond)
+            if resized and center is not None:
+                candidate.canonicalize_(center, cur_orthog=None)
+        return _restore_mpo(candidate, source, bases), info
+
+    def _build_density_reference_prefix(self, state, gates, convert, *, max_bond, mode,
+                                        min_local_fidelity=0., max_batch_infidelity=1.,
+                                        starting_fidelity=1., min_cumulative_fidelity=None, step=None):
+        """Accumulate capped density-MPO replay fidelities in execution order."""
+        dims = tuple(state.phys_dim(site, which="upper") for site in range(state.L))
+        fit = self._density_replay_fitter(max_bond, mode)
+
+        def trial(current, gate=None, evolution=None):
+            target, _, bases, _ = _operator_vectors(
+                current, evolution, (), dims, convert, gates=None if gate is None else (gate,),
+            )
+            candidate, fidelity = self._density_reference_trial(
+                target, fit, mode=mode, center=current.L // 2,
+            )
+            return _restore_mpo(candidate, current, bases), fidelity
+
+        initial = None
+        if (state.max_bond() or 1) > max_bond:
+            state, initial = trial(state)
+            if initial < min_local_fidelity or 1. - initial > max_batch_infidelity:
+                raise ValueError("Initial density MPO compression exceeds the replay fidelity limits at the reference cap.")
+        loss = 0. if initial is None else 1. - initial
+        local = []
+        rejected = next_loss = None
+        events = ((None, step),) if step is not None else ((gate, None) for gate in gates)
+        for gate, evolution in events:
+            candidate, fidelity = trial(state, gate, evolution)
+            proposed = loss + (1. - loss) * (1. - fidelity)
+            at_floor = (min_cumulative_fidelity is not None
+                        and starting_fidelity * (1. - proposed) <= min_cumulative_fidelity)
+            if fidelity < min_local_fidelity or proposed > max_batch_infidelity or at_floor:
+                rejected, next_loss = fidelity, proposed
+                break
+            state, loss = candidate, proposed
+            local.append(fidelity)
+        return state, len(local), {
+            "mode": mode, "max_bond": max_bond, "metric": "hilbert_schmidt", "initial_cap_fidelity": initial,
+            "local_fidelities": tuple(local), "cumulative_fidelity": 1. - loss, "cumulative_infidelity": loss,
+            "next_gate_fidelity": rejected, "next_batch_infidelity": next_loss,
+        }
+
     def _prepare_gate_batch_stream(self, state, gates, *, adjoint):
         from ...operators.circuit_lightcone import _prepare_qubit_gates
 
-        _validate_network(state, qtn.MatrixProductState)
-        if any(state.phys_dim(site) != 2 for site in range(state.L)):
-            raise TypeError("Gate lists require a qubit MPS input.")
+        density_mpo = isinstance(state, qtn.MatrixProductOperator)
+        kind = qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState
+        _validate_network(state, kind)
+        dims = (2,) * state.L
+        dimensions = (tuple(state.phys_dim(i, which="upper") for i in range(state.L)),
+                      tuple(state.phys_dim(i, which="lower") for i in range(state.L))) if density_mpo else (
+            tuple(state.phys_dim(i) for i in range(state.L)),
+        )
+        if any(legs != dims for legs in dimensions):
+            raise TypeError("Gate lists require a qubit MPS or density MPO input.")
         if self._coordinate_to_site is not None and state.L != len(self._coordinate_to_site):
             raise ValueError("The mapper and state must have the same number of sites.")
         mapped = ((array, _chain_support(sites, self._coordinate_to_site, "gate sites", allow_scalar=True))
                   for array, sites in gates)
         return _prepare_qubit_gates(state.L, mapped, adjoint=adjoint)
 
-    def _try_mps_gate_prefix(self, state, gates, indices, center_site, *, cumulative, local_floor, cumulative_floor):
+    def _try_gate_prefix(self, state, gates, indices, center_site, *, cumulative, local_floor, cumulative_floor):
         from ..mps.reference import _build_mps_reference_prefix
 
         if cumulative <= cumulative_floor or (state.max_bond() or 1) > self.max_bond:
             return state, 0, None, None, None
         budget = 1. - cumulative_floor / cumulative
-        complex_gates = any("complex" in ar.get_dtype_name(array) for array, _ in gates)
+        density_mpo = isinstance(state, qtn.MatrixProductOperator)
+        complex_gates = density_mpo or any("complex" in ar.get_dtype_name(array) for array, _ in gates)
         context, convert = _working_arrays(state, (state,), complex_required=complex_gates,
                                            preserve_numpy=True, dtype=self._fit_dtype())
         result, replay_center = state, None
         with context:
             source = _prepare(state, convert)
-            reference, offset, replay = _build_mps_reference_prefix(
-                source, _replay_gate_payloads(gates, source, convert),
-                max_bond=self.max_bond, mode="dmrg", contraction_opt=self.contraction_opt,
-                min_local_fidelity=local_floor, max_batch_infidelity=budget,
-                starting_fidelity=cumulative, min_cumulative_fidelity=cumulative_floor,
-            )
+            options = dict(max_bond=self.max_bond, mode="dmrg", min_local_fidelity=local_floor,
+                           max_batch_infidelity=budget, starting_fidelity=cumulative,
+                           min_cumulative_fidelity=cumulative_floor)
+            if density_mpo:
+                reference, offset, replay = self._build_density_reference_prefix(source, gates, convert, **options)
+            else:
+                reference, offset, replay = _build_mps_reference_prefix(
+                    source, _replay_gate_payloads(gates, source, convert), contraction_opt=self.contraction_opt,
+                    **options,
+                )
             if offset:
                 result = reference
                 replay_center = center_site
                 if replay_center is None:
-                    replay_center = state.L // 2 if self._fixed_replay_layout else max(gates[offset - 1][1])
+                    replay_center = (state.L // 2 if density_mpo or self._fixed_replay_layout
+                                     else max(gates[offset - 1][1]))
                 fixed_output = self._fixed_replay_layout and offset == len(gates)
                 if fixed_output:
                     result, _ = _set_fixed_bonds(result, self.max_bond)
                 result.canonicalize_(replay_center, cur_orthog=None)
                 if fixed_output:
-                    result.permute_arrays("lrp")
+                    result.permute_arrays("lrud" if density_mpo else "lrp")
         rejected_loss = replay["next_batch_infidelity"]
         retained = cumulative * replay["cumulative_fidelity"]
         replay.update(gate_indices=indices[:offset], retained_fidelity=retained,
@@ -1400,10 +1538,10 @@ class _DmtFit:
         offset, replay, replay_center = 0, None, None
         if gates and cumulative is not None:
             if self.density_tolerance is not None or self.expectation_constraints:
-                raise ValueError("MPS replay cannot skip explicit hard bounds.")
+                raise ValueError("Fidelity-gated replay cannot skip explicit hard bounds.")
             prepared = self._prepare_gate_batch_stream(state, gates, adjoint=adjoint)
             center_site = _validate_center_site(center_site, state.L)
-            result, offset, cumulative, replay, replay_center = self._try_mps_gate_prefix(
+            result, offset, cumulative, replay, replay_center = self._try_gate_prefix(
                 state, prepared, indices, center_site, cumulative=cumulative,
                 local_floor=local_floor, cumulative_floor=cumulative_floor,
             )
@@ -1482,7 +1620,7 @@ class _DmtFit:
             mps_cumulative_fidelity, mps_min_local_fidelity, mps_min_cumulative_fidelity,
         )
         if mps_cumulative_fidelity is not None and (self.density_tolerance is not None or self.expectation_constraints):
-            raise ValueError("MPS replay cannot skip explicit hard bounds.")
+            raise ValueError("Fidelity-gated replay cannot skip explicit hard bounds.")
         cap = (4 * self.max_bond if reference_max_bond is None else
                normalize_integer(reference_max_bond, name="reference_max_bond"))
         if cap < 1:
@@ -1499,14 +1637,15 @@ class _DmtFit:
             )
         scheduled = tuple(prepared[i] for i in order)
         indices = tuple(len(prepared) - 1 - i for i in order) if adjoint else order
-        complex_gates = any("complex" in ar.get_dtype_name(array) for array, _ in scheduled)
+        density_mpo = isinstance(state, qtn.MatrixProductOperator)
+        complex_gates = density_mpo or any("complex" in ar.get_dtype_name(array) for array, _ in scheduled)
         offset = 0
         batches = []
         result = state if scheduled else state.copy()
         replay_info = None
         replay_center = None
         if scheduled and mps_cumulative_fidelity is not None:
-            result, offset, mps_cumulative_fidelity, replay_info, replay_center = self._try_mps_gate_prefix(
+            result, offset, mps_cumulative_fidelity, replay_info, replay_center = self._try_gate_prefix(
                 result, scheduled, indices, center_site, cumulative=mps_cumulative_fidelity,
                 local_floor=mps_min_local_fidelity, cumulative_floor=mps_min_cumulative_fidelity,
             )
@@ -1516,11 +1655,17 @@ class _DmtFit:
             with context:
                 source = _prepare(result, convert)
                 remaining = (scheduled[i] for i in range(offset, len(scheduled)))
-                payloads = _replay_gate_payloads(remaining, source, convert)
-                reference, accepted, replay = _build_mps_reference_prefix(
-                    source, payloads, max_bond=cap, mode=reference_mode, contraction_opt=self.contraction_opt,
-                    min_local_fidelity=min_local_fidelity, max_batch_infidelity=max_batch_infidelity,
-                )
+                options = dict(max_bond=cap, mode=reference_mode, min_local_fidelity=min_local_fidelity,
+                               max_batch_infidelity=max_batch_infidelity)
+                if density_mpo:
+                    reference, accepted, replay = self._build_density_reference_prefix(
+                        source, remaining, convert, **options,
+                    )
+                else:
+                    reference, accepted, replay = _build_mps_reference_prefix(
+                        source, _replay_gate_payloads(remaining, source, convert), contraction_opt=self.contraction_opt,
+                        **options,
+                    )
                 if accepted and self.fixed_bond_layout:
                     reference, _ = _set_fixed_bonds(reference, cap)
             if not accepted:
@@ -1553,11 +1698,25 @@ class _DmtFit:
         )
         with context:
             seed = _prepare(state, convert)
+            source = seed
             backend = ar.infer_backend(seed.tensors[0].data)
             _ensure_dense_backend_dispatch(backend)
+            density_mpo = isinstance(source, qtn.MatrixProductOperator)
+            dimensions = (2,) * state.L
+            bases = ()
+            converted_gates = tuple((_convert_gate(gate, backend, convert), sites) for gate, sites in gates)
+            if density_mpo:
+                seed, _, bases, _ = _operator_vectors(source, None, (), dimensions, convert)
+                for tag in seed.site_tags:
+                    seed.contract_tags_(tag, optimize=self.contraction_opt)
+                seed.view_as_(qtn.MatrixProductState, L=source.L, cyclic=False,
+                              site_tag_id=seed.site_tag_id, site_ind_id=seed.site_ind_id)
+                seed = _real_mpo_guess(seed, source.max_bond() or 1, self.contraction_opt)
+                converted_gates = tuple(_density_window_transfers(
+                    converted_gates, source, bases[0], self.contraction_opt,
+                ))
             if self.fixed_bond_layout and (seed.max_bond() or 1) <= self.max_bond:
                 seed, _ = _set_fixed_bonds(seed, self.max_bond)
-            converted_gates = tuple((_convert_gate(gate, backend, convert), sites) for gate, sites in gates)
             seed, exact = _gate_window_seed(
                 seed, converted_gates, window, self.max_bond, self.contraction_opt,
                 previous=self.initial_guess == "previous", exact_targets=rdm_targets is None,
@@ -1569,7 +1728,7 @@ class _DmtFit:
                     seed.canonicalize_((window[0], window[1] - 1), cur_orthog=None)
             if exact is None:
                 targets = _prepare_rdm_targets(
-                    rdm_targets, patches, (2,) * state.L, convert, bases=(), working_backend=backend,
+                    rdm_targets, patches, dimensions, convert, bases=bases, working_backend=backend,
                     coordinate_to_site=self._coordinate_to_site,
                 )
             else:
@@ -1592,12 +1751,14 @@ class _DmtFit:
                     targets = tuple(map(to_solver, targets))
                 result, info, layout = _fit_window(
                     seed, window, patches, targets, self.contraction_opt, optimizer, self.density_weight,
-                    self._gate_window_layout, center_site=center_site,
+                    self._gate_window_layout, center_site=center_site, density_mpo=density_mpo,
                 )
                 if self.fixed_bond_layout:
                     result.permute_arrays("lrp")
                 if restore_arrays is not None:
                     result.apply_to_arrays(restore_arrays)
+                if density_mpo:
+                    result = _restore_mpo(result, source, bases)
         if input_backend == "numpy":
             result.apply_to_arrays(ar.to_numpy)
         self._gate_window_layout = layout
@@ -1611,7 +1772,8 @@ class _DmtFit:
         # Replay on the input backend, before NumPy inputs are converted to
         # JAX for the fit. Compressed replay and its tensor gauge depend on
         # the backend even when the reference represents the same state.
-        context, convert = _working_arrays(state, networks, complex_required=complex_gates,
+        density_mpo = isinstance(state, qtn.MatrixProductOperator)
+        context, convert = _working_arrays(state, networks, complex_required=complex_gates or density_mpo,
                                            preserve_numpy=True, dtype=self._fit_dtype())
         with context:
             source = _prepare(state, convert)
@@ -1621,6 +1783,12 @@ class _DmtFit:
                 _rename_colliding_bonds(mpo, set(source.outer_inds()))
                 if adjoint:
                     mpo = mpo.H.partial_transpose(range(mpo.L))
+            if density_mpo:
+                reference, _, report = self._build_density_reference_prefix(
+                    source, gates if gates is not None else (), convert, max_bond=max_bond,
+                    mode=mode or ("dmrg" if mpo is None else "direct"), step=mpo,
+                )
+                return (reference, report) if return_info else reference
             replay_gates = None if gates is None else list(_replay_gate_payloads(gates, source, convert))
             return build_mps_reference(
                 source, replay_gates, mpo=mpo, max_bond=max_bond, mode=mode,
@@ -1783,6 +1951,7 @@ class _DmtFit:
         if reference_comparison is not None:
             reference_accuracy = _reference_accuracy(
                 target, normalization, target_densities, all_patches, reference_comparison, read_densities, optimize,
+                density_mpo=density_mpo,
             )
 
         guess, warmup_errors = self._initial_candidate(
@@ -1800,8 +1969,8 @@ class _DmtFit:
         unpack_replica_target = None
         replica_sweep_targets = None
         if replica_target is not None:
-            windows = _ReplicaWindows.from_state(replica_target, all_patches, optimize)
-            _validate_target_normalization(windows.norm, False, replica_target_name)
+            windows = _ReplicaWindows.from_state(replica_target, all_patches, optimize, density_mpo=density_mpo)
+            _validate_target_normalization(windows.norm, density_mpo, replica_target_name)
             replica_arrays, unpack_replica_target = windows.pack()
             bounded = len(patches) if density_constrained or self.local_slack is not None else 0
             purities = (None,) * bounded + _replica_purities(windows, all_patches[bounded:], optimize)
@@ -2000,7 +2169,7 @@ class _DmtFit:
         else:
             result.canonicalize_(center_site, cur_orthog=result_center)
             core = result[center_site]
-            normalization = ar.do("linalg.norm", core.data)
+            normalization = end[3] if density_mpo else ar.do("linalg.norm", core.data)
         core.modify(data=core.data / normalization, left_inds=None)
         if self.fixed_bond_layout:
             result.permute_arrays("lrp")

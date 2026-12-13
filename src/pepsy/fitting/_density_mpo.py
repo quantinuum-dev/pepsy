@@ -27,7 +27,7 @@ def _hermitian_basis(dim):
     return np.stack(matrices)
 
 
-def _operator_vectors(state, step, operators, dimensions, convert, *, previous=False):
+def _operator_vectors(state, step, operators, dimensions, convert, *, previous=False, gates=None):
     """Represent a lazy conjugation target and its observables in one basis."""
     bases_by_dim = {dim: convert(_hermitian_basis(dim)) for dim in set(dimensions)}
     bases = tuple(bases_by_dim[dim] for dim in dimensions)
@@ -36,6 +36,14 @@ def _operator_vectors(state, step, operators, dimensions, convert, *, previous=F
     else:
         adjoint = step.H.partial_transpose(range(step.L))
         target = step.apply(state, contract=False).apply(adjoint, contract=False)
+    if gates:
+        from ..operators.circuit_lightcone import _apply_density_gate, _convert_gate, _density_gate_factors
+
+        backend = ar.infer_backend(state.tensors[0].data)
+        target = state.copy()
+        converted = ((_convert_gate(array, backend, convert), sites) for array, sites in gates)
+        for gate in _density_gate_factors(converted, state.site_tag_id):
+            _apply_density_gate(target, gate)
 
     # The physical coordinate names must match across all overlap layers.
     networks = (state, target, *operators)
@@ -68,10 +76,44 @@ def _site_array(vector, site):
                          data.shape[-1]))
 
 
+def _density_window_transfers(gates, state, basis, optimize):
+    """Represent gate conjugation as a real MPO on Hermitian coefficients."""
+    from ..operators.circuit_lightcone import _density_gate_factors
+
+    for sites, ket, _, _, _ in _density_gate_factors(gates, state.site_tag_id):
+        bra_basis = basis.conj()
+        if len(sites) == 1:
+            site = sites[0]
+            data = ket[site].transpose(ket.upper_ind(site), ket.lower_ind(site)).data
+            yield ar.do("einsum", "oi,pj,aop,bij->ab", data, data.conj(), bra_basis, basis).real, sites
+            continue
+        cores = []
+        for pos, site in enumerate(sites):
+            core = ket[site]
+            left_bonds = tuple(qtn.bonds(ket[sites[pos - 1]], core)) if pos else ()
+            right_bonds = tuple(qtn.bonds(core, ket[sites[pos + 1]])) if pos < len(sites) - 1 else ()
+            data = core.transpose(*left_bonds, *right_bonds, ket.upper_ind(site), ket.lower_ind(site)).data
+            left = core.ind_size(left_bonds[0]) if left_bonds else 1
+            right = core.ind_size(right_bonds[0]) if right_bonds else 1
+            data = data.reshape(left, right, 2, 2)
+            double = ar.do("einsum", "lroi,mspj,aop,bij->lmrsab",
+                           data, data.conj(), bra_basis, basis)
+            cores.append(double.reshape(left**2, right**2, 16))
+        cores[0], cores[-1] = cores[0][0], cores[-1][:, 0]
+        vector = qtn.MatrixProductState(cores, shape="lrp")
+        # The complete transfer is real. A factor's QR gauge can be complex.
+        real = _real_mpo_guess(vector, vector.max_bond(), optimize)
+        real.permute_arrays("lrp")
+        arrays = tuple(real[i].data.reshape(*real[i].shape[:-1], 4, 4) for i in range(real.L))
+        yield qtn.MatrixProductOperator(arrays, sites=sites, L=state.L, site_tag_id=state.site_tag_id), sites
+
+
 def _real_mpo_guess(guess, max_bond, optimize):
     """Take the real part of the full coefficient vector at bounded rank."""
     if guess.L == 1:
         guess.apply_to_arrays(lambda array: array.real)
+        return guess
+    if not ar.get_dtype_name(guess[0].data).startswith("complex") and (guess.max_bond() or 1) <= max_bond:
         return guess
 
     # A complex gauge may have imaginary cores even for a Hermitian operator.

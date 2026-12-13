@@ -1,8 +1,8 @@
-"""Fixed-exterior gate seeds and cached RDM contractions for dense MPSs."""
+"""Fixed-exterior gate seeds and cached RDM contractions."""
 
 from collections import defaultdict
 from functools import cache, lru_cache, partial
-from math import isfinite, prod
+from math import isfinite, isqrt, prod, sqrt
 
 import autoray as ar
 import quimb.tensor as qtn
@@ -31,12 +31,16 @@ def _gate_window_seed(state, gates, window, max_bond, optimize, *, previous, exa
     state.canonicalize_((start, stop - 1))
     for site in range(state.L - 1):
         if not start <= site < stop - 1 and state.bond_size(site, site + 1) > max_bond:
-            raise ValueError("A frozen gate-window bond exceeds max_bond. Supply a capped input MPS.")
+            raise ValueError("A frozen gate-window bond exceeds max_bond. Supply a capped input state.")
 
     evolved, layered = None, False
     if not previous or exact_targets:
         evolved = state.copy() if previous else state
         for gate, sites in gates:
+            if isinstance(gate, qtn.MatrixProductOperator):
+                evolved.gate_with_op_lazy_(gate, inplace_op=True)
+                layered = True
+                continue
             width = len(sites)
             if width == 1:
                 evolved.gate_(gate, sites, contract=True)
@@ -66,12 +70,15 @@ def _bra_layers(ket, physical, bra_inds):
 
 
 @lru_cache(maxsize=16)
-def _window_functions(sites, backend, norm_forward, groups):
+def _window_functions(sites, backend, norm_forward, groups, density_mpo):
     """Keep plans stable across batches and pass changing environments as data."""
     patch_count = sum(len(positions) for positions, _, _ in groups)
 
     def read(params, environments):
-        active = tuple(array for site in sites for array in (params[site], params[site].conj()))
+        if density_mpo:
+            active = tuple(params[site] for site in sites)
+        else:
+            active = tuple(array for site in sites for array in (params[site], params[site].conj()))
         norm_env, patch_envs = environments
         norm = norm_forward(*active, *norm_env, backend=backend).real
         densities = [None] * patch_count
@@ -83,7 +90,8 @@ def _window_functions(sites, backend, norm_forward, groups):
 
     def evaluate(params, environments, targets):
         norm, densities = read(params, environments)
-        residual = ar.do("concatenate", tuple((rho - target).reshape(-1) for rho, target in zip(densities, targets)))
+        residual = ar.do("concatenate", tuple(rho.reshape(-1) - target.reshape(-1)
+                                              for rho, target in zip(densities, targets)))
         return _square_norm(residual) / patch_count, norm
 
     def loss(params, environments, targets, weight):
@@ -99,7 +107,7 @@ def _window_functions(sites, backend, norm_forward, groups):
 class _WindowRDMs:
     """Contract varying cores against fixed left and right patch environments."""
 
-    def __init__(self, state, window, patches, optimize):
+    def __init__(self, state, window, patches, optimize, *, density_mpo=False):
         start, stop = window
         self.sites = range(start, stop)
         indices = tuple(state[i].inds for i in self.sites)
@@ -117,22 +125,41 @@ class _WindowRDMs:
             layers = []
             for site in sites:
                 ket = state[site]
-                opened, closed = _bra_layers(ket, physical_inds[site], bra_inds)
-                layers.extend((ket, opened if site in keep else closed))
+                physical = physical_inds[site]
+                if density_mpo:
+                    layers.append(ket if site in keep else ket.isel({physical: 0}) * sqrt(sqrt(ket.ind_size(physical))))
+                else:
+                    opened, closed = _bra_layers(ket, physical, bra_inds)
+                    layers.extend((ket, opened if site in keep else closed))
             return (contract(*layers),) if layers else ()
 
-        active_shapes = tuple(shape for site in self.sites for shape in (state[site].shape,) * 2)
+        @cache
+        def identity(site):
+            # Use the core's dtype and device for the trace selector.
+            core = state[site]
+            physical = physical_inds[site]
+            size = core.ind_size(physical)
+            sample = core.data.reshape(-1)[:size]
+            data = ar.do("concatenate", (ar.do("ones_like", sample[:1]), ar.do("zeros_like", sample[1:])))
+            return qtn.Tensor(data * sqrt(sqrt(size)), inds=(physical,))
+
+        copies = 1 if density_mpo else 2
+        active_shapes = tuple(shape for site in self.sites for shape in (state[site].shape,) * copies)
         def layout(patch):
             left = tuple(sorted(i for i in patch if i < start))
             right = tuple(sorted(i for i in patch if i >= stop))
             outside = exterior(left, True) + exterior(right, False)
-            active_inds = []
-            for site, inds in zip(self.sites, indices):
-                physical = physical_inds[site]
-                bra = tuple(ix if ix == physical and site not in patch else bra_inds[ix] for ix in inds)
-                active_inds.extend((inds, bra))
             ket = tuple(physical_inds[i] for i in patch)
-            outer = ket + tuple(bra_inds[ix] for ix in ket)
+            if density_mpo:
+                active_inds, outer = indices, ket
+                outside += tuple(identity(site) for site in self.sites if site not in patch)
+            else:
+                active_inds = []
+                for site, inds in zip(self.sites, indices):
+                    physical = physical_inds[site]
+                    bra = tuple(ix if ix == physical and site not in patch else bra_inds[ix] for ix in inds)
+                    active_inds.extend((inds, bra))
+                outer = ket + tuple(bra_inds[ix] for ix in ket)
             labels = {}
 
             def label(ix):
@@ -157,6 +184,8 @@ class _WindowRDMs:
             inputs, environment_inds, output, arrays = layout(patch)
             shape = tuple(array.shape for array in arrays)
             dim = prod(state.phys_dim(i) for i in patch)
+            if density_mpo:
+                dim = isqrt(dim)
             buckets[(inputs, environment_inds, shape, output, dim)].append((position, arrays))
 
         groups, patch_arrays = [], []
@@ -177,17 +206,20 @@ class _WindowRDMs:
                 groups.append((positions, forward, dim))
                 patch_arrays.append(arrays)
         self.environments = (norm_arrays, tuple(patch_arrays))
-        self.read, self.evaluate, self.loss = _window_functions(tuple(self.sites), backend, norm_forward, tuple(groups))
+        self.read, self.evaluate, self.loss = _window_functions(
+            tuple(self.sites), backend, norm_forward, tuple(groups), density_mpo,
+        )
 
     def __call__(self, params):
         return self.read(params, self.environments)
 
 
-def _fit_window(seed, window, patches, targets, optimize, optimizer, weight, previous_layout, *, center_site):
+def _fit_window(seed, window, patches, targets, optimize, optimizer, weight, previous_layout, *, center_site,
+                density_mpo=False):
     """Optimize the window cores jointly, preserving their exterior gauge."""
     span = (window[0], window[1] - 1)
     seed.canonicalize_(center_site, cur_orthog=span)
-    read = _WindowRDMs(seed, window, patches, optimize)
+    read = _WindowRDMs(seed, window, patches, optimize, density_mpo=density_mpo)
     initial = {site: seed[site].data for site in read.sites}
 
     data = (read.environments, targets)
@@ -201,13 +233,14 @@ def _fit_window(seed, window, patches, targets, optimize, optimizer, weight, pre
         history, reason = result.history, result.convergence_reason
         proposed_error, proposed_norm = map(to_float, read.evaluate(result.params, *data))
         if isfinite(proposed_error) and isfinite(proposed_norm) and proposed_norm > 0. and proposed_error <= error:
-            best, error = result.params, proposed_error
+            best, error, norm = result.params, proposed_error, proposed_norm
     if best is not initial:
         for site, data in best.items():
             seed[site].modify(data=data, left_inds=None)
         seed.canonicalize_(center_site, cur_orthog=span)
     center = seed[center_site]
-    center.modify(data=center.data / ar.do("linalg.norm", center.data), left_inds=None)
+    normalization = norm if density_mpo else ar.do("linalg.norm", center.data)
+    center.modify(data=center.data / normalization, left_inds=None)
     return seed, {
         "initial_loss": weight * start_error, "loss": weight * error,
         "initial_density_error": start_error, "density_error": error,

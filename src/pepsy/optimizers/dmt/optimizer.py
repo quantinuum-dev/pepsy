@@ -12,19 +12,20 @@ _MPS_FIDELITY_FLOOR = 0.9995
 
 
 class DmtOptimizer(_DmtFit):
-    """Replay unitary qubit gates on an MPS with local density matching.
+    """Replay unitary qubit gates on an MPS or density MPO with local density matching.
 
     Pass ``p``, a gate stream and ``chi``, as for ``MpsOptimizer``. Each
     successful ``run()`` updates ``p`` and retains the queue for repeated
     evolution. Gate entries accept matrix/support pairs and MPS symbolic
     gates. An MPO step can be supplied directly to ``run(mpo=...)`` for
     either an MPS or a density MPO. Fit settings such as ``patches``,
-    ``solver``, and ``n_steps`` are constructor keywords. MPS fits use a
-    fixed bond profile and restore the same canonical center by default,
-    independently of the solver.
+    ``solver``, and ``n_steps`` are constructor keywords. Fits restore the
+    canonical center independently of the solver. MPS fits default to a
+    fixed bond profile. Density MPOs can opt in.
     """
 
     _center_on_last_gate = False
+    _center_density_mpo = True
 
     def __init__(self, p, gates=None, chi=None, mode="gate-compressed", contraction_opt=None, *,
                  to_backend=None, mps_cumulative_fidelity=1., solver="scipy", fixed_bond_layout=None,
@@ -37,8 +38,6 @@ class DmtOptimizer(_DmtFit):
             raise TypeError("to_backend must be callable or None.")
         kind = qtn.MatrixProductOperator if isinstance(p, qtn.MatrixProductOperator) else qtn.MatrixProductState
         _validate_network(p, kind)
-        if center_site is not None and kind is qtn.MatrixProductOperator:
-            raise ValueError("center_site requires a pure MPS input.")
         self.center_site = _validate_center_site(center_site, p.L)
         rdm_fixed_layout = (kind is qtn.MatrixProductState) if fixed_bond_layout is None else fixed_bond_layout
         super().__init__(chi, contraction_opt=contraction_opt, solver=solver,
@@ -85,8 +84,6 @@ class DmtOptimizer(_DmtFit):
         for index, kind in enumerate(plan.event_types):
             if kind != "gate":
                 raise ValueError(f"DmtOptimizer requires unitary gate entries. Entry {index} is {kind!r}.")
-        if plan.entries and not isinstance(self.p, qtn.MatrixProductState):
-            raise TypeError("Gate streams require a qubit MPS input.")
         entries = []
         for index, entry in enumerate(plan.entries):
             if not isinstance(entry, (list, tuple)) or len(entry) != 2 or not hasattr(entry[0], "shape"):
@@ -111,9 +108,9 @@ class DmtOptimizer(_DmtFit):
         self._gate_stream += self._prepare_stream(gates)
         return self
 
-    def _use_mps_replay(self, gates, mpo, mode, gate_batching, global_target, rdm_targets, options):
-        if (not isinstance(self.p, qtn.MatrixProductState) or self.density_tolerance is not None
-                or self.expectation_constraints or global_target is not None or rdm_targets is not None
+    def _use_replay(self, gates, mpo, mode, gate_batching, global_target, rdm_targets, options):
+        if (self.density_tolerance is not None or self.expectation_constraints
+                or global_target is not None or rdm_targets is not None
                 or options.get("gate_window") is not None or options.get("reference_check_max_bond") is not None):
             return False
         if mpo is not None:
@@ -133,8 +130,9 @@ class DmtOptimizer(_DmtFit):
         available in ``p`` and ``info`` after a successful run.
         Pass ``center_site`` to override the configured center for this run.
 
-        Batched gates and MPO evolution on a pure MPS start with bond-``chi``
-        DMRG-SRC replay and switch to DMT at cumulative fidelity 0.9995.
+        Batched gates and MPO evolution start with bond-``chi`` DMRG-SRC
+        replay and switch to DMT at cumulative fidelity 0.9995. Density
+        MPO replay measures normalized Hilbert–Schmidt fidelity.
         The optimizer carries ``mps_cumulative_fidelity`` across calls.
         Pass ``None`` to start with a DMT fit. Whole-block gate fits and
         explicit targets start with DMT automatically.
@@ -145,7 +143,7 @@ class DmtOptimizer(_DmtFit):
             result, info = self.p, {"batches": (), "gate_indices": (),
                                     "mps_cumulative_fidelity": self.mps_cumulative_fidelity}
         else:
-            if self._use_mps_replay(gates, mpo, mode, gate_batching, global_target, rdm_targets, fit_options):
+            if self._use_replay(gates, mpo, mode, gate_batching, global_target, rdm_targets, fit_options):
                 fit_options.setdefault("mps_cumulative_fidelity", self.mps_cumulative_fidelity)
             # A separate local floor is optional. The cumulative floor already
             # bounds the fidelity of each gate because the incoming product is at most one.

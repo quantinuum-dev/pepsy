@@ -8,6 +8,11 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DmtOptimizer:** extend exact and compressed gate batches, fidelity-gated
+  DMRG replay, scalar patch losses, gate-window fits, and canonical center
+  control to density MPOs. Density replay uses normalized Hilbert–Schmidt
+  fidelity and preserves unit trace.
+
 - **DmtOptimizer:** add stateful gate-stream replay with the MpsOptimizer
   constructor and queue conventions. `mode="gate-exact"` adds a configurable
   gate-count limit per batch, exact layered global contractions, and

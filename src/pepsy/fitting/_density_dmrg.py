@@ -106,6 +106,39 @@ class _SweepReplicaEnvironments(_PatchEnvironments):
         return evaluate
 
 
+class _SweepDensityReplicaEnvironments(_SweepPatchEnvironments):
+    """Contract the quadratic patch terms directly on the unit-trace plane."""
+
+    def at_center(self, site):
+        targets = self.patches_by_site[site]
+        if not targets:
+            return None
+        center_tag = qtn.rand_uuid()
+        center = self.state[site].copy()
+        center.add_tag(center_tag)
+        purities, crosses = [], []
+        boundaries = self._windows(site, ((patch, None) for patch, _ in targets))
+        for (left, right, physical, _), (_, target) in zip(boundaries, targets):
+            window = qtn.TensorNetwork(tuple(t for t in (left, center, right) if t is not None))
+            candidate = window, physical, None
+            a, b = _swap_replica_windows(candidate, candidate)
+            b_center = b[center_tag]
+            purities.append((
+                tuple(t for t in (*a.tensors, *b.tensors) if center_tag not in t.tags),
+                b_center.inds,
+            ))
+            a, b = _swap_replica_windows(candidate, target)
+            dtype = ar.get_dtype_name(b.tensors[0].data)
+            fixed = tuple(t.astype(dtype) for t in a if center_tag not in t.tags) + b.tensors
+            crosses.append(self._contract(*fixed, output_inds=center.inds).data.real)
+
+        def apply(data):
+            return sum(self._contract(*fixed, qtn.Tensor(data, inds=inds), output_inds=center.inds).data
+                       for fixed, inds in purities)
+
+        return apply, sum(crosses)
+
+
 def _center_replica(first, second, ket_tag, bra_tag, *, copies):
     """Separate varying center cores from the fixed tensors of a replica."""
     a, b = _swap_replica_windows(first, second)
@@ -321,11 +354,15 @@ def _step_mpo(state, site, patch_env, overlap_env, observables, patch_weight, gl
     if not isfinite(trace) or trace <= 0. or not isfinite(trace_square) or trace_square <= 0.:
         return False, float("inf")
     unit = center.data / trace
-    windows = tuple(patch_env._windows(site, patch_env.patches_by_site[site]))
-    if not windows and overlap_env is None and not observables:
+    replica = patch_env.at_center(site) if isinstance(patch_env, _SweepDensityReplicaEnvironments) else None
+    windows = () if replica else tuple(patch_env._windows(site, patch_env.patches_by_site[site]))
+    if not (windows or replica or overlap_env is not None or observables):
         return False, 0.
     patches = _PatchContractions(windows, center, (), patch_env.optimize) if windows else None
     gradient = patch_weight * patches.gradient(unit, patches.residuals(unit)) if patches else 0.
+    if replica:
+        apply, cross = replica
+        gradient = patch_weight * (apply(unit) - cross)
     if overlap_env is not None:
         gradient = gradient + global_weight * (unit - overlap_env.effective(site).real)
     # Measurement is Tr(O rho), whose linear coefficients are the conjugate
@@ -345,6 +382,8 @@ def _step_mpo(state, site, patch_env, overlap_env, observables, patch_weight, gl
     curvature = global_weight * norm_squared
     if patches:
         curvature += patch_weight * float(sum(_inner(x, x) for x in patches.panels(direction)))
+    if replica:
+        curvature += patch_weight * float(_inner(direction, apply(direction)))
     for coefficient, weight, _ in coefficients:
         curvature += weight * float(abs(ar.do("sum", coefficient * direction))**2)
     if not isfinite(curvature) or curvature <= 0.:
@@ -363,7 +402,10 @@ def _run_joint_sweeps(state, target, target_norm, patches, targets, *, optimize,
     """Keep only sweeps that improve the full weighted objective."""
     layers = None if target is None else _overlap_layers(state, target, target_norm, density_mpo=density_mpo)
     update = _step_mpo if density_mpo else _step_mps
-    patch_environments = _SweepPatchEnvironments if replica_targets is None else _SweepReplicaEnvironments
+    if replica_targets is None:
+        patch_environments = _SweepPatchEnvironments
+    else:
+        patch_environments = _SweepDensityReplicaEnvironments if density_mpo else _SweepReplicaEnvironments
     by_site = _patches_by_site(state.L, patches, targets if replica_targets is None else replica_targets)
     patch_weight = density_weight / max(1, len(patches))
     if density_mpo:

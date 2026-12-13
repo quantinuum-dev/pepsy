@@ -143,8 +143,12 @@ loss before and after the autodiff refinement.
 
 ### Scalar patch contractions
 
-The default `rdm_loss="auto"` uses scalar contractions for pure MPS fits
-with an evolution MPO or a shared MPS reference and `warmup_sweeps=0`.
+The default `rdm_loss="auto"` uses scalar contractions for fits with
+`warmup_sweeps=0` and an evolution MPO or shared tensor-network reference.
+It also uses scalar contractions for direct fits of a density MPO.
+For density MPOs, each reduced operator is a linear contraction that
+selects the identity component at traced sites. The scalar terms join
+two copies along the retained Hermitian coefficient indices.
 This covers `solver="dmrg"` and gradient solvers. With Torch-backed tensors, use
 `DensityFit(8, patch_size=10, solver="torch-lbfgs")`. Set `rdm_loss="dense"`
 to form patch matrices. Set `rdm_loss="scalar"` to require tensor-network
@@ -535,7 +539,8 @@ operators. NumPy constants are accepted and converted to the input device.
 ### Mixed-state density MPOs
 
 Pass an open-boundary Quimb `MatrixProductOperator` as the state to fit a
-density operator. `run(rho, W)` uses the layered target
+density operator. Use `DmtOptimizer(rho, gates, chi=...)` for a discrete
+qubit circuit. For a stateless fit, `run(rho, W)` uses the layered target
 $T=W\rho W^\dagger/\operatorname{Tr}(W\rho W^\dagger)$.
 Pass `adjoint=True` for the adjoint action $W^\dagger\rho W$.
 `run(rho)` fits $T=\rho/\operatorname{Tr}(\rho)$ directly. The unnormalized

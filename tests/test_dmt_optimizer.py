@@ -307,3 +307,123 @@ def test_dmt_optimizer_default_solver_supports_gate_window_fits():
     _assert_canonical_center(result, 1)
     exact = qtn.MPS_computational_state("010", dtype="complex128")
     assert abs(np.vdot(result.to_dense(), exact.to_dense())) ** 2 == pytest.approx(1., abs=2e-12)
+
+
+def _mixed_density_mpo():
+    return qtn.MPO_product_operator([
+        np.array([[.8, -.08j], [.08j, .2]]),
+        np.diag([.7, .3]),
+        np.array([[.6, .1], [.1, .4]]),
+    ])
+
+
+def _dense_unitary(gates, length):
+    identity = np.eye(2**length)
+    return np.stack([_evolve_dense_qubits(column, gates, length) for column in identity], axis=1)
+
+
+@pytest.mark.parametrize("mode", DmtOptimizer.supported_modes())
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_dmt_density_mpo_queue_replays_conjugation_and_restores_center(mode, adjoint):
+    rho = _mixed_density_mpo()
+    initial = rho.to_dense()
+    rng = np.random.default_rng(3)
+    unitary, _ = np.linalg.qr(rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))
+    x = np.array([[0., 1.], [1., 0.]])
+    gates = [(unitary, (2, 0)), (x, (2,))]
+    w = _dense_unitary(gates, rho.L)
+    if adjoint:
+        w = w.conj().T
+    optimizer = DmtOptimizer(
+        rho, gates, chi=4, mode=mode, center_site=0, fixed_bond_layout=True, mps_cumulative_fidelity=None,
+        patches=((2, 0), (1,)), solver="dmrg", n_steps=0, contraction_opt="greedy",
+    )
+    options = {"gate_batch_size": 1} if mode == "gate-exact" else {"reference_mode": "direct"}
+    expected = initial
+    for _ in range(2):
+        fitted, info = optimizer.run(adjoint=adjoint, return_info=True, **options)
+        assert fitted is optimizer.p and isinstance(fitted, qtn.MatrixProductOperator)
+        assert info["gate_indices"] == ((1, 0) if adjoint else (0, 1))
+        assert info["center_site"] == 0
+        for site in (1, 2):
+            core = fitted[site]
+            bond = next(iter(qtn.bonds(fitted[site - 1], core)))
+            array = core.transpose(bond, *(ix for ix in core.inds if ix != bond)).data
+            matrix = array.reshape(array.shape[0], -1)
+            np.testing.assert_allclose(matrix @ matrix.conj().T, np.eye(matrix.shape[0]), atol=2e-12)
+        expected = w @ expected @ w.conj().T
+        np.testing.assert_allclose(fitted.to_dense(), expected, atol=2e-12)
+    np.testing.assert_array_equal(rho.to_dense(), initial)
+
+
+@pytest.mark.parametrize("mode", DmtOptimizer.supported_modes())
+def test_dmt_density_mpo_handoff_shares_gate_and_operator_fidelities(mode):
+    zero = np.diag([1., 0.])
+    rho = qtn.MPO_product_operator([zero, zero])
+    x = np.array([[0., 1.], [1., 0.]])
+    loss = .0002
+    u = np.sqrt(1. - loss) * np.eye(4) + 1j * np.sqrt(loss) * np.kron(x, x)
+    step = qtn.MatrixProductOperator.from_dense(u, dims=[2, 2])
+    options = dict(chi=1, mode=mode, patches=((0,), (1,)), n_steps=1, solver="dmrg", contraction_opt="greedy")
+    opt = DmtOptimizer(rho, [(u, (0, 1))], **options)
+    batch_options = {"gate_batch_size": 1} if mode == "gate-exact" else {"reference_mode": "direct"}
+    result, info = opt.run(return_info=True, **batch_options)
+    target = u @ rho.to_dense() @ u.conj().T
+    dense = result.to_dense()
+    fidelity = abs(np.vdot(target, dense))**2 / (np.linalg.norm(target) * np.linalg.norm(dense))**2
+    assert info["mps_replay"]["metric"] == "hilbert_schmidt"
+    assert opt.mps_cumulative_fidelity == pytest.approx(fidelity, abs=2e-12)
+    source = opt.p
+
+    expected = DmtOptimizer(source, mps_cumulative_fidelity=None, **options).run(mpo=step)
+    actual, info = opt.run(mpo=step, return_info=True)
+    assert not info["mps_replay"]["accepted"]
+    assert info["mps_replay"]["retained_fidelity"] == pytest.approx(fidelity * info["mps_replay"]["fidelity"], abs=2e-12)
+    assert info["mps_replay"]["fidelity"] > .9995
+    assert opt.mps_cumulative_fidelity is None
+    np.testing.assert_allclose(actual.to_dense(), expected.to_dense(), atol=2e-10)
+
+    _, next_info = opt.set_gates([("X", 0)]).run(return_info=True, **batch_options)
+    assert next_info["mps_replay"] is None
+    assert next_info["batches"][0]["gate_indices"] == (0,)
+
+
+@pytest.mark.parametrize("solver", ["dmrg", "scipy"])
+def test_dmt_density_mpo_scalar_matches_dense_rdm_fit(solver):
+    if solver == "scipy":
+        pytest.importorskip("jax")
+    rho = _mixed_density_mpo()
+    x = np.array([[0., 1.], [1., 0.]])
+    u = np.cos(.38) * np.eye(4) + 1j * np.sin(.38) * np.kron(x, x)
+    outputs = []
+    for readout in ("scalar", "dense"):
+        opt = DmtOptimizer(
+            rho, [(u, (2, 0))], chi=1, mode="gate-exact", patches=((2, 0), (1,), (1, 0)),
+            mps_cumulative_fidelity=None, initial_guess="previous", solver=solver, n_steps=2,
+            contraction_opt="greedy", rdm_loss=readout,
+        )
+        outputs.append(opt.run(return_info=True))
+    (scalar, scalar_info), (dense, dense_info) = outputs
+    assert scalar_info["local_target_source"] == "layered_circuit"
+    assert scalar_info["loss"] < scalar_info["initial_loss"]
+    assert scalar_info["density_error"] == pytest.approx(dense_info["density_error"], abs=2e-12)
+    np.testing.assert_allclose(scalar.to_dense(), dense.to_dense(), atol=2e-10)
+
+
+def test_dmt_density_mpo_gate_window_preserves_the_exterior_and_trace():
+    pytest.importorskip("jax")
+    exterior = np.array([[.8, -.08j], [.08j, .2]])
+    rho = qtn.MPO_product_operator([exterior, np.diag([.8, .2]), np.diag([.7, .3]), np.diag([.6, .4])])
+    x = np.array([[0., 1.], [1., 0.]])
+    u = np.cos(.31) * np.eye(4) + 1j * np.sin(.31) * np.kron(x, x)
+    gates = [(u, (3, 1)), (x, (2,))]
+    w = _dense_unitary(gates, rho.L)
+    opt = DmtOptimizer(rho, gates, chi=4, mode="gate-exact", patches=((1, 3), (2,), (0,)),
+                       n_steps=2, contraction_opt="greedy")
+    result, info = opt.run(gate_window="all", center_site=3, return_info=True)
+    assert info["gate_window"] == (1, 4)
+    assert info["center_site"] == 3
+    assert info["window_patch_count"] == 3
+    dense = result.to_dense()
+    np.testing.assert_allclose(dense, w @ rho.to_dense() @ w.conj().T, atol=2e-12)
+    np.testing.assert_allclose(np.trace(dense), 1., atol=2e-12)
