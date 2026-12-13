@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from pepsy.operators import compress_mpo_dmt, square_lattice_dmt_regions
-from pepsy.operators._pauli_dmt import _PauliDMTWorkspace, _region_pattern, _split_scaled
+from pepsy.operators._pauli_dmt import _PauliDMTWorkspace, _region_pattern, _split, _split_scaled
 from pepsy.operators.pauli_mpo import _host_array
 from pepsy.optimizers import MpoOptimizer, PauliDMT
 from test_mpo_dmt_replay import dense, embed, marginal, mixture
@@ -40,6 +40,39 @@ def test_closed_form_beats_conservative_budget_and_handles_smaller_cap():
     # The old p+q bound is conservative, not an infeasibility theorem.
     smaller, _ = split(m, v, v, 1, sweeps=0)
     np.testing.assert_allclose(smaller, np.diag([1., 0., 0.]), atol=1e-14)
+
+
+def test_density_norm_guard_rejects_a_norm_growing_schur_completion(monkeypatch):
+    from pepsy.operators import _dmt_relax, _pauli_dmt
+
+    target = np.array([[.01, .2, 0.], [.2, .4, 0.], [0., 0., .01]])
+    trace_direction = np.eye(3)[:, :1]
+    options = dict(max_bond=1, cutoff=0., variant="density", absorb="right", bond=0,
+                   diagnostics=True, truncation="optimized", monitor_trace=True)
+    left, right, report = _split(target, trace_direction, trace_direction, **options)
+    assert report.truncation_method == "schur"
+    assert np.linalg.norm(left @ right) > 4
+
+    with pytest.raises(FloatingPointError, match="Frobenius norm bound"):
+        _split(target, trace_direction, trace_direction, density_norm_limit=1., **options)
+    svd = _pauli_dmt._svd
+    shapes = []
+
+    def count(matrix, **kwargs):
+        shapes.append(matrix.shape)
+        return svd(matrix, **kwargs)
+
+    monkeypatch.setattr(_pauli_dmt, "_svd", count)
+    monkeypatch.setattr(_dmt_relax, "_svd", count)
+    left, right, report = _split(target, trace_direction, trace_direction, density_norm_limit=1.,
+                                 constraint_mode="relaxed", **options)
+    result = left @ right
+    assert report.constraints_relaxed and report.density_norm_fallback
+    assert left.shape[1] == right.shape[0] == 1
+    assert np.linalg.norm(result) <= 1
+    assert result[0, 0] == pytest.approx(target[0, 0], abs=1e-14)
+    # The retry reuses the exact support and slices its diagonal spectrum.
+    assert shapes == [target.shape]
 
 
 def test_post_qr_preservation_failure_retains_the_feasible_paper_seed(monkeypatch):

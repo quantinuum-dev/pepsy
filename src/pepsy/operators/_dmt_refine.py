@@ -5,7 +5,7 @@ import math
 import autoray as ar
 
 from ._pauli_dmt import (
-    _ProtectedBudgetError, _cat, _constraints, _dag, _epsilon, _float, _norm,
+    _DensityNormError, _ProtectedBudgetError, _cat, _constraints, _dag, _epsilon, _float, _norm,
     _rank_above, _refactor, _svd,
 )
 from .pauli_mpo import _create_like, _zeros
@@ -99,7 +99,7 @@ def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol):
 
 
 def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
-                cutoff_mode, absorb, max_sweeps):
+                cutoff_mode, absorb, max_sweeps, norm_limit=None):
     """Return the best validated candidate or raise if neither seed is feasible.
 
     A resolved Schur completion solves the fixed-border problem at zero
@@ -113,9 +113,10 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
     best = None
     best_error = float('inf')
     strategy, completed = 'paper', 0
+    norm_rejected = False
 
     def accept(left, right, *, canonical=False, gauge=False):
-        nonlocal best, best_error
+        nonlocal best, best_error, norm_rejected
         if left.shape[1] > max_bond:
             return False
         # A nearly dependent factorization can pass the direct constraint
@@ -123,9 +124,15 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
         if not canonical:
             left, right, _ = _refactor(left, right, absorb)
         _, _, defect = _constraints(left, right, m, lv, rv, return_normwise=True)
-        error = _float(_norm(left @ right - m))
+        product = left @ right
+        error = _float(_norm(product - m))
         limit = best_error + (8 * _epsilon(m) * norm if gauge else 0.)
         if math.isfinite(error) and defect <= tolerance and error <= limit:
+            # In canonical coordinates a large traceless completion can
+            # preserve the border while violating the global density bound.
+            if norm_limit is not None and not _float(_norm(right if absorb == "right" else left)) <= norm_limit:
+                norm_rejected = True
+                return False
             best, best_error = (left, right), error
             return True
         return False
@@ -140,6 +147,8 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
         strategy = 'schur'
 
     if best is None:
+        if norm_rejected:
+            raise _DensityNormError(bond)
         raise _ProtectedBudgetError(bond, ql.shape[1], qr.shape[1], max_bond, required_bond=required_bond)
     if max_sweeps and (strategy != 'schur' or cutoff != 0.):
         left, right = best

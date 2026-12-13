@@ -6,12 +6,12 @@ import autoray as ar
 import numpy as np
 
 from ._pauli_dmt import (
-    PauliDMTBondReport, _array_like, _basis, _constraints, _dag, _epsilon, _float, _norm,
+    PauliDMTBondReport, _DensityNormError, _array_like, _basis, _constraints, _create_like, _dag, _epsilon, _float, _norm,
     _refactor, _svd, _unit,
 )
 
 
-def relaxed_split(m, lv, rv, *, max_bond, absorb, bond, weight):
+def relaxed_split(m, lv, rv, *, max_bond, absorb, bond, weight, norm_limit=None, support=None):
     """Try weighted and ordinary SVD seeds, keeping a feasible trace anchor.
 
     The weighted seed minimizes ||W_L (A-M) W_R||_F at the cap before
@@ -23,7 +23,10 @@ def relaxed_split(m, lv, rv, *, max_bond, absorb, bond, weight):
     original, original_lv, original_rv = m, lv, rv
     # Match the hard splitter's exact Schmidt coordinates. This avoids
     # rank-revealing large null spectator spaces after a small-chi update.
-    outer_l, spectrum, outer_r, _ = _svd(m)
+    if support is None:
+        outer_l, spectrum, outer_r, _ = _svd(m)
+    else:
+        outer_l, spectrum, outer_r = support
     m = _array_like(ar.do('diag', spectrum), original)
     lv, rv = _dag(outer_l) @ lv, outer_r @ rv
     ql, qr = _basis(lv, rtol), _basis(rv, rtol)
@@ -49,26 +52,39 @@ def relaxed_split(m, lv, rv, *, max_bond, absorb, bond, weight):
         elif _float(_norm(error)) > 32 * rtol * _float(_norm(m)):
             return
         defect = _float(_norm((_dag(a) @ left) @ (right @ b) - target_trace))
-        candidate_score = _float(_norm(metric(left @ right - m)))
+        if norm_limit is not None and not _float(_norm(right)) <= norm_limit:
+            return
+        product = left @ right
+        candidate_score = _float(_norm(metric(product - m)))
         if (np.isfinite(candidate_score) and candidate_score < score
                 and defect <= 64 * rtol * max(_float(_norm(target_trace)), _float(_norm(m)))):
             best, score = (left, right), candidate_score
 
     # Trace alone always has a rank-one representative, including zero trace.
     consider(a, target_trace @ _dag(b))
-    for weighted in (False, True):
-        source = metric(m) if weighted else m
-        u, s, vh, _ = _svd(source, max_bond=max_bond)
+    if norm_limit is not None:
+        # The unweighted seed is diagonal in the existing Schmidt basis.
+        rank = min(max_bond, len(spectrum))
+        rows = _create_like("eye", len(spectrum), m)[:rank]
+        consider(_dag(rows), spectrum[:rank, None] * rows)
+    else:
+        u, s, vh, _ = _svd(m, max_bond=max_bond)
+        consider(u * s, vh)
+    if weight:
+        u, s, vh, _ = _svd(metric(m), max_bond=max_bond)
         left, right = u * s, vh
-        if weighted:
-            protected = ql @ (_dag(ql) @ left)
-            left = protected + (left-protected) / g
-            protected = (right @ qr) @ _dag(qr)
-            right = protected + (right-protected) / g
+        protected = ql @ (_dag(ql) @ left)
+        left = protected + (left-protected) / g
+        protected = (right @ qr) @ _dag(qr)
+        right = protected + (right-protected) / g
         consider(left, right)
     if best is None:
+        if norm_limit is not None:
+            raise _DensityNormError(bond)
         raise FloatingPointError('DMT relaxed fallback cannot resolve a finite trace-preserving candidate.')
     left, right, _ = _refactor(*best, absorb)
+    if norm_limit is not None and not _float(_norm(right if absorb == "right" else left)) <= norm_limit:
+        raise _DensityNormError(bond)
     if not np.isfinite(_float(_norm(left))) or not np.isfinite(_float(_norm(right))):
         raise FloatingPointError('DMT relaxed fallback produced nonfinite factors.')
     left, right = outer_l @ left, right @ outer_r

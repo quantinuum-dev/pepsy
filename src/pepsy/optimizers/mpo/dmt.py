@@ -139,7 +139,7 @@ def _promote(p, gates=()):
 def _compress(opt, candidate, *, cutoff, cutoff_mode, variant, regions, diagnostics,
               truncation=None, max_refinement_sweeps=8, region_selection="smallest",
               constraint_mode="strict", constraint_weight=100., check_regions=True,
-              preservation_check="raise", measure_errors=False):
+              preservation_check="raise", measure_errors=False, density_norm_guard=False):
     # The kernel writes only after the selected verification policy accepts
     # the candidate. Its wrappers are separate from the committed operator.
     _promote(candidate)
@@ -151,6 +151,7 @@ def _compress(opt, candidate, *, cutoff, cutoff_mode, variant, regions, diagnost
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
+        density_norm_guard=density_norm_guard,
     )
     return result
 

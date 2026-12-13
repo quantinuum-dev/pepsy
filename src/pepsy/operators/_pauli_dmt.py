@@ -56,6 +56,13 @@ class _ProtectedBudgetError(ValueError):
         )
 
 
+class _DensityNormError(FloatingPointError):
+    """A rank-constrained cut could not meet the density norm bound."""
+
+    def __init__(self, bond):
+        super().__init__(f"DMT bond {bond} cannot satisfy the Frobenius norm bound for a trace-one density MPO.")
+
+
 @dataclass(frozen=True)
 class PauliDMTBondReport:
     """One split; weights use the input core basis norm.
@@ -91,6 +98,7 @@ class PauliDMTBondReport:
     max_local_rdm_error: float | None = None
     rms_local_rdm_error: float | None = None
     global_hs_error: float | None = None
+    density_norm_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -350,7 +358,7 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
            variant, absorb, bond, diagnostics, cutoff_mode="rel", nsites=0,
            monitor_trace=False, _fully_protected=False, _strict_basis=False,
            truncation="paper", max_refinement_sweeps=8, constraint_mode="strict",
-           constraint_weight=100., preservation_check="raise", _warned=None):
+           constraint_weight=100., preservation_check="raise", _warned=None, density_norm_limit=None):
     _preservation_policy(preservation_check)
     # The canonical centre may be exponentially small for a normalized
     # density matrix. Scaling is algebraically neutral and avoids underflow
@@ -361,35 +369,63 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
     if not np.isfinite(value):
         raise FloatingPointError(f"DMT bond {bond} has a nonfinite active matrix.")
     value = value if value > 0 else 1.0
+    scaled = matrix / safe
     working_cutoff = _scaled_cutoff(cutoff, cutoff_mode, value, nsites)
-    def relaxed():
+    norm_limit = None if density_norm_limit is None else density_norm_limit / value
+    support = None
+
+    def get_support():
+        # Every retry sees the same matrix at this cut. Fitting bonds take
+        # the QR path without materializing its Schmidt decomposition.
+        nonlocal support
+        if support is None:
+            u, s, vh, _ = _svd(scaled)
+            support = u, s, vh
+        return support
+
+    def relaxed(norm_fallback=False):
         from ._dmt_relax import relaxed_split
 
-        return relaxed_split(matrix / safe, left_vectors, right_vectors,
-                             max_bond=max_bond, absorb=absorb, bond=bond, weight=constraint_weight)
+        # Score norm-driven retries by physical Frobenius error.
+        left, right, report = relaxed_split(
+            scaled, left_vectors, right_vectors, max_bond=max_bond,
+            absorb=absorb, bond=bond, weight=0. if norm_fallback else constraint_weight,
+            norm_limit=norm_limit, support=get_support(),
+        )
+        if norm_fallback:
+            report = replace(report, density_norm_fallback=True)
+        return left, right, report
 
     def exact(method):
-        return _split_scaled(
-            matrix / safe, left_vectors, right_vectors, max_bond=max_bond,
+        left, right, report = _split_scaled(
+            scaled, left_vectors, right_vectors, max_bond=max_bond,
             cutoff=working_cutoff, cutoff_mode=cutoff_mode, variant=variant, absorb=absorb, bond=bond,
             diagnostics=diagnostics, _fully_protected=_fully_protected, _strict_basis=_strict_basis,
             truncation=method, max_refinement_sweeps=max_refinement_sweeps,
+            norm_limit=norm_limit, _get_support=get_support,
         )
+        # The factor away from the center is isometric.
+        if norm_limit is not None and not _float(_norm(right if absorb == "right" else left)) <= norm_limit:
+            raise _DensityNormError(bond)
+        return left, right, report
 
     try:
         left, right, report = exact(truncation)
-    except _ProtectedBudgetError:
-        if constraint_mode == "strict":
+    except (_ProtectedBudgetError, _DensityNormError) as exc:
+        norm_rejected = isinstance(exc, _DensityNormError)
+        if constraint_mode == "strict" and (not norm_rejected or truncation == "optimized"):
             raise
         # A paper-budget rejection is not mathematical infeasibility. Try
         # compatible rank sharing before sacrificing any local constraints.
         if truncation != "optimized":
             try:
                 left, right, report = exact("optimized")
-            except _ProtectedBudgetError:
-                left, right, report = relaxed()
+            except (_ProtectedBudgetError, _DensityNormError) as retry:
+                if constraint_mode == "strict":
+                    raise
+                left, right, report = relaxed(norm_rejected or isinstance(retry, _DensityNormError))
         else:
-            left, right, report = relaxed()
+            left, right, report = relaxed(norm_rejected)
     # Check the original matrix, not only the reconstructed Schmidt support.
     # Small absolute coefficient errors can be physically large on long chains.
     checked = preservation_check != "off"
@@ -397,7 +433,7 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
     errors = []
     if checked or diagnostics:
         violation, relative, normwise = _constraints(
-            left, right, matrix / safe, left_vectors, right_vectors,
+            left, right, scaled, left_vectors, right_vectors,
             return_normwise=True,
         )
     tolerance = 16 * max(matrix.shape) * _epsilon(matrix)
@@ -409,7 +445,7 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             and constraint_mode == "relaxed" and not report.constraints_relaxed):
         left, right, report = relaxed()
         violation, relative, normwise = _constraints(
-            left, right, matrix / safe, left_vectors, right_vectors, return_normwise=True,
+            left, right, scaled, left_vectors, right_vectors, return_normwise=True,
         )
     if checked and not np.isfinite(normwise):
         raise FloatingPointError(f"DMT bond {bond} produced nonfinite constraint data.")
@@ -419,12 +455,12 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             f"(relative defect {normwise:.3g} > {tolerance:.3g}). "
             "Increase max_bond; for single precision, try float64/complex128.", _warned))
     relative_trace_error = None
-    if checked and (monitor_trace or (report.constraints_relaxed and variant == "density")):
+    if norm_limit is not None or (checked and (monitor_trace or (report.constraints_relaxed and variant == "density"))):
         # Normwise checks can hide a large relative change to the trace when
         # it is tiny compared with the bond. Check the actual gated target;
         # this is a warning threshold, not a certificate for all marginals.
         a, b = left_vectors[:, :1], right_vectors[:, :1]
-        target = _dag(a) @ (matrix / safe) @ b
+        target = _dag(a) @ scaled @ b
         actual = (_dag(a) @ left) @ (right @ b)
         target_abs = _float(_norm(target))
         trace_error = _float(_norm(actual - target))
@@ -433,6 +469,10 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             raise FloatingPointError(f"DMT bond {bond} produced nonfinite trace data.")
         relative_trace_error = trace_error / target_abs if target_abs else (0. if not trace_error else float('inf'))
         if target_abs > 0 and relative_trace_error > trace_tolerance:
+            if norm_limit is not None:
+                raise FloatingPointError(
+                    f"DMT density norm guard detected trace drift at bond {bond} ({relative_trace_error:.3g})."
+                )
             errors.append(_preservation_failure(preservation_check, "trace",
                 f"DMT bond {bond} cannot preserve the trace at this precision "
                 f"(relative defect {relative_trace_error:.3g} > {trace_tolerance:.3g}). "
@@ -848,7 +888,7 @@ def _check_local_trace_data(before, after, *, norm, epsilon, n,
 def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
                   variant, absorb, bond, diagnostics, cutoff_mode="rel", _strict_basis=False,
                   _support=None, _fully_protected=False, truncation="paper",
-                  max_refinement_sweeps=8):
+                  max_refinement_sweeps=8, norm_limit=None, _get_support=None):
     # Protect the physical trace directions in the *original* canonical bond
     # basis, before doing any lossy SVD. An initial global-norm support cutoff
     # loses resolved local data on long chains (notably normalized mixtures).
@@ -876,10 +916,12 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
     # Do not discard Schmidt support before identifying protected directions.
     # A stricter protected-basis retry changes no Schmidt data. Reuse this
     # exact same decomposition locally; never cache it across tensor writes.
-    if _support is None:
-        u, s, vh, _ = _svd(matrix)
-    else:
+    if _support is not None:
         u, s, vh = _support
+    elif _get_support is not None:
+        u, s, vh = _get_support()
+    else:
+        u, s, vh, _ = _svd(matrix)
     lv, rv = _dag(u) @ left_vectors, vh @ right_vectors
     m = _array_like(ar.do("diag", s), matrix)
     if variant == "density":
@@ -922,7 +964,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             paper = None
         left, right, discarded, method, sweeps = refine_bond(
             m, lv, rv, ql, qr, paper, max_bond=max_bond, bond=bond, cutoff=cutoff,
-            cutoff_mode=cutoff_mode, absorb=absorb, max_sweeps=max_refinement_sweeps,
+            cutoff_mode=cutoff_mode, absorb=absorb, max_sweeps=max_refinement_sweeps, norm_limit=norm_limit,
         )
         violation, relative = _constraints(left, right, m, lv, rv)
         report = PauliDMTBondReport(
@@ -936,7 +978,9 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         # A redundantly represented low-rank input may already fit. Accept
         # its SVD only if both the matrix and the original physical trace
         # data are preserved, rather than blindly rounding its support.
-        uc, sc, vc, discarded = _svd(matrix, max_bond=max_bond)
+        rank = min(max_bond, s.shape[0])
+        uc, sc, vc = u[:, :rank], s[:rank], vh[:rank]
+        discarded = _float(_norm(s[rank:]))
         left, right = (uc, sc[:, None] * vc) if absorb == "right" else (uc * sc, vc)
         violation, relative = _constraints(left, right, matrix, left_vectors, right_vectors)
         if discarded <= rtol * _float(_norm(matrix)) and relative <= 64 * rtol:
@@ -1366,7 +1410,7 @@ class _PauliDMTWorkspace:
                 active = slice(start, stop + 1) if update == 'interval' and not cap_spectators else slice(None)
                 self._measure_update(target_cores[active], self.cores[active], before, after)
 
-    def split_pair(self, bond, transfer=None, *, absorb="right"):
+    def split_pair(self, bond, transfer=None, *, absorb="right", density_norm_limit=None):
         p = self.physical_dim
         if not bond <= self.center <= bond + 1:
             self.move_center(bond if self.center < bond else bond + 1)
@@ -1439,6 +1483,7 @@ class _PauliDMTWorkspace:
             constraint_mode=self.constraint_mode, constraint_weight=self.constraint_weight,
             monitor_trace=self.monitor_trace,
             preservation_check=self.preservation_check, _warned=self.warned_checks,
+            density_norm_limit=density_norm_limit,
             # At an open boundary the corresponding trace environment is
             # scalar, so the four physical directions span that entire side.
             _fully_protected=self.regions is None and transfer is not None and (
@@ -1481,7 +1526,7 @@ class _PauliDMTWorkspace:
         self.reports.append(report)
         return report
 
-    def compress_sweep(self):
+    def compress_sweep(self, *, density_norm_limit=None):
         """Cap all bonds, deferring redundant strict-region scans to the caller."""
         check_regions = self.check_regions
         if self.constraint_mode == "strict":
@@ -1491,7 +1536,7 @@ class _PauliDMTWorkspace:
             self.check_regions = False
         try:
             for bond in range(len(self.cores) - 1):
-                self.split_pair(bond)
+                self.split_pair(bond, density_norm_limit=density_norm_limit)
         finally:
             self.check_regions = check_regions
 
@@ -1521,12 +1566,15 @@ class _PauliDMTWorkspace:
             self.update_errors.extend(errors)
 
 
-def _compress_checked(workspace, original):
+def _compress_checked(workspace, original, *, density_norm_limit=None):
     """Apply a protected sweep with an optional independent marginal check."""
     read_panels = workspace.check_regions or workspace.measure_errors
     before = workspace._marginal_panels(original) if read_panels else None
     norm = _float(_norm(workspace.cores[workspace.center]))
-    workspace.compress_sweep()
+    if density_norm_limit is None:
+        workspace.compress_sweep()
+    else:
+        workspace.compress_sweep(density_norm_limit=density_norm_limit)
     if workspace.check_regions:
         after = workspace._check_window_regions(before, norm)
     elif workspace.measure_errors:

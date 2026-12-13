@@ -257,6 +257,18 @@ untruncated sandwich and the completed sweep. With `return_report=False`,
 retrieve the report through `opt.get_dmt_reports()`. The state and
 `info_c["cur_orthog"]` commit together after the sweep succeeds.
 
+The density norm guard is automatic for trace-one density targets.
+Pass `density_norm_guard=True` to require unit trace or `False` to
+disable it. The guard checks the trace before and after the sweep.
+At each cut the canonical center factor gives the Frobenius norm
+directly. With zero cutoff, fitting bonds use exact QR/LQ. If relaxed mode needs an
+unweighted retry, it slices the existing Schmidt spectrum to obtain
+a trace-preserving SVD seed. The bond report marks norm-driven relaxed
+retries with `density_norm_fallback`.
+In strict mode any accepted replacement must preserve the protected RDMs.
+A failure leaves the previous MPO committed. The norm bound is a necessary
+condition for a physical density operator. Positivity is a stronger test.
+
 ## Exact interval transfer maps
 
 `opt.apply_transfer_mpo(start, transfer_cores, *, absorb="auto",

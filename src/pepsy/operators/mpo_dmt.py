@@ -22,7 +22,9 @@ from ._pauli_dmt import (
     _qr,
     _region_pattern,
     _relative_density_defect,
+    _relative_scalar_defect,
     _region_trace_data,
+    _trace_scalar_data,
     _traced,
 )
 from .pauli_mpo import _copy_array, _create_like, _einsum, _reshape, _transpose, _zeros
@@ -171,12 +173,21 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
     return workspace, cores
 
 
+def _unit_trace_defect(workspace):
+    trace = _trace_scalar_data(workspace.cores, workspace.trace_vector)
+    return _relative_scalar_defect((1., -workspace.mpo_log_scale), trace)
+
+
 def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
                       variant, regions, inplace, return_report, truncation=None,
                       max_refinement_sweeps=8, region_selection="smallest",
                       constraint_mode="strict", constraint_weight=100., check_regions=True,
-                      preservation_check="raise", measure_errors=False):
+                      preservation_check="raise", measure_errors=False, density_norm_guard=False):
     """Full protected sweep, retaining owned canonical state for replay."""
+    if density_norm_guard is not None and not isinstance(density_norm_guard, bool):
+        raise ValueError("density_norm_guard must be True, False, or None.")
+    if density_norm_guard is True and variant != "density":
+        raise ValueError("density_norm_guard requires variant='density'.")
     workspace, cores = _prepare_mpo_dmt(
         mpo, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,
         regions=regions, diagnostics=return_report, truncation=truncation,
@@ -185,7 +196,24 @@ def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
         check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors)
     # Extracted cores are owned; canonicalization replaced entries rather than
     # changing their arrays, so the original copy remains the exact reference.
-    _compress_checked(workspace, cores)
+    density_norm_limit = None
+    if density_norm_guard is not False and variant == "density":
+        occupied_bond = min(workspace.max_bond, max(workspace.original_bonds, default=1))
+        tolerance = 64 * max(len(cores), occupied_bond) * _epsilon(cores[0])
+        defect = _unit_trace_defect(workspace)
+        if defect <= tolerance:
+            # The center represents the global Hilbert-Schmidt norm in stored
+            # core units. Undo Quimb's external exponent when setting the bound.
+            density_norm_limit = math.exp(math.log1p(tolerance) - workspace.mpo_log_scale)
+        elif density_norm_guard is True:
+            raise FloatingPointError(f"DMT density norm guard requires unit trace, with defect {defect:.3g}.")
+    _compress_checked(workspace, cores, density_norm_limit=density_norm_limit)
+    if density_norm_limit is not None:
+        defect = _unit_trace_defect(workspace)
+        if not defect <= tolerance:
+            raise FloatingPointError(f"DMT output failed the unit-trace check, with defect {defect:.3g}.")
+        if not _float(_norm(workspace.cores[workspace.center])) <= density_norm_limit:
+            raise FloatingPointError("DMT output exceeds the Frobenius norm bound for a trace-one density MPO.")
     report = _physical_report(workspace) if return_report or _retain_report(workspace) else None
     result = _write_workspace(mpo if inplace else mpo.copy(), workspace, report)
     return result, report, workspace

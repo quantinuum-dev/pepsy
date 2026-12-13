@@ -5608,7 +5608,7 @@ class MpoOptimizer:
                            regions=None, return_report=False, truncation=None,
                            max_refinement_sweeps=8, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100., check_regions=True,
-                           preservation_check="raise", measure_errors=True):
+                           preservation_check="raise", measure_errors=True, density_norm_guard=None):
         """Apply U† rho U exactly on the current chain, then DMT-compress it.
 
         U is a dense open-boundary Quimb MPO in the optimizer's storage order
@@ -5616,6 +5616,12 @@ class MpoOptimizer:
         are contracted before exact QR/LQ moves the orthogonality center to
         site zero. DMT then sweeps all bonds. Error reports compare the
         completed sweep with the exact post-sandwich target.
+
+        The default enables the density norm guard for trace-one density
+        targets. It checks the trace and bounds the Frobenius norm at each
+        cut. Set ``density_norm_guard=True`` to require a trace-one target or
+        ``False`` to disable the guard. Relaxed mode can retry with a
+        trace-preserving SVD.
 
         The current state and center are committed together after success.
         Returns the MPO, or ``(MPO, MPODMTReport)`` with ``return_report=True``.
@@ -5629,7 +5635,7 @@ class MpoOptimizer:
                 max_refinement_sweeps=max_refinement_sweeps, region_selection=region_selection,
                 constraint_mode=constraint_mode, constraint_weight=constraint_weight,
                 check_regions=check_regions, preservation_check=preservation_check,
-                measure_errors=measure_errors,
+                measure_errors=measure_errors, density_norm_guard=density_norm_guard,
             )
 
     def apply_transfer_mpo(self, start, transfer_cores, *, absorb="auto", update="interval",

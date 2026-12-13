@@ -154,8 +154,8 @@ def test_protected_svd_name_and_alias_produce_the_same_state():
         np.testing.assert_array_equal(dense(actual), dense(expected))
 
 
-@pytest.mark.parametrize("chi, inplace", [(2, False), (4, True)])
-def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, monkeypatch):
+@pytest.mark.parametrize("chi, inplace, unit_trace", [(2, False, True), (4, True, True), (4, False, False)])
+def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, unit_trace, monkeypatch):
     torch = pytest.importorskip("torch")
     from pepsy.operators import _pauli_dmt as kernel
 
@@ -170,11 +170,12 @@ def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, monkeypa
         upper_ind_id="out{}", lower_ind_id="in{}",
     )
     operator.exponent = .2
-    initial = qtn.MatrixProductOperator.from_dense(rho, dims=[2] * 3, cutoff=0.)
+    stored_rho = rho / 10**.3 if unit_trace else rho
+    initial = qtn.MatrixProductOperator.from_dense(stored_rho, dims=[2] * 3, cutoff=0.)
     initial.exponent = -.1
     initial[1].add_tag("density")
     operator[1].add_tag("operator")
-    exact = (unitary.mH @ rho.to(unitary.dtype) @ unitary) * 10**.3
+    exact = (unitary.mH @ stored_rho.to(unitary.dtype) @ unitary) * 10**.3
     opt = MpoOptimizer(initial, chi=chi, mode="dmt", inplace=inplace, contraction_opt="greedy")
     stages = []
     array_split = kernel.array_split
@@ -185,7 +186,7 @@ def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, monkeypa
             assert method == "qr"
         return array_split(*args, method=method, **kwargs)
 
-    def observe_sweep(workspace):
+    def observe_sweep(workspace, **kwargs):
         assert workspace.center == 0
         assert max(workspace.original_bonds) > 4
         for core in workspace.cores[1:]:
@@ -193,7 +194,7 @@ def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, monkeypa
             identity = torch.eye(matrix.shape[0], dtype=matrix.dtype, device=matrix.device)
             torch.testing.assert_close(matrix @ matrix.mH, identity, atol=2e-13, rtol=0)
         stages.append("sweep")
-        return compress_sweep(workspace)
+        return compress_sweep(workspace, **kwargs)
 
     def reject_conversion(*args, **kwargs):
         pytest.fail("The MPO sandwich left the native Torch backend")
@@ -214,6 +215,9 @@ def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, monkeypa
     original_cores = tuple(t.data for t in opt.p.tensors)
     with pytest.raises(ValueError, match="truncation"):
         opt.apply_mpo_sandwich(operator, truncation="invalid")
+    if unit_trace:
+        with pytest.raises(FloatingPointError, match="requires unit trace"):
+            opt.apply_mpo_sandwich(2 * operator, density_norm_guard=True)
     assert opt.p is original_state and opt.info_c == original_info
     assert all(t.data is a for t, a in zip(opt.p.tensors, original_cores))
     result, report = opt.apply_mpo_sandwich(
@@ -231,7 +235,11 @@ def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, monkeypa
     assert operator.site_tag_id == "U{}" and "operator" in operator[1].tags
     assert opt.info_c["cur_orthog"] == (2, 2)
     assert opt.get_dmt_reports() == (report,)
-    delta = result.to_dense(to_qarray=False) - exact
+    actual = result.to_dense(to_qarray=False)
+    if unit_trace:
+        assert abs(actual.trace().item() - 1) < 2e-13
+        assert actual.norm().item() <= 1 + 2e-13
+    delta = actual - exact
     panel = delta.reshape((2,) * 6)
     errors = torch.stack([torch.einsum(eq, panel).norm() for eq in
                           ("abcdbc->ad", "abcadc->bd", "abcabd->cd")])
@@ -242,6 +250,30 @@ def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, monkeypa
         torch.testing.assert_close(delta, torch.zeros_like(delta), atol=2e-13, rtol=0)
     else:
         assert report.global_hs_error > 1e-3
+
+
+def test_default_density_norm_guard_uses_qr_on_fitting_bonds(monkeypatch):
+    from pepsy.operators import _pauli_dmt as kernel
+
+    def reject_svd(*args, **kwargs):
+        pytest.fail("An exact guard check should not decompose a fitting bond with SVD")
+
+    monkeypatch.setattr(kernel, "_svd", reject_svd)
+    identity = qtn.MPO_product_operator([np.eye(2)] * 2)
+    physical = qtn.MPO_product_operator([np.diag([.8, .2]), np.diag([1., 0.])])
+    optimizer = MpoOptimizer(physical, chi=4, mode="dmt", contraction_opt="greedy")
+    np.testing.assert_allclose(
+        dense(optimizer.apply_mpo_sandwich(identity, cutoff=0.)), dense(physical), atol=2e-14,
+    )
+
+    indefinite = qtn.MPO_product_operator([np.diag([1.1, -.1]), np.diag([1., 0.])])
+    optimizer = MpoOptimizer(indefinite, chi=4, mode="dmt", contraction_opt="greedy")
+    before = optimizer.p
+    with pytest.raises(FloatingPointError, match="Frobenius norm bound"):
+        optimizer.apply_mpo_sandwich(identity, cutoff=0.)
+    assert optimizer.p is before
+    output = optimizer.apply_mpo_sandwich(identity, cutoff=0., density_norm_guard=False)
+    np.testing.assert_allclose(dense(output), dense(indefinite), atol=2e-14)
 
 
 def test_lattice_regions_follow_installed_layout_and_periodic_l_shapes():

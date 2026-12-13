@@ -8,6 +8,11 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Density MPO sandwiches:** guard the Frobenius norm of trace-one density
+  targets by default. At zero cutoff, fitting bonds use QR/LQ. Relaxed
+  retries reuse the Schmidt decomposition. Pass `density_norm_guard=True`
+  to require unit trace.
+
 - **DMT pair RDMs:** reuse normalized endpoint contractions across overlapping
   two-site regions during verification and error measurement.
 
