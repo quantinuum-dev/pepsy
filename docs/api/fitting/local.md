@@ -438,6 +438,13 @@ Successful runs report `constraints_met`, the absolute `expectation_errors`
 in input order, and the same refinement diagnostics as the RDM-first mode.
 Explicit bounds and `local_slack` are alternative modes.
 
+Set `density_tolerance_mode="per_patch"` to impose the same squared
+Frobenius bound independently on each protected RDM. Successful fits report
+`patch_errors` in patch order and the absolute errors for weighted
+observables in `observable_errors`. For standalone compression with physical
+units and an input-trace constraint, use
+[`DmtOptimizer.compress_mpo_variational`](../optimizers/dmt.md#variational-density-mpo-compression).
+
 The default contraction planner is a single reusable Cotengra optimizer from
 [Pepsy's planner builder](../tensors/contractions.md#reusable-path-optimization).
 Each cache miss uses `parallel=True`, `max_repeats=256`, and `max_time=None`

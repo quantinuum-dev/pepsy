@@ -166,7 +166,7 @@ _SYMBOL_MODULES["PauliBondCompressionReport"] = ".pauli_mpo"
 _SYMBOL_MODULES["PauliDMTReport"] = "._pauli_dmt"
 _SYMBOL_MODULES["PauliDMTBondReport"] = "._pauli_dmt"
 _SYMBOL_MODULES.update({name: ".mpo_dmt" for name in (
-    "compress_mpo_dmt", "MPODMTReport", "MPODMTBondReport",
+    "compress_mpo_dmt", "compress_mpo_dmt_variational", "MPODMTReport", "MPODMTBondReport",
 )})
 _SUBMODULES = (
     "cluster",
@@ -222,6 +222,7 @@ __all__ = [
     "PauliDMTReport",
     "PauliDMTBondReport",
     "compress_mpo_dmt",
+    "compress_mpo_dmt_variational",
     "MPODMTReport",
     "MPODMTBondReport",
     "square_lattice_dmt_regions",

@@ -8,6 +8,10 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Variational DMT:** `DmtOptimizer.compress_mpo_variational` refines density
+  MPOs against the full target with optional fixed MPO expectation penalties
+  and independent RDM bounds.
+
 - **Pauli DMT:** add opt-in physical RDM and global Hilbert–Schmidt
   distances for each bond split and complete transfer interval.
 

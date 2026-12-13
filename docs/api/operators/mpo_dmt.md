@@ -49,8 +49,16 @@ Explicit `cutoff=0.0` requests zero-cutoff behavior in either basis.
 
 For a single adjacent Pauli gate, `apply_gate_dmt` and `PauliDMT.apply_gate`
 cap only the acted-on bond. First compress the input if every bond must
-already obey `max_bond`. In contrast, the first gate in
-`MpoOptimizer(mode="dmt")` performs a full protected sweep to cap all bonds.
+already obey `max_bond`. The first gate in `MpoOptimizer(mode="dmt")`
+performs a full protected sweep to cap all bonds.
+
+## Variational density-MPO compression
+
+`compress_mpo_dmt_variational` calls
+[`DmtOptimizer.compress_mpo_variational`](../optimizers/dmt.md#variational-density-mpo-compression)
+with `max_bond` as the optimizer's `chi`. Both entry points use the same
+constrained global fit, per-region RDM bounds, and optional MPO expectation
+targets.
 
 ## Trace protection without a Pauli basis
 

@@ -2,7 +2,8 @@
 
 `DmtOptimizer` replays a unitary gate stream on an open qubit MPS or density
 MPO while fitting patch density matrices and the global state at a bond cap.
-Its constructor and queue follow [MpsOptimizer](mps.md).
+Its constructor and queue follow [MpsOptimizer](mps.md). The class also fits
+a single density MPO through [`compress_mpo_variational`](#variational-density-mpo-compression).
 
 ```python
 from pepsy.optimizers import DmtOptimizer
@@ -160,3 +161,41 @@ error when the cap is too small.
 
 Existing stateless calls to `pepsy.fitting.DensityFit(chi).run(state, ...)`
 use the same numerical fit.
+
+## Variational density-MPO compression
+
+Call `DmtOptimizer.compress_mpo_variational` directly on a density MPO.
+For the input $\rho$, candidate $\rho'$, and protected regions $R$, it solves
+
+$$
+\min_{\operatorname{bond}(\rho')\le\chi}
+\|\rho'-\rho\|_F^2 + {\color{blue}\sum_j w_j\left|\operatorname{Tr}(\rho' O_j)-c_j\right|^2},
+\qquad {\color{purple}\|\rho'_R-\rho_R\|_F\le\varepsilon}\quad\text{for every }R.
+$$
+
+The solver uses a Lagrange multiplier for each RDM bound. The input trace is
+retained and `rdm_tolerance` is a positive Frobenius distance in the input's
+physical units. Omit an observable reference to use
+$c_j=\operatorname{Tr}(\rho O_j)$.
+
+```python
+from pepsy.operators import square_lattice_dmt_regions
+from pepsy.optimizers import DmtOptimizer
+
+regions = square_lattice_dmt_regions(4, 4, kind="plaquettes", periodic=True)
+rho_small, errors = DmtOptimizer.compress_mpo_variational(
+    rho, chi=chi, regions=regions, rdm_tolerance=1e-6,
+    observables=[(energy_mpo, 2.0, fixed_energy)], return_report=True,
+)
+```
+
+The report contains every region's error, the global distance, and the
+absolute observable errors. The solver retains its best feasible iterate
+and raises if it cannot find a candidate at the requested cap and tolerance.
+Pass `initial_mpo` to reuse a capped candidate. Otherwise the initializer
+tries protected DMT and uses the ordinary fit seed if that construction
+exceeds the cap.
+
+For gate or evolution-MPO fits, set `density_tolerance_mode="per_patch"`
+on the optimizer. The constructor's `density_tolerance` is a **squared**
+Frobenius bound on trace-normalized RDMs.

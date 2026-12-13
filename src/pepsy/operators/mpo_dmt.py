@@ -29,7 +29,7 @@ from ._pauli_dmt import (
 )
 from .pauli_mpo import _array_like, _copy_array, _einsum, _host_array, _reshape, _transpose
 
-__all__ = ["compress_mpo_dmt", "MPODMTReport", "MPODMTBondReport"]
+__all__ = ["compress_mpo_dmt", "compress_mpo_dmt_variational", "MPODMTReport", "MPODMTBondReport"]
 
 # Shared diagnostic schema; weights for matrix-unit cores are in physical
 # Hilbert-Schmidt units, unlike the normalized Pauli coefficient weights.
@@ -119,6 +119,19 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
         check_regions=check_regions, preservation_check=preservation_check,
     )
     return (result, report) if return_report else result
+
+
+def compress_mpo_dmt_variational(mpo, *, max_bond, rdm_tolerance, regions=None, observables=(),
+                                 n_steps=100, initial_mpo=None, dmt_seed_options=None, contraction_opt="greedy",
+                                 return_report=False):
+    """Call ``DmtOptimizer.compress_mpo_variational`` with ``max_bond`` as ``chi``."""
+    from ..optimizers.dmt import DmtOptimizer
+
+    return DmtOptimizer.compress_mpo_variational(
+        mpo, chi=max_bond, rdm_tolerance=rdm_tolerance, regions=regions, observables=observables,
+        n_steps=n_steps, initial_mpo=initial_mpo, dmt_seed_options=dmt_seed_options,
+        contraction_opt=contraction_opt, return_report=return_report,
+    )
 
 
 def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,

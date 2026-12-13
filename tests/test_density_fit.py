@@ -926,6 +926,27 @@ def test_density_mpo_meets_patch_and_expectation_bounds():
     assert info["expectation_errors"] == pytest.approx((error,))
 
 
+@pytest.mark.parametrize("density_mpo", [False, True])
+def test_per_patch_bound_rejects_a_seed_with_feasible_mean(density_mpo):
+    torch = pytest.importorskip("torch")
+    zero = torch.tensor([1., 0.], dtype=torch.complex128)
+    if density_mpo:
+        projector = torch.diag(zero)
+        mixed = torch.diag(torch.tensor([.8, .2], dtype=torch.complex128))
+        initial = qtn.MPO_product_operator([projector, projector])
+        target = qtn.MPO_product_operator([projector, mixed])
+    else:
+        rotated = torch.tensor([np.sqrt(.96), .2], dtype=torch.complex128)
+        initial = qtn.MPS_product_state([zero, zero])
+        target = qtn.MPS_product_state([zero, rotated])
+    options = dict(patches=((0,), (1,)), density_tolerance=.05, n_steps=0,
+                   initial_guess="previous", contraction_opt="greedy")
+    _, info = DensityFit(1, **options).run(initial, global_target=target, return_info=True)
+    assert info["density_error"] == pytest.approx(.04)
+    with pytest.raises(RuntimeError, match=r"Patch error=0\.08"):
+        DensityFit(1, density_tolerance_mode="per_patch", **options).run(initial, global_target=target)
+
+
 def test_density_mpo_warm_start_recovers_discarded_trace_sector():
     pytest.importorskip("jax")
     x = np.array([[0., 1.], [1., 0.]])

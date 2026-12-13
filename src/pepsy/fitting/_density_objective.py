@@ -459,7 +459,8 @@ def _trace_replica_loss(loss, params, data):
 
 def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches, refine_patches, optimize,
                 local_first, density_constrained, constraint_count, density_mpo, read_densities,
-                unpack_replica_target=None, *, target_dtype=None, replica_dtype=None, operator_dtypes=()):
+                unpack_replica_target=None, *, individual_density_bounds=False,
+                target_dtype=None, replica_dtype=None, operator_dtypes=()):
     all_patches = patches + refine_patches
     n_local = len(patches)
     replica_plans = {}
@@ -478,13 +479,16 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         split = len(active_patches) if split is None else split
         if not active_patches:
             norm, _ = read_densities(candidate, (), optimize)
-            return norm, 0., 0.
+            return norm, 0., 0., ()
         if unpack_replica_target is None:
             norm, densities = read_densities(candidate, active_patches, optimize)
             references = target_data[start:start + len(active_patches)]
+            if individual_density_bounds:
+                errors = tuple(_square_norm(a - b) for a, b in zip(densities[:split], references[:split]))
+                return norm, sum(errors) / max(1, split), mean_error(densities[split:], references[split:]), errors
             return norm, mean_error(densities[:split], references[:split]), mean_error(
                 densities[split:], references[split:],
-            )
+            ), ()
 
         target_arrays, target_norm, purities = target_data
         target = unpack_replica_target(target_arrays, target_norm)
@@ -497,7 +501,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         windows = tuple((fitted.window(patch), target.window(patch)) for patch in active_patches)
         # The difference of three purities loses small errors to cancellation.
         # Resolve the short patches used by hard or RDM-first bounds directly.
-        bounded = split if start == 0 and (density_constrained or local_first) else 0
+        bounded = split if start < n_local and (density_constrained or local_first) else 0
         errors = [_patch_residual_squared(w, ref, optimize) for w, ref in windows[:bounded]]
         traces = _replica_traces(tuple(pair for w, ref in windows[bounded:] for pair in ((w, w), (w, ref))),
                                  optimize, replica_plans)
@@ -505,13 +509,24 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             error = purity + traces[2 * i] - 2 * traces[2 * i + 1]
             # Independent contractions can round an exactly zero error negative.
             errors.append(ar.do("clip", error, 0., None, like=error))
-        return fitted.norm, sum(errors[:split]) / max(1, split), sum(errors[split:]) / max(1, len(errors) - split)
+        return (fitted.norm, sum(errors[:split]) / max(1, split),
+                sum(errors[split:]) / max(1, len(errors) - split),
+                tuple(errors[:split]) if individual_density_bounds else ())
 
     def local_error(params, _target, _operators, _norm, patch_data, _values, _weight, _weights, _bounds,
                     _global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
-        _, error, _ = patch_errors(candidate, patches, patch_data)
+        _, error, _, _ = patch_errors(candidate, patches, patch_data)
         return error
+
+    def patch_constraint(index):
+        def patch_error(params, _target, _operators, _norm, patch_data, _values,
+                        _weight, _weights, _bounds, _global_weight):
+            candidate = qtn.unpack(params, candidate_skeleton)
+            _, error, _, _ = patch_errors(candidate, patches[index:index + 1], patch_data, start=index)
+            return error
+
+        return patch_error
 
     def match_dtype(candidate, dtype):
         # Capture the dtype before tracing. Torch contractions need a common
@@ -548,7 +563,9 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
     def parts(params, target_params, operator_params, target_norm, patch_data, target_values,
               _density_weight, weights, _bounds, _global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
-        norm, density_error, refinement_error = patch_errors(candidate, all_patches, patch_data, split=n_local)
+        norm, density_error, refinement_error, local_errors = patch_errors(
+            candidate, all_patches, patch_data, split=n_local,
+        )
         distance = 0.
         if target_skeleton is not None:
             target = qtn.unpack(target_params, target_skeleton)
@@ -556,6 +573,8 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         errors = measure(candidate, operator_params, norm, target_values, 0, len(operator_params))
         observable_error = sum(weight * error for weight, error in zip(weights, errors))
         terms = (distance, density_error, observable_error, norm, *errors[len(weights):])
+        if individual_density_bounds:
+            terms += (*local_errors, *errors[:len(weights)])
         if refine_patches:
             terms += (refinement_error,)
         return terms
@@ -566,7 +585,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
     def refine_loss(params, target_params, operator_params, target_norm, patch_data, target_values,
                     _density_weight, weights, _bounds, global_weight):
         candidate = qtn.unpack(params, candidate_skeleton)
-        norm, score, _ = patch_errors(candidate, refine_patches, patch_data, start=n_local)
+        norm, score, _, _ = patch_errors(candidate, refine_patches, patch_data, start=n_local)
         if not refine_patches and target_skeleton is not None:
             target = qtn.unpack(target_params, target_skeleton)
             score = global_weight * global_error(candidate, target, norm, target_norm)
@@ -587,9 +606,13 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         def loss(params, _target, operator_params, _norm, patch_data, target_values,
                  _density_weight, weights, bounds, _global_weight):
             candidate = qtn.unpack(params, candidate_skeleton)
-            norm, density_error, _ = patch_errors(candidate, patches if density_constrained else (), patch_data)
+            norm, density_error, _, local_errors = patch_errors(
+                candidate, patches if density_constrained else (), patch_data,
+            )
             errors = measure(candidate, operator_params, norm, target_values, len(weights), len(operator_params))
-            if density_constrained:
+            if individual_density_bounds:
+                errors = (*local_errors, *errors)
+            elif density_constrained:
                 errors = (density_error, *errors)
             # Aim slightly inside the bounds so finite solver tolerances
             # can still produce a point that passes the exact checks below.
@@ -607,7 +630,11 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             )
             return global_weight * distance + density_weight * density_error + observable_error
 
-    constraints = ((local_error,) if density_constrained else ()) + tuple(
+    if individual_density_bounds:
+        density_constraints = tuple(patch_constraint(index) for index in range(n_local))
+    else:
+        density_constraints = (local_error,) if density_constrained else ()
+    constraints = density_constraints + tuple(
         expectation_constraint(index) for index in range(constraint_count)
     )
     return parts, loss, local_error, refine_loss, refine_score, constraints

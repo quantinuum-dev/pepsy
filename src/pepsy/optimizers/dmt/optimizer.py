@@ -1,11 +1,21 @@
 """Stateful gate-stream replay with reduced-density-matrix fitting."""
 
+import math
+
+import numpy as np
 import quimb.tensor as qtn
 
 from ..._internal.validation import is_strict_integer
 from ...operators.circuit_lightcone import _qubit_support
 from ..mps._streams import _prepare_gate_stream
-from ._fit import _DmtFit, _chain_support, _mps_replay_thresholds, _validate_center_site, _validate_network
+from ._fit import (
+    _DmtFit,
+    _chain_support,
+    _mps_replay_thresholds,
+    _observable_terms,
+    _validate_center_site,
+    _validate_network,
+)
 
 
 _MPS_FIDELITY_FLOOR = 0.9995
@@ -21,7 +31,8 @@ class DmtOptimizer(_DmtFit):
     either an MPS or a density MPO. Fit settings such as ``patches``,
     ``solver``, and ``n_steps`` are constructor keywords. Fits restore the
     canonical center independently of the solver. MPS fits default to a
-    fixed bond profile. Density MPOs can opt in.
+    fixed bond profile. Density MPOs can opt in. Use
+    ``compress_mpo_variational`` for a one-off constrained density MPO fit.
     """
 
     _center_on_last_gate = False
@@ -63,6 +74,120 @@ class DmtOptimizer(_DmtFit):
     def supported_modes():
         """Return the supported gate-target policies."""
         return ("gate-compressed", "gate-exact")
+
+    @classmethod
+    def compress_mpo_variational(cls, mpo, *, chi, rdm_tolerance, regions=None, observables=(),
+                                 n_steps=100, initial_mpo=None, dmt_seed_options=None, contraction_opt="greedy",
+                                 return_report=False):
+        """Fit a density MPO with an independent Frobenius bound on each RDM.
+
+        Minimize the squared Hilbert–Schmidt distance to ``mpo`` and optional
+        squared expectation errors. Each observable is an ``(mpo, weight)`` or
+        ``(mpo, weight, reference)`` tuple. A missing reference uses the input
+        expectation. References and the positive ``rdm_tolerance`` use the
+        physical input trace. Regions are MPO positions and default to
+        all contiguous triples.
+
+        Protected DMT supplies the initial candidate. If its construction
+        exceeds the cap, use the ordinary fit seed and search for a feasible
+        point. ``initial_mpo`` supplies an explicit candidate at the requested
+        cap. Constrained refinement keeps the best feasible candidate it finds
+        and raises ``RuntimeError`` if none meets the bounds. The resulting
+        Hermitian MPO can have negative eigenvalues.
+        """
+        from ...operators._pauli_dmt import (
+            _ProtectedBudgetError,
+            _canonical_difference_norm,
+            _epsilon,
+            _rdm_error_norms,
+            _region_trace_data,
+            _rescale_norm,
+            _trace_scalar_data,
+        )
+        from ...operators.mpo_dmt import _extract_cores
+        from ...operators.pauli_dmt_geometry import _normalize_regions
+        from ...operators.pauli_mpo import PauliMPO, _array_like
+
+        _validate_network(mpo, qtn.MatrixProductOperator)
+        target_cores, _, dimension = _extract_cores(mpo)
+        if not math.isfinite(rdm_tolerance) or rdm_tolerance <= 0.:
+            raise ValueError("rdm_tolerance must be a positive finite Frobenius distance.")
+        regions = _normalize_regions(regions, mpo.L)
+        if regions is None:
+            width = min(3, mpo.L)
+            regions = tuple(tuple(range(start, start + width)) for start in range(mpo.L - width + 1))
+        trace_vector = np.eye(dimension).reshape(-1)
+        phase, log_trace = _trace_scalar_data(target_cores, _array_like(trace_vector, target_cores[0]))
+        tolerance = 64 * mpo.L * _epsilon(mpo.tensors[0].data)
+        if phase.real <= 0. or abs(phase.imag) > tolerance * phase.real:
+            raise ValueError("Variational DMT requires a finite, positive density MPO trace.")
+        trace = _rescale_norm(phase.real, log_trace + float(mpo.exponent) * math.log(10.))
+        if not math.isfinite(trace) or trace <= 0.:
+            raise ValueError("Variational DMT requires a finite, positive density MPO trace.")
+        # The fitter works at unit trace. Its RDM bounds are squared errors.
+        relative_tolerance = rdm_tolerance / trace
+        bound = relative_tolerance * relative_tolerance
+        if not math.isfinite(bound) or bound <= 0.:
+            raise ValueError("rdm_tolerance cannot be represented at the input trace scale.")
+        normalized_observables = []
+        for operator, weight, *reference in _observable_terms(observables):
+            if isinstance(operator, PauliMPO):
+                operator = operator.to_mpo()
+            term = (operator, weight, reference[0] / trace) if reference else (operator, weight)
+            normalized_observables.append(term)
+        fit_options = dict(
+            chi=chi, patches=regions, n_steps=n_steps, contraction_opt=contraction_opt,
+            density_weight=0., density_tolerance=bound, density_tolerance_mode="per_patch",
+            observables=normalized_observables,
+        )
+        if initial_mpo is None:
+            seed_options = {"cutoff": 0., "region_selection": "min_cover"}
+            if dmt_seed_options is not None:
+                seed_options.update(dmt_seed_options)
+            fit = cls(mpo, initial_guess="dmt", dmt_seed_options=seed_options, **fit_options)
+        else:
+            if dmt_seed_options:
+                raise ValueError("Choose either initial_mpo or dmt_seed_options.")
+            _validate_network(initial_mpo, qtn.MatrixProductOperator)
+            if (initial_mpo.max_bond() or 1) > chi:
+                raise ValueError("initial_mpo must already fit within chi.")
+            fit = cls(initial_mpo, initial_guess="previous", **fit_options)
+        try:
+            result, info = fit.run(global_target=mpo, return_info=True)
+        except _ProtectedBudgetError:
+            if initial_mpo is not None:
+                raise
+            fit = cls(mpo, initial_guess="fit", **fit_options)
+            result, info = fit.run(global_target=mpo, return_info=True)
+        # Restore the physical trace without changing the canonical core gauge.
+        result.exponent += math.log10(trace)
+        result_cores, _, _ = _extract_cores(result)
+        exponent = max(float(mpo.exponent), float(result.exponent))
+        target_cores[0] = target_cores[0] * 10 ** (float(mpo.exponent) - exponent)
+        result_cores[0] = result_cores[0] * 10 ** (float(result.exponent) - exponent)
+        before = _region_trace_data(target_cores, regions, _array_like(trace_vector, target_cores[0]))
+        after = _region_trace_data(result_cores, regions, _array_like(trace_vector, result_cores[0]))
+        log_scale = exponent * math.log(10.)
+        errors = _rdm_error_norms(before, after, (log_scale,) * len(regions))
+        maximum = max(errors)
+        if not all(error <= rdm_tolerance for error in errors):
+            raise RuntimeError(f"Variational DMT output exceeds the RDM tolerance ({maximum:.6g} > {rdm_tolerance:.6g}).")
+        if not return_report:
+            return result
+
+        distance = _rescale_norm(_canonical_difference_norm(target_cores, result_cores), log_scale)
+        report = {
+            "regions": regions,
+            "local_rdm_errors": errors,
+            "max_local_rdm_error": maximum,
+            "rms_local_rdm_error": math.hypot(*errors) / math.sqrt(len(errors)),
+            "global_hs_error": distance,
+            "initial_global_hs_error": trace * math.sqrt(info["initial_hilbert_schmidt_error"]),
+            "observable_errors": tuple(trace * error for error in info["observable_errors"]),
+            "initial_observable_errors": tuple(trace * error for error in info["initial_observable_errors"]),
+            "fit_info": info,
+        }
+        return result, report
 
     @classmethod
     def _normalize_mode(cls, mode):

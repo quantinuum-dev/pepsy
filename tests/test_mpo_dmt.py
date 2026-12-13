@@ -5,8 +5,9 @@ import pytest
 import quimb as qu
 import quimb.tensor as qtn
 
-from pepsy.operators import PauliMPO, MPODMTReport, compress_mpo_dmt
+from pepsy.operators import PauliMPO, MPODMTReport, compress_mpo_dmt, compress_mpo_dmt_variational
 from pepsy.operators.pauli_mpo import _host_array
+from pepsy.optimizers import DmtOptimizer
 
 
 def _density():
@@ -216,3 +217,62 @@ def test_writeback_preparation_failure_does_not_partially_modify_input(monkeypat
         compress_mpo_dmt(mpo, max_bond=12, inplace=True)
     for original, current in zip(before, mpo.arrays):
         np.testing.assert_array_equal(current, original)
+
+
+@pytest.mark.parametrize("reference", [None, 1.6])
+def test_variational_dmt_improves_observable_with_physical_per_region_bounds(reference):
+    torch = pytest.importorskip("torch")
+    zero, one = np.diag([1., 0.]), np.diag([0., 1.])
+    rho = 1.5 * qtn.MPO_product_operator([zero, zero]) + qtn.MPO_product_operator([one, one])
+    z = np.diag([1., -1.])
+    observable = qtn.MPO_product_operator([z, z])
+    before, op = rho.to_dense(), observable.to_dense()
+    rho.apply_to_arrays(lambda a: torch.as_tensor(a, dtype=torch.complex128))
+    observable.apply_to_arrays(lambda a: torch.as_tensor(a, dtype=torch.complex128))
+    tolerance = .2
+    term = PauliMPO.from_terms(2, [(1., "ZZ")]) if reference is None else observable
+    marginal = torch.diag(torch.tensor([.6, .4], dtype=torch.complex128))
+    initial_mpo = qtn.MPO_product_operator([marginal, marginal]) if reference is not None else None
+    fit, report = DmtOptimizer.compress_mpo_variational(
+        rho, chi=1, regions=((0,), (1,)), rdm_tolerance=tolerance,
+        observables=((term, 3., reference),), initial_mpo=initial_mpo, return_report=True,
+    )
+    after = _host_array(fit.to_dense())
+    delta = after - before
+    errors = tuple(np.linalg.norm(qu.partial_trace(delta, [2, 2], (i,))) for i in range(2))
+    goal = np.trace(before @ op) if reference is None else reference
+    observable_error = abs(np.trace(after @ op) - goal)
+
+    assert fit.max_bond() == 1
+    assert fit[0].data.dtype == torch.complex128
+    assert np.trace(after) == pytest.approx(2.5)
+    assert max(errors) <= tolerance + 2e-12
+    assert report["local_rdm_errors"] == pytest.approx(errors, abs=2e-12)
+    assert report["global_hs_error"] == pytest.approx(np.linalg.norm(delta), abs=2e-12)
+    assert report["observable_errors"] == pytest.approx((observable_error,), abs=2e-12)
+    assert observable_error < report["initial_observable_errors"][0] - .05
+    initial = report["initial_global_hs_error"] ** 2 + 3 * report["initial_observable_errors"][0] ** 2
+    assert np.linalg.norm(delta) ** 2 + 3 * observable_error ** 2 < initial
+    np.testing.assert_array_equal(_host_array(rho.to_dense()), before)
+
+
+def test_variational_dmt_without_observable_retains_input_scale():
+    torch = pytest.importorskip("torch")
+    local = torch.diag(torch.tensor([.75, .25], dtype=torch.complex128))
+    rho = qtn.MPO_product_operator([local, local])
+    rho.exponent = .6
+    fitted, report = compress_mpo_dmt_variational(
+        rho, max_bond=1, rdm_tolerance=1e-9, n_steps=0, return_report=True,
+    )
+    np.testing.assert_allclose(_host_array(fitted.to_dense()), _host_array(rho.to_dense()), atol=1e-12)
+    assert report["global_hs_error"] < 1e-12
+    assert report["observable_errors"] == ()
+
+
+def test_variational_dmt_reports_infeasible_full_density_bound():
+    torch = pytest.importorskip("torch")
+    zero, one = torch.eye(2, dtype=torch.complex128)
+    a, b = torch.outer(zero, zero), torch.outer(one, one)
+    rho = .6 * qtn.MPO_product_operator([a, a]) + .4 * qtn.MPO_product_operator([b, b])
+    with pytest.raises(RuntimeError, match="no feasible fit"):
+        compress_mpo_dmt_variational(rho, max_bond=1, rdm_tolerance=.01, n_steps=0)

@@ -491,6 +491,25 @@ def _rescale_norm(value, log_scale):
     return math.exp(math.log(value) + log_scale) if value else 0.
 
 
+def _canonical_difference_norm(target, actual):
+    """Resolve small differences by canonicalizing their direct sum."""
+    difference = _native_direct_sum(target, actual, sign=-1)
+    return _float(_norm(_left_canonicalize_cores(difference)[-1]))
+
+
+def _rdm_error_norms(before, after, log_scales):
+    """Resolve physical Frobenius errors from pairs of scaled RDM panels."""
+    errors = []
+    for (target, tlog), (actual, alog), log_scale in zip(before, after, log_scales):
+        scale = max(tlog, alog)
+        if scale == -math.inf:
+            errors.append(0.)
+        else:
+            error = _float(_norm(actual * math.exp(alog - scale) - target * math.exp(tlog - scale)))
+            errors.append(_rescale_norm(error, scale + log_scale))
+    return tuple(errors)
+
+
 def _local_trace_data(cores, trace_vector=None):
     """All three-site coefficient panels with log-scaled identity environments.
 
@@ -1175,17 +1194,11 @@ class _PauliDMTWorkspace:
     def _rdm_errors(self, before, after):
         sizes = ((min(3, len(self.cores)),) * len(before) if self.regions is None
                  else tuple(map(len, self.regions)))
-        errors = []
-        for (target, tlog), (actual, alog), size in zip(before, after, sizes):
-            scale = max(tlog, alog)
-            if scale == -math.inf:
-                errors.append(0.)
-                continue
-            error = _float(_norm(actual * math.exp(alog - scale) - target * math.exp(tlog - scale)))
-            # Trace out N-k qubits, then convert the k-site Pauli coefficients
-            # to physical Hilbert–Schmidt units.
-            log_scale = (len(self.cores) - .5 * size) * math.log(2.) if self.pauli_units else 0.
-            errors.append(_rescale_norm(error, scale + log_scale))
+        # Trace out N-k qubits, then convert the k-site Pauli coefficients
+        # to physical Hilbert–Schmidt units.
+        log_scales = ((len(self.cores) - .5 * size) * math.log(2.) if self.pauli_units else 0.
+                      for size in sizes)
+        errors = _rdm_error_norms(before, after, log_scales)
         return max(errors), math.hypot(*errors) / math.sqrt(len(errors))
 
     def _global_error(self, coefficient_error):
@@ -1289,8 +1302,7 @@ class _PauliDMTWorkspace:
                 # Canonicalize the difference itself to avoid cancellation
                 # between two norms and their overlap near exact preservation.
                 active = slice(start, stop + 1) if update == 'interval' else slice(None)
-                difference = _native_direct_sum(target_cores[active], self.cores[active], sign=-1)
-                global_error = self._global_error(_float(_norm(_left_canonicalize_cores(difference)[-1])))
+                global_error = self._global_error(_canonical_difference_norm(target_cores[active], self.cores[active]))
                 self.window_errors = (*self._rdm_errors(target_panels, after), global_error)
         return before, norm
 

@@ -575,6 +575,8 @@ class _DmtFit:
     Reusing the fitter lets compatible objectives share compiled layouts.
 
     ``density_tolerance`` sets an absolute mean squared patch error bound.
+    Set ``density_tolerance_mode='per_patch'`` to apply the bound to each
+    protected patch independently.
     Each ``expectation_constraints`` entry is ``(mpo, reference, tolerance)``.
     ``None`` uses the current post-MPO expectation as the reference. A fixed
     reference can enforce the energy of the initial state. The constrained
@@ -592,7 +594,7 @@ class _DmtFit:
         self, max_bond, *, patches=None, patch_size=3, density_weight=1.0,
         observables=(), fit_sweeps=2, n_steps=None, solver="scipy",
         solver_options=None, contraction_opt=None, local_slack=None,
-        density_tolerance=None, expectation_constraints=(),
+        density_tolerance=None, expectation_constraints=(), density_tolerance_mode="mean",
         initial_guess=None, lattice=None, refine_patch_size=None, refine_patches=None, refine_steps=None,
         refine_solver="auto",
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
@@ -675,6 +677,11 @@ class _DmtFit:
         self.observables = tuple(_observable_terms(observables))
         self.density_tolerance = (None if density_tolerance is None else
                                   _nonnegative(density_tolerance, "density_tolerance"))
+        if density_tolerance_mode not in ("mean", "per_patch"):
+            raise ValueError("density_tolerance_mode must be 'mean' or 'per_patch'.")
+        if density_tolerance_mode == "per_patch" and self.density_tolerance is None:
+            raise ValueError("Per-patch constraints require density_tolerance.")
+        self.density_tolerance_mode = density_tolerance_mode
         self.expectation_constraints = tuple(
             (op, None if reference is None else complex(reference), _nonnegative(tolerance, "expectation tolerance"))
             for op, reference, tolerance in expectation_constraints
@@ -1940,8 +1947,10 @@ class _DmtFit:
         density_weight = float(self.density_weight)
         global_weight = float(self.global_weight)
         density_constrained = self.density_tolerance is not None
+        individual_density_bounds = self.density_tolerance_mode == "per_patch"
+        n_density_bounds = len(patches) if individual_density_bounds else int(density_constrained)
         constraint_count = len(self.expectation_constraints)
-        bounds = ((self.density_tolerance,) if density_constrained else ()) + tuple(
+        bounds = (self.density_tolerance,) * n_density_bounds + tuple(
             tol ** 2 for _, _, tol in self.expectation_constraints
         )
         all_patches = patches + refine_patches
@@ -2044,8 +2053,8 @@ class _DmtFit:
             # The eager sweep's byte limit inspects materialized arrays. The
             # layered readout instead shares contractions in the trace itself.
             read_densities = _norm_and_densities
-        layout = (target_layout, backend, local_first, density_constrained, constraint_count, guess_layout,
-                  read_densities)
+        layout = (target_layout, backend, local_first, density_constrained, individual_density_bounds,
+                  constraint_count, guess_layout, read_densities)
         density_dtypes = {}
         if density_mpo:
             density_dtypes["target_dtype"] = ar.get_dtype_name(target.tensors[0].data)
@@ -2057,6 +2066,7 @@ class _DmtFit:
             return _loss_parts(
                 shell, target_skeleton, operator_skeletons, patches, refine_patches, optimize, local_first,
                 density_constrained, constraint_count, density_mpo, read_densities, unpack_replica_target,
+                individual_density_bounds=individual_density_bounds,
                 **density_dtypes,
             )
 
@@ -2108,8 +2118,19 @@ class _DmtFit:
                 return tuple(jax.device_get(compiled_parts(params, *data)).tolist())
             return tuple(map(to_float, parts(params, *data)))
 
+        def expectation_errors(terms):
+            return terms[4:4 + constraint_count]
+
+        def per_patch_errors(terms):
+            start = 4 + constraint_count
+            return terms[start:start + len(patches)]
+
         def feasible(terms):
-            errors = (terms[1], *terms[4:]) if density_constrained else terms[4:]
+            errors = expectation_errors(terms)
+            if individual_density_bounds:
+                errors = (*per_patch_errors(terms), *errors)
+            elif density_constrained:
+                errors = (terms[1], *errors)
             return all(error <= bound for error, bound in zip(errors, bounds))
 
         start = evaluate(initial)
@@ -2167,8 +2188,10 @@ class _DmtFit:
                 result, end = qtn.unpack(arrays, skeleton), terms
                 result_center = None
         if constrained and not (all(map(isfinite, end)) and end[3] > 0 and feasible(end)):
-            errors = tuple(sqrt(error) if error >= 0 else float("nan") for error in end[4:])
-            raise RuntimeError(f"The DMT solver found no feasible fit. Patch error={end[1]:.6g}, expectation errors={errors}.")
+            errors = tuple(sqrt(error) if error >= 0 else float("nan") for error in expectation_errors(end))
+            patch_error = max(per_patch_errors(end)) if individual_density_bounds else end[1]
+            raise RuntimeError(f"The DMT solver found no feasible fit. Patch error={patch_error:.6g}, "
+                               f"expectation errors={errors}.")
         if local_first or constrained:
             has_refine_objective = global_enabled or bool(refine_patches or weights)
             if local_first:
@@ -2244,7 +2267,12 @@ class _DmtFit:
                     info["local_reference_fidelity"] = 1 - local_terms[0]
             info.update(local_reference_density_error=local_terms[1], local_density_limit=limit)
         if constrained:
-            info.update(constraints_met=True, expectation_errors=tuple(sqrt(error) for error in end[4:]))
+            info.update(constraints_met=True, expectation_errors=tuple(sqrt(error) for error in expectation_errors(end)))
+        if individual_density_bounds:
+            offset = 4 + constraint_count + len(patches)
+            info.update(initial_patch_errors=per_patch_errors(start), patch_errors=per_patch_errors(end),
+                        initial_observable_errors=tuple(sqrt(error) for error in start[offset:]),
+                        observable_errors=tuple(sqrt(error) for error in end[offset:]))
         return result, info
 
 
