@@ -160,7 +160,8 @@ exactness guarantee for the entire untruncated circuit trajectory.
   Frobenius distances to the exact post-gate operator in physical units.
   Full sweeps and routed gates measure the complete update, including any
   return SWAP truncations. The global measurement uses a canonical difference
-  MPO. Measurement is opt-in and independent of preservation verification.
+  MPO. Two-site RDMs share partial contractions across overlapping pairs.
+  Measurement is opt-in and independent of preservation verification.
   Use `measure_errors=True` on `compress_dmt` and `apply_transfer_mpo`.
 - DMT is not an orthogonal projection. Norm-survival fidelity estimates become
   `None` after DMT until `set_mpo()` starts a new reference interval. Absolute

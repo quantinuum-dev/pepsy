@@ -8,6 +8,9 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DMT pair RDMs:** reuse normalized endpoint contractions across overlapping
+  two-site regions during verification and error measurement.
+
 - **Direct MPO DMT:** expose `"protected-svd"` as the name for the original
   split, with `"paper"` as an alias. `MpoOptimizer.dmt_lattice_regions`
   maps periodic plaquettes and triples through the active MPO layout.

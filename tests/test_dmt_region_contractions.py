@@ -43,14 +43,18 @@ def test_balanced_region_panels_match_independent_contraction(backend, ordinary,
             a = a + 1j * rng.normal(size=a.shape)
         cores.append(a.astype(dtype).transpose(0, 2, 1))
     trace = np.array([1., 0., 0., 1.] if ordinary else [1., 0., 0., 0.], dtype=dtype)
-    regions = [(0,), (1, 5), (0, 2, 5), (0, 1, 4, 5), (0, 1, 2, 4, 5)]
     native = [convert(a) for a in cores]
-    panels = _region_trace_data(native, regions, convert(trace) if ordinary else None)
-    for region, (direction, log_scale) in zip(regions, panels):
-        expected = _reference(cores, region, trace)
-        actual = _host_array(direction) * math.exp(log_scale)
-        np.testing.assert_allclose(actual, expected, rtol=3e-5 if dtype == "float32" else 3e-13,
-                                   atol=3e-4 if dtype == "float32" else 3e-12)
+    inventories = (
+        [(0,), (1, 5), (0, 2, 5), (0, 1, 4, 5), (0, 1, 2, 4, 5)],
+        [(0, 5), (2, 5), (0, 2), (1, 4), (0, 4), (2, 4)],
+    )
+    for regions in inventories:
+        panels = _region_trace_data(native, regions, convert(trace) if ordinary else None)
+        for region, (direction, log_scale) in zip(regions, panels):
+            expected = _reference(cores, region, trace)
+            actual = _host_array(direction) * math.exp(log_scale)
+            np.testing.assert_allclose(actual, expected, rtol=3e-5 if dtype == "float32" else 3e-13,
+                                       atol=3e-4 if dtype == "float32" else 3e-12)
     np.testing.assert_allclose(_host_array(_traced(native[2], convert(trace))),
                                np.einsum("abp,p->ab", cores[2], trace),
                                rtol=2e-6 if dtype == "float32" else 1e-14)
@@ -63,19 +67,19 @@ def test_region_panels_retain_extreme_global_scales_in_log_form(dtype, scale):
     local = np.array([.6, 0., 0., .4], dtype=dtype)
     core = (local * np.asarray(scale, dtype=dtype)).reshape(1, 1, 4)
     trace = np.array([1., 0., 0., 1.], dtype=dtype)
-    regions = [(0,), (7, 56), (0, 1, 62, 63)]
-    panels = _region_trace_data([core] * n, regions, trace)
     # Compute the oracle from the represented dtype, including input rounding.
     represented = core.reshape(-1).astype("float64")
     scalar = represented.sum()
     normalized = represented / scalar
-    for region, (direction, log_scale) in zip(regions, panels):
-        expected = np.ones(1)
-        for _ in region:
-            expected = np.kron(expected, normalized)
-        norm = np.linalg.norm(expected)
-        np.testing.assert_allclose(direction, expected / norm, atol=3e-7)
-        assert log_scale == pytest.approx(n * math.log(scalar) + math.log(norm), abs=2e-5)
+    for regions in ([(0,), (7, 56), (0, 1, 62, 63)], [(7, 56), (7, 63), (0, 63)]):
+        panels = _region_trace_data([core] * n, regions, trace)
+        for region, (direction, log_scale) in zip(regions, panels):
+            expected = np.ones(1)
+            for _ in region:
+                expected = np.kron(expected, normalized)
+            norm = np.linalg.norm(expected)
+            np.testing.assert_allclose(direction, expected / norm, atol=3e-7)
+            assert log_scale == pytest.approx(n * math.log(scalar) + math.log(norm), abs=2e-5)
 
 
 def test_zero_environment_and_qutrit_matrix_unit_regions():

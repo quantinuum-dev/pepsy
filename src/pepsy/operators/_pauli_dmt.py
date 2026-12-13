@@ -542,6 +542,43 @@ def _local_trace_data(cores, trace_vector=None):
     return panels
 
 
+def _pair_trace_panels(cores, regions, traced, left, right, normalize):
+    """Reuse open endpoint contractions across overlapping pair requests."""
+    by_start = {}
+    stops = set()
+    for index, region in enumerate(regions):
+        start, stop = sorted(region)
+        by_start.setdefault(start, []).append((stop, index))
+        stops.add(stop)
+
+    right_blocks = {}
+    for stop in stops:
+        core = cores[stop]
+        matrix = _reshape(_transpose(core, (0, 2, 1)), (-1, core.shape[1]))
+        value = matrix @ _reshape(right[stop + 1][0], (-1, 1))
+        value, log = normalize(_reshape(value, (core.shape[0], -1)))
+        right_blocks[stop] = value, right[stop + 1][1] + log
+
+    panels = [None] * len(regions)
+    for start, ends in by_start.items():
+        dl, dr, physical = cores[start].shape
+        value = _reshape(left[start][0], (1, -1)) @ _reshape(cores[start], (dl, dr * physical))
+        value, log = normalize(_transpose(_reshape(value, (dr, physical)), (1, 0)))
+        scale = left[start][1] + log
+        position = start + 1
+        # Each next stop extends the same open left block. Normalizing at
+        # every traced site retains the scaling used by the general path.
+        for stop, index in sorted(ends):
+            for site in range(position, stop):
+                value, log = normalize(value @ traced[site])
+                scale += log
+            position = stop
+            block, right_scale = right_blocks[stop]
+            panel, log = normalize(value @ block, final=True)
+            panels[index] = _reshape(panel, (-1,)), scale + right_scale + log
+    return panels
+
+
 def _region_trace_data(cores, regions, trace_vector=None):
     """Log-scaled panels, contracting kept indices from both ends.
 
@@ -550,7 +587,8 @@ def _region_trace_data(cores, regions, trace_vector=None):
     one-sided p**3-by-bond intermediate before its final site. The join is
     exact and both halves retain independent logarithmic scale factors.
     """
-    maximal = _maximal_regions(regions)
+    shared_pairs = len(regions) > 1 and all(len(region) == 2 for region in regions)
+    maximal = regions if shared_pairs else _maximal_regions(regions)
     if len(maximal) < len(regions):
         parents = dict(zip(maximal, _region_trace_data(cores, maximal, trace_vector)))
         panels = []
@@ -594,6 +632,9 @@ def _region_trace_data(cores, regions, trace_vector=None):
     for j in range(n - 1, first_stop - 1, -1):
         value, log = normalize(traced[j] @ right[j + 1][0])
         right[j] = value, right[j + 1][1] + log
+
+    if shared_pairs:
+        return _pair_trace_panels(cores, regions, traced, left, right, normalize)
 
     panels = []
     for region in regions:
