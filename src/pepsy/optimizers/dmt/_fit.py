@@ -1006,6 +1006,7 @@ class _DmtFit:
                 raise ValueError("rdm_loss='scalar' requires an evolution MPO or a shared MPS reference.")
             if reference_check_max_bond is not None:
                 raise ValueError("reference_check_max_bond requires rdm_loss='dense'.")
+        scalar_circuit = density_mpo and gates is not None and scalar_rdms and not reference_rdms
         dmrg_tolerances = None
         if dmrg:
             options = _with_fit_tolerances(self.solver_options)
@@ -1107,7 +1108,7 @@ class _DmtFit:
                         raise ValueError("No configured patches touch the gate window.")
             # For up to four sites the exact window ranks are bounded by
             # four times a boundary rank. Use light cones on wider spans.
-            if not supplied_rdms and circuit_rdms and not (density_mpo and scalar_rdms) and (
+            if not supplied_rdms and circuit_rdms and not scalar_circuit and (
                 density_mpo or gate_window is None or stop - start > 4
             ):
                 # Patches shared by both fit stages need only one readout.
@@ -1140,14 +1141,10 @@ class _DmtFit:
         mps_replay = None
         try_mpo_replay = mps_cumulative_fidelity is not None and mps_cumulative_fidelity > mps_min_cumulative_fidelity
         defer_mpo_reference = try_mpo_replay and reference_max_bond is not None
-        layered_gates = (
-            exact_gates and (global_enabled or implicit_expectations or self.initial_guess == "fit")
-            or density_mpo and gates is not None and (
-                (scalar_rdms and not reference_rdms and global_target is None)
-                or (not reference_rdms and global_target is None and
-                                (global_enabled or implicit_expectations or self.initial_guess == "fit"))
-            )
-        )
+        needs_gate_state = global_enabled or implicit_expectations or self.initial_guess == "fit"
+        layered_gates = scalar_circuit or (exact_gates and needs_gate_state)
+        if density_mpo and circuit_rdms and global_target is None:
+            layered_gates |= needs_gate_state
         if reference_max_bond is not None and not defer_mpo_reference:
             report_replay = reference_rdms and return_info
             replay = self._evolution_reference(
@@ -1325,13 +1322,13 @@ class _DmtFit:
         if input_backend == "numpy":
             result.apply_to_arrays(ar.to_numpy)
         info.update(local_target_source=("compressed_reference" if reference_rdms else
-                                         "supplied_rdms" if supplied_rdms else "layered_circuit" if gates is not None
-                                         and density_mpo and scalar_rdms else "circuit_lightcone" if gates is not None else
+                                         "supplied_rdms" if supplied_rdms else "layered_circuit" if scalar_circuit else
+                                         "circuit_lightcone" if gates is not None else
                                          "evolution_mpo" if steps else
                                          "supplied_reference" if global_target is not None else "state"),
-                    global_target_source=("layered_circuit" if exact_gates or layered_gates else
-                                          "compressed_reference" if reference_max_bond is not None else
+                    global_target_source=("compressed_reference" if reference_max_bond is not None else
                                           "supplied_reference" if global_target is not None else
+                                          "layered_circuit" if exact_gates or layered_gates else
                                           "evolution_mpo" if steps else "state") if global_enabled else None)
         if reference_replay is not None:
             info["reference_replay"] = reference_replay
@@ -1712,9 +1709,10 @@ class _DmtFit:
                 seed.view_as_(qtn.MatrixProductState, L=source.L, cyclic=False,
                               site_tag_id=seed.site_tag_id, site_ind_id=seed.site_ind_id)
                 seed = _real_mpo_guess(seed, source.max_bond() or 1, self.contraction_opt)
-                converted_gates = tuple(_density_window_transfers(
-                    converted_gates, source, bases[0], self.contraction_opt,
-                ))
+                if self.initial_guess != "previous":
+                    converted_gates = tuple(_density_window_transfers(
+                        converted_gates, source, bases[0], self.contraction_opt,
+                    ))
             if self.fixed_bond_layout and (seed.max_bond() or 1) <= self.max_bond:
                 seed, _ = _set_fixed_bonds(seed, self.max_bond)
             seed, exact = _gate_window_seed(
@@ -1950,7 +1948,8 @@ class _DmtFit:
         reference_accuracy = None
         if reference_comparison is not None:
             reference_accuracy = _reference_accuracy(
-                target, normalization, target_densities, all_patches, reference_comparison, read_densities, optimize,
+                target, normalization, target_densities, all_patches, reference_comparison,
+                read_target_densities if density_mpo else read_densities, optimize,
                 density_mpo=density_mpo,
             )
 

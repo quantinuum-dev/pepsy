@@ -388,11 +388,14 @@ def test_dmt_density_mpo_handoff_shares_gate_and_operator_fidelities(mode):
     assert next_info["batches"][0]["gate_indices"] == (0,)
 
 
-@pytest.mark.parametrize("solver", ["dmrg", "scipy"])
+@pytest.mark.parametrize("solver", ["dmrg", "scipy", "torch-lbfgs"])
 def test_dmt_density_mpo_scalar_matches_dense_rdm_fit(solver):
     if solver == "scipy":
         pytest.importorskip("jax")
     rho = _mixed_density_mpo()
+    if solver == "torch-lbfgs":
+        torch = pytest.importorskip("torch")
+        rho.apply_to_arrays(torch.as_tensor)
     x = np.array([[0., 1.], [1., 0.]])
     u = np.cos(.38) * np.eye(4) + 1j * np.sin(.38) * np.kron(x, x)
     outputs = []

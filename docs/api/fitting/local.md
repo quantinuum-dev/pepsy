@@ -726,9 +726,8 @@ psi, info = fit.run(psi, gates=gates_xy, reference_rdms=False, reference_max_bon
                     return_info=True)
 ```
 
-`reference_max_bond` also works with `mpo=` for an MPS input. Use
-`global_target=` to pass a reference prepared separately. The MPO path
-supports both pure MPS and density MPO inputs. For automatic preparation,
+`reference_max_bond` also works with `mpo=` on either state representation.
+Use `global_target=` to pass a reference prepared separately. For automatic preparation,
 `local_target_source` reports `circuit_lightcone` and `global_target_source`
 reports `compressed_reference` when those targets enter the fit.
 
@@ -863,9 +862,13 @@ The stateless `DensityFit.run` and `DmtOptimizer.fit_step` paths opt in with
 `mps_cumulative_fidelity=1.0` and take the returned carry on later steps.
 Their default per-gate floor when replay is enabled is 0.9999.
 
+For density MPOs, the same controls track squared normalized Hilbert–Schmidt
+overlap. The capped replay trial uses Hermitian coefficients and unit-trace
+updates. A rejected gate or operator step is retried from its incoming MPO.
+
 ### Gate-window RDM fits
 
-For a small unitary batch, `gate_window="touching"` fits only the MPS tensors
+For a small unitary batch, `gate_window="touching"` fits only the state tensors
 in the chain interval $G$ from the first to the last site acted on. It keeps
 every configured patch $A$ with $A\cap G\ne\varnothing$, including patches
 that cross either boundary. Sites between nonconsecutive gate supports are
@@ -879,7 +882,7 @@ for batch in gate_batches:
     psi, info = fit.run(psi, gates=batch, gate_window="touching", return_info=True)
 ```
 
-DensityFit gauges the MPS around $G$ and compresses the gate-applied window
+DensityFit gauges the state around $G$ and compresses the gate-applied window
 to initialize the bounded-rank fit. Set `initial_guess="previous"` to start
 from the incoming window instead. Bonds at the window boundary or farther
 out must already meet the cap after canonicalization. The joint gradient
@@ -888,9 +891,9 @@ contractions for each patch. Compatible patch contractions are batched by
 their shapes and index roles. Batches with matching layouts reuse the
 contraction plans and JAX loss code with fresh environments and targets.
 Loss and gradient evaluations use tensor
-contractions at fixed ranks. Up to four sites, DensityFit contracts the
+contractions at fixed ranks. For MPS windows up to four sites, DensityFit contracts the
 untruncated gate action in the canonical window to obtain exact RDM targets.
-Wider windows use the gate light cone. Supplied `rdm_targets` override
+Wider MPS windows and density MPO windows use the gate light cone. Supplied `rdm_targets` override
 automatic targets for the patches used in the fit.
 
 Use `gate_window="all"` to keep the entire configured patch loss with the
