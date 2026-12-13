@@ -148,7 +148,7 @@ results.
 ## Protected density matrix truncation (DMT)
 
 Explicit `regions` default to optimized fixed-border truncation. Implicit
-chain triples default to `truncation="paper"`. `region_selection="min_cover"`
+chain triples default to `truncation="protected-svd"`. `region_selection="min_cover"`
 jointly chooses region protection strings.
 See [controls, cutoffs and guarantees](mpo_dmt.md#optional-improved-bond-truncation).
 

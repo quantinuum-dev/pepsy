@@ -24,11 +24,12 @@ queue on that updated MPO. The operator retains its absolute scale.
 
 ## DMT gate-stream replay
 
-Optional `run(dmt_truncation="optimized", dmt_max_refinement_sweeps=8,
-dmt_region_selection="min_cover")` enables improved bond approximation and
-shared region protection. Manual `compress_dmt` uses the same names without
-the `dmt_` prefix. The fast paper method and smaller-half selection remain
-the defaults; see [mathematics and limits](../operators/mpo_dmt.md#optional-improved-bond-truncation).
+Explicit regions select `dmt_truncation="optimized"` by default. Implicit
+chain triples select `"protected-svd"`, the original protected residual SVD.
+The legacy spelling `"paper"` selects the same method. The region selection
+default is `"smallest"`. Use `dmt_region_selection="min_cover"` to share
+protection across regions. Manual `compress_dmt` uses the same options without
+the `dmt_` prefix.
 Replay defaults to `dmt_check_regions=False`, retaining cheap bond and density
 trace checks. Set it to `True` for full-region verification and measurements.
 Use `dmt_constraint_mode="relaxed"` only when allowing local-density errors
@@ -44,28 +45,36 @@ see the [verification policy](../operators/mpo_dmt.md#preservation-verification-
 import numpy as np
 import quimb.tensor as qtn
 from scipy.linalg import expm
-from pepsy.operators import square_lattice_dmt_regions
+from pepsy.operators import ClusterLattice
 from pepsy.optimizers import MpoOptimizer
 from pepsy.tensors import OneDMap
 
 mapper = OneDMap(3, 3, mode="snake-row-major")
 _, sites = mapper.build()
-regions = square_lattice_dmt_regions(3, 3, mapper=mapper)
+periodic = True
+lattice = ClusterLattice.square(*mapper.shape, cyclic=periodic)
 rho = qtn.MPO_product_operator([np.array([[.65, .1], [.1, .35]])] * 9)
 X = np.array([[0., 1.], [1., 0.]])
 Z = np.diag([1., -1.])
 U = expm(-.05j * (np.kron(Z, Z) + .3 * np.kron(X, np.eye(2))))
-edges = [((0, 0), (1, 0)), ((0, 1), (1, 1)), ((1, 0), (2, 0))]
 # Existing MPO payload convention: U.T gives the physical action U rho U†.
-gates = [(U.T, (sites[a], sites[b])) for a, b in edges]
+gates = [(U.T, (sites[a], sites[b])) for a, b in lattice.edges]
 opt = MpoOptimizer(rho, gates, chi=40, mode="dmt", contraction_opt="greedy")
-settings = dict(dmt_regions=regions, dmt_diagnostics=True)
+regions = opt.dmt_lattice_regions(mapper, kind="l_shapes", periodic=periodic)
+settings = dict(dmt_regions=regions, dmt_measure_errors=True)
 rho_t = opt.run(**settings)
 rho_t = opt.run(**settings)  # Reuse the committed canonical workspace.
 
 # Compress the current state without replaying its queue:
 rho_t, report = opt.compress_dmt(regions=regions, return_report=True)
 ```
+
+`OneDMap` maps physical coordinates to logical gate labels.
+`dmt_lattice_regions` accounts for the optimizer's installed layout and
+returns storage positions. It supports `"plaquettes"` (default), `"triples"`,
+and `"l_shapes"` (corner triples). `periodic=True` wraps both physical axes.
+Use the same boundary choice to build the gate queue. The example uses a
+single pass through the lattice edges. The queue defines the gate order.
 
 `run(dmt_update="canonical")` is the default. Each gate is applied
 **without target truncation**. The first uncached gate uses a full target and
@@ -120,11 +129,9 @@ exactness guarantee for the entire untruncated circuit trajectory.
 
 - `dmt_regions=None` protects contiguous three-site reduced operators;
   explicit regions are **storage positions**, including noncontiguous lattice
-  neighborhoods. Install a persistent layout before replay, then generate
-  regions with `site_order=opt.logical_order`. Gate queues retain logical labels.
+  neighborhoods. After installing a persistent layout, build the regions
+  with `opt.dmt_lattice_regions(mapper, ...)`. Gate queues retain logical labels.
   DMT options apply per call; pass `dmt_regions` again on subsequent runs.
-- With explicit regions, the default `dmt_truncation=None` resolves to
-  `"optimized"`. It resolves to `"paper"` for implicit chain triples.
 - `dmt_variant="density"` requires resolved nonzero trace;
   `"operator"` also supports traceless/non-Hermitian operators. Positivity and
   global Hermiticity are not guaranteed by ordinary complex-basis truncation.
@@ -148,6 +155,13 @@ exactness guarantee for the entire untruncated circuit trajectory.
   pre-gate source bond dimensions. Routed reports include temporary-order
   splits and any final cap-restoration splits; intermediate reported ranks
   may exceed the requested final `chi`. `info_c` records the actual final center.
+- `dmt_measure_errors=True` also collects one report per gate. The fields
+  `max_local_rdm_error`, `rms_local_rdm_error`, and `global_hs_error` measure
+  Frobenius distances to the exact post-gate operator in physical units.
+  Full sweeps and routed gates measure the complete update, including any
+  return SWAP truncations. The global measurement uses a canonical difference
+  MPO. Measurement is opt-in and independent of preservation verification.
+  Use `measure_errors=True` on `compress_dmt` and `apply_transfer_mpo`.
 - DMT is not an orthogonal projection. Norm-survival fidelity estimates become
   `None` after DMT until `set_mpo()` starts a new reference interval. Absolute
   norms, legacy norm proxies and historical ordinary norm events remain

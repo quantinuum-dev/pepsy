@@ -71,6 +71,19 @@ def _remember(opt, workspace):
         tuple(_tensor_token(t) for t in tensors), _state_token(opt.p), options)
 
 
+def _cached_workspace(opt, options, measure_errors):
+    cache = opt._dmt_canonical_cache
+    if cache is None or not cache.matches(opt, options):
+        return None
+    workspace = cache.workspace
+    if workspace.measure_errors != measure_errors:
+        # Measurement leaves the gauge and split policy intact. Preserve
+        # the cached action path when toggling it between calls.
+        workspace = workspace.copy()
+        workspace.measure_errors = measure_errors
+    return workspace
+
+
 def validate_state(opt, regions, variant):
     if opt.p.cyclic or opt._has_symmray_data(opt.p):
         raise NotImplementedError("MPO DMT requires a dense open-boundary MPO")
@@ -125,7 +138,7 @@ def _promote(p, gates=()):
 def _compress(opt, candidate, *, cutoff, cutoff_mode, variant, regions, diagnostics,
               truncation=None, max_refinement_sweeps=8, region_selection="smallest",
               constraint_mode="strict", constraint_weight=100., check_regions=True,
-              preservation_check="raise"):
+              preservation_check="raise", measure_errors=False):
     # The kernel writes only after the selected verification policy accepts
     # the candidate. Its wrappers are separate from the committed operator.
     _promote(candidate)
@@ -136,7 +149,7 @@ def _compress(opt, candidate, *, cutoff, cutoff_mode, variant, regions, diagnost
         truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-        check_regions=check_regions, preservation_check=preservation_check,
+        check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
     )
     return result
 
@@ -170,7 +183,7 @@ def _commit(opt, candidate, *, center=None):
 def compress_current(opt, *, cutoff, cutoff_mode, variant, regions, return_report,
                      truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
-                     preservation_check="raise"):
+                     preservation_check="raise", measure_errors=False):
     regions = validate_state(opt, regions, variant)
     candidate, report, workspace = _compress(
         opt, opt.p.copy(), cutoff=cutoff, cutoff_mode=cutoff_mode,
@@ -178,7 +191,7 @@ def compress_current(opt, *, cutoff, cutoff_mode, variant, regions, return_repor
         truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-        check_regions=check_regions, preservation_check=preservation_check,
+        check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
     )
     _commit(opt, candidate)
     _remember(opt, workspace)
@@ -190,9 +203,11 @@ def compress_current(opt, *, cutoff, cutoff_mode, variant, regions, return_repor
 def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cutoff_mode, variant,
                      regions, return_report, truncation, max_refinement_sweeps,
                      region_selection, constraint_mode, constraint_weight, check_regions,
-                     preservation_check):
+                     preservation_check, measure_errors):
     if isinstance(start, bool) or not isinstance(start, Integral):
         raise ValueError('start must be an integer MPO storage position.')
+    if not isinstance(measure_errors, bool):
+        raise ValueError('measure_errors must be True or False.')
     regions = validate_state(opt, regions, variant)
     source = opt.p.copy()
     operators = _promote(source, tuple(transfer_cores))
@@ -202,10 +217,8 @@ def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cuto
         opt.chi, cutoff, cutoff_mode, variant, regions, return_report, truncation,
         max_refinement_sweeps, region_selection, constraint_mode, constraint_weight,
         check_regions, preservation_check)
-    cache = opt._dmt_canonical_cache
-    workspace = (cache.workspace if cache is not None and cache.matches(opt, options)
-                 and ar.get_dtype_name(source[0].data) == ar.get_dtype_name(cache.workspace.cores[0]) else None)
-    if workspace is None:
+    workspace = _cached_workspace(opt, options, measure_errors)
+    if workspace is None or ar.get_dtype_name(source[0].data) != ar.get_dtype_name(workspace.cores[0]):
         # Exact preparation only: compressing before a nonlocal action would
         # let discarded source information contaminate the protected target.
         workspace, _ = _prepare_mpo_dmt(
@@ -214,7 +227,7 @@ def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cuto
             truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
             region_selection=region_selection, constraint_mode=constraint_mode,
             constraint_weight=constraint_weight, check_regions=check_regions,
-            preservation_check=preservation_check)
+            preservation_check=preservation_check, measure_errors=measure_errors)
     candidate, report, workspace = _transfer_mpo_dmt(source, workspace, start, operators,
                                                    absorb=absorb, update=update)
     _commit(opt, candidate, center=workspace.center)
@@ -228,7 +241,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
            fidelity_samples, finite_check, regions, variant, diagnostics,
            truncation=None, max_refinement_sweeps=8, region_selection="smallest",
            constraint_mode="strict", constraint_weight=100., check_regions=False,
-           preservation_check="raise", update="canonical"):
+           preservation_check="raise", update="canonical", measure_errors=False):
     from tqdm.auto import tqdm
 
     opt._dmt_reports = []
@@ -236,9 +249,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
         opt.chi, cutoff, cutoff_mode, variant, regions, diagnostics, truncation,
         max_refinement_sweeps, region_selection, constraint_mode, constraint_weight,
         check_regions, preservation_check)
-    cache = opt._dmt_canonical_cache
-    workspace = (cache.workspace if update == "canonical" and cache is not None
-                 and cache.matches(opt, options) else None)
+    workspace = _cached_workspace(opt, options, measure_errors) if update == "canonical" else None
     sample_steps = opt._sampling_steps(len(gates), fidelity_samples)
     with tqdm(total=len(gates), desc="dmt", disable=not progbar, leave=False) as bar:
         for step, (payload, where) in enumerate(zip(gates, wheres), 1):
@@ -281,7 +292,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                     truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
                     region_selection=region_selection,
                     constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-                    check_regions=check_regions, preservation_check=preservation_check,
+                    check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
                 )
             opt._check_finite(finite_check, candidate)
             _commit(opt, candidate, center=next_workspace.center)

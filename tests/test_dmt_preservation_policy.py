@@ -110,8 +110,6 @@ def test_off_skips_physical_marginal_verification_in_both_bases(monkeypatch):
 
     monkeypatch.setattr(kernel, "_local_trace_data", forbidden)
     monkeypatch.setattr(kernel, "_check_local_trace_data", forbidden)
-    import pepsy.operators.mpo_dmt as ordinary
-    monkeypatch.setattr(ordinary, "_local_trace_data", forbidden)
     rho = PauliMPO.identity(6, coefficient=1 / 64)
     out = rho.compress_dmt(max_bond=8, preservation_check="off")
     np.testing.assert_allclose(out.to_dense(), rho.to_dense(), atol=1e-14)

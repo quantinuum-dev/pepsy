@@ -1841,7 +1841,7 @@ class PauliMPO:
         all contiguous three-site partial traces, as in the original 1D DMT.
 
         ``truncation=None`` selects ``'optimized'`` for explicit regions and
-        ``'paper'`` for default chain triples. Optimized refinement uses
+        ``'protected-svd'`` for default chain triples. Optimized refinement uses
         at most ``max_refinement_sweeps`` alternating updates. Zero tries
         only SVD seeds. ``region_selection='min_cover'`` shares protected
         physical strings across regions.

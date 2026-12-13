@@ -98,8 +98,8 @@ class PauliDMTReport:
     ``check_regions`` is the resolved full-verification setting, not a
     certificate that no error occurred. Inspect ``preservation_errors``;
     disabled density-error measurements remain ``None``.
-    The physical error fields describe the entire interval action or a single
-    adjacent update. Multi-gate evolutions report errors on each bond entry.
+    The physical error fields describe the complete reported operation.
+    Pauli TEBD with multiple gates reports errors on the individual bonds.
     """
 
     variant: str
@@ -380,7 +380,7 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             raise
         # A paper-budget rejection is not mathematical infeasibility. Try
         # compatible rank sharing before sacrificing any local constraints.
-        if truncation == "paper":
+        if truncation != "optimized":
             try:
                 left, right, report = exact("optimized")
             except _ProtectedBudgetError:
@@ -1003,14 +1003,14 @@ class _TraceEnvironments:
 
 def _resolve_truncation(truncation, regions):
     if truncation is None:
-        return "paper" if regions is None else "optimized"
-    return truncation
+        return "protected-svd" if regions is None else "optimized"
+    return "protected-svd" if truncation == "paper" else truncation
 
 
 def _refinement_options(truncation, max_refinement_sweeps, region_selection,
                         constraint_mode="strict", constraint_weight=100.):
-    if truncation not in {"paper", "optimized"}:
-        raise ValueError("truncation must be 'paper' or 'optimized'.")
+    if truncation not in {"protected-svd", "optimized"}:
+        raise ValueError("truncation must be 'protected-svd' or 'optimized'.")
     if (isinstance(max_refinement_sweeps, bool) or not isinstance(max_refinement_sweeps, Integral)
             or max_refinement_sweeps < 0):
         raise ValueError("max_refinement_sweeps must be a nonnegative integer.")
@@ -1034,7 +1034,8 @@ class _PauliDMTWorkspace:
                  diagnostics=False, trace_guard="auto", regions=None,
                  _cores=None, _trace_vector=None, truncation=None, max_refinement_sweeps=8,
                  region_selection="smallest", constraint_mode="strict", constraint_weight=100.,
-                 check_regions=True, preservation_check="raise", measure_errors=False):
+                 check_regions=True, preservation_check="raise", measure_errors=False,
+                 _measure_bond_errors=True):
         if not isinstance(check_regions, bool):
             raise ValueError("check_regions must be True or False.")
         if not isinstance(measure_errors, bool):
@@ -1042,6 +1043,7 @@ class _PauliDMTWorkspace:
         self.preservation_check = _preservation_policy(preservation_check)
         self.check_regions = check_regions and preservation_check != "off"
         self.measure_errors = measure_errors
+        self._measure_bond_errors = _measure_bond_errors
         self.window_errors = None
         self.warned_checks = set()
         truncation = _resolve_truncation(truncation, regions)
@@ -1205,7 +1207,23 @@ class _PauliDMTWorkspace:
         log_scale = .5 * len(self.cores) * math.log(2.) if self.pauli_units else 0.
         return _rescale_norm(coefficient_error, log_scale)
 
-    def apply_window(self, start, operator_cores, *, absorb="right", update="interval"):
+    def _measure_update(self, target, actual, before, after):
+        # Canonicalize the difference itself to resolve small errors without
+        # subtracting nearly equal overlaps. Exterior cores, if omitted, are
+        # common isometries.
+        error = self._global_error(_canonical_difference_norm(target, actual))
+        self.window_errors = (*self._rdm_errors(before, after), error)
+
+    def _check_window_regions(self, before, norm):
+        after = self._marginal_panels(self.cores)
+        if self.constraint_mode == 'strict':
+            self.check_marginals(before, after, norm=norm)
+        else:
+            self.relative_density_error = _relative_density_defect(before, after)
+        return after
+
+    def apply_window(self, start, operator_cores, *, absorb="right", update="interval",
+                     _cap_spectators=False):
         """Apply a physical transfer MPO and compress its affected interval.
 
         Transfer cores have axes (left, right, output, input). Outside the
@@ -1284,27 +1302,23 @@ class _PauliDMTWorkspace:
                 else:
                     self.update_errors.append(message)
         if before is not None:
-            after = self._marginal_panels(self.cores)
-            if self.constraint_mode == 'strict':
-                self.check_marginals(before, after, norm=norm)
-            else:
-                self.relative_density_error = _relative_density_defect(before, after)
+            after = self._check_window_regions(before, norm)
+        # An ordinary MPO can arrive with oversized spectator bonds. Cap
+        # them after the exact action and include that sweep in its report.
+        cap_spectators = _cap_spectators and any(a.shape[1] > self.max_bond for a in self.cores[:-1])
+        if cap_spectators:
+            self.compress_sweep()
+            if before is not None:
+                after = self._check_window_regions(before, norm)
         if self.measure_errors:
             if all(a is b for a, b in zip(target_cores, self.cores)):
                 self.window_errors = (0., 0., 0.)
             else:
                 if before is None:
-                    target_panels = self._marginal_panels(target_cores)
+                    before = self._marginal_panels(target_cores)
                     after = self._marginal_panels(self.cores)
-                else:
-                    target_panels = before
-                # Exterior cores are common isometries for an interval update.
-                # Canonicalize the difference itself to avoid cancellation
-                # between two norms and their overlap near exact preservation.
-                active = slice(start, stop + 1) if update == 'interval' else slice(None)
-                global_error = self._global_error(_canonical_difference_norm(target_cores[active], self.cores[active]))
-                self.window_errors = (*self._rdm_errors(target_panels, after), global_error)
-        return before, norm
+                active = slice(start, stop + 1) if update == 'interval' and not cap_spectators else slice(None)
+                self._measure_update(target_cores[active], self.cores[active], before, after)
 
     def split_pair(self, bond, transfer=None, *, absorb="right"):
         p = self.physical_dim
@@ -1359,7 +1373,8 @@ class _PauliDMTWorkspace:
         # Full physical verification is explicit for replay. Standalone strict
         # sweeps defer it to one comparison against their original input.
         check_regions = self.check_regions
-        if check_regions or self.measure_errors:
+        measure_errors = self.measure_errors and self._measure_bond_errors
+        if check_regions or measure_errors:
             target_cores = list(self.cores)
             if transfer is not None:
                 exact_left, exact_right = _qr(matrix)
@@ -1383,18 +1398,18 @@ class _PauliDMTWorkspace:
             _fully_protected=self.regions is None and transfer is not None and (
                 bond == 0 or bond + 2 == len(self.cores)),
         )
-        if self.measure_errors:
+        if measure_errors:
             global_error = self._global_error(_float(_norm(left @ right - matrix)))
         if left_map is not None:
             left, right = left_map @ left, right @ right_map
         rank = left.shape[1]
         new_left = _transpose(_reshape(left, (dl, p, rank)), (0, 2, 1))
         new_right = _transpose(_reshape(right, (rank, p, dr)), (0, 2, 1))
-        if check_regions or self.measure_errors:
+        if check_regions or measure_errors:
             candidate = list(self.cores)
             candidate[bond], candidate[bond + 1] = new_left, new_right
             after_regions = self._marginal_panels(candidate)
-        if self.measure_errors:
+        if measure_errors:
             peak, rms = self._rdm_errors(before_regions, after_regions)
             report = replace(report, max_local_rdm_error=peak, rms_local_rdm_error=rms,
                              global_hs_error=global_error)
@@ -1462,22 +1477,16 @@ class _PauliDMTWorkspace:
 
 def _compress_checked(workspace, original):
     """Apply a protected sweep with an optional independent marginal check."""
-    trace_vector, regions = workspace.trace_vector, workspace.regions
-
-    def panels(cores):
-        if regions is None:
-            return _local_trace_data(cores, trace_vector)
-        return _region_trace_data(cores, regions, trace_vector)
-
-    before = panels(original) if workspace.check_regions else None
+    read_panels = workspace.check_regions or workspace.measure_errors
+    before = workspace._marginal_panels(original) if read_panels else None
     norm = _float(_norm(workspace.cores[workspace.center]))
     workspace.compress_sweep()
     if workspace.check_regions:
-        after = panels(workspace.cores)
-        if workspace.constraint_mode == "strict":
-            workspace.check_marginals(before, after, norm=norm)
-        else:
-            workspace.relative_density_error = _relative_density_defect(before, after)
+        after = workspace._check_window_regions(before, norm)
+    elif workspace.measure_errors:
+        after = workspace._marginal_panels(workspace.cores)
+    if workspace.measure_errors:
+        workspace._measure_update(original, workspace.cores, before, after)
 
 
 def _gate_transfer(gate, like, mode):

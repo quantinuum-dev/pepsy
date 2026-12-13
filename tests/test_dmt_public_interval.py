@@ -29,7 +29,8 @@ def prepare(representation, *, cap=32, regions=None, checked=True, preservation_
     if representation == 'pauli':
         return PauliDMT(rho, max_bond=cap, diagnostics=True, measure_errors=measure_errors,
                         **options), options, rho
-    return MpoOptimizer(rho.to_mpo(), [], chi=cap, mode='dmt', contraction_opt='greedy'), options, rho
+    return (MpoOptimizer(rho.to_mpo(), [], chi=cap, mode='dmt', contraction_opt='greedy'),
+            dict(options, measure_errors=measure_errors), rho)
 
 
 def update(run, representation, start, operators, options, **kwargs):
@@ -53,7 +54,7 @@ def test_actual_loss_keeps_every_post_gate_physical_region(representation, absor
     torch.set_num_threads(1)
     with TorchLinalgConfig(cpu_svd='scipy_gesvd', quimb_split_drivers=True,
                            qr_rank_policy='native').activated():
-        run, options, initial = prepare(representation, measure_errors=representation == 'pauli')
+        run, options, initial = prepare(representation, measure_errors=True)
         before = initial.to_dense().detach().numpy()
         info = run.info_c
         ops = [torch.tensor(a, dtype=torch.complex128) for a in window.zz_transfer(4, .23)]
@@ -71,15 +72,17 @@ def test_actual_loss_keeps_every_post_gate_physical_region(representation, absor
         np.testing.assert_array_equal(initial.to_dense().detach().numpy(), before)
         assert run.info_c is info
         assert not report.preservation_errors and report.check_regions
+        discrepancy = actual - target
+        marginal_errors = [np.linalg.norm(exact.ref.partial_trace(discrepancy, r, 6))
+                           for r in options['regions']]
+        assert report.global_hs_error == pytest.approx(np.linalg.norm(discrepancy), abs=2e-12)
+        assert report.max_local_rdm_error == pytest.approx(max(marginal_errors), abs=2e-12)
+        assert report.rms_local_rdm_error == pytest.approx(np.linalg.norm(marginal_errors) /
+                                                          np.sqrt(len(marginal_errors)), abs=2e-12)
         if representation == 'pauli':
-            discrepancy = actual - target
-            marginal_errors = [np.linalg.norm(exact.ref.partial_trace(discrepancy, r, 6))
-                               for r in options['regions']]
-            assert report.global_hs_error == pytest.approx(np.linalg.norm(discrepancy), abs=2e-12)
-            assert report.max_local_rdm_error == pytest.approx(max(marginal_errors), abs=2e-12)
-            assert report.rms_local_rdm_error == pytest.approx(np.linalg.norm(marginal_errors) /
-                                                              np.sqrt(len(marginal_errors)), abs=2e-12)
             assert all(b.global_hs_error is not None for b in report.bond_reports)
+        else:
+            assert all(b.global_hs_error is None for b in report.bond_reports)
 
 
 @pytest.mark.parametrize('representation', ['pauli', 'mpo'])
@@ -142,10 +145,25 @@ def test_ordinary_interval_cache_reuses_preparation_and_invalidates_on_new_setti
         return original(*args, **kwargs)
 
     monkeypatch.setattr(driver, '_prepare_mpo_dmt', record)
-    update(run, 'mpo', 3, [op], options)
+    report = update(run, 'mpo', 3, [op], options | dict(measure_errors=True))
+    assert report.global_hs_error == 0.
     assert not calls
     update(run, 'mpo', 3, [op], options | dict(check_regions=True))
     assert len(calls) == 1
+
+
+def test_ordinary_transfer_error_includes_oversized_spectator_bonds():
+    _, options, initial = prepare('mpo', cap=1, checked=False, preservation_check='off')
+    rho = initial.to_mpo()
+    run = MpoOptimizer(rho, chi=1, mode='dmt', contraction_opt='greedy')
+    op = (1.3 * np.eye(4, dtype=complex)).reshape(1, 1, 4, 4)
+    with pytest.warns(RuntimeWarning, match='constraints were relaxed'):
+        _, report = run.apply_transfer_mpo(1, [op], return_report=True,
+                                           **(options | dict(constraint_mode='relaxed', measure_errors=True)))
+    delta = dense(run, 'mpo') - 1.3 * rho.to_dense().detach().numpy()
+    assert report.global_hs_error == pytest.approx(np.linalg.norm(delta), abs=2e-12)
+    assert report.global_hs_error > 1e-5
+    assert max(report.final_bond_dimensions) == 1
 
 
 @pytest.mark.parametrize('representation', ['pauli', 'mpo'])

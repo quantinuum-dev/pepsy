@@ -26,7 +26,7 @@ gate exactly before protected compression.
 
 Explicit regions default to `truncation="optimized"`, which uses guarded
 fixed-border SVD and constrained bond refinement. The implicit chain
-inventory defaults to `"paper"`. `region_selection="min_cover"` shares
+inventory defaults to `"protected-svd"`. `region_selection="min_cover"` shares
 protection strings across overlapping regions. See the
 [controls and optimality limits](../operators/mpo_dmt.md#optional-improved-bond-truncation).
 `region_selection="rank_aware"`, `constraint_mode="relaxed"`, and

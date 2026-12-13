@@ -81,7 +81,7 @@ class PauliDMT:
     ``constraint_mode='relaxed'`` permits local-density
     changes when the protected construction cannot meet the bond cap.
     ``truncation=None`` selects optimized fixed-border refinement with
-    explicit regions and the paper rule for default chain triples.
+    explicit regions and protected SVD for default chain triples.
     ``max_refinement_sweeps`` bounds alternating updates (zero for SVD seeds
     only). ``region_selection='min_cover'`` shares physical strings across
     overlapping regions.

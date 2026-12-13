@@ -20,8 +20,8 @@ preserve those reduced operators. Region entries are **MPO positions**;
 [`square_lattice_dmt_regions`](../optimizers/pauli_dmt.md#2d-regions-and-physically-local-gates)
 builds physical neighborhoods for a 2D lattice mapped to an MPO.
 Larger regions can require much larger protected bond budgets.
-With explicit regions the default split is optimized. With implicit chain
-triples it is the paper split. Set `truncation` to override either choice.
+With explicit regions the default split is `"optimized"`. With implicit
+chain triples it is `"protected-svd"`. Set `truncation` to override either choice.
 
 [`complete_dmt_regions`](pauli_mpo.md#physical-lattice-regions) adds explicit
 required supports to an inventory while eliminating contained requests.
@@ -30,8 +30,9 @@ The [robustness study](../../development/notes/2026-11-20-dmt-robustness.md)
 records the scoped Accelerate QR workaround, exact-split shortcut,
 rank-aware plan cache and matched convergence/positive-factor controls.
 
-The original-paper path is `variant="density"`, `truncation="paper"`,
-and `constraint_mode="strict"`. At a canonical cut, it protects the boundary
+The original-paper path is `variant="density"`, `truncation="protected-svd"`,
+and `constraint_mode="strict"`. The legacy `"paper"` spelling is an alias.
+At a canonical cut, it protects the boundary
 trace maps, subtracts the disconnected density baseline, and truncates the
 remaining free connected block by SVD. The resulting MPO preserves each
 selected reduced operator relative to the **input to that compression**.
@@ -120,6 +121,10 @@ need not produce identical tensors across bases.
   `MPODMTBondReport` share the Pauli schema. Ordinary MPO discarded weights
   and absolute constraint errors use physical Hilbert–Schmidt units;
   Pauli reports use coefficient units.
+- `measure_errors=True` adds peak and RMS physical RDM errors and the global
+  Hilbert–Schmidt distance for the full sweep. The two regional scans are
+  shared with full preservation verification. With `return_report=False`,
+  read the report from `mpo.compression_report` on the result.
 
 For exact compiled nonlocal maps, use the public
 [`MpoOptimizer.apply_transfer_mpo`](../optimizers/mpo.md#exact-interval-transfer-maps)
@@ -243,8 +248,8 @@ compare trajectories at increasing χ to assess long-time accuracy. The
 compressor does not guarantee global positivity. CuPy execution has not been
 validated in the current environment.
 
-`truncation="paper"` explicitly selects the original split. The following
-call writes out the optimized method and its alternating sweep limit:
+`truncation="protected-svd"` explicitly selects the original split. The
+optimized method accepts an alternating sweep limit.
 
 ```python
 rho_small = compress_mpo_dmt(

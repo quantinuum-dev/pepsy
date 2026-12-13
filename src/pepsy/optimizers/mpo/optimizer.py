@@ -4591,6 +4591,7 @@ class MpoOptimizer:
         dmt_regions=None,
         dmt_variant="density",
         dmt_diagnostics=False,
+        dmt_measure_errors=False,
         dmt_truncation=None,
         dmt_max_refinement_sweeps=8,
         dmt_region_selection="smallest",
@@ -4714,12 +4715,17 @@ class MpoOptimizer:
             Connected density construction or raw-operator protected SVD.
         dmt_diagnostics : bool, default=False
             Retain detailed per-gate reports in :meth:`get_dmt_reports`.
+        dmt_measure_errors : bool, default=False
+            Record peak and RMS RDM errors and the global Hilbert–Schmidt
+            distance to each exact post-gate target in physical units.
+            Enables error reports independently of preservation verification.
         dmt_update : {"canonical", "full"}, default="canonical"
             Reuse canonical DMT workspaces across gates and run calls.
             Full forces a complete post-gate sweep for reference comparisons.
-        dmt_truncation : {None, "paper", "optimized"}, default=None
+        dmt_truncation : {None, "protected-svd", "optimized"}, default=None
             Select optimized Schur refinement with explicit regions or the
-            paper split for default chain protection. A string overrides this.
+            protected SVD split for default chain protection. The old
+            spelling ``"paper"`` is an alias for ``"protected-svd"``.
         dmt_max_refinement_sweeps : int, default=8
             Alternating refinement limit; zero tries only feasible SVD seeds.
         dmt_region_selection : {"smallest", "min_cover", "rank_aware"}, default="smallest"
@@ -4836,6 +4842,8 @@ class MpoOptimizer:
                                 dmt_constraint_mode, dmt_constraint_weight)
             if not isinstance(dmt_check_regions, bool):
                 raise ValueError("dmt_check_regions must be True or False.")
+            if not isinstance(dmt_measure_errors, bool):
+                raise ValueError("dmt_measure_errors must be True or False.")
             _preservation_policy(dmt_preservation_check)
             if dmt_update not in {"canonical", "full"}:
                 raise ValueError("dmt_update must be 'canonical' or 'full'.")
@@ -4845,8 +4853,8 @@ class MpoOptimizer:
                 submpo_method=submpo_method, compression_seed=compression_seed,
                 fit_fallback=fit_fallback, layout=layout,
             )
-        elif (dmt_regions is not None or dmt_variant != "density" or dmt_diagnostics
-              or dmt_truncation not in (None, "paper") or dmt_max_refinement_sweeps != 8
+        elif (dmt_regions is not None or dmt_variant != "density" or dmt_diagnostics or dmt_measure_errors is not False
+              or dmt_truncation not in (None, "protected-svd", "paper") or dmt_max_refinement_sweeps != 8
               or dmt_region_selection != "smallest" or dmt_constraint_mode != "strict"
               or dmt_constraint_weight != 100. or dmt_check_regions is not False
               or dmt_preservation_check != "raise" or dmt_update != "canonical"):
@@ -5030,6 +5038,7 @@ class MpoOptimizer:
                 compression_seed=compression_seed, compression_opts=compression_opts,
                 **(dict(dmt_regions=dmt_regions, dmt_variant=dmt_variant,
                         dmt_diagnostics=dmt_diagnostics, dmt_truncation=dmt_truncation,
+                        dmt_measure_errors=dmt_measure_errors,
                         dmt_max_refinement_sweeps=dmt_max_refinement_sweeps,
                         dmt_region_selection=dmt_region_selection,
                         dmt_constraint_mode=dmt_constraint_mode,
@@ -5281,7 +5290,7 @@ class MpoOptimizer:
         dmt_regions=None, dmt_variant="density", dmt_diagnostics=False,
         dmt_truncation=None, dmt_max_refinement_sweeps=8, dmt_region_selection="smallest",
         dmt_constraint_mode="strict", dmt_constraint_weight=100.,
-        dmt_check_regions=False,
+        dmt_check_regions=False, dmt_measure_errors=False,
         dmt_preservation_check="raise",
         dmt_update="canonical",
     ):
@@ -5309,7 +5318,7 @@ class MpoOptimizer:
                     region_selection=dmt_region_selection,
                     constraint_mode=dmt_constraint_mode, constraint_weight=dmt_constraint_weight,
                     check_regions=dmt_check_regions, preservation_check=dmt_preservation_check,
-                    update=dmt_update,
+                    update=dmt_update, measure_errors=dmt_measure_errors,
                 )
             elif use_svd:
                 stage = "svd.replay"
@@ -5542,22 +5551,41 @@ class MpoOptimizer:
 
         return replay(self, gates, wheres, **options)
 
+    def dmt_lattice_regions(self, mapper, *, kind="plaquettes", periodic=False):
+        """Build square-lattice DMT regions in the optimizer's current storage order.
+
+        ``mapper`` maps 2D coordinates to logical gate labels. An installed
+        layout then maps those labels to MPO positions. ``periodic=True``
+        wraps both physical axes. Use ``kind='l_shapes'`` for corner triples.
+        Pass the result as ``dmt_regions`` for replay or ``regions`` for
+        compression or an interval transfer.
+        """
+        from ...operators.pauli_dmt_geometry import square_lattice_dmt_regions
+        from ...tensors import OneDMap
+
+        if not isinstance(mapper, OneDMap) or len(mapper.shape) != 2 or math.prod(mapper.shape) != self.p.L:
+            raise ValueError("mapper must be a 2D OneDMap with one position per MPO site.")
+        return square_lattice_dmt_regions(
+            *mapper.shape, mapper=mapper, kind=kind, periodic=periodic, site_order=self.logical_order,
+        )
+
     def compress_dmt(self, *, cutoff="auto", cutoff_mode="auto", variant="density",
                      regions=None, return_report=False, truncation=None,
                      max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
-                     preservation_check="raise"):
+                     preservation_check="raise", measure_errors=False):
         """Protect local reduced operators while compressing the live MPO to chi.
 
         ``regions`` are physical storage positions, including noncontiguous
         regions for mapped lattices. The default protects contiguous triples.
         ``truncation=None`` selects optimized refinement with explicit
-        regions and the paper split for default chain triples.
+        regions and protected SVD for default chain triples.
         ``max_refinement_sweeps=0`` tries only SVD seeds.
         ``region_selection='min_cover'`` shares strings across regions.
         Auto cutoff uses the state dtype; auto mode thresholds the free
         residual spectrum relatively, leaving protected directions intact.
         Return the current MPO, or ``(MPO, MPODMTReport)`` when requested.
+        ``measure_errors=True`` reports physical RDM and global distances.
         This invalidates norm-survival fidelity estimates until ``set_mpo``;
         DMT reports and the absolute norm remain available independently.
         ``preservation_check='warn'`` continues after finite preservation
@@ -5573,7 +5601,7 @@ class MpoOptimizer:
                 truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
                 region_selection=region_selection,
                 constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-                check_regions=check_regions, preservation_check=preservation_check,
+                check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
             )
 
     def apply_transfer_mpo(self, start, transfer_cores, *, absorb="auto", update="interval",
@@ -5581,7 +5609,7 @@ class MpoOptimizer:
                            regions=None, return_report=False, truncation=None,
                            max_refinement_sweeps=8, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100.,
-                           check_regions=False, preservation_check="raise"):
+                           check_regions=False, preservation_check="raise", measure_errors=False):
         """Apply an exact physical transfer MPO and DMT-compress its interval.
 
         Transfer cores have axes ``(left, right, output, input)`` with fused
@@ -5593,6 +5621,8 @@ class MpoOptimizer:
         performs a full protected sweep. ``absorb='auto'`` starts at the
         nearer interval endpoint.
         ``truncation=None`` follows the same region default as ``compress_dmt``.
+        ``measure_errors=True`` reports physical distances to the exact
+        post-transfer target for the complete update.
         An uncached oversized input is capped only after the exact action.
         Failure leaves the committed state/info/reports unchanged. Returns
         the MPO, or ``(MPO, MPODMTReport)`` when requested. Gate queues are
@@ -5608,7 +5638,7 @@ class MpoOptimizer:
                 truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
                 region_selection=region_selection, constraint_mode=constraint_mode,
                 constraint_weight=constraint_weight, check_regions=check_regions,
-                preservation_check=preservation_check)
+                preservation_check=preservation_check, measure_errors=measure_errors)
 
     def get_dmt_reports(self):
         """Return immutable reports from the latest diagnostic DMT operation."""

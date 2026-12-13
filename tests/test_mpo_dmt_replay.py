@@ -8,6 +8,7 @@ from scipy.linalg import expm
 from pepsy.operators import compress_mpo_dmt, square_lattice_dmt_regions
 from pepsy.operators.pauli_mpo import _host_array
 from pepsy.optimizers import MpoOptimizer
+from pepsy.tensors import OneDMap
 
 
 def mixture(n, rank=48, seed=321, dtype="complex128"):
@@ -90,6 +91,82 @@ def gate(seed=15):
     rng = np.random.default_rng(seed)
     h = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
     return expm(-.13j * (h + h.conj().T))
+
+
+@pytest.mark.parametrize("update", ["canonical", "full"])
+def test_measured_replay_errors_use_each_exact_post_gate_target(update, monkeypatch):
+    from pepsy.operators import _pauli_dmt, mpo_dmt
+
+    initial, _, _ = mixture(6, rank=14)
+    initial.exponent = .6
+    regions = ((0, 2), (1, 2, 3), (3, 4, 5))
+    queue = [(gate(3), (2, 3)), (gate(4), (1, 2)), (gate(5), (4, 1)), (np.diag([1., .8]), (2,))]
+    opt = MpoOptimizer(initial, queue, chi=1, mode="dmt", contraction_opt="greedy")
+    actual = dense(initial)
+    differences = []
+    panel_reads = []
+    original_panels = _pauli_dmt._region_trace_data
+
+    def read_panels(*args, **kwargs):
+        panel_reads.append(1)
+        return original_panels(*args, **kwargs)
+
+    monkeypatch.setattr(_pauli_dmt, "_region_trace_data", read_panels)
+    monkeypatch.setattr(mpo_dmt, "_region_trace_data", read_panels)
+
+    def read_gated_error(candidate):
+        nonlocal actual
+        payload, support = queue[len(differences)]
+        full = embed(payload.T, support, initial.L)
+        target = full @ actual @ full.conj().T
+        actual = dense(candidate)
+        differences.append(actual - target)
+        return True
+
+    with pytest.warns(RuntimeWarning) as warnings:
+        opt.run(dmt_regions=regions, dmt_update=update, dmt_measure_errors=True,
+                dmt_constraint_mode="relaxed", dmt_preservation_check="off", finite_check=read_gated_error,
+                timing=True, fidelity_samples=0)
+    assert any("constraints were relaxed" in str(warning.message) for warning in warnings)
+    assert len(panel_reads) == (6 if update == "canonical" else 8)
+    reports = opt.get_dmt_reports()
+    assert len(reports) == len(queue)
+    for report, delta in zip(reports, differences):
+        errors = [np.linalg.norm(marginal(delta, initial.L, region)) for region in regions]
+        assert report.max_local_rdm_error == pytest.approx(max(errors), abs=2e-12)
+        assert report.rms_local_rdm_error == pytest.approx(np.linalg.norm(errors) / np.sqrt(len(errors)), abs=2e-12)
+        assert report.global_hs_error == pytest.approx(np.linalg.norm(delta), abs=2e-12)
+        assert not report.check_regions
+    assert all(report.global_hs_error > 1e-5 for report in reports[:3])
+    if update == "canonical":
+        assert reports[-1].global_hs_error == 0.
+        stages = opt.get_run_timing()["stages"]
+        assert stages["dmt.local"]["calls"] == stages["dmt.routed"]["calls"] == 1
+        assert stages["dmt.target"]["calls"] == 1
+
+
+def test_protected_svd_name_and_alias_produce_the_same_state():
+    initial, _, _ = mixture(6, rank=14)
+    opts = dict(max_bond=12, cutoff=0.)
+    actual = compress_mpo_dmt(initial, truncation="protected-svd", **opts)
+    for method in ("paper", None):
+        expected = compress_mpo_dmt(initial, truncation=method, **opts)
+        np.testing.assert_array_equal(dense(actual), dense(expected))
+
+
+def test_lattice_regions_follow_installed_layout_and_periodic_l_shapes():
+    mapper = OneDMap(3, 3)
+    opt = MpoOptimizer(qtn.MPO_identity(9), chi=16, mode="dmt", contraction_opt="greedy")
+    logical_order = (7, 1, 2, 3, 4, 5, 6, 0, 8)
+    opt.apply_layout(logical_order)
+    regions = opt.dmt_lattice_regions(mapper, kind="l_shapes", periodic=True)
+    assert len(regions) == 36
+    _, sites = mapper.build()
+    wrapped_corner = tuple(sorted(logical_order.index(sites[p]) for p in ((0, 0), (2, 0), (0, 2))))
+    assert wrapped_corner in regions
+    assert wrapped_corner not in opt.dmt_lattice_regions(mapper, kind="l_shapes")
+    with pytest.raises(ValueError, match="one position per MPO site"):
+        opt.dmt_lattice_regions(OneDMap(2, 3))
 
 
 @pytest.mark.parametrize("kind,cap", [("plaquettes", 40), ("l_shapes", 24)])

@@ -17,7 +17,6 @@ from ._pauli_dmt import (
     _compress_checked,
     _epsilon,
     _float,
-    _local_trace_data,
     _norm,
     _options,
     _preservation_failure,
@@ -75,7 +74,7 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
                      variant="density", regions=None, inplace=False, return_report=False,
                      truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
-                     preservation_check="raise"):
+                     preservation_check="raise", measure_errors=False):
     """Compress a dense, ordinary MPO while preserving local partial traces.
 
     The default protects every contiguous window of up to three sites.
@@ -85,8 +84,8 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
     Both cutoff controls default to ``'auto'``: dtype-dependent residual
     tolerance with relative singular-value thresholding. Explicit zero opts out.
     The default ``truncation=None`` selects guarded Schur/alternating
-    refinement with explicit regions and the paper split for chain triples.
-    Set ``'paper'`` or ``'optimized'`` to choose the method explicitly.
+    refinement with explicit regions and protected SVD for chain triples.
+    Set ``'protected-svd'`` or ``'optimized'`` to choose the method explicitly.
     ``max_refinement_sweeps=0`` tries only feasible SVD seeds. Cutoffs apply
     to seeds; refinement may reuse rank up to the cap. ``region_selection``
     can be ``'min_cover'`` to share physical protection across regions.
@@ -107,6 +106,8 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
     Strict standalone compression checks the complete input/output regions
     once rather than after every bond. Density trace checks remain active
     with ``check_regions=False``.
+    ``measure_errors=True`` records peak and RMS RDM errors and the global
+    Hilbert–Schmidt distance for the complete sweep.
     For Torch autodiff through projected SVDs, use Pepsy's explicit
     ``TorchLinalgConfig(stabilized=True)`` policy.
     """
@@ -116,7 +117,7 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
         truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-        check_regions=check_regions, preservation_check=preservation_check,
+        check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
     )
     return (result, report) if return_report else result
 
@@ -138,7 +139,7 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
                       variant, regions, diagnostics, truncation=None,
                       max_refinement_sweeps=8, region_selection="smallest",
                       constraint_mode="strict", constraint_weight=100., check_regions=True,
-                      preservation_check="raise"):
+                      preservation_check="raise", measure_errors=False):
     """Own exact canonical cores without compressing the pre-gate source."""
     cores, layouts, d = _extract_cores(mpo)
     max_bond, cutoff, cutoff_mode, variant = _options(
@@ -162,6 +163,7 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check,
+        measure_errors=measure_errors, _measure_bond_errors=False,
     )
     workspace.mpo_layouts = layouts
     workspace.mpo_dimension = d
@@ -174,14 +176,14 @@ def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
                       variant, regions, inplace, return_report, truncation=None,
                       max_refinement_sweeps=8, region_selection="smallest",
                       constraint_mode="strict", constraint_weight=100., check_regions=True,
-                      preservation_check="raise"):
+                      preservation_check="raise", measure_errors=False):
     """Full protected sweep, retaining owned canonical state for replay."""
     workspace, cores = _prepare_mpo_dmt(
         mpo, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,
         regions=regions, diagnostics=return_report, truncation=truncation,
         max_refinement_sweeps=max_refinement_sweeps, region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-        check_regions=check_regions, preservation_check=preservation_check)
+        check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors)
     # Extracted cores are owned; canonicalization replaced entries rather than
     # changing their arrays, so the original copy remains the exact reference.
     _compress_checked(workspace, cores)
@@ -215,17 +217,26 @@ def _compress_hermitian_dmt_cores(
 def _physical_report(workspace):
     report = workspace.report()
     scale = math.exp(workspace.mpo_log_scale)
-    return replace(report, cutoff=workspace.mpo_cutoff, bond_reports=tuple(
+
+    def physical_errors(entry):
+        return {
+            name: getattr(entry, name) * scale
+            for name in ("max_local_rdm_error", "rms_local_rdm_error", "global_hs_error")
+            if getattr(entry, name) is not None
+        }
+
+    return replace(report, cutoff=workspace.mpo_cutoff, **physical_errors(report), bond_reports=tuple(
             replace(b, discarded_weight=b.discarded_weight * scale,
                     support_discarded_weight=b.support_discarded_weight * scale,
-                    constraint_error=None if b.constraint_error is None else b.constraint_error * scale)
+                    constraint_error=None if b.constraint_error is None else b.constraint_error * scale,
+                    **physical_errors(b))
             for b in report.bond_reports
     ))
 
 
 def _retain_report(workspace):
     """Keep warning evidence even when full diagnostics were not requested."""
-    return (workspace.constraint_mode == "relaxed" or bool(workspace.update_errors)
+    return (workspace.measure_errors or workspace.constraint_mode == "relaxed" or bool(workspace.update_errors)
             or any(b.preservation_errors for b in workspace.reports))
 
 
@@ -269,7 +280,11 @@ def _gate_mpo_dmt(mpo, previous, gate, bra_gate, where):
     """
     workspace = _copy_workspace(previous)
     transfer = _mpo_gate_transfer(gate, bra_gate, where, workspace)
+    # This split is the whole update. A canonical two-core residual supplies
+    # the global distance directly, with no extra sweep or overlap.
+    workspace._measure_bond_errors = True
     workspace.split_pair(min(where), transfer)
+    workspace._measure_bond_errors = False
     report = _physical_report(workspace) if workspace.diagnostics or _retain_report(workspace) else None
     return _write_workspace(mpo, workspace, report), report, workspace
 
@@ -284,18 +299,7 @@ def _transfer_mpo_dmt(mpo, previous, start, operators, *, absorb='auto', update=
     if absorb == 'auto':
         stop = start + len(operators) - 1
         absorb = 'right' if abs(workspace.center-start) <= abs(workspace.center-stop) else 'left'
-    target_panels, target_norm = workspace.apply_window(start, operators, absorb=absorb, update=update)
-    # An uncached source may have oversized spectator bonds. Cap them only
-    # after the gate, so discarded source correlations cannot alter its target.
-    if any(a.shape[1] > workspace.max_bond for a in workspace.cores[:-1]):
-        workspace.compress_sweep()
-        if target_panels is not None:
-            after = (_local_trace_data(workspace.cores, workspace.trace_vector) if workspace.regions is None
-                     else _region_trace_data(workspace.cores, workspace.regions, workspace.trace_vector))
-            if workspace.constraint_mode == 'strict':
-                workspace.check_marginals(target_panels, after, norm=target_norm)
-            else:
-                workspace.relative_density_error = _relative_density_defect(target_panels, after)
+    workspace.apply_window(start, operators, absorb=absorb, update=update, _cap_spectators=True)
     report = _physical_report(workspace) if workspace.diagnostics or _retain_report(workspace) else None
     return _write_workspace(mpo, workspace, report), report, workspace
 
@@ -330,7 +334,9 @@ def _gate_mpo_dmt_single(mpo, previous, gate, bra_gate, where):
             raise ValueError("density DMT requires a numerically resolved nonzero trace.")
     workspace.cores[site] = value
     workspace.environments.invalidate(site, site + 1)
-    report = _physical_report(workspace) if workspace.diagnostics else None
+    if workspace.measure_errors:
+        workspace.window_errors = (0., 0., 0.)
+    report = _physical_report(workspace) if workspace.diagnostics or workspace.measure_errors else None
     return _write_workspace(mpo, workspace, report), report, workspace
 
 
@@ -429,8 +435,11 @@ def _gate_mpo_dmt_routed(mpo, previous, gate, bra_gate, where):
         order[bond], order[bond + 1] = order[bond + 1], order[bond]
     positions = remap(b - 1)
     _apply_pair_exact(workspace, b - 1, transfer)
+    active = slice(a, b + 1)
+    target_cores = workspace.cores[active] if workspace.measure_errors else None
+    read_panels = workspace.check_regions or workspace.measure_errors
     reference = []
-    if workspace.check_regions:
+    if read_panels:
         before = _region_trace_data(workspace.cores, workspace.regions, workspace.trace_vector)
         # Restore the original physical order for the final region check.
         for region, (panel, log_scale) in zip(regions, before):
@@ -449,15 +458,13 @@ def _gate_mpo_dmt_routed(mpo, previous, gate, bra_gate, where):
     for bond in range(a, b):
         if workspace.cores[bond].shape[1] > workspace.max_bond:
             workspace.split_pair(bond)
-    after = (_region_trace_data(workspace.cores, regions if workspace.check_regions else regions[:1],
-                                workspace.trace_vector)
-             if workspace.check_regions or trace_reference is not None else None)
     if trace_reference is not None:
         target_trace, target_log = trace_reference
-        actual_trace = _trace_panel(after[0][0], workspace.trace_vector)
+        (panel, actual_log), = _region_trace_data(workspace.cores, regions[:1], workspace.trace_vector)
+        actual_trace = _trace_panel(panel, workspace.trace_vector)
         if _float(_norm(actual_trace)) == 0:
             raise FloatingPointError("DMT routed trace is unresolved at this precision")
-        correction = (target_trace / actual_trace) * math.exp(target_log - after[0][1])
+        correction = (target_trace / actual_trace) * math.exp(target_log - actual_log)
         defect = _float(_norm(correction - 1))
         if not math.isfinite(defect):
             raise FloatingPointError("DMT routed trace drift exceeds roundoff at this precision")
@@ -477,12 +484,20 @@ def _gate_mpo_dmt_routed(mpo, previous, gate, bra_gate, where):
         center = workspace.center
         workspace.cores[center] = workspace.cores[center] * correction
         workspace.environments.invalidate(center, center + 1)
-        if workspace.check_regions:
-            after = _region_trace_data(workspace.cores, regions, workspace.trace_vector)
+    if read_panels:
+        after = _region_trace_data(workspace.cores, regions, workspace.trace_vector)
     if workspace.constraint_mode == "strict" and workspace.check_regions:
         workspace.check_marginals(reference, after, norm=norm)
     elif workspace.check_regions:
         workspace.relative_density_error = _relative_density_defect(reference, after)
+    if workspace.measure_errors:
+        # Undo the comparison's ordering difference on the capped output.
+        # The exact target is already in that order and exterior isometries
+        # are shared. Only the acted-on span enters the difference norm.
+        comparison = workspace.copy()
+        for bond in range(a, b - 1):
+            _apply_pair_exact(comparison, bond)
+        workspace._measure_update(target_cores, comparison.cores[active], reference, after)
     report = _physical_report(workspace) if workspace.diagnostics or _retain_report(workspace) else None
     return _write_workspace(mpo, workspace, report), report, workspace
 

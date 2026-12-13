@@ -8,6 +8,12 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Direct MPO DMT:** expose `"protected-svd"` as the name for the original
+  split, with `"paper"` as an alias. `MpoOptimizer.dmt_lattice_regions`
+  maps periodic plaquettes and triples through the active MPO layout.
+  `dmt_measure_errors=True` reports local RDM and global Hilbert–Schmidt
+  errors for each complete gate update.
+
 - **Variational DMT:** `DmtOptimizer.compress_mpo_variational` refines density
   MPOs against the full target with optional fixed MPO expectation penalties
   and independent RDM bounds.

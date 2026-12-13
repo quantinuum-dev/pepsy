@@ -13,7 +13,8 @@ from test_mpo_dmt_replay import gate, mixture
 def _watch_panels(monkeypatch, name, replacement):
     import pepsy.operators.mpo_dmt as ordinary
     monkeypatch.setattr(kernel, name, replacement)
-    monkeypatch.setattr(ordinary, name, replacement)
+    if hasattr(ordinary, name):
+        monkeypatch.setattr(ordinary, name, replacement)
 
 
 @pytest.mark.parametrize("method", ["one-gate", "persistent", "mpo"])
@@ -59,7 +60,8 @@ def test_standalone_strict_sweep_checks_regions_only_once_against_original(monke
     _watch_panels(monkeypatch, "_region_trace_data", observe)
     if ordinary:
         out, report = compress_mpo_dmt(initial.to_mpo(), max_bond=24,
-                                       regions=regions, return_report=True)
+                                       regions=regions, return_report=True, measure_errors=True)
+        assert report.global_hs_error > 0.
     else:
         out, report = initial.compress_dmt(max_bond=24, regions=regions, return_report=True)
     assert len(calls) == 2
