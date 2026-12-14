@@ -78,9 +78,14 @@ the sweep direction.
 
 During local expansion, the optimizer first prepares the selected disposable
 FIT guess, while the exact target remains unchanged. FIT then performs the
-ordinary variational effective tensor and SVD from that guess. Native FIT uses
-its graded local sector rules and chi-capped auto-swap algebra for compatible
-sector growth; it never receives dense random padding.
+ordinary variational effective tensor and SVD from that guess. Native MPS
+`guess-src` uses charge-conserving random MPS sampling environments and graded
+QR projectors (SRCMPS); no SVD or cutoff fallback belongs to this initializer.
+Its total sketch rank across charge sectors is bounded by `chi`. It touches
+only the active window and skips the additional live-state auto-swap warm
+start. Other native policies retain their graded sector-growth route. Native
+FIT never receives dense random padding; see the owning
+[MPS optimizer contract](../../mps-optimizer/SKILL.md).
 
 Fresh gate sweeps build fixed environments only beyond the first active
 block. Completed block sweeps retain the minimal cumulative boundaries needed

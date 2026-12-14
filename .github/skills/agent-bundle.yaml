@@ -35,7 +35,7 @@ skills:
     upload: [SKILL.md, references/**]
   - name: mps-optimizer
     path: .github/skills/mps-optimizer
-    # Includes the strictly one-site dmrg mode and named DMRG2/3 schedules.
+    # Includes one-site dmrg, named DMRG2/3 schedules, and native SRCMPS guesses.
     role: core
     upload: [SKILL.md]
   - name: tensor-fitting

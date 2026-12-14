@@ -113,6 +113,16 @@ patch versions remain compatible.
   Report when a requested lattice patch size yields no connected patches.
 
 - **DmtOptimizer:** fit a pure MPS to a layered MPO step using global overlap,
+- **Native fermionic MPS SRC guesses:** replace the randomized-SVD replay
+  substitute with charge-conserving random MPS sampling environments and
+  graded QR projectors (SRCMPS). Remove its deterministic-SVD cutoff fallback;
+  SRC uses the total `chi` budget, independently of `cutoff_mode`, including
+  `"rel"`. Preserve U1/U1U1, NumPy/Torch precision/device, window boundaries,
+  and exact-target separation. Report `symmray-srcmps` in diagnostics. Restore
+  unknown low-precision native canonical centers with graded QR rather than
+  dense Gram scans.
+
+- **DensityFit:** fit a pure MPS to a layered MPO step using global overlap,
   geometry-aware patch density matrices, and selected observable penalties.
   Reuse ordinary FIT, Cotengra contraction paths, compiled JAX host-solver
   derivatives, and the native JAX L-BFGS scan across compatible steps.

@@ -286,10 +286,14 @@ a temporary `TensorNetwork`. Gate-window FIT keeps a conjugated native working
 MPS, contracts real outside overlap environments, applies dual-leg corrections
 before local writeback, and resolves odd dummy-mode global phases afterward.
 This convention must honor `R`, `L`, and `RL` directly and may reuse compatible
-environments across a direction reversal. A non-adjacent fermionic DMRG target
-is warm-started by the same chi-capped native auto-swap replay, analogous to
-deterministic sector enrichment, then follows the selected block-to-one-site
-schedule normally.
+environments across a direction reversal. Native DMRG targets use graded
+auto-swap construction. Default/explicit `guess-src` uses charge-conserving
+random MPS sketches (SRCMPS), forward sampling environments, and backward
+graded QR projectors inside the active window. Keep the exact target separate.
+Do not substitute randomized SVD or perform an additional live-state warm
+start for this policy. SRC rank uses total `chi` across sectors and ignores
+singular-value cutoffs, including `rel` and cumulative modes. Other native
+initialization policies retain their graded sector-growth preparation.
 `target_cutoff=0.0` may prune only structural zeros using the smallest positive
 absolute cutoff; every representable nonzero singular value must remain.
 Native FIT never replaces the current MPS with a target copy. Its graded local
@@ -302,8 +306,11 @@ fixed-rank deterministic random perturbation, active-bond random expansion,
 or isolated `guess-<method>` replay (default `guess-src`). The underscore
 spelling remains accepted for compatibility. In `auto`, only active bonds below their attainable
 physical/`chi` rank are expanded, and the exact gate target remains separate as
-`p_g`. Native Symmray/fermionic paths keep their graded sector-growth route and
-do not use dense random padding. Mixed `guess-direct` uses the native
+`p_g`. Native Symmray/fermionic paths do not use dense random padding.
+SRCMPS supports NumPy/Torch sketches and virtual OBC, preserves physical and
+boundary indices and dummy modes, and reports `symmray-srcmps` with
+`svd_guess_used=False`. One-site FIT keeps its initial sector allocation;
+two-site FIT may change it. Mixed `guess-direct` uses the native
 chi-capped auto-swap/SVD route on a disposable copy rather than densifying the
 state. If `run()` omits `cutoff_mode`, ordinary paths
 use `rsum2` while MPO `dm` preserves Quimb's native `rsum1` default; an

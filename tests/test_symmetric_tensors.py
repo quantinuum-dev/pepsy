@@ -4036,9 +4036,11 @@ def test_u1u1_fermionic_mps_optimizer_two_site_fit_stays_native():
     )
 
     diagnostics = optimizer.get_fit_diagnostics()
-    assert diagnostics["guess_backend"] == "symmray-svd"
-    assert not diagnostics["native_randomized_guess_used"]
-    assert diagnostics["random_initialization"]["fallback_reason"] == "cumulative_cutoff"
+    assert diagnostics["guess_backend"] == "symmray-srcmps"
+    assert diagnostics["native_randomized_guess_used"]
+    assert diagnostics["svd_guess_used"] is False
+    assert diagnostics["random_initialization"]["cutoff_used"] is False
+    assert diagnostics["random_initialization"]["projector_method"] == "qr"
 
     assert all(
         type(tensor.data).__name__ == "U1U1FermionicArray"

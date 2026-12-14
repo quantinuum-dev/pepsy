@@ -117,6 +117,7 @@ from ...backends.convert import _high_precision_matmul
 from ...fitting.local import FIT
 from ..._internal.cutoff import dtype_auto_cutoff, resolve_fit_rtol
 from ..._internal.random import fit_random_array
+from .native_src import native_src_guess
 from ..._internal.quimb import (
     quimb_1d_compression_function,
     quimb_1d_compression_method_available as _quimb_compression_method_available,  # noqa: F401
@@ -1412,9 +1413,9 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             current = None
 
         if current is None:
-            current = p.calc_current_orthog_center()
-
-        if current is None:
+            # Quimb's canonicality scan forms dense Gram/identity comparisons
+            # for native arrays. With unknown metadata, establish the center
+            # by lossless graded QR rather than densifying a charge-space Gram.
             for site in range(0, i):
                 self._native_canonize_bond(p, site, site + 1)
             for site in range(p.L - 1, j, -1):
@@ -5075,7 +5076,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         strategy,
         fit_mpo_guess,
     ):
-        """Return whether the native Symmray SRC-style guess is requested."""
+        """Return whether native charge-preserving SRC is requested."""
         requested_strategy = self._validate_fit_init_strategy(strategy)
         if requested_strategy == "auto":
             requested_strategy = _DEFAULT_FIT_INIT_STRATEGY
@@ -5088,78 +5089,6 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         ):
             return False
         return True
-
-    def _build_native_randomized_fit_guess(
-        self,
-        p,
-        gates,
-        wheres,
-        *,
-        cutoff,
-        cutoff_mode,
-        seed,
-    ):
-        """Build a native Symmray SRC-style FIT guess.
-
-        Quimb's dense SRC compressor cannot preserve Symmray charge sectors or
-        fermionic dummy-mode metadata. Symmray does expose a native randomized
-        truncated SVD, however, so apply the gate sequence on a disposable
-        native MPS using ``svd:rand`` at every two-site split. This provides the
-        same randomized compressed warm-start role without constructing a dense
-        gate, MPO, or random dense tensor.
-        """
-        if not self._replay_has_symmray_data(p):
-            raise TypeError(
-                "native randomized FIT guesses require native Symmray data."
-            )
-
-        guess_mps = p.copy(deep=True)
-        guess_info = {}
-        # Cumulative discarded-weight bounds need the full sector spectra.
-        # Symmray's eager randomized driver cannot honor them. Preserve the
-        # requested accuracy policy using a deterministic native split for
-        # this disposable guess; compatible policies still use randomized SVD.
-        cumulative_cutoff = cutoff_mode in {
-            3, 4, 5, 6, "sum2", "rsum2", "sum1", "rsum1",
-        } and cutoff is not None and cutoff > 0.0
-        split_method = "svd" if cumulative_cutoff else "svd:rand"
-        for index, (gate, where) in enumerate(zip(gates, wheres)):
-            where = tuple(int(site) for site in where)
-            if len(where) == 1:
-                self._apply_gate(
-                    guess_mps,
-                    gate,
-                    where,
-                    contract=True,
-                    cutoff=cutoff,
-                    cutoff_mode=cutoff_mode,
-                    inplace=True,
-                )
-            elif len(where) == 2:
-                self._apply_symmray_auto_swap_gate(
-                    guess_mps,
-                    gate,
-                    where,
-                    cutoff=cutoff,
-                    cutoff_mode=cutoff_mode,
-                    max_bond=self.chi,
-                    info=guess_info,
-                    method=split_method,
-                    **({"seed": int(seed) + index} if not cumulative_cutoff else {}),
-                )
-            else:
-                raise ValueError(
-                    "Native randomized FIT guesses support one- or two-site "
-                    "gates only."
-                )
-
-        return guess_mps, {
-            "backend": "symmray",
-            "method": split_method,
-            "fallback_reason": "cumulative_cutoff" if cumulative_cutoff else None,
-            "seed": int(seed),
-            "gate_count": len(gates),
-        }
 
     def _build_native_direct_fit_guess(
         self,
@@ -5363,6 +5292,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         cutoff_mode,
         submpo=False,
         native_source=None,
+        native_target=None,
     ):
         """Select the disposable FIT guess without changing the live MPS."""
         requested_strategy = self._validate_fit_init_strategy(strategy)
@@ -5388,29 +5318,32 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         if self._replay_has_symmray_data(p) or p.isfermionic():
             if (
                 not submpo
-                and native_source is not None
+                and native_target is not None
                 and self._native_src_fit_guess_enabled(
                     requested_strategy,
                     fit_mpo_guess,
                 )
             ):
-                fit_guess, native_info = self._build_native_randomized_fit_guess(
-                    native_source,
-                    gates,
-                    wheres,
-                    cutoff=cutoff,
-                    cutoff_mode=cutoff_mode,
-                    seed=seed,
+                span = (min(site for where in wheres for site in where),
+                        max(site for where in wheres for site in where))
+                fit_guess = native_src_guess(
+                    native_target, span=span, chi=self.chi, seed=seed,
+                    optimize=self.contraction_opt,
                 )
+                native_info = {
+                    "backend": "symmray", "method": "srcmps",
+                    "sketch_family": "charge-conserving MPS", "seed": int(seed),
+                    "projector_method": "qr", "cutoff_used": False,
+                }
                 info.update(native_info)
                 info["reason"] = "native_src"
                 result["fit_guess"] = fit_guess
                 result["strategy"] = "guess_src"
                 result["guess_method"] = "src"
                 result["guess_used"] = True
-                result["svd_guess_used"] = True
-                result["guess_backend"] = f"symmray-{native_info['method']}"
-                result["native_randomized_guess_used"] = native_info["method"] == "svd:rand"
+                result["svd_guess_used"] = False
+                result["guess_backend"] = "symmray-srcmps"
+                result["native_randomized_guess_used"] = True
                 return result
             if not submpo and requested_strategy in {
                 "guess_direct",
@@ -7245,16 +7178,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         if (
             not is_submpo
             and self._replay_has_symmray_data(p)
-            and (
-                self._native_src_fit_guess_enabled(
-                    fit_init_strategy,
-                    fit_mpo_guess,
-                )
-                or fit_init_strategy in {
-                    "guess_direct",
-                    "svd_guess",
-                }
-            )
+            and fit_init_strategy in {"guess_direct", "svd_guess"}
         ):
             native_fit_guess_source = (
                 fit_state_snapshot
@@ -7293,14 +7217,12 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                 cutoff_mode,
                 target_strategy=fit_target_strategy,
             )
-            if fit_init_strategy in {
-                "guess_direct",
-                "svd_guess",
-            }:
-                # The native direct guess already applies the gate
-                # and opens compatible sectors on its private copy.
-                # Replaying a second warm start on ``p`` would add
-                # work without changing the FIT initialization.
+            if (
+                self._native_src_fit_guess_enabled(fit_init_strategy, fit_mpo_guess)
+                or fit_init_strategy in {"guess_direct", "svd_guess"}
+            ):
+                # SRC projects the exact target; direct guesses replay the
+                # gate privately. Neither needs a second live-state warm start.
                 native_fermionic_warm_start = False
             else:
                 native_fermionic_warm_start = self._timed_call(
@@ -7353,6 +7275,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                 cutoff=cutoff,
                 cutoff_mode=cutoff_mode,
                 native_source=native_fit_guess_source,
+                native_target=p_g,
             )
         fit_guess = fit_initialization["fit_guess"]
         if fit_state_snapshot is p and fit_guess is p:
@@ -7646,16 +7569,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         native_fit_guess_source = None
         if (
             self._replay_has_symmray_data(p)
-            and (
-                self._native_src_fit_guess_enabled(
-                    fit_init_strategy,
-                    fit_mpo_guess,
-                )
-                or fit_init_strategy in {
-                    "guess_direct",
-                    "svd_guess",
-                }
-            )
+            and fit_init_strategy in {"guess_direct", "svd_guess"}
         ):
             native_fit_guess_source = (
                 fit_state_snapshot
@@ -7672,10 +7586,10 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             cutoff_mode,
             target_strategy=fit_target_strategy,
         )
-        if fit_init_strategy in {
-            "guess_direct",
-            "svd_guess",
-        }:
+        if (
+            self._native_src_fit_guess_enabled(fit_init_strategy, fit_mpo_guess)
+            or fit_init_strategy in {"guess_direct", "svd_guess"}
+        ):
             native_fermionic_warm_start = False
         else:
             native_fermionic_warm_start = self._timed_call(
@@ -7716,6 +7630,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             cutoff=cutoff,
             cutoff_mode=cutoff_mode,
             native_source=native_fit_guess_source,
+            native_target=p_g,
         )
         fit_guess = fit_initialization["fit_guess"]
         if fit_state_snapshot is p and fit_guess is p:

@@ -65,6 +65,8 @@ important downstream time-compression consumer that depends on Pepsy behavior.
     groups, and disposable `guess` / `svd_guess` construction. These helpers
     can load without initializing MPS replay or FIT. Historical imports from
     `optimizer.py` remain aliases to the same objects.
+  - `native_src.py`: active-window native SRCMPS guesses with charge-conserving
+    sampling tensors, graph-planned environments and graded QR projectors.
   - `normalization.py`: empty compatibility import path with no numerical
     imports; internal normalization execution is in `_norm.py`.
 - `mpo/`: MPO gate-stream optimization.

@@ -34,7 +34,7 @@ and [plan index](../../docs/development/plans/README.md). Maintain these routes 
 the existing router instead of adding a duplicate writing skill.
 
 - [MPS optimizer](mps-optimizer/SKILL.md): gate replay, `dmrg`
-  one-site refinement, and named `dmrg2`/`dmrg3` schedules.
+  one-site refinement, named `dmrg2`/`dmrg3` schedules, and native SRCMPS guesses.
 - [Tensor fitting](tensor-fitting/SKILL.md)
 - [DmtOptimizer](dmt-optimizer/SKILL.md) for DMT gate streams, mapped RDM
   targets, BCH energy MPOs, and fit solvers.

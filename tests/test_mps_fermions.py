@@ -662,17 +662,27 @@ def test_fit_fermionic_arbitrary_target_keeps_native_guess_separate(
 
 @pytest.mark.parametrize("symmetry", ["U1", "U1U1"])
 @pytest.mark.parametrize("fit_init_strategy", [None, "guess_src"])
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize(("cutoff_mode", "fit_layer_size"), [("rel", 1), ("rsum2", 3)])
 def test_mps_optimizer_native_guess_src_uses_sector_preserving_randomized_guess(
     symmetry,
     fit_init_strategy,
+    backend,
+    cutoff_mode,
+    fit_layer_size,
     monkeypatch,
 ):
     """Native default and explicit ``guess_src`` supply a randomized guess."""
     pytest.importorskip("symmray")
+    converter = None
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        converter = py.backend_torch(device="cpu", dtype=torch.complex128)
     fermion = py.Fermion(
         spinful=True,
         symmetry=symmetry,
         dtype="complex128",
+        to_backend=converter,
     )
     state = py.ps_to_mps(
         4,
@@ -680,8 +690,10 @@ def test_mps_optimizer_native_guess_src_uses_sector_preserving_randomized_guess(
         occupations=fermion.half_filled_occupations(4),
         seed=17,
         dtype="complex128",
+        to_backend=converter,
     )
-    gate_stream = [(fermion.hopping_gate(0.2, t=1.0), (0, 3))]
+    gate = fermion.hopping_gate(0.2, t=1.0)
+    gate_stream = [(gate, (0, 3)), (gate, (2, 1)), (gate, (0, 1))]
 
     def fail_dense(*_args, **_kwargs):
         raise AssertionError("native guess_src must not call dense compression")
@@ -696,7 +708,7 @@ def test_mps_optimizer_native_guess_src_uses_sector_preserving_randomized_guess(
     )
     monkeypatch.setattr(mps_optimizer_module, "guess", fail_quimb_guess)
 
-    optimizer = py.MpsOptimizer(state, gate_stream, chi=8, mode="dmrg2")
+    optimizer = py.MpsOptimizer(state, gate_stream, chi=16, mode="dmrg2")
     run_kwargs = {}
     if fit_init_strategy is not None:
         run_kwargs["fit_init_strategy"] = fit_init_strategy
@@ -706,7 +718,8 @@ def test_mps_optimizer_native_guess_src_uses_sector_preserving_randomized_guess(
         fit_rtol=None,
         cutoff=1.0e-12,
         fit_init_seed=23,
-        cutoff_mode="rel",
+        cutoff_mode=cutoff_mode,
+        fit_layer_size=fit_layer_size,
         stabilize_unitary=False,
         **run_kwargs,
     )
@@ -716,15 +729,115 @@ def test_mps_optimizer_native_guess_src_uses_sector_preserving_randomized_guess(
     assert diagnostics["fit_init_strategy"] == "guess_src"
     assert diagnostics["guess_method"] == "src"
     assert diagnostics["guess_used"] is True
-    assert diagnostics["svd_guess_used"] is True
-    assert diagnostics["guess_backend"] == "symmray-svd:rand"
+    assert diagnostics["svd_guess_used"] is False
+    assert diagnostics["guess_backend"] == "symmray-srcmps"
     assert diagnostics["native_randomized_guess_used"] is True
     assert diagnostics["random_initialization"]["reason"] == "native_src"
+    assert diagnostics["random_initialization"]["method"] == "srcmps"
+    assert diagnostics["random_initialization"]["projector_method"] == "qr"
+    assert diagnostics["random_initialization"]["cutoff_used"] is False
+    assert diagnostics["native_fermionic_warm_start"] is False
+    assert out.max_bond() <= 16
     assert all(
         type(tensor.data).__module__.split(".", 1)[0] == "symmray"
         and type(tensor.data).__name__.endswith("FermionicArray")
         for tensor in out.tensors
     )
+
+
+@pytest.mark.parametrize("symmetry", ["U1", "U1U1"])
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize("mode", ["dmrg", "dmrg2"])
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize("chi", [4, 16])
+def test_native_src_hubbard_stream_preserves_charge_dimensions_and_exact_limit(
+    symmetry, backend, mode, dtype, chi, monkeypatch,
+):
+    """Inspect the actual native guess splits, including long and reversed bonds."""
+    pytest.importorskip("symmray")
+    converter = None
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        converter = py.backend_torch(device="cpu", dtype=getattr(torch, dtype))
+    fermion = py.Fermion(symmetry=symmetry, spinful=True, dtype=dtype, to_backend=converter)
+    state = py.ps_to_mps(
+        4, fermion=fermion, occupations=((1, 0), (0, 1), (1, 0), (0, 1)),
+        dtype=dtype, to_backend=converter, seed=17,
+    )
+    stream = list(fermion.strang_gate_stream(
+        ((0, 3), (2, 1), (3, 2), (0, 1)), .13, sites=range(4),
+        t=1., U=4., mu=.1, peierls_angle=.23,
+    )) * 2
+    if symmetry == "U1":
+        # Total U1 must retain coherent superpositions of spin-resolved sectors.
+        stream.insert(0, (fermion.operator_gate("sx", .37), (0,)))
+    reference = py.MpsOptimizer(state, stream, chi=16, mode="exact",
+                                contraction_opt="greedy").run(progbar=False)
+    array_type = type(state[0].data)
+    build_src = mps_optimizer_module.native_src_guess
+    ranks = []
+
+    def checked_src(*args, **kwargs):
+        def no_svd(*_args, **_kwargs):
+            raise AssertionError("SRC must use contractions and QR, never SVD")
+
+        with monkeypatch.context() as guard:
+            for method in ("svd", "svd_truncated", "svd_rand_truncated"):
+                guard.setattr(array_type, method, no_svd)
+            guess = build_src(*args, **kwargs)
+        for tensor in guess:
+            assert type(tensor.data) is array_type
+            tensor.data.check()
+        for site in range(*kwargs["span"]):
+            left, right = guess[site], guess[site + 1]
+            bond = guess.bond(site, site + 1)
+            lix = left.data.indices[left.inds.index(bond)]
+            rix = right.data.indices[right.inds.index(bond)]
+            assert lix.chargemap == rix.chargemap
+            assert lix.dual != rix.dual
+            rank = sum(lix.chargemap.values())
+            assert rank <= kwargs["chi"]
+            ranks.append(rank)
+        return guess
+
+    def no_dense(*_args, **_kwargs):
+        raise AssertionError("native SRC replay must not densify or call dense SRC")
+
+    monkeypatch.setattr(mps_optimizer_module, "native_src_guess", checked_src)
+    monkeypatch.setattr(array_type, "to_dense", no_dense)
+    monkeypatch.setattr(mps_optimizer_module, "_apply_dense_gate_with_method", no_dense)
+    monkeypatch.setattr(mps_optimizer_module, "guess", no_dense)
+    optimizer = py.MpsOptimizer(state, stream, chi=chi, mode=mode, contraction_opt="greedy")
+    out = optimizer.run(
+        cutoff=1e-12 if dtype == "complex128" else 1e-6, cutoff_mode="rel",
+        fit_init_strategy="guess-src", fit_init_seed=23, target_cutoff=0.,
+        n_iter=4, fit_rtol=None, progbar=False,
+    )
+    assert ranks
+    assert out.max_bond() <= chi
+    for tensor in out:
+        assert type(tensor.data) is array_type
+        tensor.data.check()
+        for block in tensor.data.blocks.values():
+            assert str(block.dtype).removeprefix("torch.") == dtype
+            if backend == "torch":
+                assert block.device.type == "cpu"
+    overlap = float(np.real(py.tn_fidelity(out, reference, contraction_opt="greedy")))
+    tolerance = 2e-5 if dtype == "complex64" else 1e-9
+    if chi == 16:
+        assert overlap == pytest.approx(1., abs=tolerance)
+    else:
+        assert 0 < overlap <= 1 + tolerance
+    number_names = ("number_up", "number_down") if symmetry == "U1U1" else ("number",)
+    for name in number_names:
+        total = 0.
+        for site in range(4):
+            norm, ket, bra = out.make_norm(return_all=True)
+            denominator = norm.contract(all, optimize="greedy")
+            ket.gate_(fermion.observable(name), (site,), contract=False)
+            total += float(np.real(py.to_float((bra | ket).contract(all, optimize="greedy") / denominator)))
+        assert total == pytest.approx(2. if symmetry == "U1U1" else 4., abs=tolerance*4)
+    assert optimizer.get_fit_diagnostics()["guess_backend"] == "symmray-srcmps"
 
 
 def test_mps_optimizer_mix_native_guess_direct_uses_auto_swap(monkeypatch):
@@ -981,7 +1094,8 @@ def test_mps_optimizer_named_dmrg_long_range_fermions_stay_native_and_exact(
     )
     assert optimizer._last_dmrg_fit_diagnostics[
         "native_fermionic_warm_start"
-    ] is True
+    ] is False
+    assert optimizer.get_fit_diagnostics()["guess_backend"] == "symmray-srcmps"
     diagnostics = optimizer._last_dmrg_fit_diagnostics
     if mode == "dmrg":
         # DMRG1 is the generic one-site FIT alias on native arrays as well.

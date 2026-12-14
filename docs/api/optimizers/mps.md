@@ -827,15 +827,40 @@ method default. `None` remains a compatibility alias for `"auto"`.
 For dense MPS, `mode="quimb-src"` applies each gate with Quimb's Successive
 Randomized Compression, while `fit_init_strategy="guess-src"` uses SRC to
 build the disposable DMRG/FIT initial guess. For native Symmray/fermionic MPS,
-the default and an explicit `fit_init_strategy="guess-src"` use Symmray's
-sector-preserving randomized SVD (`svd:rand`) instead, so the guess remains
-native and never enters dense SRC. With a positive cumulative-error cutoff
-(`sum2`, `rsum2`, `sum1`, or `rsum1`), the native guess uses deterministic SVD
-to honor the requested error policy: randomized eager sector allocation cannot
-enforce it. Diagnostics report `guess_backend="symmray-svd"` and
-`random_initialization["fallback_reason"]="cumulative_cutoff"` in that case.
-Use `cutoff_mode="rel"` or `"abs"` for randomized native guesses; the final
-FIT target and output truncation retain their own existing controls. The equivalent
+the default and explicit `guess-src` use **SRC with charge-conserving random
+MPS sketches** (the SRCMPS variant). Forward graded contractions form random
+sampling environments; a backward graded QR sweep forms the projectors.
+The native guess performs no SVD and has no randomized-SVD substitute or
+deterministic-SVD fallback.
+
+The rank control is `chi`, shared across charge sectors:
+`sum(D_q) <= chi`. A connected charge path is reserved, then remaining sketch
+dimensions are allocated in rounds over the target's available sectors,
+without singular values. NumPy and Torch sketches retain block dtype/device,
+U1/U1U1 indices and fermionic dummy modes, with locally owned seeded RNGs.
+The guess changes only the active interval and keeps the exact target separate.
+`cutoff` and `cutoff_mode` do not select SRC rank; `rel`, `abs` and cumulative
+modes all use the same QR algorithm. Target preparation and subsequent FIT
+splits retain their own cutoff policies and may use native SVD.
+
+Diagnostics identify `guess_backend="symmray-srcmps"`,
+`random_initialization["method"]="srcmps"`,
+`random_initialization["projector_method"]="qr"`, and
+`svd_guess_used=False`. The historical randomized-SVD native MPS route was
+removed. At small `chi`, one-site FIT retains the sketch's sector allocation;
+two-site FIT can change it during its ordinary local SVD updates. Neither
+variant guarantees better finite-bond accuracy than direct compression.
+The SRC sketch cap is strict. Subsequent Symmray global SVDs retain whole
+degenerate multiplets and can exceed `chi`; that existing downstream policy
+also applies to native direct compression.
+
+Native sketches currently support NumPy and Torch with virtual OBC. GPU
+execution is covered by conditional tests but was unavailable on the validation
+machine. Unsupported sketch backends raise explicitly. Unknown low-precision
+native canonical centers are established with graded QR instead of dense
+Gram-matrix identity scans.
+
+The equivalent
 `fit_init_strategy="guess_src"` spelling is accepted as a compatibility alias
 and is normalized internally to `guess_src`. Set `compression_seed` for reproducible randomized
 MPO replay; `fit_init_seed` controls randomized disposable FIT guesses. The
@@ -910,8 +935,9 @@ Guess methods include `direct`, `dm`, `zipup`, `zipup-first`,
 `srcmps-first`, `srcmps-oversample`, `fit`, `fit-zipup`, `fit-projector`,
 `fit-oversample`, `sdc`, `sdc-oversample`, `sdcr`, and `sdcr-oversample`.
 The successive methods require a Quimb build with the corresponding compressor.
-Native Symmray/fermionic `guess-src` uses a sector-preserving randomized SVD;
-other Quimb-specific guess methods retain their native direct fallback.
+Native Symmray/fermionic `guess-src` uses charge-conserving SRCMPS sketches
+and graded QR projectors; other Quimb-specific guess methods retain their
+native direct fallback.
 The legacy `fit_mpo_guess=False` switch disables the default `dmrg3` guess;
 use `fit_init_strategy` to select an explicit policy.
 
@@ -1103,10 +1129,11 @@ methods selected through `guess-<method>`. Because the default is
 `fit_init_strategy="guess-src"`, no random perturbation or random bond
 expansion is used unless a random strategy is selected explicitly.
 FIT never copies the target into `fit.p` and never uses a target warm start.
-Native nonlocal gates retain their graded auto-swap/sector-growth preparation;
-the native `guess-src` path uses sector-preserving randomized SVD on a
-disposable copy, falling back to deterministic native SVD for active
-cumulative-error cutoffs. It never uses dense random padding.
+Native nonlocal targets retain their graded auto-swap construction.
+Native `guess-src` builds a separate SRCMPS projection of that target, using
+random native environments and QR only, without an additional live-state
+auto-swap warm start. Other initialization policies retain their graded
+sector-growth preparation. No native policy uses dense random padding.
 
 In this optimizer the fit is intentionally
 restricted to the interval `[xmin, xmax]` touched by the current two-site gate
