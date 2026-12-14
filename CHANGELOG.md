@@ -8,13 +8,16 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DMT planning:** reuse protected physical strings across sweeps with fixed
+  region geometry.
+
 - **Density MPO sandwiches:** guard the Frobenius norm of trace-one density
   targets by default. At zero cutoff, fitting bonds use QR/LQ. Relaxed
   retries reuse the Schmidt decomposition. Pass `density_norm_guard=True`
   to require unit trace.
 
-- **DMT pair RDMs:** reuse normalized endpoint contractions across overlapping
-  two-site regions during verification and error measurement.
+- **DMT RDMs:** reuse normalized partial contractions across overlapping
+  regions during verification and error measurement.
 
 - **Direct MPO DMT:** expose `"protected-svd"` as the name for the original
   split, with `"paper"` as an alias. `MpoOptimizer.dmt_lattice_regions`

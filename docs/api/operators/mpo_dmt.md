@@ -26,6 +26,9 @@ chain triples it is `"protected-svd"`. Set `truncation` to override either choic
 [`complete_dmt_regions`](pauli_mpo.md#physical-lattice-regions) adds explicit
 required supports to an inventory while eliminating contained requests.
 Ordinary and Pauli DMT use the same geometry and numerical planning rules.
+Repeated sweeps with the same normalized region inventory and selection reuse
+the physical protection plan. Each sweep builds its protected vectors from
+the current MPO.
 The [robustness study](../../development/notes/2026-11-20-dmt-robustness.md)
 records the scoped Accelerate QR workaround, exact-split shortcut,
 rank-aware plan cache and matched convergence/positive-factor controls.

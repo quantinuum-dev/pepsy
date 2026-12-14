@@ -8,8 +8,10 @@ or Pauli-word expansion are used by the compression kernel.
 from __future__ import annotations
 
 import cmath
+from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from itertools import product
 import math
 from numbers import Integral, Real
@@ -679,6 +681,42 @@ def _region_trace_data(cores, regions, trace_vector=None):
     if shared_pairs:
         return _pair_trace_panels(cores, regions, traced, left, right, normalize)
 
+    # A partial panel is reusable when it ends at the same bond and has
+    # retained the same sites from that direction. Keep both the normalized
+    # panel and this step's log so each region sums logs in its original order.
+    # These caches belong to one set of cores. Bound their size even when
+    # wider regions leave many physical indices open. Each direction retains
+    # at most 128 panels with up to 8192 elements each.
+    left_steps, right_steps = OrderedDict(), OrderedDict()
+    shared = len(regions) > 1
+
+    def step(value, site, kept, cache, *, from_right):
+        key = site, kept
+        if shared:
+            cached = cache.get(key)
+            if cached is not None:
+                cache.move_to_end(key)
+                return cached
+        if kept[-1] != site:
+            value = traced[site] @ value if from_right else value @ traced[site]
+        else:
+            core = cores[site]
+            dl, dr, physical = core.shape
+            if from_right:
+                matrix = _reshape(_transpose(core, (0, 2, 1)), (-1, dr))
+                value = _reshape(matrix @ value, (dl, -1))
+            else:
+                # Fuse the outgoing bond and restore physical-before-bond order.
+                value = value @ _reshape(core, (dl, dr * physical))
+                value = _transpose(_reshape(value, (-1, dr, physical)), (0, 2, 1))
+                value = _reshape(value, (-1, dr))
+        value, log = normalize(value)
+        if shared and math.prod(value.shape) <= 8192:
+            cache[key] = value, log
+            if len(cache) > 128:
+                cache.popitem(last=False)
+        return value, log
+
     panels = []
     for region in regions:
         sites = set(region)
@@ -687,34 +725,28 @@ def _region_trace_data(cores, regions, trace_vector=None):
         v = _reshape(left[start][0], (1, -1))
         w = _reshape(right[stop][0], (-1, 1))
         log_scale = left[start][1] + right[stop][1]
+        kept = ()
         for j in range(start, cut):
-            core = cores[j]
             if j in sites:
-                # Fuse the outgoing bond and Pauli index for a matrix multiply;
-                # the final transpose restores Pauli-before-bond panel order.
-                v = v @ _reshape(core, (core.shape[0], core.shape[1] * core.shape[2]))
-                v = _transpose(_reshape(v, (-1, core.shape[1], core.shape[2])), (0, 2, 1))
-                v = _reshape(v, (-1, core.shape[1]))
-            else:
-                v = v @ traced[j]
-            v, log = normalize(v)
+                kept += (j,)
+            v, log = step(v, j, kept, left_steps, from_right=False)
             log_scale += log
+        kept = ()
         for j in range(stop - 1, cut - 1, -1):
-            core = cores[j]
             if j in sites:
-                matrix = _reshape(_transpose(core, (0, 2, 1)), (-1, core.shape[1]))
-                w = _reshape(matrix @ w, (core.shape[0], -1))
-            else:
-                w = traced[j] @ w
-            w, log = normalize(w)
+                kept += (j,)
+            w, log = step(w, j, kept, right_steps, from_right=True)
             log_scale += log
         panel, log = normalize(v @ w, final=True)
         panels.append((_reshape(panel, (-1,)), log_scale + log))
     return panels
 
 
+# Full sweeps rebuild their numerical workspace for each gate. This immutable
+# plan depends only on the chain and the requested physical protection.
+@lru_cache(maxsize=16)
 def _region_patterns(regions, nsites, physical_dim=4, *, identity_label=0, selection="smallest"):
-    """Sufficient protected strings at each cut, with identity first."""
+    """Sufficient protected strings for a tuple of regions, with identity first."""
     regions = _maximal_regions(regions)
     # Only crossing regions constrain a cut. Index them once rather than
     # repeating full-inventory subset tests and scans at every chain bond.

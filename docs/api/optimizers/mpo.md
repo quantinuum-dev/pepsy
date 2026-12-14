@@ -160,7 +160,7 @@ exactness guarantee for the entire untruncated circuit trajectory.
   Frobenius distances to the exact post-gate operator in physical units.
   Full sweeps and routed gates measure the complete update, including any
   return SWAP truncations. The global measurement uses a canonical difference
-  MPO. Two-site RDMs share partial contractions across overlapping pairs.
+  MPO. Overlapping RDMs share partial contractions within each scan.
   Measurement is opt-in and independent of preservation verification.
   Use `measure_errors=True` on `compress_dmt` and `apply_transfer_mpo`.
   `apply_mpo_sandwich` measures these errors by default.

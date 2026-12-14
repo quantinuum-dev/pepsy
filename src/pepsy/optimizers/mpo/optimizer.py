@@ -5615,7 +5615,8 @@ class MpoOptimizer:
         with matching physical dimensions, backend, and device. Both layers
         are contracted before exact QR/LQ moves the orthogonality center to
         site zero. DMT then sweeps all bonds. Error reports compare the
-        completed sweep with the exact post-sandwich target.
+        completed sweep with the exact post-sandwich target. Each marginal
+        scan reuses partial contractions across overlapping regions.
 
         The default enables the density norm guard for trace-one density
         targets. It checks the trace and bounds the Frobenius norm at each

@@ -47,6 +47,7 @@ def test_balanced_region_panels_match_independent_contraction(backend, ordinary,
     inventories = (
         [(0,), (1, 5), (0, 2, 5), (0, 1, 4, 5), (0, 1, 2, 4, 5)],
         [(0, 5), (2, 5), (0, 2), (1, 4), (0, 4), (2, 4)],
+        [(0, 1, 2, 4), (0, 1, 3, 5), (0, 1, 4, 5), (0, 2, 4, 5), (1, 3, 4, 5)],
     )
     for regions in inventories:
         panels = _region_trace_data(native, regions, convert(trace) if ordinary else None)

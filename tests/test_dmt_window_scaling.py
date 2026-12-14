@@ -30,6 +30,22 @@ def test_crossing_region_index_retains_every_protected_string_and_order(selectio
         regions, 12, physical_dim, selection=selection, identity_label=identity)
 
 
+def test_compression_reuses_region_plan_with_equivalent_region_inputs():
+    rho, _, _ = _mixture(6, 20, "complex128")
+    regions = windows(6, 4)
+    first = rho.compress_dmt(max_bond=16, regions=regions, region_selection="min_cover")
+    before = dmt._region_patterns.cache_info()
+    second = rho.compress_dmt(
+        max_bond=16, regions=[list(reversed(region)) for region in reversed(regions)],
+        region_selection="min_cover",
+    )
+    after = dmt._region_patterns.cache_info()
+    assert after.hits == before.hits + 1
+    assert after.misses == before.misses
+    for first_core, second_core in zip(first.to_pauli_cores(), second.to_pauli_cores()):
+        np.testing.assert_array_equal(first_core, second_core)
+
+
 @pytest.mark.parametrize("width,chi", [(4, 24), (5, 40)])
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
 @pytest.mark.parametrize("method", ["pauli", "mpo"])
