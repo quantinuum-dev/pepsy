@@ -281,15 +281,48 @@ $$
 
 The second solve defaults to NLopt MMA with autodiff objective and constraint
 gradients. When NLopt is unavailable, the default uses SciPy `trust-constr`.
-Set `refine_solver="trust-constr"` to select its trust-region solve with
-autodiff gradients and Hessian-vector products, or `refine_solver="mma"`
-to require NLopt MMA. The objective is global infidelity for an MPS or
-squared Hilbert–Schmidt distance for a density MPO. `refine_patch_size` or
+Set `refine_solver="mma"` to require NLopt MMA, `refine_solver="ccsaq"` to
+select NLopt's conservative quadratic models, or `refine_solver="trust-constr"`
+to use exact autodiff Hessian-vector products with SciPy. The default
+objective is global infidelity for an MPS and squared Hilbert–Schmidt
+distance for a density MPO. Set
+`refine_objective="fidelity"` to minimize global infidelity on either
+representation. For a density MPO, this minimizes one minus the squared
+normalized Hilbert–Schmidt overlap.
+`refine_patch_size` or
 `refine_patches` selects a larger-patch RDM objective. Optional soft
 observable penalties contribute to the second-stage score. With
 `global_weight=0` and no refinement patches, weighted observables can
 supply the entire refinement objective. The local fit is returned if the
 second solve finds no feasible improvement.
+
+RDM-first refinement reuses traced Torch contraction programs for pure MPS
+fits with scalar patch targets. For NLopt, `refine_solver_options={"maxtime": 4.0,
+"inner_gradients": False}` adds a wall-time limit and lets the solver request
+forward-only values on inner trials. `maxtime` measures the NLopt solve in
+seconds. `refine_steps` still caps objective callbacks, including value-only
+calls, and the solver stops at whichever limit it reaches first. The default
+uses gradients on inner trials.
+
+`refine_solver="mma-ccsaq"` gives MMA half the evaluation budget and, when
+set, half the wall-time budget. CCSAQ starts from MMA's best feasible iterate
+and uses the remaining budget under the original stage-one RDM cap.
+
+For pure MPS global infidelity as the sole refinement objective,
+`refine_solver="gauss-newton"` uses SciPy `trust-constr` with a matrix-free
+Gauss–Newton model. It contracts two copies of the normalized MPS projected
+off the target and differentiates once with respect to each copy. This
+computes the curvature product by tensor contractions with JAX or Torch.
+A diagonal damping term of $10^{-4}$ regularizes the objective model.
+The mean RDM constraint uses Gauss–Newton curvature when each patch density
+fits within 4096 entries. Larger patches and explicit hard constraints
+use their exact Hessian-vector products. The objective, gradients, and
+feasibility checks use the original infidelity and RDM errors.
+
+Fidelity refinement requires an active global term and uses the short-patch
+RDM bound from `local_slack`. Choose fidelity refinement or a larger-patch
+objective. Fidelity refinement reports both the squared
+Hilbert–Schmidt distance and the overlap for density MPOs.
 
 ```python
 from pepsy.fitting import DensityFit
@@ -430,8 +463,9 @@ If the seed exceeds a bound, autodiff searches for a feasible point and
 checks candidates along the path back to the seed. With an active global
 or soft-observable objective, a feasible candidate starts a constrained
 solve of their weighted sum. The default for explicit bounds is
-`trust-constr`. Use `refine_solver="mma"` to select NLopt MMA. The fit keeps
-the feasible candidate if the second solve finds no improvement.
+`trust-constr`. Use `refine_solver="mma"` or `refine_solver="ccsaq"` to select
+an NLopt solver. The fit keeps the feasible candidate if the second solve
+finds no improvement.
 `n_steps` budgets each solve, and zero
 checks the seed alone. A failed feasibility search raises `RuntimeError`.
 Successful runs report `constraints_met`, the absolute `expectation_errors`

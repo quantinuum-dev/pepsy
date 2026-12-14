@@ -29,12 +29,15 @@ from ...fitting._density_mpo import (
     _restore_mpo,
 )
 from ...fitting._density_objective import (
+    _RDM_RESIDUAL_BLOCK_ELEMENTS,
     _ReplicaWindows,
     _expectations,
+    _global_fidelity_kernel,
     _loss_parts,
     _mpo_expectations,
     _network_layout,
     _norm_and_densities,
+    _rdm_kernel,
     _read_target,
     _replica_purities,
     _square_norm,
@@ -42,7 +45,7 @@ from ...fitting._density_objective import (
     _trace_and_densities,
     _trace_replica_loss,
 )
-from ...fitting._density_refine import _recover_global_fit, _refine_density_fit
+from ...fitting._density_refine import _NLOPT_REFINERS, _recover_global_fit, _refine_density_fit
 from ...fitting._density_warmup import _run_one_site_warmup
 from ...fitting._density_window import _WindowRDMs, _fit_window, _gate_window_seed
 from ...fitting.local import FIT
@@ -553,7 +556,14 @@ class _DmtFit:
     selects a second set of RDMs as the refinement objective. ``refine_steps=0``
     runs the RDM fit alone. ``refine_solver='auto'`` uses NLopt MMA for
     RDM-first refinement when installed, with SciPy ``trust-constr`` as
-    the fallback. ``initial_guess='previous'`` starts from the input
+    the fallback. Select NLopt CCSAQ with ``refine_solver='ccsaq'`` or restart
+    CCSAQ from MMA's best feasible result with ``refine_solver='mma-ccsaq'``.
+    Select matrix-free curvature for pure MPS global infidelity with
+    ``refine_solver='gauss-newton'``. ``refine_objective='fidelity'`` uses
+    normalized global infidelity in the second stage, including on a density MPO.
+    ``refine_solver_options`` accepts ``maxtime`` in seconds and ``inner_gradients``
+    for the NLopt solve.
+    ``initial_guess='previous'`` starts from the input
     state, and ``lattice`` selects connected shapes in its site order.
     ``warmup_sweeps`` adds fixed-rank one-site RDM passes before autodiff.
     Dense full-chain MPS readouts share partial left and right contractions
@@ -596,7 +606,7 @@ class _DmtFit:
         solver_options=None, contraction_opt=None, local_slack=None,
         density_tolerance=None, expectation_constraints=(), density_tolerance_mode="mean",
         initial_guess=None, lattice=None, refine_patch_size=None, refine_patches=None, refine_steps=None,
-        refine_solver="auto",
+        refine_solver="auto", refine_objective="auto", refine_solver_options=None,
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
         fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True, rdm_loss="auto", dtype="auto",
         fixed_bond_layout=False, dmt_seed_options=None,
@@ -667,9 +677,21 @@ class _DmtFit:
             _chain_support(patch, self._coordinate_to_site, "refine_patch") for patch in refine_patches
         )
         self.refine_steps = None if refine_steps is None else normalize_integer(refine_steps, name="refine_steps")
-        if refine_solver not in ("auto", "mma", "trust-constr"):
-            raise ValueError("refine_solver must be 'auto', 'mma', or 'trust-constr'.")
+        if refine_solver not in ("auto", *_NLOPT_REFINERS, "trust-constr", "gauss-newton"):
+            raise ValueError("refine_solver must be 'auto', 'mma', 'ccsaq', 'mma-ccsaq', 'trust-constr', or 'gauss-newton'.")
         self.refine_solver = refine_solver
+        if refine_solver_options is not None and not isinstance(refine_solver_options, Mapping):
+            raise TypeError("refine_solver_options must be a mapping or None.")
+        self.refine_solver_options = {} if refine_solver_options is None else dict(refine_solver_options)
+        if refine_objective not in ("auto", "fidelity"):
+            raise ValueError("refine_objective must be 'auto' or 'fidelity'.")
+        if refine_objective == "fidelity" and (
+            self.local_slack is None or refine_patch_size is not None or refine_patches is not None
+            or not self.global_weight
+        ):
+            raise ValueError("Fidelity refinement requires local_slack, a positive global_weight, "
+                             "and no refinement patches.")
+        self.refine_objective = refine_objective
         if (self.refine_patch_size is not None and self.refine_patch_size < 1) or self.refine_patches == ():
             raise ValueError("Refinement requires a positive patch size or a nonempty patch list.")
         if self.refine_steps is not None and self.refine_steps < 0:
@@ -1095,6 +1117,8 @@ class _DmtFit:
         circuit_rdms = gates is not None and not reference_rdms
         explicit_local = supplied_rdms or circuit_rdms
         global_enabled = bool(self.global_weight and (not explicit_local or steps or has_reference))
+        if self.refine_objective == "fidelity" and not global_enabled:
+            raise ValueError("Fidelity refinement requires a global target for the fit.")
         implicit_expectations = None in expectation_references
         if (explicit_local and not steps and not has_reference
                 and implicit_expectations):
@@ -2042,6 +2066,8 @@ class _DmtFit:
             for tensor in skeleton:
                 tensor.modify(left_inds=None)
         local_first = self.local_slack is not None
+        refine_fidelity = density_mpo and self.refine_objective == "fidelity"
+        approximate_curvature = self.refine_solver == "gauss-newton"
         guess_layout = _network_layout(guess)
         trace_torch_loss = (
             dmrg_tolerances is None and backend == "torch"
@@ -2049,12 +2075,15 @@ class _DmtFit:
                  or (self.fixed_bond_layout and not (density_mpo or bounds or local_first)))
             and _resolve_solver(solver)[0] == "torch-lbfgs"
         )
-        if trace_torch_loss and unpack_replica_target is None and read_densities is _read_sweep_densities:
-            # The eager sweep's byte limit inspects materialized arrays. The
-            # layered readout instead shares contractions in the trace itself.
+        trace_nlopt = (backend == "torch" and not density_mpo and local_first and bool(patches)
+                       and unpack_replica_target is not None
+                       and self.refine_solver in ("auto", *_NLOPT_REFINERS))
+        if read_densities is _read_sweep_densities and (trace_nlopt or (trace_torch_loss and unpack_replica_target is None)):
+            # The eager sweep needs materialized arrays. The layered readout
+            # supports tracing the normalization even for a patch-free term.
             read_densities = _norm_and_densities
-        layout = (target_layout, backend, local_first, density_constrained, individual_density_bounds,
-                  constraint_count, guess_layout, read_densities)
+        layout = (target_layout, backend, local_first, refine_fidelity, density_constrained, individual_density_bounds,
+                  constraint_count, guess_layout, read_densities, approximate_curvature)
         density_dtypes = {}
         if density_mpo:
             density_dtypes["target_dtype"] = ar.get_dtype_name(target.tensors[0].data)
@@ -2067,6 +2096,7 @@ class _DmtFit:
                 shell, target_skeleton, operator_skeletons, patches, refine_patches, optimize, local_first,
                 density_constrained, constraint_count, density_mpo, read_densities, unpack_replica_target,
                 individual_density_bounds=individual_density_bounds,
+                refine_fidelity=refine_fidelity,
                 **density_dtypes,
             )
 
@@ -2074,15 +2104,24 @@ class _DmtFit:
         reused = cached is not None
         if reused:
             self._loss_layouts.move_to_end(layout)
-            parts, loss, local_error, refine_loss, refine_score, constraint_losses, compiled_parts, traces = cached
+            (parts, loss, local_error, refine_loss, refine_score, constraint_losses,
+             compiled_parts, traces, kernel, patch_kernel) = cached
         else:
             parts, loss, local_error, refine_loss, refine_score, constraint_losses = make_parts(skeleton)
             compiled_parts = None
             traces = {}
+            kernel = (_global_fidelity_kernel(skeleton, target_skeleton, optimize)
+                      if approximate_curvature and global_enabled and not (density_mpo or refine_patches) else None)
+            patch_kernel = None
+            if kernel is not None and local_first and patches and all(
+                prod(guess.ind_size(guess.site_ind(i)) for i in patch) ** 2 <= _RDM_RESIDUAL_BLOCK_ELEMENTS
+                for patch in patches
+            ):
+                patch_kernel = _rdm_kernel(skeleton, patches, optimize, read_densities)
             if backend == "jax" and (compiled_readout or to_solver is not None):
                 compiled_parts = jax.jit(lambda params, *args: jax.numpy.stack(parts(params, *args)))
             self._loss_layouts[layout] = (parts, loss, local_error, refine_loss, refine_score,
-                                          constraint_losses, compiled_parts, traces)
+                                          constraint_losses, compiled_parts, traces, kernel, patch_kernel)
             if len(self._loss_layouts) > 4:
                 self._loss_layouts.popitem(last=False)
         data = (target_params, operator_params, target_norm, patch_data, target_values,
@@ -2091,14 +2130,14 @@ class _DmtFit:
         def total(terms):
             return global_weight * terms[0] + density_weight * terms[1] + terms[2]
 
-        def bind_trace(function):
+        def bind_trace(function, *, params=initial, key=None):
+            key = function if key is None else key
             signature = tuple((type(x), getattr(x, "shape", ()), getattr(x, "dtype", None), getattr(x, "device", None))
-                              for x in ar.tree_iter((initial, data)))
-            bind = traces.get(signature)
-            if bind is None:
-                bind = _trace_replica_loss(function, initial, data)
-                traces.clear()
-                traces[signature] = bind
+                              for x in ar.tree_iter((params, data)))
+            cached_signature, bind = traces.get(key, (None, None))
+            if signature != cached_signature:
+                bind = _trace_replica_loss(function, params, data)
+                traces[key] = signature, bind
             return bind(data)
 
         traced_parts = None
@@ -2109,7 +2148,7 @@ class _DmtFit:
                 unit = terms[3].to(ar.get_lib_fn("torch", "ones_like"))
                 return ar.do("stack", tuple(term if hasattr(term, "shape") else unit * term for term in terms))
 
-            traced_parts = bind_trace(packed_parts)
+            traced_parts = bind_trace(packed_parts, key=parts)
 
         def evaluate(params):
             if traced_parts is not None:
@@ -2211,8 +2250,25 @@ class _DmtFit:
             result_center = center_site
             if refine_steps and has_refine_objective and refine_score(end, global_weight) > 0.:
                 method = "trust-constr" if self.refine_solver == "auto" and constrained else self.refine_solver
+                curvature = patch_curvature = None
+                if method == "gauss-newton":
+                    if kernel is None or weights:
+                        raise ValueError("Gauss-Newton refinement requires pure MPS global infidelity "
+                                         "as the sole refinement objective.")
+                    curvature = _LossWithData(kernel, (target_params, target_norm, global_weight))
+                    if patch_kernel is not None:
+                        patch_curvature = _LossWithData(patch_kernel, ())
+
+                def prepare_nlopt():
+                    objective = bind_trace(refine_loss, params=local_arrays)
+                    constraint = bind_trace(local_error, params=local_arrays)
+                    return objective, ((constraint, refine_bounds[0][1]),)
+
                 arrays, refine_history, refine_reason, refinement_solver = _refine_density_fit(
                     local_arrays, _LossWithData(refine_loss, data), refine_bounds, n_steps=refine_steps, method=method,
+                    gauss_newton=curvature, rdm_gauss_newton=patch_curvature,
+                    prepare_nlopt=prepare_nlopt if trace_nlopt and refine_steps > 1 else None,
+                    options=self.refine_solver_options,
                 )
                 terms = evaluate(arrays)
                 if (all(map(isfinite, terms)) and terms[3] > 0
@@ -2249,6 +2305,10 @@ class _DmtFit:
         if global_enabled:
             if density_mpo:
                 info.update(initial_hilbert_schmidt_error=start[0], hilbert_schmidt_error=end[0])
+                if refine_fidelity:
+                    info.update(initial_hilbert_schmidt_fidelity=1 - start[-1],
+                                local_reference_hilbert_schmidt_fidelity=1 - local_terms[-1],
+                                hilbert_schmidt_fidelity=1 - end[-1])
             else:
                 info.update(initial_fidelity=1 - start[0], fidelity=1 - end[0])
         if local_first or constrained:

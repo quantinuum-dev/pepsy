@@ -86,8 +86,8 @@ def test_fixed_bonds_reuse_on_fresh_mpo_targets(solver, stateful, monkeypatch):
 
             loss_parts = density._loss_parts
 
-            def record_parts(*args):
-                parts, loss, *rest = loss_parts(*args)
+            def record_parts(*args, **kwargs):
+                parts, loss, *rest = loss_parts(*args, **kwargs)
 
                 def record_loss(params, *data):
                     if isinstance(next(iter(params.values())), jax.core.Tracer):
@@ -129,6 +129,52 @@ def test_fixed_bonds_reuse_on_fresh_mpo_targets(solver, stateful, monkeypatch):
     elif solver == "jax-lbfgs":
         assert trace_counts[0] > 0
         assert trace_counts[1] == trace_counts[0]
+
+
+def test_nlopt_rdms_reuse_torch_contractions_with_fresh_mpo_targets(monkeypatch):
+    pytest.importorskip("nlopt")
+    torch = pytest.importorskip("torch")
+    from pepsy.backends.config import _ensure_dense_backend_dispatch
+    from pepsy.fitting import density
+
+    _ensure_dense_backend_dispatch("torch")
+    tracings = []
+    trace = density._trace_replica_loss
+
+    def record(function, params, data):
+        tracings.append(function.__name__)
+        return trace(function, params, data)
+
+    monkeypatch.setattr(density, "_trace_replica_loss", record)
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=31)
+    state.apply_to_arrays(torch.as_tensor)
+    fit = DensityFit(2, fixed_bond_layout=True, patch_size=2, initial_guess="previous",
+                     rdm_loss="scalar", local_slack=0., solver="torch-lbfgs", n_steps=3,
+                     refine_solver="ccsaq", refine_steps=30, contraction_opt="greedy")
+
+    for i, seed in enumerate((32, 33)):
+        if i:
+            fit.refine_solver = "mma-ccsaq"
+            fit.refine_solver_options = {"maxtime": 30., "inner_gradients": False}
+        evolution = qtn.MPO_rand(state.L, 2, dtype="complex128", seed=seed)
+        exact = (evolution.to_dense() @ ar.to_numpy(state.to_dense())).ravel()
+        exact /= np.linalg.norm(exact)
+        state, info = fit.run(state, evolution, return_info=True)
+        vector = ar.to_numpy(state.to_dense()).ravel()
+        rdm_error = np.mean([
+            np.linalg.norm(_rdm(vector, (j, j + 1), state.L) - _rdm(exact, (j, j + 1), state.L)) ** 2
+            for j in range(state.L - 1)
+        ])
+
+        assert info["reused_loss_layout"] is bool(i)
+        assert ar.infer_backend(state[0].data) == "torch"
+        assert info["refinement_solver"] == ("mma-ccsaq" if i else "ccsaq")
+        assert len(info["refinement_history"]) <= 30
+        assert info["fidelity"] == pytest.approx(abs(np.vdot(exact, vector)) ** 2, abs=2e-12)
+        assert info["density_error"] == pytest.approx(rdm_error, abs=2e-12)
+        assert rdm_error <= info["local_density_limit"] + 2e-12
+        assert tracings.count("refine_loss") == 1
+        assert tracings.count("local_error") == 1
 
 
 def test_density_fit_fixed_bonds_survive_the_adaptive_transition():

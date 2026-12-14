@@ -13,6 +13,48 @@ from pepsy.tensors import OneDMap
 pytestmark = pytest.mark.mps
 
 
+@pytest.mark.parametrize("slack", [0., .05])
+@pytest.mark.parametrize("refiner", ["mma", "ccsaq"])
+def test_mpo_nlopt_refines_global_fidelity_within_rdm_bound(slack, refiner):
+    pytest.importorskip("nlopt")
+    torch = pytest.importorskip("torch")
+    local_a = np.diag([.8, .2]).astype(complex)
+    local_b = np.array([[.55, .18 + .08j], [.18 - .08j, .45]])
+    identity = np.eye(2)
+    x = np.array([[0., 1.], [1., 0.]])
+    projector = np.diag([1., 0.])
+    cnot = np.kron(projector, identity) + np.kron(identity - projector, x)
+    rotation = np.cos(.31) * identity - 1j * np.sin(.31) * x
+    basis_change = np.array([[1., -1j], [1., 1j]]) / np.sqrt(2.)
+    operator = np.kron(rotation, basis_change) @ cnot
+    target = operator @ np.kron(local_a, local_b) @ operator.conj().T
+    state = qtn.MPO_product_operator([torch.as_tensor(local_a), torch.as_tensor(local_b)])
+    step = qtn.MatrixProductOperator.from_dense(torch.as_tensor(operator), dims=[2, 2], cutoff=0.)
+    opt = DmtOptimizer(
+        state, chi=1, patches=((0,),), initial_guess="previous",
+        mps_cumulative_fidelity=None, contraction_opt="greedy",
+        local_slack=slack, n_steps=2, refine_steps=30, refine_solver=refiner,
+        refine_objective="fidelity",
+    )
+
+    result, info = opt.run(mpo=step, return_info=True)
+    fitted = result.to_dense().detach().numpy()
+    fidelity = (abs(np.vdot(target, fitted)) / np.linalg.norm(target) / np.linalg.norm(fitted)) ** 2
+    rdm_error = np.linalg.norm(np.trace((fitted - target).reshape((2,) * 4), axis1=1, axis2=3)) ** 2
+    assert info["refinement_solver"] == refiner
+    assert info["refinement_accepted"]
+    assert info["local_reference_density_error"] < info["initial_density_error"]
+    assert info["local_density_limit"] == pytest.approx((1 + slack) * info["local_reference_density_error"])
+    assert rdm_error <= info["local_density_limit"]
+    assert fidelity > info["local_reference_hilbert_schmidt_fidelity"] + .05
+    assert info["density_error"] == pytest.approx(rdm_error, abs=1e-12)
+    assert info["hilbert_schmidt_fidelity"] == pytest.approx(fidelity, abs=1e-12)
+    assert info["refinement_error"] == pytest.approx(1 - fidelity, abs=1e-12)
+    assert info["hilbert_schmidt_error"] == pytest.approx(np.linalg.norm(fitted - target) ** 2, abs=1e-12)
+    assert result.max_bond() == 1
+    assert np.trace(fitted) == pytest.approx(1.)
+
+
 @pytest.mark.parametrize("mode", DmtOptimizer.supported_modes())
 def test_dmt_optimizer_reuses_the_gate_queue_on_the_live_state(mode):
     state = qtn.MPS_computational_state("0000", dtype="complex128")

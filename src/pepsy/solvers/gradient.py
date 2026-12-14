@@ -462,7 +462,16 @@ def _build_loss_from_flat(
     through the flat vector, enabling second-order differentiation.
     Used by :func:`_evaluate_hessian` and :func:`_evaluate_hessp`.
     """
+    unpack = _torch_unpack_from_flat(specs)
+
     def _loss(x_vec: torch.Tensor) -> torch.Tensor:
+        return _scalar_real_loss(loss_fn(unpack(x_vec)))
+
+    return _loss
+
+
+def _torch_unpack_from_flat(specs):
+    def unpack(x_vec):
         params_tmp: dict[str, torch.Tensor] = {}
         offset = 0
         for spec in specs:
@@ -484,8 +493,9 @@ def _build_loss_from_flat(
                 val = x_vec[offset : offset + numel].reshape(shape).to(device=device, dtype=dtype)
                 offset += numel
             params_tmp[name] = val
-        return _scalar_real_loss(loss_fn(params_tmp))
-    return _loss
+        return params_tmp
+
+    return unpack
 
 
 def _evaluate_hessian(
@@ -1114,6 +1124,11 @@ class _TorchHostProblem:
     def value_and_grad(self, vector):
         return _evaluate_loss_and_grad(vector, self.params, self.specs, self.loss_fn)
 
+    def value(self, vector):
+        self.assign(vector)
+        with torch.no_grad():
+            return self.loss_value()
+
     def assign(self, vector):
         _assign_flat_params(vector, self.specs)
 
@@ -1169,6 +1184,7 @@ def _jax_host_evaluators(loss_fn, specs):
 
     return (
         unpack,
+        jax.jit(loss_with_imag),
         jax.jit(jax.value_and_grad(loss_with_imag, has_aux=True)),
         jax.jit(jax.hessian(real_loss)),
         jax.jit(hessp),
@@ -1216,7 +1232,7 @@ class _JaxHostProblem:
             evaluators = _cached_jax_host_evaluators(loss_fn.function, tuple(self.specs))
         else:
             evaluators = _jax_host_evaluators(loss_fn, self.specs)
-        self.unpack, self.evaluate, self.evaluate_hessian, self.evaluate_hessp = evaluators
+        self.unpack, self.evaluate_value, self.evaluate, self.evaluate_hessian, self.evaluate_hessp = evaluators
 
     def _vector(self, vector):
         # SciPy/NLopt supply float64 CPU vectors even for float32 parameters.
@@ -1226,6 +1242,11 @@ class _JaxHostProblem:
         (loss, imag), grad = self.jax.device_get(self.evaluate(self._vector(vector), self.data))
         _validate_loss_imaginary(imag)
         return float(loss), np.asarray(grad, dtype=np.float64)
+
+    def value(self, vector):
+        loss, imag = self.jax.device_get(self.evaluate_value(self._vector(vector), self.data))
+        _validate_loss_imaginary(imag)
+        return float(loss)
 
     def assign(self, vector):
         self.current_vector = np.array(vector, dtype=np.float64, copy=True)

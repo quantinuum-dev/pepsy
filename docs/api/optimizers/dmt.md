@@ -121,6 +121,40 @@ See the [numerical fitting guide](../fitting/local.md#dmt-fitting-for-pure-mps-a
 for patch supports, observable penalties, hard bounds, solver settings,
 and dtype controls.
 
+<a id="rdm-first-mma-refinement"></a>
+
+## RDM-first refinement
+
+Use `local_slack=0` to fit the patch RDMs first and preserve the resulting
+mean squared RDM error as the upper bound during refinement. Positive slack
+allows a fractional increase in that bound. Choose `refine_solver="mma"`
+or `refine_solver="ccsaq"` for NLopt refinement. The `"mma-ccsaq"` option
+uses MMA first and passes its best feasible result to CCSAQ under one budget.
+Set
+`refine_objective="fidelity"` to minimize global infidelity.
+For density MPOs this uses squared normalized Hilbert–Schmidt overlap.
+For pure MPS global infidelity, `refine_solver="gauss-newton"` selects
+the matrix-free trust-region solver.
+
+```python
+from pepsy.optimizers import DmtOptimizer
+
+opt = DmtOptimizer(
+    rho, chi=chi, patches=regions, local_slack=0.0,
+    refine_solver="mma", refine_objective="fidelity", refine_steps=50,
+    mps_cumulative_fidelity=None,
+)
+rho, info = opt.run(mpo=U_dt, return_info=True)
+```
+
+Omit `mps_cumulative_fidelity=None` to start with capped replay and use this
+fit after the fidelity handoff. Only a feasible improvement replaces the
+first-stage fit. For density MPOs, compare
+`info["local_reference_hilbert_schmidt_fidelity"]` with
+`info["hilbert_schmidt_fidelity"]` and check
+`info["density_error"]` against `info["local_density_limit"]`.
+[Constrained refinement details](../fitting/local.md#rdm-first-fit-with-constrained-refinement).
+
 ## Protected DMT initialization
 
 Set `initial_guess="dmt"` to start a full-chain density MPO fit from the

@@ -1049,6 +1049,140 @@ def test_density_fit_refines_larger_connected_patches_with_a_local_bound(backend
     np.testing.assert_allclose(np.asarray(state.to_dense()), before, atol=1e-14)
 
 
+@pytest.mark.parametrize("backend,solver", [("torch", "mma"), ("jax", "mma-ccsaq")])
+def test_nlopt_refinement_skips_gradients_on_value_only_trials(backend, solver, monkeypatch):
+    nlopt = pytest.importorskip("nlopt")
+    library = pytest.importorskip(backend)
+    from pepsy.fitting import _density_refine as refinement
+
+    convert = library.as_tensor if backend == "torch" else library.numpy.asarray
+    initial = {"x": convert(np.array([0., 0.]))}
+    host_problem = refinement._host_problem
+    calls = []
+    optimizers = []
+    optimizer = nlopt.opt
+
+    def record_optimizer(*args):
+        opt = optimizer(*args)
+        optimizers.append(opt)
+        return opt
+
+    def count_calls(*args):
+        host = host_problem(*args)
+        value, value_and_grad = host.value, host.value_and_grad
+        evaluated = {"value": [], "gradient": []}
+        calls.append(evaluated)
+
+        def evaluate_only(x):
+            evaluated["value"].append(tuple(x))
+            return value(x)
+
+        def differentiate(x):
+            evaluated["gradient"].append(tuple(x))
+            return value_and_grad(x)
+
+        host.value, host.value_and_grad = evaluate_only, differentiate
+        return host
+
+    monkeypatch.setattr(refinement, "_host_problem", count_calls)
+    monkeypatch.setattr(nlopt, "opt", record_optimizer)
+    result, history, _, method = refinement._refine_density_fit(
+        initial, lambda params: ((params["x"] - 1.) ** 2).sum(),
+        ((lambda params: (params["x"] ** 2).sum(), .5),), n_steps=60, method=solver,
+        options={"inner_gradients": False},
+    )
+
+    assert method == solver
+    algorithms = [opt.get_algorithm() for opt in optimizers]
+    assert algorithms == ([nlopt.LD_MMA] if solver == "mma" else [nlopt.LD_MMA, nlopt.LD_CCSAQ])
+    assert len(history) <= 60
+    x = np.asarray(result["x"])
+    assert x @ x <= .5
+    np.testing.assert_allclose(x, [.5, .5], atol=2e-4, rtol=0.)
+    for evaluated in calls:
+        assert evaluated["gradient"]
+        assert set(evaluated["value"]) - set(evaluated["gradient"])
+
+
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_mps_gauss_newton_product_matches_dense_residual_jacobian(backend, request):
+    library = pytest.importorskip(backend)
+    from pepsy.backends.config import _ensure_dense_backend_dispatch
+    from pepsy.fitting._density_objective import _global_fidelity_kernel, _norm_and_densities, _rdm_kernel
+    from pepsy.fitting._density_refine import _gauss_newton_product
+    from pepsy.solvers.gradient import _LossWithData, _host_problem, _param_ordered_items
+
+    _ensure_dense_backend_dispatch(backend)
+    if backend == "jax":
+        precision = library.enable_x64()
+        precision.__enter__()
+        request.addfinalizer(lambda: precision.__exit__(None, None, None))
+
+    state = qtn.MPS_rand_state(3, 2, dtype="complex128", seed=70, normalize=True)
+    step = qtn.MPO_rand(3, 2, dtype="complex128", seed=71)
+    target = step.apply(state, compress=False)
+    target_vector = np.asarray(target.to_dense()).ravel()
+    target_norm = np.linalg.norm(target_vector)
+    target_vector /= target_norm
+    convert = library.as_tensor if backend == "torch" else library.numpy.asarray
+    state.apply_to_arrays(convert)
+    target.apply_to_arrays(convert)
+    initial, skeleton = qtn.pack(state)
+    reference, reference_skeleton = qtn.pack(target)
+    weight = .7
+    kernel = _LossWithData(_global_fidelity_kernel(skeleton, reference_skeleton, "greedy"),
+                           (reference, convert(np.array(target_norm**2)), weight))
+    items = _param_ordered_items(initial) if backend == "torch" else list(initial.items())
+    problem = _host_problem(items, lambda params: kernel.function(params, params, *kernel.data))
+    patches = ((2, 0), (1,))
+    patch_kernel = _LossWithData(_rdm_kernel(skeleton, patches, "greedy", _norm_and_densities), ())
+
+    def residual(vector):
+        problem.assign(vector)
+        candidate = qtn.unpack({key: value.detach() for key, value in problem.params.items()}
+                               if backend == "torch" else problem.params, skeleton)
+        normalized = np.asarray(candidate.to_dense()).ravel()
+        normalized = normalized / np.linalg.norm(normalized)
+        projected = normalized - target_vector * np.vdot(target_vector, normalized)
+        rdms = np.concatenate([_density(normalized, patch, 3).ravel() for patch in patches])
+        return np.concatenate((np.sqrt(weight) * projected, rdms / np.sqrt(len(patches))))
+
+    basis = np.eye(problem.x0.size)
+    eps = 1e-6
+    jac = np.stack([(residual(problem.x0 + eps * e) - residual(problem.x0 - eps * e)) / (2 * eps)
+                    for e in basis], axis=1)
+    direction = np.random.default_rng(72).normal(size=problem.x0.size)
+    for model, derivative in ((kernel, jac[:8]), (patch_kernel, jac[8:])):
+        product = _gauss_newton_product(problem, model, backend == "torch")
+        expected = (derivative.conj().T @ (derivative @ direction)).real
+        np.testing.assert_allclose(product(problem.x0, direction), expected, atol=5e-9, rtol=1e-7)
+
+
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_density_fit_gauss_newton_refines_mps_within_zero_slack(backend):
+    library = pytest.importorskip(backend)
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=10)
+    step = qtn.MPO_rand(4, 2, dtype="complex128", seed=11)
+    target = _normalized(step.to_dense() @ state.to_dense())
+    if backend == "torch":
+        state.apply_to_arrays(library.as_tensor)
+    patches = ((0,), (2,), (3, 1))
+    fit = DensityFit(2, initial_guess="previous", patches=patches, local_slack=0., n_steps=4,
+                     refine_steps=20, refine_solver="gauss-newton", contraction_opt="greedy",
+                     solver_options={"method": "L-BFGS-B"})
+    result, info = fit.run(state, step, return_info=True)
+    vector = _normalized(np.asarray(result.to_dense()).ravel())
+    error = np.mean([np.linalg.norm(_density(vector, patch, 4) - _density(target, patch, 4)) ** 2
+                     for patch in patches])
+    assert info["refinement_solver"] == "gauss-newton"
+    assert info["refinement_accepted"]
+    assert info["refinement_error"] < info["local_reference_refinement_error"]
+    assert error <= info["local_density_limit"]
+    assert info["density_error"] == pytest.approx(error, abs=1e-12)
+    assert info["fidelity"] == pytest.approx(abs(np.vdot(target, vector)) ** 2, abs=1e-12)
+    assert result.max_bond() == 2
+
+
 def test_density_fit_uses_the_full_connected_three_site_cover():
     pytest.importorskip("jax")
     state = qtn.MPS_rand_state(6, 2, dtype="complex128", seed=61)

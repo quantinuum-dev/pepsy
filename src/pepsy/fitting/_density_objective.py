@@ -457,9 +457,39 @@ def _trace_replica_loss(loss, params, data):
     return bind
 
 
+def _global_fidelity_kernel(candidate_skeleton, target_skeleton, optimize):
+    """Inner product of two normalized MPSs projected off the same target."""
+    def overlap(ket, bra):
+        return ket.make_overlap(bra, layer_tags=None).contract(all, optimize=optimize)
+
+    def kernel(left_params, right_params, target_params, target_norm, weight):
+        left = qtn.unpack(left_params, candidate_skeleton)
+        right = qtn.unpack(right_params, candidate_skeleton)
+        target = qtn.unpack(target_params, target_skeleton)
+        left_norm = ar.do("sqrt", overlap(left, left).real)
+        right_norm = ar.do("sqrt", overlap(right, right).real)
+        target_scale = ar.do("sqrt", target_norm)
+        cross = overlap(left, right) / left_norm / right_norm
+        left_amplitude = overlap(left, target) / left_norm / target_scale
+        right_amplitude = overlap(target, right) / right_norm / target_scale
+        return weight * (cross - left_amplitude * right_amplitude).real
+
+    return kernel
+
+
+def _rdm_kernel(candidate_skeleton, patches, optimize, read_densities):
+    """Inner product for the mean of squared Frobenius patch errors."""
+    def kernel(left_params, right_params):
+        _, left = read_densities(qtn.unpack(left_params, candidate_skeleton), patches, optimize)
+        _, right = read_densities(qtn.unpack(right_params, candidate_skeleton), patches, optimize)
+        return sum((a.conj() * b).sum().real for a, b in zip(left, right)) / len(patches)
+
+    return kernel
+
+
 def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches, refine_patches, optimize,
                 local_first, density_constrained, constraint_count, density_mpo, read_densities,
-                unpack_replica_target=None, *, individual_density_bounds=False,
+                unpack_replica_target=None, *, individual_density_bounds=False, refine_fidelity=False,
                 target_dtype=None, replica_dtype=None, operator_dtypes=()):
     all_patches = patches + refine_patches
     n_local = len(patches)
@@ -533,14 +563,19 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         # dtype even though the fit cores are real.
         candidate.apply_to_arrays(lambda array: ar.do("astype", array, dtype))
 
-    def global_error(candidate, target, norm, target_norm):
+    def global_errors(candidate, target, norm, target_norm):
         if density_mpo:
             trace, squared_norm = target_norm
             candidate_squared = _trace_normalized_overlap(candidate, candidate, norm, norm, optimize)
             match_dtype(candidate, target_dtype)
             overlap = _trace_normalized_overlap(target, candidate, trace, norm, optimize)
             error = squared_norm + candidate_squared - 2 * overlap
-            return ar.do("clip", error, 0., None, like=error)
+            distance = ar.do("clip", error, 0., None, like=error)
+            if refine_fidelity:
+                amplitude = overlap / ar.do("sqrt", squared_norm) / ar.do("sqrt", candidate_squared)
+                error = 1 - _square_norm(amplitude)
+                return distance, ar.do("clip", error, 0., None, like=error)
+            return distance, distance
         overlap = target.make_overlap(candidate, layer_tags=None).contract(all, optimize=optimize)
         # Take the ratio before squaring. Both norms and the overlap can be
         # finite even when the squared overlap or product of norms overflows.
@@ -548,7 +583,8 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         error = 1 - _square_norm(amplitude)
         # Independent overlap and norm contractions can round the fidelity
         # above one, particularly for an already converged complex64 fit.
-        return ar.do("clip", error, 0., None, like=error)
+        error = ar.do("clip", error, 0., None, like=error)
+        return error, error
 
     def measure(candidate, operator_params, norm, target_values, start, stop):
         if density_mpo and start < stop:
@@ -566,10 +602,10 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         norm, density_error, refinement_error, local_errors = patch_errors(
             candidate, all_patches, patch_data, split=n_local,
         )
-        distance = 0.
+        distance = global_refinement_error = 0.
         if target_skeleton is not None:
             target = qtn.unpack(target_params, target_skeleton)
-            distance = global_error(candidate, target, norm, target_norm)
+            distance, global_refinement_error = global_errors(candidate, target, norm, target_norm)
         errors = measure(candidate, operator_params, norm, target_values, 0, len(operator_params))
         observable_error = sum(weight * error for weight, error in zip(weights, errors))
         terms = (distance, density_error, observable_error, norm, *errors[len(weights):])
@@ -577,10 +613,14 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             terms += (*local_errors, *errors[:len(weights)])
         if refine_patches:
             terms += (refinement_error,)
+        elif refine_fidelity:
+            terms += (global_refinement_error,)
         return terms
 
     def refine_score(terms, global_weight):
-        return (terms[-1] if refine_patches else global_weight * terms[0]) + terms[2]
+        if refine_patches:
+            return terms[-1] + terms[2]
+        return global_weight * terms[-1 if refine_fidelity else 0] + terms[2]
 
     def refine_loss(params, target_params, operator_params, target_norm, patch_data, target_values,
                     _density_weight, weights, _bounds, global_weight):
@@ -588,7 +628,8 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
         norm, score, _, _ = patch_errors(candidate, refine_patches, patch_data, start=n_local)
         if not refine_patches and target_skeleton is not None:
             target = qtn.unpack(target_params, target_skeleton)
-            score = global_weight * global_error(candidate, target, norm, target_norm)
+            _, error = global_errors(candidate, target, norm, target_norm)
+            score = global_weight * error
         errors = measure(candidate, operator_params, norm, target_values, 0, len(weights))
         return score + sum(weight * error for weight, error in zip(weights, errors))
 

@@ -14,6 +14,14 @@ patch versions remain compatible.
 - **MPO DMRG:** use two-site updates for oversized `dmrg1` bonds, and apply
   `target_cutoff` when factoring gates in batched materialized targets.
 
+- **DMT refinement:** use `refine_objective="fidelity"` with `local_slack`
+  to refine the normalized global overlap of a density MPO under the
+  first-stage RDM bound. Use `refine_solver="ccsaq"` for NLopt CCSAQ or
+  `refine_solver="gauss-newton"` for matrix-free pure MPS fidelity refinement.
+  MMA and CCSAQ reuse traced Torch contractions for scalar MPS RDM targets.
+  `refine_solver_options` exposes a wall-time limit and value-only inner trials.
+  `refine_solver="mma-ccsaq"` shares one refinement budget across both solvers.
+
 - **MPO replay:** dense gate pairs `(U, Y)` apply `U @ O @ Y†` in every
   mode. A bare `U` applies `U @ O @ U†`. The full-MPO DMT sandwich now
   uses the same direction. Sub-MPO compression preserves custom physical
