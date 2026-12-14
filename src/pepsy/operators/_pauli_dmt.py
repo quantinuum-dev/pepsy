@@ -771,6 +771,16 @@ def _region_patterns(regions, nsites, physical_dim=4, *, identity_label=0, selec
 
 def _region_pattern(regions, bond, physical_dim=4, *, identity_label=0, selection="smallest"):
     """One cut's plan; routed updates need only their currently active cut."""
+    # Routing changes storage positions. Cache the actual crossing inventory,
+    # not just the bond or physical lattice, and omit unrelated one-sided
+    # regions whose constraints already follow from the two trace directions.
+    crossing = tuple(sorted({r for r in regions if min(r) <= bond < max(r)}))
+    return _region_pattern_cached(crossing, bond, physical_dim, identity_label, selection)
+
+
+@lru_cache(maxsize=128)
+def _region_pattern_cached(regions, bond, physical_dim, identity_label, selection):
+    """Immutable string plans only; no current tensors or numerical ranks."""
     regions = _maximal_regions(regions)
     if selection in {"min_cover", "rank_aware"}:
         return _region_cover(regions, bond, physical_dim, identity_label)

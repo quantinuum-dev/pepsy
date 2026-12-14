@@ -234,6 +234,14 @@ entries; changed geometry or layout selects a separate entry. Budget checks
 also apply after a larger-budget request has warmed the cache. No tensor data,
 protected numerical bases or contraction results are stored in this cache.
 
+Single-cut string plans have a separate bounded 128-entry cache, also used
+after routed 2D permutations. Its key includes the actual crossing supports,
+cut position, physical operator dimension, identity label and selection
+policy. One-sided regions do not affect that plan. Numerical vectors and
+their ranks are rebuilt from the current canonical tensors. Increasing ℓ
+still increases this numerical work and can require a larger bond cap; see
+the [region-cost analysis](../../development/notes/2026-12-14-dmt-region-cost.md).
+
 A JSON configuration uses the helper's ordinary keyword names:
 
 ```python

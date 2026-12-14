@@ -8,6 +8,10 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DMT cut planning:** cache immutable single-cut string plans across routed
+  2D updates using the actual crossing inventory, cut and selection settings.
+  Protection vectors and numerical ranks still refresh with the current state.
+
 - **Connected-region DMT (API change):** `square_lattice_dmt_regions(...,
   region_size=ell)` now selects every connected ℓ-spin region, default ℓ=3.
   The former `kind` selector and plaquette default are removed. Geometry

@@ -181,6 +181,8 @@ def test_lossy_compression_preserves_every_connected_region(size, cap, method, o
 
 @pytest.mark.parametrize("method", ["protected-svd", "optimized"])
 def test_gate_replay_protects_complete_post_gate_connected_inventory(method):
+    from pepsy.operators._pauli_dmt import _region_pattern_cached
+
     rho, _, _ = product_mixture(9, rank=160, strength=.5)
     mapper = OneDMap(3, 3, mode="snake")
     opt = MpoOptimizer(rho.to_mpo(), [], chi=40, mode="dmt", contraction_opt="greedy")
@@ -193,7 +195,10 @@ def test_gate_replay_protects_complete_post_gate_connected_inventory(method):
     supports = ((mapping[(0, 0)], mapping[(0, 1)]), (mapping[(0, 0)], mapping[(1, 0)]))
     assert abs(supports[0][0] - supports[0][1]) == 1
     assert abs(supports[1][0] - supports[1][1]) > 1
-    for sites in supports:
+    # Revisit the routed geometry with changed tensors: reuse its plan while
+    # checking every RDM against the new, independently evolved target.
+    for step, sites in enumerate(supports + (supports[-1],)):
+        cache_before = _region_pattern_cached.cache_info()
         before = dense(opt.p)
         exact = np.eye(2**9).reshape((2,) * 9 + (2**9,))
         evolved = np.tensordot(gate.reshape((2,) * 4), exact, axes=((2, 3), sites))
@@ -205,6 +210,10 @@ def test_gate_replay_protects_complete_post_gate_connected_inventory(method):
             dmt_check_regions=True, dmt_diagnostics=True,
         )
         after = dense(opt.p)
+        if step == 2:
+            cache_after = _region_pattern_cached.cache_info()
+            assert cache_after.hits > cache_before.hits
+            assert cache_after.misses == cache_before.misses
         assert opt.p.max_bond() <= 40
         for region in regions:
             np.testing.assert_allclose(marginal(after, 9, region), marginal(target, 9, region),

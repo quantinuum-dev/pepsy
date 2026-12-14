@@ -12,6 +12,42 @@ from test_pauli_dmt import _density
 from test_pauli_dmt_large import product_mixture
 
 
+def test_single_cut_cache_reuses_only_matching_crossing_geometry(monkeypatch):
+    dmt._region_pattern_cached.cache_clear()
+    builds = []
+    original = dmt._region_cover
+
+    def counted(*args, **kwargs):
+        builds.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dmt, '_region_cover', counted)
+    regions = ((0, 2, 3), (0, 1), (4, 5))
+    first = dmt._region_pattern(regions, 2, selection='min_cover')
+    assert dmt._region_pattern(list(reversed(regions)), 2, selection='min_cover') is first
+    # Different one-sided requests have no bearing on this cut's cover.
+    assert dmt._region_pattern(((0, 2, 3), (1, 2), (5, 6)), 2, selection='min_cover') is first
+    assert len(builds) == 1
+    for inventory, bond, dim, identity in [
+        (((0, 2, 4),), 2, 4, 0), (regions, 1, 4, 0),
+        (regions, 2, 2, 0), (regions, 2, 4, 1),
+    ]:
+        actual = dmt._region_pattern(inventory, bond, dim, identity_label=identity, selection='min_cover')
+        assert actual == original(dmt._maximal_regions(
+            tuple(r for r in inventory if min(r) <= bond < max(r))), bond, dim, identity)
+    assert len(builds) == 5
+    dmt._region_pattern(regions, 2, selection='smallest')
+    assert dmt._region_pattern_cached.cache_info().misses == 6
+
+
+def test_single_cut_geometry_cache_is_bounded():
+    dmt._region_pattern_cached.cache_clear()
+    for cut in range(140):
+        dmt._region_pattern(((cut, cut + 1),), cut, selection='min_cover')
+    info = dmt._region_pattern_cached.cache_info()
+    assert info.currsize == info.maxsize == 128
+
+
 @pytest.mark.parametrize('region_selection', ['smallest', 'min_cover', 'rank_aware'])
 def test_exact_gate_skips_region_vectors_but_preserves_the_complete_target(monkeypatch, region_selection):
     rho = _density()
