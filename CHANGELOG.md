@@ -8,6 +8,12 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **MPO DMT replay:** `dmt_max_refinement_sweeps` defaults to zero. Set a
+  positive limit to enable alternating refinement of optimized splits.
+
+- **MPO DMRG:** use two-site updates for oversized `dmrg1` bonds, and apply
+  `target_cutoff` when factoring gates in batched materialized targets.
+
 - **MPO replay:** dense gate pairs `(U, Y)` apply `U @ O @ Y†` in every
   mode. A bare `U` applies `U @ O @ U†`. The full-MPO DMT sandwich now
   uses the same direction. Sub-MPO compression preserves custom physical

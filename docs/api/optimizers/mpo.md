@@ -24,12 +24,31 @@ queue on that updated MPO. The operator retains its absolute scale.
 
 ## DMT gate-stream replay
 
-Explicit regions select `dmt_truncation="optimized"` by default. Implicit
-chain triples select `"protected-svd"`, the original protected residual SVD.
-The legacy spelling `"paper"` selects the same method. The region selection
-default is `"smallest"`. Use `dmt_region_selection="min_cover"` to share
-protection across regions. Manual `compress_dmt` uses the same options without
-the `dmt_` prefix.
+`MpoOptimizer(..., mode="dmt").run()` processes the queue gate by gate. For
+a bare `U`, it forms the full `U @ rho @ U.conj().T` target for that gate,
+completes the DMT update, and uses the resulting MPO as input to the next
+gate. To evolve with an explicitly assembled block MPO, call
+[`apply_mpo_sandwich`](#exact-mpo-sandwich-followed-by-dmt).
+
+| `dmt_truncation` | Bond compression | Automatic selection when omitted |
+| --- | --- | --- |
+| `"protected-svd"` | Keeps the protected components and truncates the free residual by SVD. `"paper"` is an alias. | `dmt_regions=None` with contiguous chain triples |
+| `"optimized"` | Considers the protected SVD split and a Schur completion, with up to `dmt_max_refinement_sweeps` constrained alternating sweeps when useful. It keeps the best feasible split by local Frobenius error. | Explicit `dmt_regions` |
+
+Set `dmt_truncation="optimized"` to use it with the default chain triples, or
+`dmt_truncation="protected-svd"` to use the original split with explicit regions.
+Both methods use `dmt_constraint_mode="strict"` by default. Each completed
+update must fit within `chi` and preserve the protected reduced operators to
+numerical tolerance. Gate replay defaults to `dmt_max_refinement_sweeps=0`,
+which tries the protected SVD and Schur candidates. Pass a positive limit to
+enable alternating refinement. See the
+[bond compression details](../operators/mpo_dmt.md#contract).
+
+The region selection default is `"smallest"`. Use
+`dmt_region_selection="min_cover"` to share protection across regions.
+Manual `compress_dmt` and `apply_mpo_sandwich` use `truncation=...` and
+`max_refinement_sweeps=...` without the `dmt_` prefix.
+
 Replay defaults to `dmt_check_regions=False`, retaining cheap bond and density
 trace checks. Set it to `True` for full-region verification and measurements.
 Use `dmt_constraint_mode="relaxed"` only when allowing local-density errors
@@ -60,12 +79,12 @@ U = expm(-.05j * (np.kron(Z, Z) + .3 * np.kron(X, np.eye(2))))
 gates = [(U, (sites[a], sites[b])) for a, b in lattice.edges]
 opt = MpoOptimizer(rho, gates, chi=40, mode="dmt", contraction_opt="greedy")
 regions = opt.dmt_lattice_regions(mapper, kind="l_shapes", periodic=periodic)
-settings = dict(dmt_regions=regions, dmt_measure_errors=True)
+settings = dict(dmt_regions=regions, dmt_truncation="optimized", dmt_measure_errors=True)
 rho_t = opt.run(**settings)
 rho_t = opt.run(**settings)  # Reuse the committed canonical workspace.
 
 # Compress the current state without replaying its queue:
-rho_t, report = opt.compress_dmt(regions=regions, return_report=True)
+rho_t, report = opt.compress_dmt(regions=regions, return_report=True, max_refinement_sweeps=0)
 ```
 
 `OneDMap` maps physical coordinates to logical gate labels.
@@ -75,10 +94,10 @@ and `"l_shapes"` (corner triples). `periodic=True` wraps both physical axes.
 Use the same boundary choice to build the gate queue. The example uses a
 single pass through the lattice edges. The queue defines the gate order.
 
-`run(dmt_update="canonical")` is the default. Each gate is applied
-**without target truncation**. The first uncached gate uses a full target and
-protected SVD sweep to cap every bond. Later gates on adjacent MPO sites reuse
-canonical cores and trace environments, splitting only the acted-on bond.
+`run(dmt_update="canonical")` is the default. The first uncached gate uses a
+full target and a protected sweep to cap every bond. Later gates on adjacent
+MPO sites reuse canonical cores and trace environments, splitting only the
+acted-on bond.
 One-site gates move the cached center to that site and act exactly, with no
 DMT split or full-chain compression. Later distant gates
 use **exact forward SWAPs**, apply the gate, then protect the correspondingly
@@ -104,7 +123,8 @@ hash or numerical isometry scan. Manual canonicalization and `set_mpo()`
 invalidate the DMT cache. After writing directly into a NumPy buffer, call
 `opt.sync_canonicalization()` before replay; such writes cannot be detected
 from array identity alone. Manual `compress_dmt()` seeds a reusable workspace
-when its settings match the next replay call.
+when its settings match the next replay call. Pass `max_refinement_sweeps=0`
+to match the default replay refinement limit.
 
 `PauliMPO` and `PauliDMT` expose their own dictionaries using the same
 [canonical metadata convention](pauli_dmt.md#canonical-metadata-ownership).
@@ -493,9 +513,9 @@ The first one or two sweeps can use the three-site block through
 `fit_three_site_sweeps`; remaining sweeps use one-site refinement. Batched
 targets accept `fit_max_span="auto"` to split disjoint gates before a wide
 active window is formed. `cutoff="auto"` selects a dtype-aware cutoff.
-`target_cutoff` controls only construction of the disposable target MPO, so
-target construction and output compression remain separate choices. Use
-`fit_block_size=1` to retain the legacy fixed-rank one-site path.
+`target_cutoff` controls construction of the disposable target MPO, including
+the dense gate factorization for both single and batched materialized targets.
+Use `fit_block_size=1` to retain the legacy fixed-rank one-site path.
 
 The named modes are schedule aliases over this same MPO/FIT implementation:
 
@@ -518,7 +538,8 @@ it uses a fixed canonical handoff after the block phase. This is separate from
 `MpsOptimizer`, whose `mode="dmrg"` is strictly one-site refinement.
 For `MpoOptimizer`, an under-capacity `dmrg1` window spanning at least three sites
 requires `n_iter >= 3` so its two growth sweeps have room for one-site
-refinement.
+refinement. An active bond above `chi` triggers two-site updates even if the
+one-site phase has already latched.
 
 DMRG windows default to a disposable `"guess-src"` FIT warm start. For dense
 MPOs, `fit_init_strategy="direct"` uses the

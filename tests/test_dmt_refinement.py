@@ -330,8 +330,10 @@ def test_mapped_mpo_replay_shares_cache_with_an_explicit_optimized_seed():
     regions = square_lattice_dmt_regions(3, 2, kind='triples')
     gate = np.diag(np.exp(1j * np.array([.1, .2, -.3, .1])))
     opt = MpoOptimizer(mpo, [(gate, (2, 3))], chi=20, mode='dmt', contraction_opt='greedy')
-    opt.compress_dmt(regions=regions, truncation='optimized', cutoff=0., check_regions=False,
-                     return_report=True)
+    opt.compress_dmt(
+        regions=regions, truncation='optimized', cutoff=0., check_regions=False,
+        max_refinement_sweeps=0, return_report=True,
+    )
     result = opt.run(dmt_regions=regions, dmt_diagnostics=True, cutoff=0.)
     report, = opt.get_dmt_reports()
     assert len(report.bond_reports) == 1

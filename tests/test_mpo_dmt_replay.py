@@ -867,6 +867,18 @@ def test_full_dmt_update_remains_an_explicit_every_gate_reference():
         assert opt.get_run_timing()["stages"]["dmt.compress"]["calls"] == len(queue)
 
 
+@pytest.mark.parametrize("options, expected_sweeps", [({}, 0), ({"dmt_max_refinement_sweeps": 2}, 2)])
+def test_dmt_replay_refinement_budget_defaults_to_zero(options, expected_sweeps):
+    initial, _, _ = mixture(6, rank=14)
+    opt = MpoOptimizer(initial, [(gate(), (2, 3))], chi=12, mode="dmt", contraction_opt="greedy")
+
+    opt.run(dmt_truncation="optimized", dmt_diagnostics=True, **options)
+
+    report, = opt.get_dmt_reports()
+    assert opt._dmt_canonical_cache.workspace.max_refinement_sweeps == expected_sweeps
+    assert bool(sum(bond.refinement_sweeps for bond in report.bond_reports)) == bool(expected_sweeps)
+
+
 @pytest.mark.parametrize("change", ["array", "transpose", "state", "set_mpo", "canonize", "sync",
                                     "buffer_and_sync", "mode", "chi", "chi_lower", "cutoff", "regions",
                                     "truncation", "diagnostics", "checks", "exponent", "info"])
@@ -998,7 +1010,7 @@ def test_manual_compression_seeds_the_default_canonical_replay_cache(monkeypatch
 
     initial, _, _ = mixture(4, rank=12)
     opt = MpoOptimizer(initial, [(gate(), (0, 1))], chi=16, mode="dmt", contraction_opt="greedy")
-    opt.compress_dmt(cutoff=0., check_regions=False)
+    opt.compress_dmt(cutoff=0., check_regions=False, max_refinement_sweeps=0)
     before = dense(opt.p)
 
     def forbidden(*args, **kwargs):

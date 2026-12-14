@@ -2604,6 +2604,8 @@ class MpoOptimizer:
                     bra_gate,
                     target_cutoff,
                     cutoff_mode,
+                    # The uncapped target also needs the explicit gate split cutoff.
+                    gate_cutoff=target_cutoff,
                 )
                 continue
             contract = True if len(where) == 1 else "split-gate"
@@ -2806,25 +2808,26 @@ class MpoOptimizer:
         not expose the rank helpers for an MPO, retaining the requested block
         is the safe fallback.
         """
-        active = min(int(requested), int(xmax) - int(xmin) + 1)
+        xmin, xmax = int(xmin), int(xmax)
+        active = min(int(requested), xmax - xmin + 1)
         if (
             self._dmrg_mode_alias != "dmrg1"
             or active != 2
         ):
             return active
-        if self._dmrg1_one_site_locked:
-            return 1
-        if int(xmax) - int(xmin) < 2:
-            return active
         try:
-            at_target = self._bonds_at_rank_targets(
-                p,
-                int(xmin),
-                int(xmax),
+            one_site_ready = self._dmrg1_one_site_locked or (
+                xmax - xmin >= 2 and self._bonds_at_rank_targets(p, xmin, xmax)
             )
+            # Fixed-rank FIT cannot shrink an oversized bond, even after latching.
+            if one_site_ready and all(
+                int(p.bond_size(site, site + 1)) <= self.chi
+                for site in range(xmin, xmax)
+            ):
+                return 1
         except (AttributeError, TypeError, ValueError):
-            at_target = False
-        return 1 if at_target else active
+            pass
+        return active
 
     def _dmrg1_all_bonds_at_rank_targets(self):
         """Return whether every MPO bond has reached its attainable ceiling."""
@@ -2834,14 +2837,9 @@ class MpoOptimizer:
         if length <= 1:
             return True
         try:
-            targets = self._rank_targets(
-                self.p,
-                0,
-                length - 1,
-            )
-            return all(
-                int(self.p.bond_size(site, site + 1)) >= int(target)
-                for site, target in enumerate(targets)
+            return (
+                self.p.max_bond() <= self.chi
+                and self._bonds_at_rank_targets(self.p, 0, length - 1)
             )
         except (AttributeError, IndexError, TypeError, ValueError):
             return False
@@ -4513,7 +4511,7 @@ class MpoOptimizer:
         dmt_diagnostics=False,
         dmt_measure_errors=False,
         dmt_truncation=None,
-        dmt_max_refinement_sweeps=8,
+        dmt_max_refinement_sweeps=0,
         dmt_region_selection="smallest",
         dmt_constraint_mode="strict",
         dmt_constraint_weight=100.,
@@ -4553,6 +4551,10 @@ class MpoOptimizer:
         fit_fallback=None,
     ):
         """Run queued gates on both MPO index families.
+
+        DMT replay forms a complete ket/bra target for each queued gate and
+        finishes that gate's DMT update before advancing to the next one.
+        Use :meth:`apply_mpo_sandwich` to evolve with an explicit block MPO.
 
         Parameters
         ----------
@@ -4643,15 +4645,20 @@ class MpoOptimizer:
             Reuse canonical DMT workspaces across gates and run calls.
             Full forces a complete post-gate sweep for reference comparisons.
         dmt_truncation : {None, "protected-svd", "optimized"}, default=None
-            Select optimized Schur refinement with explicit regions or the
-            protected SVD split for default chain protection. The old
-            spelling ``"paper"`` is an alias for ``"protected-svd"``.
-        dmt_max_refinement_sweeps : int, default=8
-            Alternating refinement limit; zero tries only feasible SVD seeds.
+            ``"protected-svd"`` truncates the free residual by SVD.
+            ``"optimized"`` also tries Schur completion and optional
+            constrained refinement. ``None`` selects ``"optimized"`` with
+            explicit regions and ``"protected-svd"`` for default chain
+            triples. ``"paper"`` is an alias for ``"protected-svd"``.
+        dmt_max_refinement_sweeps : int, default=0
+            Alternating refinement limit for optimized splits. Zero tries
+            feasible protected SVD and Schur candidates. A positive limit
+            enables refinement.
         dmt_region_selection : {"smallest", "min_cover", "rank_aware"}, default="smallest"
             Choose protection strings independently or jointly across regions.
         dmt_constraint_mode : {"strict", "relaxed"}, default="strict"
-            Allow a trace-preserving approximate fallback for insufficient bonds.
+            Strict mode enforces the protected constraints. Relaxed mode
+            allows a trace-preserving approximate fallback for insufficient bonds.
         dmt_constraint_weight : float, default=100
             Weight for protected directions in the relaxed fallback.
         dmt_check_regions : bool, default=False
@@ -4774,7 +4781,7 @@ class MpoOptimizer:
                 fit_fallback=fit_fallback, layout=layout,
             )
         elif (dmt_regions is not None or dmt_variant != "density" or dmt_diagnostics or dmt_measure_errors is not False
-              or dmt_truncation not in (None, "protected-svd", "paper") or dmt_max_refinement_sweeps != 8
+              or dmt_truncation not in (None, "protected-svd", "paper") or dmt_max_refinement_sweeps != 0
               or dmt_region_selection != "smallest" or dmt_constraint_mode != "strict"
               or dmt_constraint_weight != 100. or dmt_check_regions is not False
               or dmt_preservation_check != "raise" or dmt_update != "canonical"):
@@ -5208,7 +5215,7 @@ class MpoOptimizer:
         fidelity_samples, finite_check, fit_target_strategy,
         mpo_method_override, compression_seed, compression_opts,
         dmt_regions=None, dmt_variant="density", dmt_diagnostics=False,
-        dmt_truncation=None, dmt_max_refinement_sweeps=8, dmt_region_selection="smallest",
+        dmt_truncation=None, dmt_max_refinement_sweeps=0, dmt_region_selection="smallest",
         dmt_constraint_mode="strict", dmt_constraint_weight=100.,
         dmt_check_regions=False, dmt_measure_errors=False,
         dmt_preservation_check="raise",

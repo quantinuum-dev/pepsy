@@ -393,6 +393,32 @@ def test_mpo_dmrg1_latches_one_site_phase_after_rank_saturation():
     assert opt.get_fit_diagnostics()["dmrg1_one_site_locked"] is True
 
 
+@pytest.mark.parametrize("already_latched", [False, True])
+def test_mpo_dmrg1_truncates_oversized_active_bonds(already_latched):
+    initial = qtn.MPO_rand(2, bond_dim=4, phys_dim=2, dtype="complex128", seed=14)
+    gate = qu.CNOT()
+    opt = py.MpoOptimizer(
+        initial, gates=[(gate, (0, 1))], chi=4 if already_latched else 2,
+        mode="dmrg1", contraction_opt="greedy",
+    )
+    if already_latched:
+        opt.run(n_iter=1, cutoff=0.0, fit_init_strategy="direct")
+        assert opt.get_fit_diagnostics()["dmrg1_one_site_locked"]
+        opt.chi = 2
+
+    assert opt.p.max_bond() == 4
+    target = gate @ opt.p.to_dense() @ gate.conj().T
+    bond_matrix = target.reshape(2, 2, 2, 2).transpose(0, 2, 1, 3).reshape(4, 4)
+    spectrum = np.linalg.svd(bond_matrix, compute_uv=False)
+
+    result = opt.run(n_iter=3, cutoff=0.0, fit_init_strategy="direct")
+
+    assert result.max_bond() == 2
+    assert np.linalg.norm(result.to_dense() - target) == pytest.approx(
+        np.linalg.norm(spectrum[2:]), abs=1e-12,
+    )
+
+
 @pytest.mark.parametrize("n_iter", [1, 2])
 def test_mpo_dmrg1_growth_requires_room_for_one_site_refinement(n_iter):
     """DMRG1 rejects under-capacity long-range windows without refinement."""
@@ -614,6 +640,24 @@ def test_mpo_optimizer_layered_and_materialized_targets_are_distinct():
 
     assert len(layered.tensors) > len(materialized.tensors)
     assert len(materialized.tensors) == opt.p.L
+
+
+def test_mpo_dmrg_batched_materialized_target_preserves_small_gate_terms():
+    upper = np.eye(4) + 1e-6 * np.kron(qu.pauli("X"), qu.pauli("Y"))
+    lower = qu.CNOT()
+    opt = py.MpoOptimizer(
+        qtn.MPO_identity(2, dtype="complex128"),
+        gates=[((upper, None), (0, 1)), ((None, lower), (0, 1))],
+        chi=4, mode="dmrg2", contraction_opt="greedy",
+    )
+
+    result = opt.run(
+        k_2q_batch=2, target_cutoff=0.0, cutoff=0.0,
+        fit_target_strategy="mpo", fit_init_strategy="direct",
+    )
+
+    np.testing.assert_allclose(result.to_dense(), upper @ lower.conj().T, atol=1e-12)
+    assert len(opt.get_fit_history()) == 1
 
 
 def test_mpo_optimizer_layout_reduces_long_range_execution_span():

@@ -281,7 +281,7 @@ def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cuto
 
 def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
            fidelity_samples, finite_check, regions, variant, diagnostics,
-           truncation=None, max_refinement_sweeps=8, region_selection="smallest",
+           truncation=None, max_refinement_sweeps=0, region_selection="smallest",
            constraint_mode="strict", constraint_weight=100., check_regions=False,
            preservation_check="raise", update="canonical", measure_errors=False):
     from tqdm.auto import tqdm
