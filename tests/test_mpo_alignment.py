@@ -16,8 +16,9 @@ def test_direct_aliases_select_canonical_mode(mode):
     assert opt.mode == "quimb-direct"
 
 
+@pytest.mark.parametrize("mode", ["direct", "zipup", "svd", "dmrg", "dmrg1", "dmrg2", "dmrg3", "dmt"])
 @pytest.mark.parametrize("sides", ["both", "ket", "bra", "pair"])
-def test_direct_preserves_raw_operator_convention(sides):
+def test_replay_uses_upper_operator_and_lower_adjoint(mode, sides):
     rng = np.random.default_rng(927)
     operator, gate, bra = [
         rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
@@ -27,14 +28,51 @@ def test_direct_preserves_raw_operator_convention(sides):
                "pair": (gate, bra)}[sides]
     expected = operator
     if sides != "bra":
-        expected = gate.T @ expected
+        expected = gate @ expected
     if sides != "ket":
-        expected = expected @ (gate if sides == "both" else bra).conj()
-    opt = MpoOptimizer(qtn.MatrixProductOperator.from_dense(operator, dims=[2, 2]),
-                       gates=[(payload, (0, 1))], chi=16, mode="direct")
-    out = opt.run(cutoff=0.0)
+        expected = expected @ (gate if sides == "both" else bra).conj().T
+    initial = qtn.MatrixProductOperator.from_dense(
+        operator, dims=[2, 2], site_tag_id="Site{}", upper_ind_id="site{}_ket",
+        lower_ind_id="site{}_bra", cutoff=0.0,
+    )
+    opt = MpoOptimizer(
+        initial, gates=[(payload, (0, 1))], chi=4, mode=mode, contraction_opt="greedy",
+    )
+    options = {"dmt_variant": "operator"} if mode == "dmt" else {"fit_init_strategy": "direct"}
+    out = opt.run(cutoff=0.0, n_iter=6, progbar=False, **options)
     np.testing.assert_allclose(out.to_dense(), expected, atol=1e-10)
-    assert opt.norm_diagnostics()["norm"] == pytest.approx(np.linalg.norm(expected))
+    assert out.site_tag_id == initial.site_tag_id
+    assert out.upper_ind_id == initial.upper_ind_id
+    assert out.lower_ind_id == initial.lower_ind_id
+    if mode != "dmt":
+        assert opt.norm_diagnostics()["norm"] == pytest.approx(np.linalg.norm(expected))
+
+
+@pytest.mark.parametrize("mode", ["direct", "svd", "dmrg"])
+def test_lower_gate_uses_column_dimensions_of_rectangular_mpo(mode):
+    rng = np.random.default_rng(194)
+    arrays = [rng.normal(size=(2, 2, 3)) + 1j * rng.normal(size=(2, 2, 3)) for _ in range(2)]
+    initial = qtn.MatrixProductOperator(arrays, shape="lrud")
+    lower = rng.normal(size=(9, 9)) + 1j * rng.normal(size=(9, 9))
+    opt = MpoOptimizer(initial, [((None, lower), (0, 1))], chi=6, mode=mode, contraction_opt="greedy")
+    result = opt.run(cutoff=0., n_iter=4, progbar=False, fit_init_strategy="direct")
+    np.testing.assert_allclose(result.to_dense(), initial.to_dense() @ lower.conj().T, atol=2e-12)
+
+
+@pytest.mark.parametrize("mode", ["direct", "svd", "dmrg", "dmt"])
+def test_torch_replay_accepts_lazy_adjoint_gate(mode):
+    torch = pytest.importorskip("torch")
+    seed = torch.Generator().manual_seed(741)
+    factors = torch.randn((4, 4), generator=seed, dtype=torch.complex128)
+    density = factors @ factors.mH
+    phases = torch.tensor([1., 1.j, -1., -1.j], dtype=density.dtype)
+    operator = torch.diag(phases).roll(1, dims=0)
+    initial = qtn.MatrixProductOperator.from_dense(density, dims=[2, 2], cutoff=0.)
+    opt = MpoOptimizer(
+        initial, [(operator.mH, (0, 1))], chi=4, mode=mode, contraction_opt="greedy",
+    )
+    result = opt.run(cutoff=0., fit_init_strategy="direct", progbar=False)
+    torch.testing.assert_close(result.to_dense(), operator.mH @ density @ operator)
 
 
 def test_operator_rank_ceiling_counts_both_physical_legs():
@@ -75,7 +113,7 @@ def test_temporary_canonicalization_does_not_change_live_center():
 def test_off_center_one_sided_nonunitary_preserves_norm_tracking(mode):
     initial = qtn.MPO_rand(4, 3, dtype="complex128", seed=92)
     gate = np.array([[0.3, 0.7j], [0.1, 1.4]], dtype=complex)
-    full = np.kron(gate.T, np.eye(8))
+    full = np.kron(gate, np.eye(8))
     expected = full @ initial.to_dense()
     opt = MpoOptimizer(initial, gates=[((gate, None), (0,))], chi=16, mode=mode)
     out = opt.run(cutoff=0.0)

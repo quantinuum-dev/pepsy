@@ -117,7 +117,7 @@ def test_measured_replay_errors_use_each_exact_post_gate_target(update, monkeypa
     def read_gated_error(candidate):
         nonlocal actual
         payload, support = queue[len(differences)]
-        full = embed(payload.T, support, initial.L)
+        full = embed(payload, support, initial.L)
         target = full @ actual @ full.conj().T
         actual = dense(candidate)
         differences.append(actual - target)
@@ -175,7 +175,7 @@ def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, unit_tra
     initial.exponent = -.1
     initial[1].add_tag("density")
     operator[1].add_tag("operator")
-    exact = (unitary.mH @ stored_rho.to(unitary.dtype) @ unitary) * 10**.3
+    exact = (unitary @ stored_rho.to(unitary.dtype) @ unitary.mH) * 10**.3
     opt = MpoOptimizer(initial, chi=chi, mode="dmt", inplace=inplace, contraction_opt="greedy")
     stages = []
     array_split = kernel.array_split
@@ -305,8 +305,7 @@ def test_2d_replay_checks_every_local_density_of_each_untruncated_target(kind, c
     def check(candidate):
         nonlocal reference
         g, where = gates[len(checked)]
-        # Preserve MpoOptimizer's documented payload convention: effective G.T.
-        full = embed(g.T, where, 9)
+        full = embed(g, where, 9)
         target = full @ reference @ full.conj().T
         actual = dense(candidate)
         for region in regions:
@@ -345,7 +344,7 @@ def test_untruncated_replay_matches_complex_ket_bra_oracle_and_repeats(inplace, 
     expected = dense(initial)
     opt = MpoOptimizer(initial, queue, chi=16, mode="dmt", inplace=inplace, contraction_opt="greedy")
     for _ in range(2):
-        expected = embed(g.T, (3, 0), 4) @ expected @ embed(b.T, (3, 0), 4).conj().T
+        expected = embed(g, (3, 0), 4) @ expected @ embed(b, (3, 0), 4).conj().T
         expected = embed(np.diag([1., 1j]), (1,), 4) @ expected
         result = opt.run(cutoff=0., dmt_variant=variant)
         np.testing.assert_allclose(dense(result), expected, atol=2e-13)
@@ -444,7 +443,7 @@ def test_native_backend_replay_and_numpy_gate_constants(backend, dtype, request)
     def check(candidate):
         nonlocal reference
         _, where = queue[len(checked)]
-        full = embed(g.T, where, 4)
+        full = embed(g, where, 4)
         target = full @ reference @ full.conj().T
         for r in [(0, 1, 2), (1, 2, 3)]:
             np.testing.assert_allclose(mpo_marginal(candidate, r), marginal(target, 4, r),
@@ -524,13 +523,14 @@ def test_torch_full_replay_gradient_of_protected_local_observable():
     rho = dense(initial)
     rng = np.random.default_rng(33)
     h = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
-    h = h + h.conj().T
+    # Keep the original physical generator for this lossy gradient regression.
+    h = h.T + h.conj()
     observable = embed(np.diag([1., -1.]), (0,), 4)
 
     def reference(angle):
-        u = embed(expm(-1j * angle * h).T, (0, 3), 4)
-        v = embed(expm(-1j * angle * h).T, (2, 1), 4)
-        w = embed(expm(-1j * angle * h).T, (3, 1), 4)
+        u = embed(expm(-1j * angle * h), (0, 3), 4)
+        v = embed(expm(-1j * angle * h), (2, 1), 4)
+        w = embed(expm(-1j * angle * h), (3, 1), 4)
         return np.trace(observable @ w @ v @ u @ rho @ u.conj().T @ v.conj().T @ w.conj().T).real
 
     initial.apply_to_arrays(lambda a: torch.as_tensor(a))
@@ -561,7 +561,7 @@ def test_torch_full_replay_gradient_of_protected_local_observable():
 def test_nonunitary_gate_changes_trace_physically_without_hidden_normalization(where):
     initial, _, _ = mixture(4, rank=16)
     operator = np.diag(np.linspace(.2, .8, 2**len(where)))
-    full = embed(operator.T, where, 4)
+    full = embed(operator, where, 4)
     expected = full @ dense(initial)
     opt = MpoOptimizer(initial, [((operator, None), where)], chi=10, mode="dmt", contraction_opt="greedy")
     result = opt.run(cutoff=0.)
@@ -580,7 +580,7 @@ def test_fixed_layout_preserves_logical_queue_and_physical_regions():
     regions = square_lattice_dmt_regions(3, 2, site_order=opt.logical_order)
     before = dense(opt.p)
     positions = tuple(order.index(i) for i in (0, 5))
-    full = embed(g.T, positions, 6)
+    full = embed(g, positions, 6)
     expected = full @ before @ full.conj().T
     result = opt.run(cutoff=0., dmt_regions=regions)
     assert opt.logical_order == order
@@ -623,7 +623,7 @@ def test_local_nonunitary_density_update_keeps_physical_trace_and_norm():
     def check(candidate):
         nonlocal reference
         if not checked:
-            full = embed(queue[0][0].T, queue[0][1], 4)
+            full = embed(queue[0][0], queue[0][1], 4)
             target = full @ reference @ full.conj().T
         else:
             target = embed(loss, (2, 1), 4) @ reference
@@ -661,7 +661,7 @@ def test_routed_failure_preserves_source_for_full_protected_fallback(monkeypatch
     queue = [(gate(), (0, 1)), (gate(32), (4, 0))]
     expected = dense(initial)
     for payload, where in queue:
-        full = embed(payload.T, where, 5)
+        full = embed(payload, where, 5)
         expected = full @ expected @ full.conj().T
     opt = MpoOptimizer(initial, queue, chi=16, mode="dmt", contraction_opt="greedy")
     result = opt.run(cutoff=0., timing=True)
@@ -694,7 +694,7 @@ def test_routing_preserves_regions_with_temporary_budget_above_final_cap(monkeyp
     def check(candidate):
         nonlocal reference
         payload, where = queue[len(checked)]
-        full = embed(payload.T, where, 6)
+        full = embed(payload, where, 6)
         target = full @ reference @ full.conj().T
         for r in regions:
             np.testing.assert_allclose(mpo_marginal(candidate, r), marginal(target, 6, r), atol=2e-12)
@@ -718,7 +718,7 @@ def test_benchmark_reduced_density_gate_oracle_matches_dense_target(where):
 
     initial, _, _ = mixture(6, rank=12)
     payload = gate()
-    full = embed(payload.T, where, 6)
+    full = embed(payload, where, 6)
     expected = full @ dense(initial) @ full.conj().T
     regions = [(), (0, 1), (2, 3), (0, 2, 3, 5)]
     panels = unitary_target_panels(initial, payload, where, regions)
@@ -744,7 +744,7 @@ def test_routed_density_trace_stabilization_keeps_nonunitary_target_scale(side):
     loss = np.diag([.2, .4, .6, .8])
     payload = (loss, None) if side == "ket" else (None, loss)
     queue = [(gate(), (1, 2)), (payload, (4, 0))]
-    first = embed(queue[0][0].T, (1, 2), 5)
+    first = embed(queue[0][0], (1, 2), 5)
     expected = first @ dense(initial) @ first.conj().T
     full = embed(loss, (4, 0), 5)
     expected = full @ expected if side == "ket" else expected @ full
@@ -772,8 +772,8 @@ def test_local_updates_match_dense_ket_bra_and_actual_canonical_gauge(exponent, 
         nonlocal reference
         p, where = queue[len(checked)]
         k, br = p if isinstance(p, tuple) else (p, p)
-        ket = np.eye(4) if k is None else k.reshape(4, 4).T
-        bra = np.eye(4) if br is None else br.reshape(4, 4).T
+        ket = np.eye(4) if k is None else k.reshape(4, 4)
+        bra = np.eye(4) if br is None else br.reshape(4, 4)
         target = embed(ket, where, 5) @ reference @ embed(bra, where, 5).conj().T
         np.testing.assert_allclose(dense(candidate), target, atol=3e-11)
         reference = dense(candidate)
@@ -818,7 +818,7 @@ def test_canonical_cache_survives_run_boundaries_and_one_site_actions(monkeypatc
     monkeypatch.setattr(opt, "_build_mpo_target", forbidden)
     monkeypatch.setattr(type(opt.p), "calc_current_orthog_center", forbidden)
     z = np.diag([1., -1.])
-    one = expm(-.17j * np.array([[.4, 1.], [1., -.4]]))
+    one = expm(-.17j * np.array([[.4, 1. + .3j], [1. - .3j, -.4]]))
     actions = [(one, (4,)), ((np.diag([.7, 1.2]), None), (0,)),
                (gate(12), (2, 1)), ((None, one), (3,)), (gate(13), (4, 5))]
     for payload, where in actions:
@@ -826,9 +826,9 @@ def test_canonical_cache_survives_run_boundaries_and_one_site_actions(monkeypatc
         ket, bra = payload if isinstance(payload, tuple) else (payload, payload)
         target = before
         if ket is not None:
-            target = embed(ket.T, where, 6) @ target
+            target = embed(ket, where, 6) @ target
         if bra is not None:
-            target = target @ embed(bra.T, where, 6).conj().T
+            target = target @ embed(bra, where, 6).conj().T
         opt.set_gates([(payload, where)])
         opt.run(cutoff=0., dmt_diagnostics=True, fidelity_samples=0)
         assert opt.info_c is info
@@ -859,7 +859,7 @@ def test_full_dmt_update_remains_an_explicit_every_gate_reference():
     info, expected = opt.info_c, dense(initial)
     for _ in range(2):
         for g, where in queue:
-            full = embed(g.T, where, 4)
+            full = embed(g, where, 4)
             expected = full @ expected @ full.conj().T
         opt.run(cutoff=0., dmt_update="full", fidelity_samples=0, timing=True)
         np.testing.assert_allclose(dense(opt.p), expected, atol=2e-13)
@@ -915,7 +915,7 @@ def test_canonical_cache_rebuilds_after_state_or_policy_changes(monkeypatch, cha
     else:
         opt.info_c["cur_orthog"] = (0, opt.p.L - 1)
     before = dense(opt.p)
-    target = embed(gate().T, (1, 2), 4)
+    target = embed(gate(), (1, 2), 4)
     calls, compress = [], dmt._compress
 
     def counted(*args, **kwargs):
@@ -949,12 +949,12 @@ def test_canonical_cache_is_consistent_after_a_failed_warm_gate(atomic):
     with pytest.raises(FloatingPointError, match="nonfinite"):
         opt.run(cutoff=0., fidelity_samples=0, atomic=atomic)
     assert opt.info_c is info
-    full = embed(good.T, (2, 3), 4)
+    full = embed(good, (2, 3), 4)
     expected = before if atomic else full @ before @ full.conj().T
     np.testing.assert_allclose(dense(opt.p), expected, atol=2e-13)
     opt.set_gates([(good, (0, 1))])
     opt.run(cutoff=0., fidelity_samples=0)
-    full = embed(good.T, (0, 1), 4)
+    full = embed(good, (0, 1), 4)
     np.testing.assert_allclose(dense(opt.p), full @ expected @ full.conj().T, atol=2e-13)
 
 
@@ -978,7 +978,7 @@ def test_torch_buffer_version_invalidates_canonical_cache(monkeypatch):
 
     monkeypatch.setattr(dmt, "_compress", counted)
     opt.run(cutoff=0., fidelity_samples=0)
-    full = embed(gate().T, (1, 2), 4)
+    full = embed(gate(), (1, 2), 4)
     np.testing.assert_allclose(dense(opt.p), full @ expected @ full.conj().T, atol=2e-13)
     assert calls == [1]
 
@@ -1006,7 +1006,7 @@ def test_manual_compression_seeds_the_default_canonical_replay_cache(monkeypatch
 
     monkeypatch.setattr(dmt, "_compress", forbidden)
     opt.run(cutoff=0., fidelity_samples=0)
-    full = embed(gate().T, (0, 1), 4)
+    full = embed(gate(), (0, 1), 4)
     np.testing.assert_allclose(dense(opt.p), full @ before @ full.conj().T, atol=2e-13)
 
 
@@ -1038,7 +1038,7 @@ def test_warm_torch_one_site_gate_retains_complex128_gradients():
     x = torch.tensor([[0., 1.], [1., 0.]], dtype=torch.complex128)
     z = torch.diag(torch.tensor([1., -1.], dtype=torch.complex128))
     unitary = torch.matrix_exp(-1j * angle * x)
-    opt.set_gates([(unitary.T, (1,))])
+    opt.set_gates([(unitary, (1,))])
     opt.run(cutoff=0., fidelity_samples=0)
     value = torch.ones(1, dtype=torch.complex128)
     for site in range(4):
@@ -1077,7 +1077,7 @@ def test_warm_jax_one_site_gate_keeps_the_cached_center(monkeypatch):
 
         monkeypatch.setattr(dmt, "_compress", forbidden)
         opt.run(cutoff=0., fidelity_samples=0)
-        full = embed(one.T, (2,), 4)
+        full = embed(one, (2,), 4)
         np.testing.assert_allclose(dense(opt.p), full @ before @ full.conj().T, atol=2e-13)
         assert opt.info_c is info and info["cur_orthog"] == (2, 2)
         assert all(t.data.dtype == jnp.complex128 for t in opt.p)

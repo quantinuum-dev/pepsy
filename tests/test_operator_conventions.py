@@ -7,8 +7,11 @@ import quimb.tensor as qtn
 from pepsy.operators.gates import (
     build_mpo_from_gates,
     build_pepo_from_gates,
+    gate,
+    gate_simple,
     gate_with_submpo,
 )
+from pepsy.optimizers import PepsOptimizer
 from pepsy.tensors import tns_align
 
 
@@ -18,6 +21,39 @@ def _matrices():
         rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
         for n in (2, 4, 2)
     )
+
+
+@pytest.mark.parametrize("mode", ["sweep", "global", "full-update"])
+def test_peps_optimizer_gates_use_the_states_physical_indices(mode):
+    first, _, last = _matrices()
+    initial = qtn.PEPS.product_state(
+        {(0, 0): first[:, 0], (0, 1): last[:, 0]}, site_ind_id="physical{},{}",
+    )
+    before = initial.to_dense().reshape(-1)
+    opt = PepsOptimizer(initial, [(first, (0, 0))], chi=1, mode=mode,
+                        normalize_initial=False, boundary_convergence=False)
+    out = opt.run(normalize_final=False)
+    np.testing.assert_allclose(out.to_dense().reshape(-1), np.kron(first, np.eye(2)) @ before)
+    assert out.site_ind_id == initial.site_ind_id
+
+
+@pytest.mark.parametrize("which", ["upper", "lower"])
+def test_custom_pepo_indices_use_the_selected_physical_leg(which):
+    _, op, _ = _matrices()
+    initial = qtn.PEPO.rand(
+        1, 2, bond_dim=1, dtype="complex128", seed=42,
+        upper_ind_id="site{},{}_out", lower_ind_id="site{},{}_in",
+    )
+    where = ((0, 0), (0, 1))
+    dense = initial.to_dense()
+    expected = op @ dense if which == "upper" else dense @ op.T
+    result = gate(initial, op, where=where, which=which, contract=True, inplace=False)
+    np.testing.assert_allclose(result.to_dense(), expected, atol=1e-12)
+    gauges = {}
+    result = gate_simple(initial, op, where=where, which=which, gauges=gauges,
+                         renorm=False, cutoff=0., inplace=False)
+    result.gauge_simple_insert(gauges)
+    np.testing.assert_allclose(result.to_dense(), expected, atol=1e-12)
 
 
 @pytest.mark.parametrize("geometry", ["mpo", "pepo"])

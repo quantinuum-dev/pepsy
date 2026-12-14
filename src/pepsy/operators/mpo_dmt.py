@@ -337,14 +337,14 @@ def _gate_mpo_dmt_single(mpo, previous, gate, bra_gate, where):
     site, = where
     d = workspace.mpo_dimension
 
-    def ordered(operator):
+    def local_operator(operator):
         if operator is None:
             return _create_like("eye", d, workspace.cores[0])
         if tuple(operator.shape) != (d, d):
             raise ValueError(f"One-site DMT gate must have shape {(d, d)}")
-        return _transpose(operator, (1, 0))
+        return operator
 
-    transfer = _reshape(_einsum("Aa,Cc->ACac", ordered(gate), ar.do("conj", ordered(bra_gate))),
+    transfer = _reshape(_einsum("Aa,Cc->ACac", local_operator(gate), ar.do("conj", local_operator(bra_gate))),
                         (d * d, d * d))
     workspace.move_center(site)
     value = _einsum("PQ,abQ->abP", transfer, workspace.cores[site])
@@ -376,9 +376,8 @@ def _mpo_gate_transfer(gate, bra_gate, where, workspace):
             return _reshape(identity, (d,) * 4)
         if tuple(operator.shape) not in {(d * d, d * d), (d,) * 4}:
             raise ValueError(f"Two-site DMT gate must have shape {(d*d, d*d)} or {(d,) * 4}")
-        # Raw MPO payload G acts as G.T. Reorder both site axes when the
-        # support is reversed; never conjugate or transpose the bra twice.
-        tensor = _transpose(_reshape(operator, (d,) * 4), (2, 3, 0, 1))
+        # Align output and input site axes with the workspace's chain order.
+        tensor = _reshape(operator, (d,) * 4)
         return _transpose(tensor, (1, 0, 3, 2)) if where[0] > where[1] else tensor
 
     ket, bra = ordered(gate), ordered(bra_gate)

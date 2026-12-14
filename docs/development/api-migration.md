@@ -3,6 +3,22 @@
 Use the owning namespaces and canonical imports below. This does not imply
 that every optimizer mode, default, or supported Python version is unchanged.
 
+## Unreleased MPO gate convention
+
+`MpoOptimizer` now takes dense gates in Quimb's output/input order.
+Replace a previous `U.T` payload with `U` to retain the evolution
+`U @ O @ U.conj().T`. For a pair apply the same migration to both
+entries, preserving any `None`. For gate tensors exchange the input and
+output axis groups while keeping the order of sites within each group.
+Symbolic gates and Kraus events retain their existing physical action.
+Downstream adapters can detect the new convention by checking
+`MpoOptimizer.dense_gate_convention == "output-input"`. Earlier releases
+have no convention attribute.
+
+`apply_mpo_sandwich(U)` now applies `U @ rho @ U†`. To retain the earlier
+`U† @ rho @ U` action, pass the Quimb MPO
+`U.conj().partial_transpose(range(U.L))`.
+
 ## Unreleased DmtOptimizer API
 
 Use `DmtOptimizer` from `pepsy.optimizers` for repeated gate-stream fits.

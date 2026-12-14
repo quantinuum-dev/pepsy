@@ -239,9 +239,7 @@ def test_mpo_optimizer_replays_trotter_for_varied_term_layouts(case_name, mode):
     L = 4
     term_specs = _term_cases()[case_name]
     trotter, gates = _trotter_reference(L, term_specs, 0.017)
-    # MpoOptimizer's public gate convention stores Quimb gates as
-    # (output, input), and the optimizer transposes them before application.
-    optimizer_gates = [((gate.T, None), where) for gate, where in gates]
+    optimizer_gates = [((gate, None), where) for gate, where in gates]
     optimizer = MpoOptimizer(
         qtn.MPO_identity(L, dtype="complex128"),
         gates=optimizer_gates,
@@ -275,7 +273,7 @@ def test_mpo_optimizer_dmrg_replays_trotter_without_variational_drift():
     )
     optimizer = MpoOptimizer(
         qtn.MPO_identity(L, dtype="complex128"),
-        gates=[((gate.T, None), where) for gate, where in gates],
+        gates=[((gate, None), where) for gate, where in gates],
         chi=16,
         mode="dmrg",
     )
@@ -503,11 +501,9 @@ def _run_tfi_trotter(L, parameters, dt, order, *, n_substeps=1):
         stream.extend(half_step)
         stream.extend(reversed(half_step))
 
-    # MpoOptimizer accepts Quimb's gate convention (output, input) and
-    # transposes it internally before applying a ket-only gate.
     optimizer = MpoOptimizer(
         qtn.MPO_identity(L, dtype="complex128"),
-        gates=[((gate.T, None), where) for gate, where in stream],
+        gates=[((gate, None), where) for gate, where in stream],
         chi=32,
         mode="mpo",
     )
@@ -693,7 +689,7 @@ def _run_tfi_xyz_trotter(L, parameters, dt, order, *, n_substeps=1):
     # Ket-only input uses the public (output, input) gate convention.
     optimizer = MpoOptimizer(
         qtn.MPO_identity(L, dtype="complex128"),
-        gates=[((gate.T, None), where) for gate, where in stream],
+        gates=[((gate, None), where) for gate, where in stream],
         chi=8,
         mode="mpo",
     )

@@ -458,19 +458,11 @@ def test_fit_two_site_preserves_mpo_view_and_dense_readout():
     assert fit.p.max_bond() <= 2
 
 
-def test_mpo_prepare_gate_pair_uses_matrix_transpose_for_2q_quimb_gate():
-    """For rank-2 two-site gates, use direct matrix transpose on ket only."""
-    gate = qu.CNOT()
+def test_mpo_prepare_gate_pair_preserves_quimb_gate_axis_order():
+    gate = np.roll(np.eye(4), 1, axis=0)
     g_k, g_b = py.MpoOptimizer._prepare_gate_pair(gate, n_sites=2)
-
-    # Simplified branch: same rank and direct transpose.
-    assert g_k.shape == gate.shape
-    assert (g_k == gate.T).all()
+    assert g_k is gate
     assert g_b is None
-
-    # Equivalent to the previous reshape -> (2,3,0,1) mapping.
-    old_style = gate.reshape(2, 2, 2, 2).transpose(2, 3, 0, 1).reshape(4, 4)
-    assert (g_k == old_style).all()
 
 
 def test_mpo_optimizer_single_gate_defaults_to_unitary_conjugation():
@@ -571,7 +563,7 @@ def test_mpo_optimizer_accepts_bundled_gate_stream():
 
 
 def test_mpo_optimizer_compiles_and_caches_gate_stream_payloads():
-    """Ordinary gate replay should reuse the compiled transpose payload."""
+    """Ordinary gate replay should reuse the compiled physical-leg pair."""
     opt = py.MpoOptimizer(
         qtn.MPO_identity(4, dtype="complex128"),
         gates=[(qu.CNOT(), (0, 1)), (qu.CNOT(), (0, 1))],
@@ -1539,13 +1531,12 @@ def test_mpo_optimizer_svd_rejects_negative_fidelity_samples():
 
 
 def test_mpo_prepare_gate_pair_uses_explicit_bra_when_provided():
-    """When B is provided, use B† on bra indices."""
     g = qu.CNOT()
-    b = np.array([[1.0, 0.0], [0.0, 1.0j]], dtype=np.complex128)
+    b = np.roll(np.diag([1.0, 1.0j, 1.0, -1.0j]), 1, axis=0)
     g_k, g_b = py.MpoOptimizer._prepare_gate_pair(g, n_sites=2, bra_gate=b)
 
-    assert (g_k == g.T).all()
-    assert (g_b == b.conj().T).all()
+    assert g_k is g
+    np.testing.assert_array_equal(g_b, b.conj())
 
 
 def test_mpo_optimizer_accepts_three_tuple_gate_spec():
@@ -1608,31 +1599,35 @@ def test_mpo_optimizer_mpo_mode_smoke():
     assert out.max_bond() <= 8
 
 
-def test_mpo_optimizer_mpo_mode_supports_three_site_gate():
+@pytest.mark.parametrize("mode", ["direct", "zipup"])
+@pytest.mark.parametrize("scale", [1.0, 0.7])
+def test_mpo_optimizer_mpo_mode_supports_three_site_gate(mode, scale):
     """MPO mode should accept a non-contiguous three-site gate support."""
     scipy_linalg = pytest.importorskip("scipy.linalg")
     x = np.array([[0.0, 1.0], [1.0, 0.0]])
     y = np.array([[0.0, -1.0j], [1.0j, 0.0]])
     z = np.diag([1.0, -1.0])
     local_xyz = np.kron(np.kron(x, y), z)
-    gate = scipy_linalg.expm(-1j * 0.03 * local_xyz)
+    gate = scale * scipy_linalg.expm(-1j * 0.03 * local_xyz)
     mpo0 = qtn.MPO_identity(4, dtype="complex128")
+    where = (3, 0, 1)
 
     opt = py.MpoOptimizer(
         mpo0.copy(),
-        gates=[((gate.T, None), (0, 1, 3))],
+        gates=[((gate.reshape((2,) * 6), None), where)],
         chi=16,
-        mode="mpo",
+        mode=mode,
     )
     out = opt.run(progbar=False, cutoff=0.0, fidelity_samples=0)
 
     assert out.L == 4
     assert out.max_bond() <= 16
-    assert not np.allclose(out.to_dense(), mpo0.to_dense())
+    expected = _embed_gate_operator(gate, 4, where)
+    np.testing.assert_allclose(out.to_dense(), expected, atol=1e-12)
 
 
-def _embed_two_site_operator(operator, length, where):
-    """Embed a two-site operator while preserving the MPO site ordering."""
+def _embed_gate_operator(operator, length, where):
+    """Embed a gate while preserving the MPO site ordering."""
     where = tuple(where)
     rest = [site for site in range(length) if site not in where]
     embedded = np.zeros((2**length, 2**length), dtype=complex)
@@ -1665,7 +1660,7 @@ def test_mpo_mode_complex_gate_matches_dmrg2(where):
     random_matrix = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
     gate = np.linalg.qr(random_matrix)[0]
 
-    effective_gate = _embed_two_site_operator(gate.T, length, where)
+    effective_gate = _embed_gate_operator(gate, length, where)
     expected = (
         effective_gate
         @ initial.to_dense()
@@ -1699,7 +1694,7 @@ def test_mpo_mode_complex_gate_pair_sides_match_dense_action():
     rng = np.random.default_rng(20260818)
     random_matrix = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
     gate = np.linalg.qr(random_matrix)[0]
-    effective_gate = _embed_two_site_operator(gate.T, length, where)
+    effective_gate = _embed_gate_operator(gate, length, where)
     initial_dense = initial.to_dense()
 
     ket_out = py.MpoOptimizer(
@@ -1719,8 +1714,8 @@ def test_mpo_mode_complex_gate_pair_sides_match_dense_action():
     )
 
 
-def test_mpo_mode_bare_two_site_gate_uses_native_dagger_sandwich(monkeypatch):
-    """The direct MPO path uses Quimb's dagger-aware auto-swap method."""
+def test_mpo_mode_bare_two_site_gate_uses_native_sandwich(monkeypatch):
+    """The direct path passes the original matrix to Quimb's forward sandwich."""
     if not hasattr(qtn.MatrixProductOperator, "gate_sandwich_with_auto_swap"):
         pytest.skip("Quimb does not provide the MPO gate sandwich")
     calls = []
@@ -1735,18 +1730,24 @@ def test_mpo_mode_bare_two_site_gate_uses_native_dagger_sandwich(monkeypatch):
         "gate_sandwich_with_auto_swap",
         recording_gate_sandwich,
     )
+    initial = qtn.MPO_rand(4, bond_dim=2, dtype="complex128", seed=573)
+    gate = np.roll(np.diag([1.0, 1.0j, 1.0, -1.0j]), 1, axis=0)
+    where = (3, 0)
     opt = py.MpoOptimizer(
-        qtn.MPO_identity(4, dtype="complex128"),
-        gates=[(qu.CNOT(), (0, 3))],
-        chi=8,
+        initial,
+        gates=[(gate, where)],
+        chi=16,
         mode="mpo",
     )
-    opt.run(progbar=False, cutoff=0.0, fidelity_samples=0)
+    result = opt.run(progbar=False, cutoff=0.0, fidelity_samples=0)
 
     assert len(calls) == 1
-    assert calls[0][0][1] == (0, 3)
-    assert calls[0][1]["dagger"] is True
+    np.testing.assert_array_equal(calls[0][0][0], gate)
+    assert calls[0][0][1] == where
+    assert calls[0][1]["dagger"] is False
     assert calls[0][1]["swap_back"] is True
+    full = _embed_gate_operator(gate, 4, where)
+    np.testing.assert_allclose(result.to_dense(), full @ initial.to_dense() @ full.conj().T, atol=1e-12)
 
 
 def test_mpo_mode_multisite_compression_records_local_fidelity():

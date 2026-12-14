@@ -6,6 +6,12 @@ density-operator action $\rho \mapsto G\rho G^\dagger$; the input PEPO is
 copied. Calling `run()` again replays the same stream on the current output.
 The first implementation accepts dense arrays; Symmray PEPOs are rejected.
 
+Pass `G` in Quimb's output/input axis order, with each group following
+`where`. The action matches a bare gate in `MpoOptimizer`. To assemble
+the same target with the one-sided `PepsOptimizer` interface, supply `G`
+on the upper leg and `G.conj()` on the lower leg.
+[PEPS optimizer leg conventions](peps.md#native-pepo-full-update).
+
 ```python
 from pepsy.optimizers import PepoOptimizer
 

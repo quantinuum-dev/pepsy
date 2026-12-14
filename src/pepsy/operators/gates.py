@@ -1799,9 +1799,9 @@ def gate(tn, gates, where=None, which=None, dagger=False, transpose=False, **kwa
         - 3D: ``(i, j, k)``, ``((i, j, k),)``, ``((...), (...))``
         - explicit physical index names: ``"k3"`` or ``("b0", "b1")``
     which : {"upper", "lower"} | None, optional
-        Convenience selector for operator-like TNs. ``"upper"`` maps numeric
-        coordinates to ``k...`` physical indices and ``"lower"`` maps them to
-        ``b...`` indices. Bundled stream entries may override this with
+        Select the live upper or lower physical indices of an operator.
+        A gate ``G`` on the lower indices implements right multiplication
+        by ``G.T``. Bundled stream entries may override the selector with
         ``(gate, where, which)``. Explicit ``ind_id`` still wins for entries
         without their own ``which`` value.
     **kwargs
@@ -1912,9 +1912,9 @@ def gate(tn, gates, where=None, which=None, dagger=False, transpose=False, **kwa
             opts_local = dict(opts)
             opts_local.setdefault("contract", "split-gate")
             if which_payload is not None:
-                opts_local["ind_id"] = _ind_id_from_which(which_payload, 1)
+                opts_local["ind_id"] = _operator_ind_id(tn_work, which_payload, 1)
             elif (which_default is not None) and ("ind_id" not in opts_local):
-                opts_local["ind_id"] = _ind_id_from_which(which_default, 1)
+                opts_local["ind_id"] = _operator_ind_id(tn_work, which_default, 1)
             where_norm = _normalize_where_arg_1d(where_payload)
             if len(where_norm) == 1 and not isinstance(opts_local.get("contract"), bool):
                 opts_local["contract"] = True
@@ -1948,9 +1948,9 @@ def gate(tn, gates, where=None, which=None, dagger=False, transpose=False, **kwa
             opts_local = dict(opts)
             opts_local.setdefault("contract", "reduce-split")
             if which_payload is not None:
-                opts_local["ind_id"] = _ind_id_from_which(which_payload, 2)
+                opts_local["ind_id"] = _operator_ind_id(tn_work, which_payload, 2)
             elif (which_default is not None) and ("ind_id" not in opts_local):
-                opts_local["ind_id"] = _ind_id_from_which(which_default, 2)
+                opts_local["ind_id"] = _operator_ind_id(tn_work, which_default, 2)
             where_norm = _normalize_where_arg_2d(where_payload)
             if len(where_norm) == 1 and not isinstance(opts_local.get("contract"), bool):
                 opts_local["contract"] = True
@@ -1966,9 +1966,9 @@ def gate(tn, gates, where=None, which=None, dagger=False, transpose=False, **kwa
             opts_local = dict(opts)
             opts_local.setdefault("contract", "reduce-split")
             if which_payload is not None:
-                opts_local["ind_id"] = _ind_id_from_which(which_payload, 3)
+                opts_local["ind_id"] = _operator_ind_id(tn_work, which_payload, 3)
             elif (which_default is not None) and ("ind_id" not in opts_local):
-                opts_local["ind_id"] = _ind_id_from_which(which_default, 3)
+                opts_local["ind_id"] = _operator_ind_id(tn_work, which_default, 3)
             where_norm = _normalize_where_arg_3d(where_payload)
             if len(where_norm) == 1 and not isinstance(opts_local.get("contract"), bool):
                 opts_local["contract"] = True
@@ -3940,7 +3940,7 @@ def _apply_gate_1d(
     gate,
     where,
     ind_id="k{}",
-    site_tags="I{}",
+    site_tags=None,
     cutoff=1.e-12,
     contract="split-gate",
     inplace=True,
@@ -3961,6 +3961,8 @@ def _apply_gate_1d(
 ):
     """Apply a single normalized 1D gate on one or two sites."""
 
+    if site_tags is None:
+        site_tags = getattr(tn, "site_tag_id", "I{}")
     G_apply = gate
     split_opts = _local_split_opts(max_bond)
     transform_opts = {}
@@ -4130,8 +4132,8 @@ def gate_with_submpo(
     """Apply a sub-MPO to the upper (ket) or lower (bra) layer of an MPS/MPO.
 
     The gate region is canonicalized, the sub-MPO is lazily absorbed, the
-    affected region is compressed via ``tensor_network_1d_compress``, and the
-    physical indices are re-mapped back to their canonical names.
+    affected region is compressed via ``tensor_network_1d_compress``.
+    Quimb preserves the target's physical index names.
 
     Parameters
     ----------
@@ -4162,10 +4164,9 @@ def gate_with_submpo(
         Projector mode uses paired-factor derivatives throughout dense direct
         replay. It removes numerical nulls and requires a locally fixed rank
         and resolved kept/discarded gap. Other backends/methods are rejected.
-    ind_id_k : str, default="k{}"
-        Format string for ket-family physical index names.
-    ind_id_b : str, default="b{}"
-        Format string for bra-family physical index names.
+    ind_id_k, ind_id_b : str, optional
+        Compatibility arguments. The target MPO supplies its physical
+        index names.
     **compress_opts :
         Additional options forwarded to ``tensor_network_1d_compress``.
 
@@ -4190,6 +4191,8 @@ def gate_with_submpo(
         compress_opts = compression_options(compress_opts, split_method)
 
     p = p if inplace else p.copy()
+    if where is None:
+        where = tuple(submpo.gen_sites_present())
     si, sf = min(where), max(where)
 
     # make the region canonical
@@ -4200,15 +4203,27 @@ def gate_with_submpo(
 
     # Quimb's lazy method's inplace flag refers to the target, not submpo.
     # Always absorb into our already selected working target.
-    submpo_work = submpo if inplace_mpo else submpo.copy()
+    if submpo.site_tag_id != p.site_tag_id:
+        submpo_work = submpo.retag_all(p.site_tag_id)
+    else:
+        submpo_work = submpo if inplace_mpo else submpo.copy()
     if which_norm == "upper":
         p.gate_upper_with_op_lazy_(submpo_work, transpose=transpose)
-        ind_id = ind_id_k
-        other_prefix = ind_id_b.replace("{}", "").rstrip("{}")
+        acted_ind, spectator_ind = p.upper_ind, p.lower_ind
     else:
         p.gate_lower_with_op_lazy_(submpo_work, transpose=transpose)
-        ind_id = ind_id_b
-        other_prefix = ind_id_k.replace("{}", "").rstrip("{}")
+        acted_ind, spectator_ind = p.lower_ind, p.upper_ind
+
+    # Lazy application reindexes the whole acted family. A sparse sub-MPO
+    # supplies new outer legs only at the sites it contains.
+    untouched = set(p.gen_sites_present()).difference(submpo_work.gen_sites_present())
+    if untouched:
+        outer = set(p.outer_inds())
+        restore = {}
+        for site in untouched:
+            (leg,) = outer.intersection(p[site].inds).difference((spectator_ind(site),))
+            restore[leg] = acted_ind(site)
+        p.reindex_(restore)
 
     # split off and compress the affected region
     sub_site_tags = [p.site_tag(s) for s in range(si, sf + 1)]
@@ -4286,16 +4301,7 @@ def gate_with_submpo(
         else:
             info["cur_orthog"] = (si, si)
 
-    # recombine and remap physical indices back to canonical names
     p |= subpsi
-    outer_inds = set(p.outer_inds())
-    mapping = {
-        ind: _format_ind_id(ind_id, i)
-        for i in range(p.L)
-        for ind in p[f"I{i}"].inds
-        if ind in outer_inds and not ind.startswith(other_prefix)
-    }
-    p.reindex_(mapping)
     return p
 
 
@@ -4352,7 +4358,7 @@ def gate_nonlocal_opt(
         Site indices the gate acts on.
     dims : tuple[int] | None, optional
         Physical dimensions for each site in ``where``.  Inferred from ``p``
-        when ``None``.
+        on the selected layer when ``None``.
     which : {"upper", "lower"}, default="upper"
         Which layer to apply the gate to — consistent with quimb's
         ``gate_upper`` / ``gate_lower`` naming.
@@ -4364,10 +4370,9 @@ def gate_nonlocal_opt(
         If provided, ``cur_orthog`` is written back after compression.
     inplace : bool, default=False
         Whether to modify ``p`` in place.
-    ind_id_k : str, default="k{}"
-        Format string for ket-family physical index names.
-    ind_id_b : str, default="b{}"
-        Format string for bra-family physical index names.
+    ind_id_k, ind_id_b : str, optional
+        Compatibility arguments. The target MPO supplies its physical
+        index names.
     **compress_opts :
         Additional options forwarded to ``tensor_network_1d_compress``
         (e.g. ``max_bond``, ``cutoff``, ``cutoff_mode``).
@@ -4385,8 +4390,11 @@ def gate_nonlocal_opt(
     p : qtn.MatrixProductOperator
         The updated MPO after gate application and compression.
     """
+    which = str(which).strip().lower()
+    if which not in ("upper", "lower"):
+        raise ValueError("which must be 'upper' or 'lower' (case-insensitive).")
     if dims is None:
-        dims = tuple(p.phys_dim(i) for i in where)
+        dims = tuple(p.phys_dim(i, which=which) for i in where)
     split_opts = {} if gate_cutoff is None else {"cutoff": gate_cutoff}
     if mpo_factorization == "projector":
         from ._mpo_factorization import projector_method
@@ -4394,7 +4402,9 @@ def gate_nonlocal_opt(
         split_opts = {"method": projector_method(p, method), "cutoff": 0.0}
     elif mpo_factorization != "qr":
         raise ValueError("mpo_factorization must be 'qr' or 'projector'")
-    submpo = qtn.MatrixProductOperator.from_dense(G, dims=dims, sites=where, L=p.L, **split_opts)
+    submpo = qtn.MatrixProductOperator.from_dense(
+        G, dims=dims, sites=where, L=p.L, site_tag_id=p.site_tag_id, **split_opts,
+    )
     return gate_with_submpo(
         p,
         submpo,

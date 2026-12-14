@@ -161,7 +161,7 @@ def test_routed_nonunitary_target_keeps_absolute_scale_for_optional_checks(polic
     gates = [(gate(12), (1, 2)), (nonunitary, (4, 0))]
     expected = dense(initial)
     for g, where in gates:
-        full = embed(g.T, where, 5)
+        full = embed(g, where, 5)
         expected = full @ expected @ full.conj().T
     opt = MpoOptimizer(initial, gates, chi=64, mode="dmt", contraction_opt="greedy")
     result = opt.run(cutoff=0., dmt_preservation_check=policy,

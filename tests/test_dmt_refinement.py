@@ -297,7 +297,7 @@ def test_optimizer_replay_and_persistent_pauli_driver():
     def check(candidate):
         nonlocal reference
         payload, where = queue[len(checked)]
-        full = embed(payload.T, where, 6)
+        full = embed(payload, where, 6)
         target = full @ reference @ full.conj().T
         reference = dense(candidate)
         for i in range(4):

@@ -1084,6 +1084,9 @@ for profiling. Inner slice timers remain unsynchronized host wall times and
 are explicitly marked as such. Timing off adds no accelerator barriers and
 does not enable extra contractions or alter optimization settings.
 
+For PEPS states, gate replay uses the state's declared physical index
+format unless `gate_kwargs` explicitly supplies another format.
+
 ### Native PEPO full update
 
 Pass a native PEPO as `state`. Its two physical legs, operator class, backend,
@@ -1121,10 +1124,13 @@ refinement reinitializes the SU representation. Pair reports expose
 It is separate from `fit_init_strategy`, which initializes boundary MPS fits.
 
 For unitary `G`, this applies ${\color{blue}O\mapsto GOG^\dagger}$ on the
-selected sites. The existing physical-leg convention applies gates as supplied:
-upper gives $GO$, lower gives $OG^T$. Supply `G.T` on the lower legs for $OG$.
-One-site gates, mixed streams and custom upper/lower index formats follow the
-same rules; input order is preserved across selector barriers.
+selected sites. A raw one-sided gate contracts its input axes with the
+selected physical legs in Quimb order. An upper `U` gives $UO$.
+A lower `Y.conj()` gives $OY^\dagger$. For right multiplication by
+`Y` itself, exchange its output and input axis groups before passing it
+as a lower gate. For a matrix this is `Y.T`.
+One-site gates and mixed streams follow the same rules with custom
+physical-index formats. Input order is preserved across selector barriers.
 
 The shared QR/LQ reduction keeps only the acted operator leg in the reduced
 factors for one-sided gates. The untouched physical leg stays on Q and is

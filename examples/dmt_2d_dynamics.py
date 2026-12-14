@@ -227,7 +227,7 @@ def native_state(state, backend):
 
 def trajectory(model, references, *, method, chi, steps, dt, backend="numpy", fit_sweeps=4,
                progress=False):
-    queue = [(u.T, sites) for u, sites in model["gates"]]
+    queue = [(u, sites) for u, sites in model["gates"]]
     if backend == "torch":
         import torch
         queue = [(torch.tensor(u, dtype=torch.complex128), sites) for u, sites in queue]

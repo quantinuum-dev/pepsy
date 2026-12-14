@@ -1110,7 +1110,8 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
                                                opts=dict(opts), inplace=True)
             return state
         which_local = self.which if which is None else which
-        if (getattr(self, '_active_full_update', False) and _is_operator_tensor_network(state)
+        is_operator = _is_operator_tensor_network(state)
+        if (getattr(self, '_active_full_update', False) and is_operator
                 and not _is_explicit_index_where(where)):
             # Use live PEPO leg names, including for one-site gates and exact
             # refinement targets. The generic gate helper's k/b defaults
@@ -1130,6 +1131,10 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
             bond_dim = opts.pop("bond_dim", None)
             if opts.get("max_bond") is None and bond_dim is not None:
                 opts["max_bond"] = bond_dim
+        elif not is_operator and opts.get("ind_id") is None:
+            physical_id = getattr(state, "site_ind_id", None)
+            if physical_id is not None:
+                opts = {**opts, "ind_id": physical_id}
         return apply_gate(
             state,
             gate_payload,
@@ -3106,6 +3111,11 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
         # and global cleanup must receive concrete numerical policies.
         if step_callback is not None and not callable(step_callback):
             raise TypeError("step_callback must be callable or None")
+        sample = next(iter(self.state), None)
+        if sample is not None and ar.infer_backend(sample.data) == "cupy":
+            from ...backends.config import _patch_unhashable_device_namespace_key
+
+            _patch_unhashable_device_namespace_key()
         cutoff = _resolve_gate_cutoff(self.state, cutoff)
         cutoff_mode = _resolve_gate_cutoff_mode(cutoff_mode)
         infidelity_tol = self._resolve_infidelity_tol(infidelity_tol)

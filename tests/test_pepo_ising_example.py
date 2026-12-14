@@ -28,7 +28,7 @@ def test_tfim_example_single_gate_readouts_match_vector_reference():
     pepo = PepoOptimizer(qtn.PEPO_product_operator([[local] * 5 for _ in range(4)]),
                          [(gate, pair)], chi=4, mode="dmt", regions=[region], boundary_chi=8).run()
     mpo = MpoOptimizer(qtn.MPO_product_operator([local] * 20),
-                       [(gate.T, tuple(index[s] for s in pair))], chi=32, mode="dmt",
+                       [(gate, tuple(index[s] for s in pair))], chi=32, mode="dmt",
                        contraction_opt="greedy").run(
                            cutoff=0., dmt_regions=[tuple(sorted(index[s] for s in region))],
                            fidelity_samples=0)

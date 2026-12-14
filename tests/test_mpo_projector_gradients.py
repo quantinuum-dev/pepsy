@@ -45,7 +45,7 @@ def test_layer_replay_preserves_dense_values_and_gradients(cap, device):
     value, actual, g = evaluate(x)
     grad, = torch.autograd.grad(value, x, retain_graph=True)
     if cap == 4:
-        expected = embed(g, (0, 2)).T @ embed(g, (0, 1)).T @ dense @ embed(g, (1, 2)).conj()
+        expected = embed(g, (0, 2)) @ embed(g, (0, 1)) @ dense @ embed(g, (1, 2)).mH
         torch.testing.assert_close(actual, expected, atol=2e-11, rtol=2e-11)
         exact, = torch.autograd.grad((weight.conj() * expected).real.sum(), x)
         torch.testing.assert_close(grad, exact, atol=2e-9, rtol=2e-9)

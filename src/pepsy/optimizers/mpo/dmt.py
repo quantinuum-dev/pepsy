@@ -201,7 +201,7 @@ def compress_current(opt, *, variant, regions, return_report, **options):
 
 
 def sandwich_current(opt, operator, *, variant, regions, return_report, **options):
-    """Materialize the complete U† rho U target before any protected split."""
+    """Materialize the complete U rho U† target before any protected split."""
     regions = validate_state(opt, regions, variant)
     if not isinstance(operator, MatrixProductOperator):
         raise TypeError("DMT requires U to be a Quimb MatrixProductOperator.")
@@ -233,8 +233,7 @@ def sandwich_current(opt, operator, *, variant, regions, return_report, **option
     arrays = _promote(candidate, tuple(tensor.data for tensor in gate_tensors))
     for tensor, data in zip(gate_tensors, arrays):
         tensor.modify(data=data)
-    candidate.gate_upper_with_op_lazy_(gate.conj(), transpose=True)
-    candidate.gate_lower_with_op_lazy_(gate)
+    candidate.gate_sandwich_with_op_lazy_(gate)
     for tag in candidate.site_tags:
         candidate.contract_tags_(tag, optimize=opt.contraction_opt)
     candidate.fuse_multibonds_()

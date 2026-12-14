@@ -53,7 +53,7 @@ def benchmark(n=16, chi=32, repeats=5, seed=217):
         expected.append(rho)
     runs = []
     for update in ("full", "canonical"):
-        opt = MpoOptimizer(initial, [(g.T, (j,)) for j, g in enumerate(gates)],
+        opt = MpoOptimizer(initial, [(g, (j,)) for j, g in enumerate(gates)],
                            chi=chi, mode="dmt", contraction_opt="greedy")
         opt.compress_dmt(cutoff=0., check_regions=False)
         info = opt.info_c

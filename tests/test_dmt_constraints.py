@@ -180,7 +180,7 @@ def test_2d_fixed_small_cap_replay_records_every_gate_error():
     def check(candidate):
         nonlocal reference
         payload,where = queue[len(errors)]
-        full = embed(payload.T,where,6)
+        full = embed(payload,where,6)
         target = full@reference@full.conj().T
         actual = dense(candidate)
         error = max(np.linalg.norm(marginal(actual,6,r)-marginal(target,6,r)) /

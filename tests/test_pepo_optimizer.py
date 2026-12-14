@@ -9,7 +9,10 @@ from pepsy.optimizers import PepoOptimizer
 
 @pytest.mark.parametrize("mode", ["svd", "simple-update", "full-update"])
 def test_complex_sandwich_and_replay(mode):
-    state = qtn.PEPO.rand(2, 2, bond_dim=1, phys_dim=2, dtype="complex128", seed=17)
+    state = qtn.PEPO.rand(
+        2, 2, bond_dim=1, phys_dim=2, dtype="complex128", seed=17,
+        site_tag_id="P{},{}", upper_ind_id="site{},{}_out", lower_ind_id="site{},{}_in",
+    )
     rng = np.random.default_rng(14)
     g = np.linalg.qr(rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))[0]
     where = ((0, 0), (0, 1))
@@ -31,7 +34,10 @@ def test_complex_sandwich_and_replay(mode):
 
 
 def test_dmt_exact_target_all_l_shapes():
-    state = qtn.PEPO.rand(2, 2, bond_dim=1, phys_dim=2, dtype="complex128", seed=1)
+    state = qtn.PEPO.rand(
+        2, 2, bond_dim=1, phys_dim=2, dtype="complex128", seed=1,
+        site_tag_id="P{},{}", upper_ind_id="site{},{}_out", lower_ind_id="site{},{}_in",
+    )
     rng = np.random.default_rng(12)
     g = np.linalg.qr(rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))[0]
     u = np.kron(g, np.eye(4))

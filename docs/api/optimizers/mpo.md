@@ -57,8 +57,7 @@ rho = qtn.MPO_product_operator([np.array([[.65, .1], [.1, .35]])] * 9)
 X = np.array([[0., 1.], [1., 0.]])
 Z = np.diag([1., -1.])
 U = expm(-.05j * (np.kron(Z, Z) + .3 * np.kron(X, np.eye(2))))
-# Existing MPO payload convention: U.T gives the physical action U rho U†.
-gates = [(U.T, (sites[a], sites[b])) for a, b in lattice.edges]
+gates = [(U, (sites[a], sites[b])) for a, b in lattice.edges]
 opt = MpoOptimizer(rho, gates, chi=40, mode="dmt", contraction_opt="greedy")
 regions = opt.dmt_lattice_regions(mapper, kind="l_shapes", periodic=periodic)
 settings = dict(dmt_regions=regions, dmt_measure_errors=True)
@@ -246,7 +245,7 @@ rho, report = opt.apply_mpo_sandwich(U, regions=regions, return_report=True)
 
 Pass a full open-boundary Quimb MPO `U` in the same storage order, with
 matching physical dimensions, backend, and device. Quimb attaches the two
-operator layers and contracts each site to form $U^\dagger\rho U$ exactly.
+operator layers and contracts each site to form $U\rho U^\dagger$ exactly.
 Thin QR/LQ sets the center at site zero before the protected sweep visits
 every bond. The transient bond sizes can reach the input density bond times
 the square of the corresponding bond of `U`.
@@ -354,7 +353,7 @@ Select `"dmrg"` or a named DMRG mode explicitly for variational fitting.
 For dense MPOs, `mode="direct"` accepts one- or multi-site dense gates, including
 non-contiguous supports such as `(0, 1, 3)`. The gate matrix has dimension
 `2**len(where)` by `2**len(where)` for qubit sites. Bare/default two-site gates
-use Quimb's native `gate_sandwich_with_auto_swap(..., dagger=True)` route,
+use Quimb's native `gate_sandwich_with_auto_swap` route when available,
 including automatic swaps for non-local supports. Explicit ket/bra pairs and
 multi-site gates retain the dedicated layer-compression path. `mode="svd"`
 and `mode="dmrg"` retain their one-/two-site replay contracts. Native Symmray
@@ -452,24 +451,27 @@ optimizer does not require a dense conversion of the input MPO.
 
 <a id="gate-conventions"></a>
 
-For dense Quimb gate payloads, the public MPO convention is output/input
-ordering. Internally the effective ket operator is therefore `G.T`. The exact
-dense mappings are:
+Pass dense gates in Quimb's output/input order. For a gate tensor, list
+the output axes in the order of `where`, followed by the input axes in the
+same order. The upper leg is the ket (row) and the lower leg is the bra
+(column) in every replay mode, including DMT.
+The optimizer takes its physical-index and site-tag formats from the supplied
+MPO. For one-sided replay on a rectangular MPO, size the gate using the
+physical dimensions of the selected leg. DMT requires square local operators
+with uniform dimensions.
 
 ```text
-G                 -> G.T @ O @ G.conj()
-(G, None)         -> G.T @ O
-(None, B)         -> O @ B.conj()
-(G, B)            -> G.T @ O @ B.conj()
+U                 -> U @ O @ U.conj().T
+(U, None)         -> U @ O
+(None, Y)         -> O @ Y.conj().T
+(U, Y)            -> U @ O @ Y.conj().T
 ```
 
-Thus the bare entry is the API shorthand for unitary conjugation, but it is
-not the same raw-array convention as `MpsOptimizer`. To apply a standard
-linear-algebra operator `A` as `A @ O @ A†`, pass `A.T` as the MPO gate. To
-apply `A† @ O @ A`, pass `A.conj()`. Native Symmray gates carry their own
-graded metadata and follow the native block-aware path rather than this dense
-transpose rule. `MpoChannelEvent` uses the explicit standard mapping
-`sum_a w_a K_a @ O @ K_a†`.
+Pass `Y` as the second entry. The optimizer applies its adjoint on the
+right. To apply `U† @ O @ U`, queue the adjoint of `U` as a bare entry.
+Native Symmray replay preserves graded metadata. `MpoChannelEvent`
+uses the weighted Kraus sum `sum_a w_a K_a @ O @ K_a†`.
+[Migration from transposed dense payloads](../../development/api-migration.md#unreleased-mpo-gate-convention).
 
 Backend conversion is explicit and state-derived, matching the MPS helper:
 
@@ -649,8 +651,8 @@ compression policy.
 
 Gate streams are compiled once at construction and queue updates. The
 immutable plan is inspectable with `opt.compile_gate_stream()` and includes
-event type, arity, support span, and prepared-payload cache size. Dense gate
-transposes are cached by stream source identity and can be released with
+event type, arity, support span, and prepared-payload cache size. Prepared
+dense gate pairs are cached by stream source identity and can be released with
 `opt.clear_gate_cache()`; state-dependent native gate adaptation remains
 uncached so charge and layout metadata are always taken from the live MPO.
 

@@ -58,9 +58,9 @@ buffer writes require `sync_canonicalization()` before replay. Keep
 protected SVD, not variational DMRG. See the
 [cache record](../../../../docs/development/notes/2026-11-19-dmt-canonical-cache.md).
 
-Ordinary MPO payloads follow the optimizer's transposed-gate convention:
-use `U.T` for physical ket action `U`. Verify nonunitary target scale and
-support order, not just trace-one unitary examples.
+Ordinary MPO payloads follow Quimb's output/input order. Pass `(U, Y)`
+for the physical action `U @ O @ Y†`. Verify nonunitary target scale
+and support order with complex nonsymmetric gates.
 
 Keep canonical metadata ownership consistent: `PauliMPO`, `PauliDMT` and
 `MpoOptimizer` each own a stable `info_c` dictionary; copies/snapshots never

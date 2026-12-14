@@ -8,6 +8,13 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **MPO replay:** dense gate pairs `(U, Y)` apply `U @ O @ Y†` in every
+  mode. A bare `U` applies `U @ O @ U†`. The full-MPO DMT sandwich now
+  uses the same direction. Sub-MPO compression preserves custom physical
+  indices and site tags, handles lower gates on rectangular MPOs, and
+  computes norms for gates acting on more than two sites.
+  [Migration guide](docs/development/api-migration.md#unreleased-mpo-gate-convention).
+
 - **DMT planning:** reuse protected physical strings across sweeps with fixed
   region geometry.
 

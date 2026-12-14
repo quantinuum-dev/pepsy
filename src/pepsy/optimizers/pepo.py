@@ -8,7 +8,7 @@ import autoray as ar
 
 from ..operators.gates import gate_simple
 from ..backends import infer_backend_converter_from_sample
-from ..backends.config import _patch_backend_string_namespace_key
+from ..backends.config import _patch_backend_string_namespace_key, _patch_unhashable_device_namespace_key
 from .peps import PepsOptimizer
 from .sweep.environments import uses_symmray_arrays
 
@@ -144,7 +144,10 @@ class PepoOptimizer:
         self._records = []
         if not entries:
             return self.state
-        convert = infer_backend_converter_from_sample(next(iter(self.state)).data)
+        sample = next(iter(self.state)).data
+        if ar.infer_backend(sample) == "cupy":
+            _patch_unhashable_device_namespace_key()
+        convert = infer_backend_converter_from_sample(sample)
         entries = [(convert(g), sites) for g, sites in entries]
         if self.mode == "dmt":
             from ._pepo_dmt import RegionalMapCache, compress_pair, l_regions

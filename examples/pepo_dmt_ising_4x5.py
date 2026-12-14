@@ -142,7 +142,7 @@ def main():
     _, index = OneDMap(*shape, mode="snake-row-major").build()
     hard_regions = regions if args.all_l else [protected]
     mpo_regions = [tuple(sorted(index[s] for s in region)) for region in hard_regions]
-    mpo_gates = [(g.T, tuple(index[s] for s in sites)) for g, sites in gates]
+    mpo_gates = [(g, tuple(index[s] for s in sites)) for g, sites in gates]
 
     start = time.perf_counter()
     vector = np.full(2 ** n, 2 ** (-n / 2), dtype=complex)

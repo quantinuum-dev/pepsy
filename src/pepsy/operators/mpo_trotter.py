@@ -377,7 +377,7 @@ def exp_trotter(
     gate_entries = [
         (
             (
-                ar.do("transpose", trotter_gate.U, (1, 0)),
+                trotter_gate.U,
                 None,
             ),
             tuple(int(site) for site in trotter_gate.where),
@@ -389,12 +389,7 @@ def exp_trotter(
         step=step,
         phys_dim=basis.phys_dim,
     )
-    gate_entries.extend(
-        (
-            ((ar.do("transpose", gate, (1, 0)), None), where)
-            for gate, where in isolated_entries
-        )
-    )
+    gate_entries.extend(((gate, None), where) for gate, where in isolated_entries)
 
     if optimizer_kwargs is None:
         optimizer_kwargs = {}

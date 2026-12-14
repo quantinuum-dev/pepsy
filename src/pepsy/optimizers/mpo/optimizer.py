@@ -11,14 +11,13 @@ specifies what acts on the ket and bra legs:
 * ``(None, B)``                  → apply ``B†`` on bra only;
 * ``(G, B)``                     → apply ``G`` on ket and ``B†`` on bra.
 
-Raw dense payloads follow the existing tensor-index orientation: the four
-actions above are respectively ``G.T @ O @ G.conj()``, ``G.T @ O``,
-``O @ B.conj()``, and ``G.T @ O @ B.conj()``. To evolve by a conventional
-matrix ``A O A†``, supply ``A.T``. Channel events instead accept standard
-Kraus matrices and deterministically form ``sum K O K†``.
+Dense payloads have output axes followed by input axes, in the order of
+``where``. The upper (ket) leg is the row index of ``O``, and the lower
+(bra) leg is the column index. A pair ``(U, Y)`` forms ``U @ O @ Y†`` in
+every mode. Channel events deterministically form ``sum K O K†``.
 
-Three execution backends are supported, all returning the same kind of MPO
-but differing in *how* local gate updates are compressed back to bond ``chi``:
+The replay modes return an MPO and select how each update is compressed
+to bond dimension ``chi``.
 
 * ``mode="dmrg"`` — fit a target MPO with :class:`pepsy.fitting.local.FIT`
   inside a local window ``[xmin, xmax]``; supports batching consecutive
@@ -298,10 +297,8 @@ def _normalize_gate_queue(gates, *, backend_sample=None):
         convert = infer_backend_converter_from_sample(backend_sample)
 
         def mpo_gate(matrix):
-            # The shared symbolic resolver yields the physical operator U,
-            # whereas an MPO matrix payload represents U.T.
             dimension = math.isqrt(matrix.size)
-            matrix = matrix.reshape(dimension, dimension).T
+            matrix = matrix.reshape(dimension, dimension)
             return matrix if convert is None else convert(matrix)
 
         resolved = []
@@ -394,6 +391,9 @@ class MpoOptimizer:
         * ``(None, B)``    → apply ``B†`` on bra only;
         * ``(G, B)``       → apply ``G`` on ket and ``B†`` on bra.
 
+        Dense gates have output axes followed by input axes, both in the
+        order given by ``where``.
+
         A :class:`MpoChannelEvent` is also accepted as a stream entry. It
         applies a deterministic weighted Kraus sum and records trace-
         preservation diagnostics separately from Hilbert-Schmidt norm
@@ -412,10 +412,10 @@ class MpoOptimizer:
         their one- and two-site update paths.
         ``"dmt"`` applies dense one-/two-site gates without truncation and
         compresses each target while protecting selected reduced operators.
-    ind_id_k : str, default="k{}"
-        Site-index format string for the ket physical leg family.
-    ind_id_b : str, default="b{}"
-        Site-index format string for the bra physical leg family.
+    ind_id_k : str, optional
+        Format of the ket indices. Defaults to the input MPO's upper format.
+    ind_id_b : str, optional
+        Format of the bra indices. Defaults to the input MPO's lower format.
     contraction_opt : object | None, optional
         Contraction path optimizer keyword used by :func:`tn_norm` and
         :class:`pepsy.fitting.local.FIT`.  Defaults to ``"auto-hq"``.
@@ -425,6 +425,8 @@ class MpoOptimizer:
 
     Attributes
     ----------
+    dense_gate_convention : str
+        ``"output-input"`` identifies the Quimb gate order for downstream adapters.
     p : qtn.MatrixProductOperator
         Current MPO state (after construction and after each :meth:`run`).
     G, where : list
@@ -437,6 +439,8 @@ class MpoOptimizer:
         orthogonality center / span). This dictionary keeps its identity
         across commits, resets and rollback. Scratch targets use separate info.
     """
+
+    dense_gate_convention = "output-input"
 
     _DMRG_MODE_ALIASES = {"dmrg1": 2, "dmrg2": 2, "dmrg3": 3}
     _ALLOWED_MODES = frozenset(
@@ -605,8 +609,8 @@ class MpoOptimizer:
         gates=None,
         chi=None,
         mode="direct",
-        ind_id_k="k{}",
-        ind_id_b="b{}",
+        ind_id_k=None,
+        ind_id_b=None,
         contraction_opt=None,
         inplace=False,
     ):
@@ -642,8 +646,10 @@ class MpoOptimizer:
             mode_name if mode_name in self._DMRG_MODE_ALIASES else None
         )
         self.mode = self._normalize_mode(mode)
-        self.ind_id_k = str(ind_id_k)
-        self.ind_id_b = str(ind_id_b)
+        self._use_mpo_upper_id = ind_id_k is None
+        self._use_mpo_lower_id = ind_id_b is None
+        self.ind_id_k = mpo.upper_ind_id if ind_id_k is None else str(ind_id_k)
+        self.ind_id_b = mpo.lower_ind_id if ind_id_b is None else str(ind_id_b)
         self.contraction_opt = "auto-hq" if contraction_opt is None else contraction_opt
 
         # Reference norm used to normalize the compatibility norm proxy. The
@@ -1012,6 +1018,10 @@ class MpoOptimizer:
         if self._replay_rank_cache is not None:
             self._replay_rank_cache.clear()
         self.p = mpo if self.inplace else mpo.copy()
+        if self._use_mpo_upper_id:
+            self.ind_id_k = mpo.upper_ind_id
+        if self._use_mpo_lower_id:
+            self.ind_id_b = mpo.lower_ind_id
         if not isinstance(self.chi, Integral) or self.chi < 1:
             raise ValueError("chi must be a positive integer.")
         self.norm_mpo = self._measure_norm(self.p)
@@ -1636,37 +1646,20 @@ class MpoOptimizer:
         }
 
     @staticmethod
-    def _prepare_gate_tensor(gate, n_sites):
-        """Reorder a gate tensor into ``(input, output)`` ket-index order.
-
-        Quimb gates are stored as ``(output, input)`` matrices (or tensors
-        with all output axes followed by all input axes). ``apply_gate``
-        below expects the opposite ordering, so we transpose accordingly.
-        """
-        # Native Symmray gates already carry explicit dual metadata describing
-        # output and input legs. Transposing them as if they were dense Quimb
-        # gates changes the charge sectors (and can make a U1U1 split ask for
-        # impossible virtual charges). Keep their graded/block structure intact.
+    def _validate_gate_tensor(gate, n_sites):
+        """Check a dense gate's output/input layout."""
         if MpoOptimizer._is_symmray_array(gate):
-            return gate
+            return
 
         shape = tuple(getattr(gate, "shape", ()))
-        if len(shape) == 2:
-            if int(shape[0]) != int(shape[1]):
-                raise ValueError(
-                    f"{n_sites}-site gate matrix must be square, got {shape}."
-                )
-            return ar.do("transpose", gate, (1, 0))
-        if len(shape) == 2 * n_sites:
-            return ar.do(
-                "transpose",
-                gate,
-                tuple(range(n_sites, 2 * n_sites)) + tuple(range(n_sites)),
+        if len(shape) not in (2, 2 * n_sites):
+            raise ValueError(
+                f"{n_sites}-site gate must have a square matrix or "
+                f"{2 * n_sites}-axis tensor shape, got {shape}."
             )
-        raise ValueError(
-            f"{n_sites}-site gate must have a square matrix or "
-            f"{2 * n_sites}-axis tensor shape, got {shape}."
-        )
+        mid = len(shape) // 2
+        if shape[:mid] != shape[mid:]:
+            raise ValueError(f"{n_sites}-site gate must be square, got {shape}.")
 
     @classmethod
     def _symmray_physical_map(cls, p, site, ind_id):
@@ -1755,71 +1748,36 @@ class MpoOptimizer:
     @classmethod
     def _prepare_gate_pair(cls, gate, n_sites, bra_gate=None, *, p=None, where=None,
                            ind_id="k{}"):
-        """Return ``(g_k, g_b)`` ready to be fed to :func:`apply_gate`.
-
-        ``gate`` becomes ``g_k`` (acts on the ket index family with the
-        ket-ordering convention) and ``bra_gate`` becomes
-        ``g_b = conj(prepare(bra_gate))``, which when applied to the bra
-        family realises ``B† O`` on that side.  Passing ``None`` skips that
-        side; at least one of the two must be provided.
-        """
+        """Return the output/input tensors that act on each physical leg."""
         if gate is None and bra_gate is None:
             raise ValueError("At least one of ket gate or bra gate must be provided.")
 
-        if p is not None and where is not None:
-            gate = (
-                None
-                if gate is None
-                else cls._fermionic_gate_to_bosonic(p, gate, where, ind_id)
-            )
-            bra_gate = (
-                None
-                if bra_gate is None
-                else cls._fermionic_gate_to_bosonic(p, bra_gate, where, ind_id)
-            )
-
-        g_k = None if gate is None else cls._prepare_gate_tensor(gate, n_sites)
-        if bra_gate is None:
-            g_b = None
-        else:
-            g_b = ar.do("conj", cls._prepare_gate_tensor(bra_gate, n_sites))
-        return g_k, g_b
+        pair = []
+        for operator in (gate, bra_gate):
+            if operator is not None:
+                if p is not None and where is not None:
+                    operator = cls._fermionic_gate_to_bosonic(p, operator, where, ind_id)
+                cls._validate_gate_tensor(operator, n_sites)
+            pair.append(operator)
+        upper, lower = pair
+        # Gating O's column index contracts the input axis of conj(Y),
+        # which implements right multiplication by Y†.
+        return upper, None if lower is None else ar.do("conj", lower)
 
     @classmethod
     def _prepare_nonlocal_gate_pair(
         cls, gate, n_sites, bra_gate=None, *, p=None, where=None, ind_id="k{}"
     ):
-        """Prepare gates for :func:`gate_nonlocal_opt`.
-
-        ``gate_nonlocal_opt`` uses a different dense gate convention for the
-        lower MPO layer than :func:`apply_gate`. The ket payload has the same
-        input/output reordering as the regular gate path, but the lower
-        payload must be the elementwise-conjugated raw bra operator. Reusing
-        :meth:`_prepare_gate_pair` here silently transposes that bra payload
-        a second time and gives incorrect results for nonsymmetric complex
-        gates.
-        """
-        if gate is None and bra_gate is None:
-            raise ValueError("At least one of ket gate or bra gate must be provided.")
-
-        if p is not None and where is not None:
-            gate = (
-                None
-                if gate is None
-                else cls._fermionic_gate_to_bosonic(p, gate, where, ind_id)
-            )
-            bra_gate = (
-                None
-                if bra_gate is None
-                else cls._fermionic_gate_to_bosonic(p, bra_gate, where, ind_id)
-            )
-
-        # The upper layer needs the input/output reordering performed by
-        # ``_prepare_gate_tensor``. For the lower layer, ``from_dense``
-        # expects ``conj(B)`` directly, not ``conj(B.T)``.
-        g_k = None if gate is None else cls._prepare_gate_tensor(gate, n_sites)
-        g_b = None if bra_gate is None else ar.do("conj", bra_gate)
-        return g_k, g_b
+        """Return the operators for left and right sub-MPO multiplication."""
+        upper, lower = cls._prepare_gate_pair(
+            gate, n_sites, bra_gate, p=p, where=where, ind_id=ind_id,
+        )
+        if lower is not None:
+            # A lower sub-MPO is a right matrix factor. Exchange the axis
+            # groups of conj(Y) to construct Y†.
+            mid = lower.ndim // 2
+            lower = ar.do("transpose", lower, (*range(mid, lower.ndim), *range(mid)))
+        return upper, lower
 
     @classmethod
     def _materialize_split_gate(cls, p, where):
@@ -1837,7 +1795,7 @@ class MpoOptimizer:
             return p
 
         for site in set(where):
-            tag = f"I{site}"
+            tag = p.site_tag(site)
             if len(p.tag_map.get(tag, ())) > 1:
                 p.contract_tags(
                     tag,
@@ -1904,19 +1862,11 @@ class MpoOptimizer:
         cutoff,
         cutoff_mode,
     ):
-        """Apply a bare MPO gate through Quimb's dagger-aware auto-swap path.
-
-        Pepsy's public gate convention stores dense gates in output/input
-        order, while the existing MPO replay contract applies the equivalent
-        transposed operator to the represented dense matrix. Passing the
-        conjugated payload with Quimb's ``dagger=True`` preserves that public
-        convention while letting Quimb handle both physical layers, swaps,
-        canonical-center updates, and the bra conjugation itself.
-        """
+        """Apply ``G @ O @ G†`` with Quimb's auto-swap path."""
         return p.gate_sandwich_with_auto_swap(
-            ar.do("conj", gate),
+            gate,
             tuple(where),
-            dagger=True,
+            dagger=False,
             info=self.info_c,
             swap_back=True,
             strip_exponent=False,
@@ -1941,6 +1891,8 @@ class MpoOptimizer:
         method="direct",
         seed=None,
         gate_cutoff=None,
+        info=None,
+        compression_opts=None,
     ):
         """Apply and compress both physical MPO layers in a chosen order."""
         method = self._normalize_submpo_method(method)
@@ -1974,6 +1926,8 @@ class MpoOptimizer:
             )
             if gate_cutoff is not None:
                 compress_options["gate_cutoff"] = gate_cutoff
+            if compression_opts is not None:
+                compress_options.update(compression_opts)
             p = run_seeded_quimb(
                 compress_options.pop("seed", None),
                 gate_nonlocal_opt,
@@ -1982,7 +1936,7 @@ class MpoOptimizer:
                 where,
                 which=which,
                 method=method,
-                info={},
+                info={} if info is None else info,
                 inplace=True,
                 ind_id_k=self.ind_id_k,
                 ind_id_b=self.ind_id_b,
@@ -2549,6 +2503,7 @@ class MpoOptimizer:
                 bra_gate,
                 target_cutoff,
                 cutoff_mode,
+                gate_cutoff=target_cutoff,
             )
         p_g = p.copy()
         self._apply_gate_pair(
@@ -2712,14 +2667,18 @@ class MpoOptimizer:
             dense = gate.to_dense()
         except AttributeError:
             dense = gate
+        if ar.infer_backend(dense) == "torch":
+            # NumPy inspection needs resolved values for lazy adjoints.
+            dense = dense.resolve_conj().resolve_neg()
         try:
             dense = np.asarray(ar.to_numpy(dense))
         except (TypeError, ValueError):
             return False
-        if dense.ndim == 4:
+        if dense.ndim > 2 and dense.ndim % 2 == 0:
+            mid = dense.ndim // 2
             dense = dense.reshape(
-                int(np.prod(dense.shape[:2])),
-                int(np.prod(dense.shape[2:])),
+                math.prod(dense.shape[:mid]),
+                math.prod(dense.shape[mid:]),
             )
         if dense.ndim != 2 or dense.shape[0] != dense.shape[1]:
             return False
@@ -3110,13 +3069,7 @@ class MpoOptimizer:
         for operator, weight in zip(event.kraus, event.weights):
             if weight == 0.0:
                 continue
-            # ``_build_dmrg_target`` consumes dense Quimb gate payloads in
-            # output/input order and internally transposes them to the
-            # represented ket operator. Channel events, however, document
-            # their Kraus matrices in the ordinary linear-algebra convention
-            # ``K O K.H``. Transpose the payload once so the two conventions
-            # meet at the exact target.
-            channel_operator = (operator if convert is None else convert(operator)).T
+            channel_operator = operator if convert is None else convert(operator)
             branch = self._build_dmrg_target(
                 p,
                 channel_operator,
@@ -3287,6 +3240,7 @@ class MpoOptimizer:
                     target,
                     p=initialization["fit_guess"],
                     cutoffs=cutoff,
+                    site_tag_id=p.site_tag_id,
                     contraction_opt=self.contraction_opt,
                     retag=False,
                     range_int=[xmin, xmax],
@@ -3569,6 +3523,7 @@ class MpoOptimizer:
             p_g,
             p=fit_guess,
             cutoffs=cutoff,
+            site_tag_id=p.site_tag_id,
             contraction_opt=self.contraction_opt,
             retag=False,
             range_int=[xmin, xmax],
@@ -3740,6 +3695,7 @@ class MpoOptimizer:
             p_g,
             p=fit_guess,
             cutoffs=cutoff,
+            site_tag_id=p.site_tag_id,
             contraction_opt=self.contraction_opt,
             retag=False,
             range_int=[xmin, xmax],
@@ -4442,6 +4398,9 @@ class MpoOptimizer:
                 target = None
                 unitary_pair = self._is_unitary_gate_pair(gate, bra_gate)
                 if not unitary_pair:
+                    # The layered FIT target handles one- and two-site gates.
+                    # Wider gates can use the same sub-MPO path as compression.
+                    norm_target_strategy = "mpo" if n_sites > 2 else fit_target_strategy
                     target = self._timed_call(
                         "norm.target",
                         self._build_dmrg_target,
@@ -4452,7 +4411,7 @@ class MpoOptimizer:
                         cutoff=0.0,
                         cutoff_mode=cutoff_mode,
                         target_cutoff=0.0,
-                        target_strategy=fit_target_strategy,
+                        target_strategy=norm_target_strategy,
                     )
                 expected_norm = self._timed_call(
                     "norm.expected",
@@ -4479,58 +4438,19 @@ class MpoOptimizer:
                         cutoff_mode=cutoff_mode,
                     )
                 else:
-                    g_k, g_b = self._prepare_nonlocal_gate_pair(
+                    p = self._compress_mpo_gate_pair(
+                        p,
                         gate,
-                        n_sites,
-                        bra_gate=bra_gate,
-                        p=p,
-                        where=where,
-                        ind_id=self.ind_id_k,
+                        where,
+                        bra_gate,
+                        cutoff=cutoff,
+                        cutoff_mode=cutoff_mode,
+                        max_bond=self.chi,
+                        method=method,
+                        seed=None if compression_seed is None else compression_seed + idx,
+                        info=self.info_c,
+                        compression_opts=compression_opts,
                     )
-                    if g_k is not None:
-                        compress_options = self._submpo_compress_options(
-                            method,
-                            cutoff=cutoff,
-                            cutoff_mode=cutoff_mode,
-                            max_bond=self.chi,
-                            seed=(
-                                None
-                                if compression_seed is None
-                                else int(compression_seed) + int(idx)
-                            ),
-                        )
-                        compress_options.update(compression_opts or {})
-                        p = run_seeded_quimb(
-                            compress_options.pop("seed", None),
-                            gate_nonlocal_opt,
-                            p, g_k, where,
-                            which="upper", method=method,
-                            info=self.info_c, inplace=True,
-                            ind_id_k=self.ind_id_k, ind_id_b=self.ind_id_b,
-                            **compress_options,
-                        )
-                    if g_b is not None:
-                        compress_options = self._submpo_compress_options(
-                            method,
-                            cutoff=cutoff,
-                            cutoff_mode=cutoff_mode,
-                            max_bond=self.chi,
-                            seed=(
-                                None
-                                if compression_seed is None
-                                else int(compression_seed) + int(idx)
-                            ),
-                        )
-                        compress_options.update(compression_opts or {})
-                        p = run_seeded_quimb(
-                            compress_options.pop("seed", None),
-                            gate_nonlocal_opt,
-                            p, g_b, where,
-                            which="lower", method=method,
-                            info=self.info_c, inplace=True,
-                            ind_id_k=self.ind_id_k, ind_id_b=self.ind_id_b,
-                            **compress_options,
-                        )
                 self.p = p
                 observed_center = self.info_c.get("cur_orthog")
                 observed_norm = self._timed_call(
@@ -5609,7 +5529,7 @@ class MpoOptimizer:
                            max_refinement_sweeps=8, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100., check_regions=True,
                            preservation_check="raise", measure_errors=True, density_norm_guard=None):
-        """Apply U† rho U exactly on the current chain, then DMT-compress it.
+        """Apply U rho U† exactly on the current chain, then DMT-compress it.
 
         U is a dense open-boundary Quimb MPO in the optimizer's storage order
         with matching physical dimensions, backend, and device. Both layers
@@ -5648,8 +5568,8 @@ class MpoOptimizer:
         """Apply an exact physical transfer MPO and DMT-compress its interval.
 
         Transfer cores have axes ``(left, right, output, input)`` with fused
-        local matrix-unit order ``(ket, bra)``; they are physical maps, not
-        gate payloads, so there is no transposed-gate convention here.
+        local matrix-unit order ``(ket, bra)``. Each core encodes its local
+        linear map directly.
         NumPy constants are converted to the state backend/common dtype.
         Existing canonical workspaces are reused when all settings match.
         ``update='interval'`` visits affected bonds, while ``update='full'``

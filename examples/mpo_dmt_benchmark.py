@@ -135,7 +135,7 @@ def unitary_target_panels(mpo, payload, where, regions):
     input density, apply the small dense gate, then trace the extra sites.
     No DMT basis, canonical workspace or full MPO target is used.
     """
-    unitary = payload.reshape(4, 4).T
+    unitary = payload.reshape(4, 4)
     tolerance = 2e-6 if payload.dtype == np.complex64 else 1e-13
     np.testing.assert_allclose(unitary.conj().T @ unitary, np.eye(4), atol=tolerance, rtol=0.)
     panels = {}
@@ -195,8 +195,7 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
     rng = np.random.default_rng(17)
     h = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
     u = expm(-.08j * (h + h.conj().T)).astype(dtype)
-    # Four physical lattice edges, including distant MPO endpoints. Payload
-    # transpose gives the physical action U rho U-dagger in this class API.
+    # Four physical lattice edges, including distant MPO endpoints.
     edges = [((0, 0), (1, 0)), ((0, 1), (1, 1)),
              ((1, 0), (2, 0)), ((1, 1), (1, 2))]
     if schedule == "center":
@@ -207,7 +206,7 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
     if case.endswith("-layer") or schedule == "layer":
         edges = ([((x, y), (x + 1, y)) for x in range(lx - 1) for y in range(ly)]
                  + [((x, y), (x, y + 1)) for x in range(lx) for y in range(ly - 1)])
-    queue = [(u.T, (mapping[a], mapping[b])) for a, b in edges] if replay else []
+    queue = [(u, (mapping[a], mapping[b])) for a, b in edges] if replay else []
 
     def run(method):
         if replay:
@@ -312,7 +311,7 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
             # relative to the completely untruncated circuit trajectory.
             exact = marginal(initial, tuple(range(initial.L)))
             for payload, where in queue:
-                full = embed_gate(payload.T, where, initial.L)
+                full = embed_gate(payload, where, initial.L)
                 exact = full @ exact @ full.conj().T
             row["exact_trajectory_local_error"] = max(
                 float(np.linalg.norm(marginal(result, r) - qu.partial_trace(exact, [2] * initial.L, r)))

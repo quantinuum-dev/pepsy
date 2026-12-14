@@ -57,7 +57,7 @@ def measure(*, length, repeats, backend):
         else:
             initial = qtn.MPO_product_operator([np.outer(v, v.conj()) for v in vectors])
             initial.apply_to_arrays(convert)
-            opt = MpoOptimizer(initial, [(u.T, w) for u, w in native_gates], chi=16,
+            opt = MpoOptimizer(initial, [(u, w) for u, w in native_gates], chi=16,
                                mode="dmt", contraction_opt="greedy")
 
             def step():

@@ -362,8 +362,7 @@ def evolve(method, vectors, gates, chi, hx, hz, steps, sample_steps, audit_steps
         opt = MpsOptimizer(initial_mps, native_gates, chi=chi, mode=mode,
                            contraction_opt="greedy")
     elif method == "mpo-dmt":
-        # MpoOptimizer uses the transposed public payload convention.
-        opt = ObservedMpo(initial_mpo, [(u.T, w) for u, w in native_gates], chi=chi,
+        opt = ObservedMpo(initial_mpo, [(u, w) for u, w in native_gates], chi=chi,
                           mode="dmt", contraction_opt="greedy")
     elif method.startswith("pauli-dmt"):
         cores = [np.einsum("pij,ji->p", PAULIS, np.outer(v, v.conj()))[None, None] / 2

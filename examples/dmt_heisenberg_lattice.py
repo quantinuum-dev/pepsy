@@ -97,7 +97,7 @@ def study(shape, *, chis, dts, final_time, methods):
                 row = dict(method=method, chi=chi, dt=dt, completed_steps=0, reports=0,
                            lossy_updates=0, lossy_schur_splits=0, circuit_c4_error=circuit_symmetry)
                 state = qtn.MPO_product_operator([Z.copy() if site == center else I.copy() for site in range(n)])
-                opt = MpoOptimizer(state, [(u.T, sites) for u, sites in gates], chi=chi, mode="dmt",
+                opt = MpoOptimizer(state, [(u, sites) for u, sites in gates], chi=chi, mode="dmt",
                                    contraction_opt="greedy")
                 try:
                     for _ in range(steps):
