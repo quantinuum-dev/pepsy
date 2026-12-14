@@ -25,7 +25,6 @@ from scipy.linalg import eigh, expm
 from scipy.sparse import coo_matrix
 from threadpoolctl import threadpool_limits
 
-from pepsy.operators import square_lattice_dmt_regions
 from pepsy.optimizers import MpoOptimizer
 from pepsy.tensors import OneDMap
 
@@ -96,7 +95,12 @@ def problem(lx, ly, dt, *, hx=1.05, hz=.5, pure_weight=.6, map_mode="snake-row-m
         data = [diagonal] + [np.full(2**n, hx)] * n
         hamiltonian = coo_matrix((np.concatenate(data), (np.concatenate(rows), np.tile(basis, n + 1))),
                                  shape=(2**n, 2**n)).tocsr().astype(complex)
-    regions = square_lattice_dmt_regions(lx, ly, mapper=mapper, kind="plaquettes")
+    # Keep this historical plaquette study's explicit supports: region_size=4
+    # in the general geometry API selects every connected four-spin shape.
+    _, positions = mapper.build()
+    regions = tuple(sorted(tuple(sorted(positions[p] for p in
+                           ((x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1))))
+                           for x in range(lx - 1) for y in range(ly - 1)))
     return dict(n=n, edges=edges, terms=terms, gates=gates, psi=psi, initial=initial,
                 hamiltonian=hamiltonian, regions=regions, pure_weight=pure_weight,
                 initial_kind=initial_kind, initial_density=initial_density,

@@ -34,7 +34,7 @@ def problem(length=21, width=2):
     n = length*width
     edges = [(x*width+y, (x+1)*width+y) for x in range(length-1) for y in range(width)]
     mapper = OneDMap(length, width, mode='row-major')
-    triples = square_lattice_dmt_regions(length, width, kind='triples', mapper=mapper)
+    triples = square_lattice_dmt_regions(length, width, region_size=3, mapper=mapper)
     columns = []
     for x in range(length):
         terms = []

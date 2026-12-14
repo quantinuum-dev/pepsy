@@ -6,8 +6,9 @@ from scipy.linalg import expm
 
 from examples import dmt_2d_dynamics as exact
 from examples import dmt_2d_window as window
+from _dmt_test_helpers import fixed_square_regions
 from pepsy.backends import TorchLinalgConfig
-from pepsy.operators import PauliMPO, square_lattice_dmt_regions
+from pepsy.operators import PauliMPO
 from pepsy.optimizers import MpoOptimizer, PauliDMT
 from test_pauli_dmt_large import product_mixture
 
@@ -23,7 +24,7 @@ def prepare(representation, *, cap=32, regions=None, checked=True, preservation_
     torch = pytest.importorskip('torch')
     rho, _, _ = product_mixture(6, rank=48, strength=.5, dtype='complex128')
     rho = PauliMPO.from_pauli_cores([torch.tensor(a) for a in rho.to_pauli_cores()])
-    options = dict(regions=regions or square_lattice_dmt_regions(2, 3),
+    options = dict(regions=regions or fixed_square_regions(2, 3),
                    cutoff=0., region_selection='min_cover', check_regions=checked,
                    preservation_check=preservation_check)
     if representation == 'pauli':

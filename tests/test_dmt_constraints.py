@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 import quimb.tensor as qtn
 
-from pepsy.operators import PauliMPO, compress_mpo_dmt, square_lattice_dmt_regions
+from _dmt_test_helpers import fixed_square_regions
+from pepsy.operators import PauliMPO, compress_mpo_dmt
 from pepsy.operators._pauli_dmt import (
     _PauliDMTWorkspace, _region_trace_data, _relative_density_defect, _split,
 )
@@ -83,7 +84,7 @@ def test_contained_panels_remain_log_scaled_on_long_chains():
 @pytest.mark.parametrize('cap', [1,2,4])
 def test_small_cap_relaxation_is_explicit_and_reports_real_density_error(pauli,cap):
     rho = _density()
-    regions = square_lattice_dmt_regions(3,2)
+    regions = fixed_square_regions(3,2)
     before = rho.to_dense()
     options = dict(max_bond=cap,regions=regions,region_selection='rank_aware')
     with pytest.raises(ValueError,match='protected budget'):
@@ -140,7 +141,7 @@ def test_relaxed_native_backend_dtype_trace_and_cap(backend,dtype):
             pytest.skip('CUDA runtime unavailable')
         rho.apply_to_arrays(cupy.asarray)
     with pytest.warns(RuntimeWarning,match='constraints were relaxed'):
-        out = compress_mpo_dmt(rho,max_bond=1,regions=square_lattice_dmt_regions(3,2),
+        out = compress_mpo_dmt(rho,max_bond=1,regions=fixed_square_regions(3,2),
                                constraint_mode='relaxed')
     assert out.max_bond() == 1 and out[0].data.dtype == rho[0].data.dtype
     if backend != 'numpy':
@@ -171,7 +172,7 @@ def test_relaxed_torch_trace_gradient():
 
 def test_2d_fixed_small_cap_replay_records_every_gate_error():
     rho,_,_ = mixture(6,rank=24)
-    regions = square_lattice_dmt_regions(3,2)
+    regions = fixed_square_regions(3,2)
     supports = [(1,2),(0,5),(3,4),(0,3),(4,5),(1,4)]
     queue = [(gate(40+i),w) for i,w in enumerate(supports)]
     queue[1] = queue[1][0]@np.diag([1.,.8,.7,.5]), queue[1][1]
@@ -207,7 +208,7 @@ def test_2d_fixed_small_cap_replay_records_every_gate_error():
 
 def test_pauli_small_cap_gate_and_long_sequence():
     rho = _density()
-    regions = square_lattice_dmt_regions(3,2)
+    regions = fixed_square_regions(3,2)
     run = PauliDMT(rho,max_bond=1,regions=regions,constraint_mode='relaxed',check_regions=True)
     with pytest.warns(RuntimeWarning,match='constraints were relaxed'):
         for i in range(12):
@@ -220,7 +221,7 @@ def test_pauli_small_cap_gate_and_long_sequence():
 
 
 def test_exact_plaquette_protection_does_not_certify_future_local_dynamics():
-    regions = square_lattice_dmt_regions(3,2)
+    regions = fixed_square_regions(3,2)
     rho = PauliMPO.from_terms(6,[(1/64,'IIIIII'),(.5/64,'ZZZZZZ')])
     compressed = rho.compress_dmt(max_bond=1,regions=regions,region_selection='rank_aware',
                                    truncation='optimized',max_refinement_sweeps=0)
@@ -270,7 +271,7 @@ def test_relative_density_defect_handles_zero_references():
 @pytest.mark.parametrize('pauli', [False, True])
 def test_fast_region_checks_keep_strict_density_guarantee(pauli):
     rho = _density()
-    regions = square_lattice_dmt_regions(3,2)
+    regions = fixed_square_regions(3,2)
     if pauli:
         out, report = rho.compress_dmt(max_bond=20, regions=regions, check_regions=False,
                                        return_report=True, region_selection='rank_aware')
@@ -287,7 +288,7 @@ def test_fast_region_checks_keep_strict_density_guarantee(pauli):
 
 def test_fast_relaxed_replay_reports_unmeasured_density_error():
     rho,_,_ = mixture(6,rank=16)
-    regions = square_lattice_dmt_regions(3,2)
+    regions = fixed_square_regions(3,2)
     opt = MpoOptimizer(rho, [(gate(11),(1,2)), (gate(12),(0,5))], chi=1, mode='dmt', contraction_opt='greedy')
     with pytest.warns(RuntimeWarning,match='constraints were relaxed'):
         opt.run(dmt_regions=regions,dmt_constraint_mode='relaxed',dmt_check_regions=False)

@@ -964,7 +964,8 @@ def test_gate_reference_uses_dmrg_guess_src_defaults():
 
 
 @pytest.mark.parametrize("mode", [None, "direct"], ids=["default-dmrg", "direct"])
-def test_density_fit_uses_one_capped_gate_reference_for_both_losses(mode, monkeypatch):
+@pytest.mark.parametrize("rdm_loss", ["auto", "scalar", "dense"])
+def test_density_fit_uses_one_capped_gate_reference_for_both_losses(mode, rdm_loss, monkeypatch):
     def reject_lightcone(*args, **kwargs):
         pytest.fail("Reference RDMs must come from the replay MPS.")
 
@@ -979,7 +980,8 @@ def test_density_fit_uses_one_capped_gate_reference_for_both_losses(mode, monkey
     patches = ((5, 0), (4, 1), (3, 2), (0, 4, 2))
     density_weight, global_weight = 1.3, .6
     fit = DensityFit(1, patches=patches, solver="dmrg", n_steps=2,
-                     density_weight=density_weight, global_weight=global_weight, contraction_opt="greedy")
+                     density_weight=density_weight, global_weight=global_weight, contraction_opt="greedy",
+                     rdm_loss=rdm_loss)
     before = state.to_dense().ravel().copy()
     exact = _evolve(before, gates, state.L)
     reference, replay = build_mps_reference(
@@ -1026,11 +1028,44 @@ def test_density_fit_uses_one_capped_gate_reference_for_both_losses(mode, monkey
         "max_patch_error": check_errors[worst],
     }, abs=2e-12)
     assert checked_info["loss"] == pytest.approx(info["loss"], abs=2e-12)
+    assert checked_info["reused_loss_layout"]
     np.testing.assert_allclose(checked.to_dense(), result.to_dense(), atol=2e-12)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize("density_mpo", [False, True])
+def test_scalar_reference_diagnostic_keeps_fit_on_the_same_loss(backend, density_mpo):
+    state = qtn.MPS_rand_state(3, 2, dtype="complex128", seed=320)
+    if density_mpo:
+        vector = state.to_dense().ravel()
+        state = qtn.MatrixProductOperator.from_dense(np.outer(vector, vector.conj()), dims=(2,) * 3)
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        state.apply_to_arrays(lambda a: torch.as_tensor(a, dtype=torch.complex128))
+    gate = np.diag([1., 1j, -1., -1j])
+    options = dict(gates=[(gate, (2, 0))], gate_batching="whole", reference_rdms=True,
+                   reference_max_bond=2, reference_mode="direct", return_info=True)
+    fit = DensityFit(2, patch_size=1, solver="dmrg", n_steps=2,
+                     rdm_loss="scalar", contraction_opt="greedy")
+    result, info = fit.run(state, **options)
+    checked, checked_info = fit.run(state, reference_check_max_bond=4, **options)
+
+    assert checked_info["reused_loss_layout"]
+    for key in ("loss", "density_error", "hilbert_schmidt_error" if density_mpo else "fidelity"):
+        assert checked_info[key] == pytest.approx(info[key], abs=2e-12)
+    assert np.isfinite(checked_info["reference_accuracy"]["density_error"])
+    if backend == "torch":
+        np.testing.assert_allclose(checked.to_dense().numpy(), result.to_dense().numpy(), atol=2e-12)
+    else:
+        np.testing.assert_allclose(checked.to_dense(), result.to_dense(), atol=2e-12)
 
 
 def test_gate_reference_reports_final_compression_without_replay_events(monkeypatch):
     state = qtn.MPS_rand_state(6, 3, dtype="complex128", seed=60)
+    # Exponent capability detection probes the class norm twice on a cold
+    # process. This counter measures reference normalization, independently
+    # of whether another test has already populated that capability cache.
+    MpsOptimizer._install_represented_norm(state.copy())
     norm = qtn.MatrixProductState.norm
     optimizers = []
 

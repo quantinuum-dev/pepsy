@@ -30,7 +30,7 @@ def geometry(lx, ly):
     sites = tuple(coordinates[i] for i in range(lx * ly))
     edges = tuple((index[x, y], index[next_site]) for x, y in sites
                   for next_site in ((x + 1, y), (x, y + 1)) if next_site in index)
-    triples = square_lattice_dmt_regions(lx, ly, mapper=mapper, kind="triples")
+    triples = square_lattice_dmt_regions(lx, ly, mapper=mapper, region_size=3)
     center = index[lx // 2, ly // 2]
     rotation = tuple(index[lx - 1 - y, x] for x, y in sites) if lx == ly and lx % 2 else None
     return sites, edges, triples, center, rotation

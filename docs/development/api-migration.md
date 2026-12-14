@@ -3,6 +3,22 @@
 Use the owning namespaces and canonical imports below. This does not imply
 that every optimizer mode, default, or supported Python version is unchanged.
 
+## Unreleased connected-region DMT geometry
+
+`square_lattice_dmt_regions` and `MpoOptimizer.dmt_lattice_regions` now select
+all connected regions of `region_size=ell` spins, default three. Remove the
+former `kind` keyword. `kind="triples"` becomes `region_size=3`; choosing
+`region_size=4` protects every connected four-spin shape, including straight,
+branched and cyclic shapes. The old plaquette-only and L-shape-only selectors
+are removed. Explicit custom `regions` tuples remain supported.
+
+Previously omitted sizes selected plaquettes. The new default changes the
+constraints and can change required bond budgets and trajectories. Geometry
+caching is automatic and keyed by canonical JSON including ℓ, shape,
+boundaries, mapping, layout and enumeration budget. Pass a JSON configuration
+as `square_lattice_dmt_regions(**json.loads(config))`.
+[Region contract and JSON example](../api/operators/pauli_mpo.md#physical-lattice-regions).
+
 ## Unreleased MPO gate convention
 
 `MpoOptimizer` now takes dense gates in Quimb's output/input order.

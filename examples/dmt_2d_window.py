@@ -19,7 +19,6 @@ import numpy as np
 from scipy.linalg import expm
 from threadpoolctl import threadpool_limits
 
-from pepsy.operators import square_lattice_dmt_regions
 from pepsy.operators._pauli_dmt import _PauliDMTWorkspace
 from pepsy.operators.pauli_mpo import _array_like, _host_array
 from pepsy.tensors import OneDMap
@@ -58,8 +57,13 @@ def problem(lx, ly, dt, *, hx=1.05, hz=.5, weight=.6):
         elif j == lx * ly - 1:
             a = a.sum(axis=1)[:, None]
         cores.append(a)
+    # These explicit supports retain the published plaquette-only study.
+    # The general DMT geometry helper now selects all connected ell-spin shapes.
+    regions = tuple(sorted(tuple(sorted(mapping[p] for p in
+                           ((x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1))))
+                           for x in range(lx - 1) for y in range(ly - 1)))
     return dict(n=lx * ly, shape=[lx, ly], edges=edges, vectors=vectors, cores=cores,
-                regions=square_lattice_dmt_regions(lx, ly, mapper=mapper, kind="plaquettes"),
+                regions=regions,
                 dt=dt, hx=hx, hz=hz, weight=weight)
 
 

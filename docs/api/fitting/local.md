@@ -201,8 +201,9 @@ and MPS stay layered, and wide patches are sliced into outputs of at most
 
 Whole-block and adaptive gate fits build shared capped MPS references by
 default. The adaptive mode builds one per accepted batch. Exact circuit
-light-cone RDMs, supplied patch matrices, density MPO fits, RDM warm-up,
-and `reference_check_max_bond` use the dense path. See
+light-cone RDMs, supplied patch matrices and RDM warm-up use the dense path.
+`reference_check_max_bond` materializes RDMs for its comparison report while
+retaining the selected scalar or dense fit loss. See
 [one-step contraction cost](#one-step-contraction-cost) for the trade-off
 between patch width and virtual bond dimension.
 

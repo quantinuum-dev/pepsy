@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
+from sys import float_info
 
 import autoray as ar
 from quimb.tensor import MatrixProductOperator, Tensor
@@ -154,7 +155,10 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
     working_cutoff = cutoff
     if cutoff and cutoff_mode in {"abs", "sum1", "sum2"}:
         power = 2 if cutoff_mode == "sum2" else 1
-        working_cutoff = math.exp(math.log(cutoff) - power * log_scale)
+        # Tiny physical scales can put the equivalent core-unit threshold
+        # above float range. Saturate it as in the scaled bond kernel;
+        # protected directions remain independent of this residual cutoff.
+        working_cutoff = math.exp(min(math.log(cutoff) - power * log_scale, math.log(float_info.max)))
     trace_vector = _reshape(_create_like("eye", d, cores[0]), (-1,))
     workspace = _PauliDMTWorkspace(
         max_bond=max_bond, cutoff=working_cutoff, cutoff_mode=cutoff_mode, variant=variant,

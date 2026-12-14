@@ -5,7 +5,8 @@ import pytest
 import quimb.tensor as qtn
 from scipy.linalg import expm
 
-from pepsy.operators import compress_mpo_dmt, square_lattice_dmt_regions
+from _dmt_test_helpers import fixed_square_regions
+from pepsy.operators import compress_mpo_dmt
 from pepsy.operators.pauli_mpo import _host_array
 from pepsy.optimizers import MpoOptimizer
 from pepsy.tensors import OneDMap
@@ -276,17 +277,17 @@ def test_default_density_norm_guard_uses_qr_on_fitting_bonds(monkeypatch):
     np.testing.assert_allclose(dense(output), dense(indefinite), atol=2e-14)
 
 
-def test_lattice_regions_follow_installed_layout_and_periodic_l_shapes():
+def test_lattice_regions_follow_installed_layout_and_periodic_connected_triples():
     mapper = OneDMap(3, 3)
     opt = MpoOptimizer(qtn.MPO_identity(9), chi=16, mode="dmt", contraction_opt="greedy")
     logical_order = (7, 1, 2, 3, 4, 5, 6, 0, 8)
     opt.apply_layout(logical_order)
-    regions = opt.dmt_lattice_regions(mapper, kind="l_shapes", periodic=True)
-    assert len(regions) == 36
+    regions = opt.dmt_lattice_regions(mapper, region_size=3, periodic=True)
+    assert len(regions) == 42  # includes six straight cyclic three-spin lines
     _, sites = mapper.build()
     wrapped_corner = tuple(sorted(logical_order.index(sites[p]) for p in ((0, 0), (2, 0), (0, 2))))
     assert wrapped_corner in regions
-    assert wrapped_corner not in opt.dmt_lattice_regions(mapper, kind="l_shapes")
+    assert wrapped_corner not in opt.dmt_lattice_regions(mapper, region_size=3)
     with pytest.raises(ValueError, match="one position per MPO site"):
         opt.dmt_lattice_regions(OneDMap(2, 3))
 
@@ -294,7 +295,7 @@ def test_lattice_regions_follow_installed_layout_and_periodic_l_shapes():
 @pytest.mark.parametrize("kind,cap", [("plaquettes", 40), ("l_shapes", 24)])
 def test_2d_replay_checks_every_local_density_of_each_untruncated_target(kind, cap):
     initial, _, _ = mixture(9, rank=64)
-    regions = square_lattice_dmt_regions(3, 3, map_mode="snake-row-major", kind=kind)
+    regions = fixed_square_regions(3, 3, map_mode="snake-row-major", kind=kind)
     supports = [(0, 5), (8, 1), (3, 4), (2, 1), (7, 8), (0, 1), (4, 5), (6, 2), (6, 7)]
     gates = [(gate(20 + i), w) for i, w in enumerate(supports)]
     saved_gates = [g.copy() for g, _ in gates]
@@ -353,7 +354,7 @@ def test_untruncated_replay_matches_complex_ket_bra_oracle_and_repeats(inplace, 
 
 def test_manual_dmt_compression_matches_operator_api():
     initial, _, _ = mixture(9)
-    regions = square_lattice_dmt_regions(3, 3)
+    regions = fixed_square_regions(3, 3)
     expected = compress_mpo_dmt(initial, max_bond=30, regions=regions)
     opt = MpoOptimizer(initial, [], chi=30, contraction_opt="greedy")
     result, report = opt.compress_dmt(regions=regions, return_report=True)
@@ -369,7 +370,7 @@ def test_manual_dmt_compression_matches_operator_api():
 ])
 def test_larger_2d_computational_basis_mpo_against_positive_product_oracle(shape, cap):
     initial, weights, local = mixture(np.prod(shape), rank=max(72, cap + 8))
-    regions = square_lattice_dmt_regions(*shape, map_mode="snake-row-major")
+    regions = fixed_square_regions(*shape, map_mode="snake-row-major")
     result, report = compress_mpo_dmt(initial, max_bond=cap, regions=regions, return_report=True)
     assert result.max_bond() <= cap
     # Hilbert-Schmidt weights shrink exponentially with chain length for
@@ -385,7 +386,7 @@ def test_atomic_failure_and_transactional_steps_restore_dmt_state():
     opt = MpoOptimizer(initial, [(gate(), (0, 5))], chi=4, mode="dmt", contraction_opt="greedy")
     before = dense(opt.p)
     with pytest.raises(ValueError, match="protected budget"):
-        opt.run(cutoff=0., dmt_regions=square_lattice_dmt_regions(3, 3))
+        opt.run(cutoff=0., dmt_regions=fixed_square_regions(3, 3))
     np.testing.assert_array_equal(dense(opt.p), before)
     assert opt.get_dmt_reports() == ()
     assert not opt._dmt_compression_seen
@@ -577,7 +578,7 @@ def test_fixed_layout_preserves_logical_queue_and_physical_regions():
     opt = MpoOptimizer(source, [(g, (0, 5))], chi=64, mode="dmt", contraction_opt="greedy")
     order = [3, 0, 4, 1, 5, 2]
     opt.apply_layout(order)
-    regions = square_lattice_dmt_regions(3, 2, site_order=opt.logical_order)
+    regions = fixed_square_regions(3, 2, site_order=opt.logical_order)
     before = dense(opt.p)
     positions = tuple(order.index(i) for i in (0, 5))
     full = embed(g, positions, 6)
@@ -590,7 +591,7 @@ def test_fixed_layout_preserves_logical_queue_and_physical_regions():
 
 def test_larger_2d_identity_density_is_stationary_under_unitary_replay():
     source = qtn.MPO_identity(16, dtype="complex128") / 2**16
-    regions = square_lattice_dmt_regions(4, 4, map_mode="snake-row-major")
+    regions = fixed_square_regions(4, 4, map_mode="snake-row-major")
     queue = [(gate(i), w) for i, w in enumerate([(0, 15), (1, 14), (6, 9)])]
     opt = MpoOptimizer(source, queue, chi=32, mode="dmt", contraction_opt="greedy")
     result = opt.run(cutoff=0., dmt_regions=regions)

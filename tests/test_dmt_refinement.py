@@ -5,7 +5,8 @@ from itertools import product
 import numpy as np
 import pytest
 
-from pepsy.operators import compress_mpo_dmt, square_lattice_dmt_regions
+from _dmt_test_helpers import fixed_square_regions
+from pepsy.operators import compress_mpo_dmt
 from pepsy.operators._pauli_dmt import _PauliDMTWorkspace, _region_pattern, _split, _split_scaled
 from pepsy.operators.pauli_mpo import _host_array
 from pepsy.optimizers import MpoOptimizer, PauliDMT
@@ -214,7 +215,7 @@ def test_cover_is_complete_minimal_and_deterministic():
 
 @pytest.mark.parametrize('n', [3, 6, 8])
 def test_square_cover_never_uses_more_strings(n):
-    regions = square_lattice_dmt_regions(n, n)
+    regions = fixed_square_regions(n, n)
     old, new = [], []
     for bond in range(n*n-1):
         old.append(sum(map(len, _region_pattern(regions, bond))))
@@ -226,7 +227,7 @@ def test_square_cover_never_uses_more_strings(n):
 @pytest.mark.parametrize('ordinary', [False, True])
 def test_full_sweep_preserves_noncontiguous_2d_marginals(ordinary):
     rho = _density()
-    regions = square_lattice_dmt_regions(3, 2)
+    regions = fixed_square_regions(3, 2)
     original = rho.to_mpo() if ordinary else rho
     before = dense(original) if ordinary else original.to_dense()
     options = dict(max_bond=20, regions=regions,
@@ -242,7 +243,7 @@ def test_full_sweep_preserves_noncontiguous_2d_marginals(ordinary):
 
 def test_each_square_split_improves_same_target_and_preserves_regions():
     rho, _, _ = product_mixture(9, rank=40, strength=.5)
-    regions = square_lattice_dmt_regions(3, 3)
+    regions = fixed_square_regions(3, 3)
     workspace = _PauliDMTWorkspace(rho, max_bond=30, regions=regions,
                                   truncation='optimized', region_selection='min_cover',
                                   max_refinement_sweeps=3)
@@ -327,7 +328,7 @@ def test_optimizer_replay_and_persistent_pauli_driver():
 
 def test_mapped_mpo_replay_shares_cache_with_an_explicit_optimized_seed():
     mpo, _, _ = mixture(6, rank=24)
-    regions = square_lattice_dmt_regions(3, 2, kind='triples')
+    regions = fixed_square_regions(3, 2, kind='triples')
     gate = np.diag(np.exp(1j * np.array([.1, .2, -.3, .1])))
     opt = MpoOptimizer(mpo, [(gate, (2, 3))], chi=20, mode='dmt', contraction_opt='greedy')
     opt.compress_dmt(

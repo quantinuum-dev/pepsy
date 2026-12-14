@@ -1,6 +1,7 @@
 """Physical-region inventories for Pauli-MPO DMT."""
 
-from itertools import combinations
+from functools import lru_cache
+import json
 from numbers import Integral
 
 
@@ -22,25 +23,38 @@ def complete_dmt_regions(nsites, regions, *, required):
 
 
 def square_lattice_dmt_regions(
-    lx, ly, *, kind="plaquettes", mapper=None, map_mode="snake", site_order=None, periodic=False,
+    lx, ly, *, region_size=3, mapper=None, map_mode="snake", site_order=None, periodic=False,
+    max_clusters=100_000,
 ):
     """Return physical square-lattice regions as tuples of MPO site indices.
 
-    ``kind`` is ``'plaquettes'``, ``'triples'`` (straight and L-shaped), or
-    ``'l_shapes'``. An explicit mapper takes precedence over ``map_mode``.
+    ``region_size=ell`` means every connected region of exactly ``ell``
+    spins (default three), including straight, bent, branched and cyclic
+    shapes. Connectivity uses physical nearest-neighbor edges, not chain
+    distance. ``max_clusters`` bounds the intermediate inventory
+    of connected subsets up to that size; exceeding it raises rather than
+    silently omitting regions. An explicit mapper takes precedence over ``map_mode``.
     ``site_order`` optionally maps each MPO storage position to a logical
     site label, like ``MpsOptimizer.logical_order``. The mapper maps lattice
     coordinates to those logical labels. Without ``site_order``, mapper labels
     are MPO positions. ``periodic=True`` wraps both physical axes. The
     result still uses storage positions of an open-chain MPO.
     The result selects preservation constraints, not an evolution schedule.
+    Immutable inventories are cached automatically in a bounded in-memory
+    cache keyed by canonical JSON geometry, size, mapping, order and budget.
+    JSON configurations can be passed as ``**json.loads(config)`` using
+    ``map_mode`` and ``site_order`` instead of a mapper object. No evolving
+    tensor data or numerical protected bases are cached here.
     """
     from pepsy.tensors import OneDMap
 
     if any(isinstance(x, bool) or not isinstance(x, Integral) or x < 1 for x in (lx, ly)):
         raise ValueError("lattice dimensions must be positive integers.")
-    if kind not in {"plaquettes", "triples", "l_shapes"}:
-        raise ValueError("kind must be 'plaquettes', 'triples', or 'l_shapes'.")
+    if (isinstance(region_size, bool) or not isinstance(region_size, Integral)
+            or not 1 <= region_size <= lx * ly):
+        raise ValueError("region_size must be an integer between one and the lattice site count.")
+    if isinstance(max_clusters, bool) or not isinstance(max_clusters, Integral) or max_clusters < 1:
+        raise ValueError("max_clusters must be a positive integer.")
     if not isinstance(periodic, bool):
         raise ValueError("periodic must be True or False.")
     if mapper is None:
@@ -48,38 +62,45 @@ def square_lattice_dmt_regions(
     if not isinstance(mapper, OneDMap) or mapper.shape != (lx, ly):
         raise ValueError("mapper must be a OneDMap with the requested lattice shape.")
     _, indices = mapper.build()
+    nsites = int(lx) * int(ly)
+    order = tuple(range(nsites))
     if site_order is not None:
         try:
             order = tuple(site_order)
         except TypeError as exc:
             raise ValueError("site_order must be a permutation of logical site indices.") from exc
-        nsites = int(lx) * int(ly)
         if (len(order) != nsites
                 or any(isinstance(i, bool) or not isinstance(i, Integral) for i in order)
                 or set(order) != set(range(nsites))):
             raise ValueError("site_order must be a permutation of logical site indices.")
-        positions = {int(logical): position for position, logical in enumerate(order)}
-        indices = {coordinate: positions[logical] for coordinate, logical in indices.items()}
-    regions = set()
-    if kind == "plaquettes":
-        if min(lx, ly) >= 2:
-            for x in range(lx if periodic else lx - 1):
-                for y in range(ly if periodic else ly - 1):
-                    x1, y1 = (x + 1) % lx, (y + 1) % ly
-                    regions.add(tuple(sorted(indices[p] for p in ((x, y), (x1, y), (x, y1), (x1, y1)))))
-    else:
-        for x in range(lx):
-            for y in range(ly):
-                adjacent = ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))
-                if periodic:
-                    neighbors = {(a % lx, b % ly) for a, b in adjacent} - {(x, y)}
-                else:
-                    neighbors = [(a, b) for a, b in adjacent if 0 <= a < lx and 0 <= b < ly]
-                for a, b in combinations(neighbors, 2):
-                    if kind == "l_shapes" and (a[0] == b[0] or a[1] == b[1]):
-                        continue
-                    regions.add(tuple(sorted(indices[p] for p in ((x, y), a, b))))
-    return tuple(sorted(regions))
+    geometry = dict(
+        schema_version=1, lattice="square", shape=[int(lx), int(ly)],
+        periodic=periodic, region_size=int(region_size), max_clusters=int(max_clusters),
+        logical_sites=[int(indices[x, y]) for x in range(lx) for y in range(ly)],
+        site_order=[int(i) for i in order],
+    )
+    return _square_lattice_regions_json(json.dumps(geometry, sort_keys=True, separators=(",", ":")))
+
+
+@lru_cache(maxsize=128)
+def _square_lattice_regions_json(geometry_json):
+    """Plan only immutable geometry; tensor-dependent data belongs to each cut."""
+    from .cluster_plan import ClusterPlan
+    from .pepo_dense import ClusterLattice
+
+    geometry = json.loads(geometry_json)
+    lx, ly = geometry["shape"]
+    size, periodic = geometry["region_size"], geometry["periodic"]
+    if size == lx * ly:
+        # The connected square graph has exactly one whole-lattice region.
+        return (tuple(range(lx * ly)),)
+    lattice = ClusterLattice.square(lx, ly, cyclic=(periodic and lx > 1, periodic and ly > 1))
+    plan = ClusterPlan(lattice, cluster_size=size, max_clusters=geometry["max_clusters"])
+    positions = {logical: position for position, logical in enumerate(geometry["site_order"])}
+    indices = {(x, y): positions[geometry["logical_sites"][x * ly + y]]
+               for x in range(lx) for y in range(ly)}
+    return tuple(sorted(tuple(sorted(indices[lattice.sites[i]] for i in region))
+                        for region in plan.index_clusters if len(region) == size))
 
 
 def _normalize_regions(regions, nsites):

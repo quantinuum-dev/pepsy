@@ -14,7 +14,7 @@ dependencies = [
   "numpy>=1.26",
   "quimb>=1.15",
   "cotengra>=0.8.0",
-  "autoray>=0.9",
+  "autoray>=0.9.1",
   "tqdm>=4.65",
 ]
 

@@ -1036,15 +1036,13 @@ class _DmtFit:
             density_mpo and (gates is None or gate_window is None and self.rdm_loss == "scalar")
         )
         scalar_rdms = self.rdm_loss == "scalar" or (
-            self.rdm_loss == "auto" and scalar_eligible and scalar_target and reference_check_max_bond is None
+            self.rdm_loss == "auto" and scalar_eligible and scalar_target
         )
         if self.rdm_loss == "scalar":
             if not scalar_eligible:
                 raise ValueError("rdm_loss='scalar' requires warmup_sweeps=0 and tensor-network targets.")
             if not scalar_target:
                 raise ValueError("rdm_loss='scalar' requires an evolution MPO or a shared MPS reference.")
-            if reference_check_max_bond is not None:
-                raise ValueError("reference_check_max_bond requires rdm_loss='dense'.")
         scalar_circuit = density_mpo and gates is not None and scalar_rdms and not reference_rdms
         dmrg_tolerances = None
         if dmrg:
@@ -2008,8 +2006,13 @@ class _DmtFit:
         normalization = _validate_target_normalization(target_norm[0] if density_mpo else target_norm, density_mpo)
         reference_accuracy = None
         if reference_comparison is not None:
+            accuracy_densities = target_densities
+            if replica_target is not None:
+                # A diagnostic may materialize RDMs for comparison, but must
+                # not switch the fit from scalar contractions to a dense loss.
+                _, accuracy_densities = read_target_densities(target, all_patches, optimize)
             reference_accuracy = _reference_accuracy(
-                target, normalization, target_densities, all_patches, reference_comparison,
+                target, normalization, accuracy_densities, all_patches, reference_comparison,
                 read_target_densities if density_mpo else read_densities, optimize,
                 density_mpo=density_mpo,
             )

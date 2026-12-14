@@ -87,7 +87,7 @@ feature; the protected DMT kernel is already shared. See the
 | Reuse environments across adjacent gates | `run = PauliDMT(rho, max_bond=..., regions=...)`; `run.apply_gate(U, (j, j+1))` | Updates `run`; returns one `PauliDMTBondReport` |
 | Apply an exact compiled interval map | `run.apply_transfer_mpo(start, cores, update="interval")` | Transactional update; returns a `PauliDMTReport`; time unchanged |
 | Evolve a nearest-neighbor chain | `run.evolve(bond_hamiltonians, dt=..., steps=...)` | Updates `run` and `run.time`; returns an independent `PauliMPO` |
-| Choose physical square-lattice regions | `square_lattice_dmt_regions(lx, ly, mapper=..., kind=...)` | MPO-position tuples; no state mutation or gate schedule |
+| Choose physical square-lattice regions | `square_lattice_dmt_regions(lx, ly, mapper=..., region_size=ell)` | MPO-position tuples; no state mutation or gate schedule |
 
 `run.state` copies the live operator. Read it when a snapshot is needed;
 repeated snapshots inside a gate loop add allocation and copy costs.
@@ -235,7 +235,7 @@ from pepsy.tensors import OneDMap
 
 mapper = OneDMap(3, 2, mode="snake")
 _, site = mapper.build()
-regions = square_lattice_dmt_regions(3, 2, mapper=mapper, kind="plaquettes")
+regions = square_lattice_dmt_regions(3, 2, mapper=mapper, region_size=4)
 rho = PauliMPO.from_terms(6, [
     (2.0**-6, "IIIIII"),
     (0.1 * 2.0**-6, (site[(0, 0)],), "X"),
@@ -259,8 +259,9 @@ increase intermediate bonds substantially. For pairs adjacent in MPO storage,
 `PauliDMT.evolve` still takes `L-1` adjacent chain terms with `regions=...`;
 it does not construct the missing square-lattice edges or a 2D Trotter schedule.
 
-`kind="l_shapes"` protects L-shaped triples; `"triples"` also includes straight
-triples. `periodic=True` generates regions across both physical seams.
+`region_size=ell` protects all connected regions of exactly ℓ spins, default
+three, including straight and bent triples. Geometry caching is automatic.
+`periodic=True` generates regions across both physical seams.
 `regions` **replaces** default 1D protection. Mapping modes, explicit
 regions, and permuted storage via `site_order` are detailed in the
 [region contract](../operators/pauli_mpo.md#physical-lattice-regions).

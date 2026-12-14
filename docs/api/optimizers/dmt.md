@@ -20,6 +20,13 @@ same queue to that state. `set_gates(gates)` replaces the queue and
 `DmtOptimizer(psi, chi=32)` to start with an empty queue and `opt.to_dense()`
 to read out the live state in chain order.
 
+For a 2D fit over every connected ℓ-site region, pass
+`square_lattice_dmt_regions(lx, ly, mapper=mapper, region_size=ell)` as `patches`. This is the same physical inventory accepted
+by protected MPO compression. Weighted fitting minimizes its RDM errors;
+use `density_tolerance_mode="per_patch"` with a positive `density_tolerance`
+for individual hard bounds. For exact protected-SVD constraints after each
+gate, use [MpoOptimizer DMT replay](mpo.md#dmt-gate-stream-replay).
+
 ## Gate streams and batching
 
 Pass `(matrix, sites)` pairs, symbolic entries such as `("H", 0)`, or a
@@ -171,9 +178,9 @@ from pepsy.optimizers import DmtOptimizer
 from pepsy.tensors import OneDMap
 
 mapper = OneDMap(3, 2, mode="snake-row-major")
-plaquettes = square_lattice_dmt_regions(3, 2, mapper=mapper)
+regions = square_lattice_dmt_regions(3, 2, mapper=mapper, region_size=3)
 opt = DmtOptimizer(
-    rho, chi=32, mapper=mapper, patches=plaquettes, initial_guess="dmt",
+    rho, chi=32, mapper=mapper, patches=regions, initial_guess="dmt",
     dmt_seed_options={"region_selection": "min_cover"},
     mps_cumulative_fidelity=None,
 )
@@ -216,7 +223,7 @@ $c_j=\operatorname{Tr}(\rho O_j)$.
 from pepsy.operators import square_lattice_dmt_regions
 from pepsy.optimizers import DmtOptimizer
 
-regions = square_lattice_dmt_regions(4, 4, kind="plaquettes", periodic=True)
+regions = square_lattice_dmt_regions(4, 4, region_size=4, periodic=True)
 rho_small, errors = DmtOptimizer.compress_mpo_variational(
     rho, chi=chi, regions=regions, rdm_tolerance=1e-6,
     observables=[(energy_mpo, 2.0, fixed_energy)], return_report=True,

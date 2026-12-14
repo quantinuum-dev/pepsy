@@ -27,6 +27,9 @@ The base dependencies are NumPy, Quimb, Cotengra, Autoray, and tqdm; these
 may install further dependencies. See the
 [dependency audit](development/notes/dependency_minimums_2026_09.md) for
 minimum versions and tested combinations.
+Autoray 0.9.1 or newer is required so changing the Torch linear-algebra
+policy invalidates cached namespace functions. Older versions can retain a
+native SVD after enabling stabilization and produce NaN DMT gradients.
 
 Documentation is kept as Markdown under `docs/`; reading it needs no extra
 documentation packages.

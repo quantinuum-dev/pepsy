@@ -494,19 +494,28 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
     return left, right, report
 
 
-def _constraints(left, right, matrix, lv, rv, *, return_normwise=False):
-    target_left, target_right = _dag(lv) @ matrix, matrix @ rv
-    errors = (
-        _float(_norm((_dag(lv) @ left) @ right - target_left)),
-        _float(_norm(left @ (right @ rv) - target_right)),
-    )
+def _constraint_targets(matrix, lv, rv, *, normwise=False):
+    """Own fixed-cut projections; callers must not reuse across target writes."""
+    left_map = _dag(lv)
+    target_left, target_right = left_map @ matrix, matrix @ rv
     norm = _float(_norm(matrix))
     targets = (_float(_norm(target_left)), _float(_norm(target_right)))
+    denominators = (tuple(max(target, norm * _float(_norm(v)))
+                          for target, v in zip(targets, (lv, rv))) if normwise else None)
+    return left_map, target_left, target_right, norm, targets, denominators
+
+
+def _constraints(left, right, matrix, lv, rv, *, return_normwise=False, _targets=None):
+    if _targets is None:
+        _targets = _constraint_targets(matrix, lv, rv, normwise=return_normwise)
+    left_map, target_left, target_right, norm, targets, denominators = _targets
+    errors = (
+        _float(_norm((left_map @ left) @ right - target_left)),
+        _float(_norm(left @ (right @ rv) - target_right)),
+    )
     relative = max(error / (target or norm or 1.0)
                    for error, target in zip(errors, targets))
     if return_normwise:
-        denominators = tuple(max(target, norm * _float(_norm(v)))
-                             for target, v in zip(targets, (lv, rv)))
         normwise = max(error / (target or 1.)
                        for error, target in zip(errors, denominators))
         return max(errors), relative, normwise
@@ -920,7 +929,7 @@ def _check_local_trace_data(before, after, *, norm, epsilon, n,
 def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
                   variant, absorb, bond, diagnostics, cutoff_mode="rel", _strict_basis=False,
                   _support=None, _fully_protected=False, truncation="paper",
-                  max_refinement_sweeps=8, norm_limit=None, _get_support=None):
+                  max_refinement_sweeps=8, norm_limit=None, _get_support=None, _bases=None):
     # Protect the physical trace directions in the *original* canonical bond
     # basis, before doing any lossy SVD. An initial global-norm support cutoff
     # loses resolved local data on long chains (notably normalized mixtures).
@@ -961,7 +970,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         tau = _dag(a) @ m @ b
     condition = _float(s[0] / s[-1]) if _float(s[-1]) else 1.0
     basis_rtol = rtol if _strict_basis or truncation == "optimized" else min(1., 64 * rtol * max(1., condition))
-    ql, qr = _basis(lv, basis_rtol), _basis(rv, basis_rtol)
+    ql, qr = (_basis(lv, basis_rtol), _basis(rv, basis_rtol)) if _bases is None else _bases
     p, q = ql.shape[1], qr.shape[1]
     if k <= max_bond and (p == k or q == k):
         # A complete protected side leaves no unprotected block to truncate.
@@ -990,6 +999,9 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
                 matrix, left_vectors, right_vectors, max_bond=max_bond, cutoff=cutoff,
                 cutoff_mode=cutoff_mode, variant=variant, absorb=absorb, bond=bond,
                 diagnostics=diagnostics, _strict_basis=True, _support=(u, s, vh),
+                # Both seeds use this exact support and strict rank tolerance.
+                # Reuse only within this immutable cut, never across a sweep.
+                _bases=(ql, qr),
             )
             paper = _dag(u) @ pl, pr @ _dag(vh)
         except _ProtectedBudgetError:

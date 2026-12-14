@@ -383,8 +383,9 @@ def test_density_fit_scalar_gate_options_require_a_shared_reference():
 
     with pytest.raises(ValueError, match="requires an evolution MPO or a shared MPS reference"):
         fit.run(state, gates=gates, reference_rdms=False)
-    with pytest.raises(ValueError, match="reference_check_max_bond requires rdm_loss='dense'"):
-        fit.run(state, gates=gates, reference_rdms=True, reference_check_max_bond=8, return_info=True)
+    _, info = fit.run(state, gates=gates, reference_rdms=True, reference_check_max_bond=8, return_info=True)
+    assert info["reference_accuracy"]["infidelity"] == pytest.approx(0., abs=2e-12)
+    assert info["reference_accuracy"]["density_error"] == pytest.approx(0., abs=2e-12)
     warmup = DensityFit(1, rdm_loss="scalar", warmup_sweeps=1, contraction_opt="greedy")
     with pytest.raises(ValueError, match="requires warmup_sweeps=0"):
         warmup.run(state, gates=(), gate_batching="adaptive")

@@ -185,13 +185,18 @@ class CheckedReplay(MpoOptimizer):
 
 
 def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="auto", *,
-              config=None, methods=("dmt", "svd"), schedule="sample", region_kind="plaquettes",
-              single_pass=False):
+              config=None, methods=("dmt", "svd"), schedule="sample",
+              single_pass=False, region_size=3, truncation=None,
+              max_refinement_sweeps=None, region_selection="smallest"):
     lx, ly, rank, cap, replay = CASES[case] if config is None else config
     initial, weights, local = mixture(lx * ly, rank, dtype)
     mapper = OneDMap(lx, ly, mode="snake-row-major")
     _, mapping = mapper.build()
-    regions = square_lattice_dmt_regions(lx, ly, mapper=mapper, kind=region_kind)
+    regions = square_lattice_dmt_regions(lx, ly, mapper=mapper, region_size=region_size)
+    dmt_options = dict(truncation=truncation, region_selection=region_selection)
+    if max_refinement_sweeps is not None:
+        dmt_options["max_refinement_sweeps"] = max_refinement_sweeps
+    replay_options = {"dmt_regions": regions, **{f"dmt_{name}": value for name, value in dmt_options.items()}}
     rng = np.random.default_rng(17)
     h = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
     u = expm(-.08j * (h + h.conj().T)).astype(dtype)
@@ -220,10 +225,10 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
                     opt.compress(cutoff=cutoff, cutoff_mode="rsum2" if cutoff_mode == "auto" else cutoff_mode)
                 return opt.p
             return opt.run(cutoff=cutoff, cutoff_mode=cutoff_mode, fidelity_samples=0,
-                           **({"dmt_regions": regions} if method == "dmt" else {}))
+                           **(replay_options if method == "dmt" else {}))
         if method == "dmt":
             return compress_mpo_dmt(initial, max_bond=cap, regions=regions,
-                                    cutoff=cutoff, cutoff_mode=cutoff_mode)
+                                    cutoff=cutoff, cutoff_mode=cutoff_mode, **dmt_options)
         result = initial.copy()
         result.compress(max_bond=cap, cutoff=(1e-6 if dtype == "complex64" else 1e-12)
                         if cutoff == "auto" else cutoff,
@@ -236,8 +241,8 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
                 started = perf_counter()
                 checked = CheckedReplay(initial, queue, chi=cap, mode=method,
                                         contraction_opt="greedy", regions=regions)
-                result = checked.run(cutoff=cutoff, cutoff_mode=cutoff_mode, dmt_regions=regions,
-                                     fidelity_samples=0, timing=True)
+                result = checked.run(cutoff=cutoff, cutoff_mode=cutoff_mode,
+                                     fidelity_samples=0, timing=True, **replay_options)
                 seconds = [perf_counter() - started - checked.validation_seconds]
             else:
                 run(method)
@@ -247,7 +252,8 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
             if "DMT" not in str(exc):
                 raise
             print(json.dumps({"case": case, "method": method, "dtype": dtype,
-                              "rank": rank, "cap": cap, "region_kind": region_kind,
+                              "rank": rank, "cap": cap, "region_kind": "connected",
+                              "region_size": region_size, "truncation": truncation,
                               "status": "rejected", "error_type": type(exc).__name__,
                               "error": str(exc)}), flush=True)
             continue
@@ -263,7 +269,7 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
                                         contraction_opt="greedy", regions=regions)
             if method == "dmt":
                 if not single_pass:
-                    checked.run(cutoff=cutoff, cutoff_mode=cutoff_mode, dmt_regions=regions, fidelity_samples=0)
+                    checked.run(cutoff=cutoff, cutoff_mode=cutoff_mode, fidelity_samples=0, **replay_options)
                 error, trace_error = checked.max_local_error, checked.max_trace_error
             else:
                 # The SVD path does not build every unitary target. Explicit
@@ -287,7 +293,10 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
                         for r in regions)
             trace_error = float(np.linalg.norm(marginal(result, ()) - 1.))
         row = {"case": case, "method": method, "dtype": dtype, "cutoff": cutoff, "cutoff_mode": cutoff_mode,
-               "status": "ok", "region_kind": region_kind, "gates": len(queue),
+               "status": "ok", "region_kind": "connected", "gates": len(queue),
+               "region_size": region_size, "region_count": len(regions), "truncation": truncation,
+               "region_selection": region_selection,
+               "max_refinement_sweeps": (0 if replay else 8) if max_refinement_sweeps is None else max_refinement_sweeps,
                "gate_spans": [abs(w[0] - w[1]) for _, w in queue],
                "sites": lx * ly, "rank": rank, "cap": cap,
                "max_bond": result.max_bond(), "median_seconds": float(np.median(seconds)),
@@ -304,7 +313,7 @@ def benchmark(case, dtype, repeats, profile=False, cutoff="auto", cutoff_mode="a
                                         if key != "dmt.replay"}
             else:
                 timed = MpoOptimizer(initial, queue, chi=cap, mode="dmt", contraction_opt="greedy")
-                timed.run(cutoff=cutoff, cutoff_mode=cutoff_mode, dmt_regions=regions, fidelity_samples=0, timing=True)
+                timed.run(cutoff=cutoff, cutoff_mode=cutoff_mode, fidelity_samples=0, timing=True, **replay_options)
                 row["timing_stages"] = timed.get_run_timing()["stages"]
         if replay and initial.L <= 9:
             # Distinguish exact per-step protection from accumulated error
@@ -342,12 +351,19 @@ if __name__ == "__main__":
     parser.add_argument("--operation", choices=["compress", "replay", "both"], default="both")
     parser.add_argument("--methods", nargs="+", choices=["dmt", "svd"], default=["dmt", "svd"])
     parser.add_argument("--schedule", choices=["sample", "center", "layer"], default="sample")
-    parser.add_argument("--region-kind", choices=["plaquettes", "triples", "l_shapes"], default="plaquettes")
+    parser.add_argument("--region-size", type=int, default=3, help="spin count in every connected region (default 3)")
+    parser.add_argument("--dmt-truncation", choices=["protected-svd", "optimized"])
+    parser.add_argument("--dmt-max-refinement-sweeps", type=int)
+    parser.add_argument("--region-selection", choices=["smallest", "min_cover", "rank_aware"], default="smallest")
     parser.add_argument("--cutoff", default="auto", help="auto (default) or a nonnegative number")
     parser.add_argument("--cutoff-mode", default="auto", choices=["auto", "rel", "abs", "sum1", "rsum1", "sum2", "rsum2"])
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    if args.region_size < 1:
+        parser.error("--region-size must be positive")
+    if args.dmt_max_refinement_sweeps is not None and args.dmt_max_refinement_sweeps < 0:
+        parser.error("--dmt-max-refinement-sweeps must be nonnegative")
     if args.single_pass and (not args.square or args.operation != "replay" or args.methods != ["dmt"]
                              or args.repeats != 1 or args.profile):
         parser.error("--single-pass requires --square, --operation replay, --methods dmt, --repeats 1, without --profile")
@@ -368,8 +384,9 @@ if __name__ == "__main__":
         parser.error("this CPU benchmark requires the optional threadpoolctl package")
 
     with threadpool_limits(limits=1):
-        common = dict(methods=args.methods, schedule=args.schedule, region_kind=args.region_kind,
-                      single_pass=args.single_pass)
+        common = dict(methods=args.methods, schedule=args.schedule,
+                      single_pass=args.single_pass, region_size=args.region_size, truncation=args.dmt_truncation,
+                      max_refinement_sweeps=args.dmt_max_refinement_sweeps, region_selection=args.region_selection)
         if args.square:
             rank = args.initial_rank or max(args.chis) + 8
             operations = ["compress", "replay"] if args.operation == "both" else [args.operation]

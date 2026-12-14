@@ -5,7 +5,7 @@ import math
 import autoray as ar
 
 from ._pauli_dmt import (
-    _DensityNormError, _ProtectedBudgetError, _cat, _constraints, _dag, _epsilon, _float, _norm,
+    _DensityNormError, _ProtectedBudgetError, _cat, _constraint_targets, _constraints, _dag, _epsilon, _float, _norm,
     _rank_above, _refactor, _svd,
 )
 from .pauli_mpo import _create_like, _zeros
@@ -114,6 +114,9 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
     best_error = float('inf')
     strategy, completed = 'paper', 0
     norm_rejected = False
+    # Every trial changes only its factors. Keep the fixed target projections
+    # and their guard scales local to this solve, retaining all acceptance checks.
+    constraint_targets = _constraint_targets(m, lv, rv, normwise=True)
 
     def accept(left, right, *, canonical=False, gauge=False):
         nonlocal best, best_error, norm_rejected
@@ -123,7 +126,7 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
         # check and lose accuracy in QR. Only keep the factors we can return.
         if not canonical:
             left, right, _ = _refactor(left, right, absorb)
-        _, _, defect = _constraints(left, right, m, lv, rv, return_normwise=True)
+        _, _, defect = _constraints(left, right, m, lv, rv, return_normwise=True, _targets=constraint_targets)
         product = left @ right
         error = _float(_norm(product - m))
         limit = best_error + (8 * _epsilon(m) * norm if gauge else 0.)

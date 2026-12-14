@@ -3,7 +3,8 @@
 import numpy as np
 import pytest
 
-from pepsy.operators import PauliMPO, square_lattice_dmt_regions
+from _dmt_test_helpers import fixed_square_regions
+from pepsy.operators import PauliMPO
 from pepsy.operators import _pauli_dmt as dmt
 from pepsy.operators.mpo_dmt import _extract_cores
 from test_pauli_dmt_large import product_mixture
@@ -52,7 +53,7 @@ def random_cores(n=16, rank=5):
 @pytest.mark.parametrize('kind', ['plaquettes', 'six_spin'])
 def test_shared_directions_match_independent_strings_after_tensor_changes(selection, ordinary, kind):
     cores = random_cores()
-    regions = (square_lattice_dmt_regions(4, 4) if kind == 'plaquettes' else
+    regions = (fixed_square_regions(4, 4) if kind == 'plaquettes' else
                tuple((i, i+1, i+2, i+5, i+6, i+7) for i in range(9)))
     trace = np.array([1., 0., 0., 1.]) if ordinary else None
     eye = np.eye(4)

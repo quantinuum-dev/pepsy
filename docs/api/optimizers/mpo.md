@@ -78,7 +78,7 @@ Z = np.diag([1., -1.])
 U = expm(-.05j * (np.kron(Z, Z) + .3 * np.kron(X, np.eye(2))))
 gates = [(U, (sites[a], sites[b])) for a, b in lattice.edges]
 opt = MpoOptimizer(rho, gates, chi=40, mode="dmt", contraction_opt="greedy")
-regions = opt.dmt_lattice_regions(mapper, kind="l_shapes", periodic=periodic)
+regions = opt.dmt_lattice_regions(mapper, region_size=3, periodic=periodic)
 settings = dict(dmt_regions=regions, dmt_truncation="optimized", dmt_measure_errors=True)
 rho_t = opt.run(**settings)
 rho_t = opt.run(**settings)  # Reuse the committed canonical workspace.
@@ -89,8 +89,9 @@ rho_t, report = opt.compress_dmt(regions=regions, return_report=True, max_refine
 
 `OneDMap` maps physical coordinates to logical gate labels.
 `dmt_lattice_regions` accounts for the optimizer's installed layout and
-returns storage positions. It supports `"plaquettes"` (default), `"triples"`,
-and `"l_shapes"` (corner triples). `periodic=True` wraps both physical axes.
+returns storage positions. `region_size=ell` selects all connected regions
+of exactly ℓ spins, default three. Inventories are cached automatically by
+canonical JSON geometry and current layout. `periodic=True` wraps both axes.
 Use the same boundary choice to build the gate queue. The example uses a
 single pass through the lattice edges. The queue defines the gate order.
 
@@ -212,6 +213,28 @@ checks can still dominate 2D cost. This is MPO storage, not native PEPO
 evolution or a fully JIT-compiled algorithm. Use the reproducible
 [CPU benchmark](../../../examples/mpo_dmt_benchmark.py) for measured costs.
 
+To protect **all connected ℓ-site physical regions**, build one inventory
+after installing any layout:
+
+```python
+regions = opt.dmt_lattice_regions(mapper, region_size=ell)
+rho = opt.run(
+    dmt_regions=regions,
+    dmt_truncation="optimized",
+    dmt_max_refinement_sweeps=0,
+    dmt_region_selection="min_cover",
+)
+```
+
+Use `dmt_truncation="protected-svd"` for the paper's connected-residual rule.
+`"optimized"` keeps the same region constraints while trying rank-sharing
+Schur completion; a positive refinement budget adds guarded alternating
+updates. These choices change the approximation, so compare physical errors
+as well as timing. Full preservation checks are enabled with
+`dmt_check_regions=True`. [Connected-region contract](../operators/pauli_mpo.md#physical-lattice-regions).
+The [paper check and matched timings](../../development/notes/2026-12-14-dmt-connected-regions.md)
+separate kernel improvements, truncation error and real-Pauli storage costs.
+
 For physical 2D dynamics, use the [exact-reference benchmark](../../../examples/dmt_2d_dynamics.py).
 It includes every square-lattice edge and separates continuous-time,
 uncompressed Trotter and compressed trajectories. The
@@ -220,7 +243,7 @@ compare DMT with unconstrained variational MPO compression; per-gate marginal
 preservation and energy accuracy alone do not certify long-time local accuracy.
 
 For the infinite-temperature spin correlations in Anand et al., use
-`dmt_variant="operator"` and `square_lattice_dmt_regions(..., kind="triples")`
+`dmt_variant="operator"` and `square_lattice_dmt_regions(..., region_size=3)`
 with the same map as the MPO. The
 [CPU Heisenberg study](../../../examples/dmt_heisenberg_lattice.py) varies
 bond cap, timestep, and grid size. It compares spin and current profiles

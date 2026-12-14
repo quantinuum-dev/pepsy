@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from pepsy.operators import PauliMPO, square_lattice_dmt_regions
+from _dmt_test_helpers import fixed_square_regions
+from pepsy.operators import PauliMPO
 from pepsy.operators import _pauli_dmt as dmt
 from pepsy.operators import _dmt_region_selection as selection
 from test_pauli_dmt import _density
@@ -36,7 +37,7 @@ def test_exact_gate_skips_region_vectors_but_preserves_the_complete_target(monke
 
 def test_candidate_cache_reuses_only_geometry_and_is_bounded_under_remapping(monkeypatch):
     rho, _, _ = product_mixture(9, rank=48, strength=.5)
-    regions = square_lattice_dmt_regions(3, 3)
+    regions = fixed_square_regions(3, 3)
     workspace = dmt._PauliDMTWorkspace(rho, max_bond=30, regions=regions,
                                       region_selection='rank_aware', diagnostics=True)
     builds, contractions = [], []

@@ -148,6 +148,26 @@ def test_cutoff_and_diagnostics_include_external_exponent(mode, cutoff):
                                [100 * r.discarded_weight for r in report.bond_reports], atol=1e-12)
 
 
+@pytest.mark.parametrize("mode,exponent", [("abs", -320), ("sum1", -320), ("sum2", -160)])
+def test_absolute_cutoffs_saturate_for_tiny_external_scales(mode, exponent):
+    mpo = _density().to_mpo()
+    reference = compress_mpo_dmt(mpo, max_bond=12, cutoff=1e100, cutoff_mode=mode)
+    mpo.exponent = exponent
+    result, report = compress_mpo_dmt(mpo, max_bond=12, cutoff=1e-6,
+                                      cutoff_mode=mode, return_report=True)
+
+    assert result.exponent == exponent
+    assert result.max_bond() <= 12
+    assert report.cutoff == 1e-6
+    # Compare stored units so subnormal physical entries cannot hide loss
+    # of protected data behind an absolute floating-point tolerance.
+    result.exponent = 0.
+    np.testing.assert_allclose(result.to_dense(), reference.to_dense(), atol=2e-13)
+    mpo.exponent = 0.
+    for region in ((0, 1, 2), (1, 2, 3), (2, 3, 4), (3, 4, 5)):
+        np.testing.assert_allclose(_marginal(result, region), _marginal(mpo, region), atol=2e-13)
+
+
 def test_native_symmray_rejected_without_densification():
     pytest.importorskip("symmray")
     from pepsy.operators import MPOClusterProductExpansion, MPOProductTerm
@@ -177,12 +197,17 @@ def test_no_pauli_conversion_or_global_dense_in_production(monkeypatch):
 def test_torch_trace_gradient_through_actual_compression():
     torch = pytest.importorskip("torch")
     from pepsy.backends import TorchLinalgConfig
+    from quimb.tensor.decomp import array_split
 
     mpo = qtn.MPO_rand(4, 16, dtype="float64", seed=43)
     reference = float(np.trace(mpo.to_dense()))
     theta = torch.tensor(.7, dtype=torch.float64, requires_grad=True)
     mpo.apply_to_arrays(lambda a: torch.tensor(a, dtype=torch.float64))
     mpo[0].modify(data=theta * mpo[0].data)
+    # A prior native split must not leave a cached SVD that bypasses the
+    # stabilized policy used for the rank-deficient protected projection.
+    with TorchLinalgConfig(stabilized=False).activated():
+        array_split(torch.eye(3, dtype=torch.float64), method="svd", absorb=None)
     with TorchLinalgConfig(stabilized=True, svd_gap_rtol=1e-9).activated():
         result = compress_mpo_dmt(mpo, max_bond=10, variant="operator")
         assert result.max_bond() == 10

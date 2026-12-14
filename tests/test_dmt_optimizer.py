@@ -5,7 +5,7 @@ import pytest
 import quimb.tensor as qtn
 
 from _mps_test_helpers import _assert_canonical_center, _dense_operator_rdm, _dense_qubit_rdm, _evolve_dense_qubits
-from pepsy.operators import square_lattice_dmt_regions
+from _dmt_test_helpers import fixed_square_regions
 from pepsy.optimizers import DmtOptimizer, MpsOptimizer
 from pepsy.tensors import OneDMap
 
@@ -513,7 +513,7 @@ def test_dmt_mpo_expectation_target_uses_evolved_state_with_separate_global_refe
 def test_protected_dmt_seed_preserves_evolved_plaquettes_at_a_lossy_cap(evolution):
     mapper = OneDMap(3, 2, mode="snake-row-major")
     coordinates, _ = mapper.build()
-    regions = square_lattice_dmt_regions(3, 2, mapper=mapper)
+    regions = fixed_square_regions(3, 2, mapper=mapper)
     assert regions == ((0, 1, 4, 5), (1, 2, 3, 4))
     rng = np.random.default_rng(7)
     factor = rng.normal(size=(64, 5)) + 1j * rng.normal(size=(64, 5))

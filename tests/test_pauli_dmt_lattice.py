@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from pepsy.operators import PauliMPO, square_lattice_dmt_regions
+from _dmt_test_helpers import fixed_square_regions
+from pepsy.operators import PauliMPO
 from pepsy.operators._pauli_dmt import _PauliDMTWorkspace
 from pepsy.optimizers import PauliDMT
 from pepsy.tensors import OneDMap
@@ -26,7 +27,7 @@ def dense_marginal(matrix, n, region):
 @pytest.mark.parametrize('kind,cap', [('l_shapes', 20), ('plaquettes', 30)])
 def test_every_split_preserves_physical_regions_and_truncates(kind, cap):
     initial, _, _ = product_mixture(9, rank=48, strength=.5)
-    regions = square_lattice_dmt_regions(3, 3, kind=kind)
+    regions = fixed_square_regions(3, 3, kind=kind)
     workspace = _PauliDMTWorkspace(initial, max_bond=cap, regions=regions, diagnostics=True)
     discarded = []
     for bond in range(8):
@@ -45,7 +46,7 @@ def test_every_split_preserves_physical_regions_and_truncates(kind, cap):
 
 def test_explicit_regions_validate_and_failure_is_transactional():
     initial, _, _ = product_mixture(9, rank=48, strength=.5)
-    regions = square_lattice_dmt_regions(3, 3)
+    regions = fixed_square_regions(3, 3)
     before = initial.to_dense()
     with pytest.raises(ValueError, match='protected budget'):
         initial.compress_dmt(max_bond=12, regions=regions, inplace=True)
@@ -61,13 +62,13 @@ def test_lattice_inventory_respects_mapper_and_geometry():
     assert 'square_lattice_dmt_regions' in operators.__all__
     mapper = OneDMap(3, 3, mode='row-major')
     _, mapping = mapper.build()
-    plaquettes = square_lattice_dmt_regions(3, 3, mapper=mapper)
+    plaquettes = fixed_square_regions(3, 3, mapper=mapper)
     assert tuple(sorted(mapping[p] for p in ((0, 0), (1, 0), (0, 1), (1, 1)))) in plaquettes
     assert len(plaquettes) == 4
-    assert len(square_lattice_dmt_regions(3, 3, kind='l_shapes', mapper=mapper)) == 16
-    assert len(square_lattice_dmt_regions(3, 3, kind='triples', mapper=mapper)) == 22
+    assert len(fixed_square_regions(3, 3, kind='l_shapes', mapper=mapper)) == 16
+    assert len(fixed_square_regions(3, 3, kind='triples', mapper=mapper)) == 22
     with pytest.raises(ValueError, match='mapper'):
-        square_lattice_dmt_regions(2, 3, mapper=mapper)
+        fixed_square_regions(2, 3, mapper=mapper)
 
 
 def test_periodic_square_regions_include_both_seams():
@@ -78,15 +79,15 @@ def test_periodic_square_regions_include_both_seams():
         d = [(i - j) % 4 for i, j in zip(coords[a], coords[b])]
         return sorted(d) in ([0, 1], [0, 3])
 
-    triples = square_lattice_dmt_regions(4, 4, mapper=mapper, kind='triples', periodic=True)
+    triples = fixed_square_regions(4, 4, mapper=mapper, kind='triples', periodic=True)
     assert set(triples) == {sites for sites in combinations(range(16), 3)
                             if sum(neighbors(a, b) for a, b in combinations(sites, 2)) >= 2}
     assert len(triples) == 96
-    assert len(square_lattice_dmt_regions(4, 4, mapper=mapper, kind='l_shapes', periodic=True)) == 64
-    plaquettes = square_lattice_dmt_regions(4, 4, mapper=mapper, periodic=True)
+    assert len(fixed_square_regions(4, 4, mapper=mapper, kind='l_shapes', periodic=True)) == 64
+    plaquettes = fixed_square_regions(4, 4, mapper=mapper, periodic=True)
     assert len(plaquettes) == 16
     assert tuple(sorted(positions[x, y] for x in (3, 0) for y in (3, 0))) in plaquettes
-    assert square_lattice_dmt_regions(2, 2, periodic=True) == ((0, 1, 2, 3),)
+    assert fixed_square_regions(2, 2, periodic=True) == ((0, 1, 2, 3),)
 
 
 @pytest.mark.parametrize('mode,site_grid', [
@@ -103,10 +104,10 @@ def test_mapping_modes_match_expected_physical_regions_and_mpo_basis(mode, site_
     expected = tuple(sorted(tuple(sorted((site_grid[x][0], site_grid[x][1],
                                          site_grid[x + 1][0], site_grid[x + 1][1])))
                             for x in range(2)))
-    regions = square_lattice_dmt_regions(3, 2, mapper=mapper)
+    regions = fixed_square_regions(3, 2, mapper=mapper)
     assert regions == expected
-    assert regions == square_lattice_dmt_regions(3, 2, map_mode=mode)
-    assert regions == square_lattice_dmt_regions(3, 2, mapper=mapper, map_mode='col-major')
+    assert regions == fixed_square_regions(3, 2, map_mode=mode)
+    assert regions == fixed_square_regions(3, 2, mapper=mapper, map_mode='col-major')
     from itertools import combinations
 
     expected_l_shapes = {
@@ -117,8 +118,8 @@ def test_mapping_modes_match_expected_physical_regions_and_mpo_basis(mode, site_
     expected_straight = {
         tuple(sorted(mapping[(x, y)] for x in range(3))) for y in range(2)
     }
-    assert set(square_lattice_dmt_regions(3, 2, mapper=mapper, kind='l_shapes')) == expected_l_shapes
-    assert set(square_lattice_dmt_regions(3, 2, mapper=mapper, kind='triples')) == (
+    assert set(fixed_square_regions(3, 2, mapper=mapper, kind='l_shapes')) == expected_l_shapes
+    assert set(fixed_square_regions(3, 2, mapper=mapper, kind='triples')) == (
         expected_l_shapes | expected_straight
     )
     basis = MPOBasis.from_square_lattice(
@@ -149,7 +150,7 @@ def test_same_physical_density_plaquettes_with_each_mapping(mode, site_order):
         cores.append(core)
     cores.append(local[:, -1][:, None, :])
     rho = PauliMPO.from_pauli_cores(cores)
-    regions = square_lattice_dmt_regions(3, 3, mapper=mapper, site_order=site_order)
+    regions = fixed_square_regions(3, 3, mapper=mapper, site_order=site_order)
     out, report = rho.compress_dmt(max_bond=30, regions=regions, return_report=True)
     assert max(b.discarded_weight for b in report.bond_reports) > 1e-8
     for x in range(2):
@@ -179,9 +180,9 @@ def test_mps_logical_order_maps_regions_to_storage_positions():
     opt.apply_layout(order, layout_report=False)
     assert tuple(opt.logical_order) == order
     mapper = OneDMap(3, 2, mode='row-major')
-    regions = square_lattice_dmt_regions(3, 2, mapper=mapper, site_order=opt.logical_order)
+    regions = fixed_square_regions(3, 2, mapper=mapper, site_order=opt.logical_order)
     assert regions == ((0, 1, 3, 4), (1, 2, 4, 5))
-    assert regions != square_lattice_dmt_regions(3, 2, mapper=mapper)
+    assert regions != fixed_square_regions(3, 2, mapper=mapper)
     physical = np.asarray(opt.p.to_dense()).reshape(-1)
     bits = format(int(np.argmax(np.abs(physical))), '06b')
     cores = [np.array([.5, 0., 0., .5 if bit == '0' else -.5]).reshape(1, 1, 4)
@@ -191,16 +192,16 @@ def test_mps_logical_order_maps_regions_to_storage_positions():
     expected = np.zeros((16, 16))
     expected[0, 0] = 1.
     np.testing.assert_allclose(first_plaquette, expected, atol=1e-14)
-    wrong_region = square_lattice_dmt_regions(3, 2, mapper=mapper)[0]
+    wrong_region = fixed_square_regions(3, 2, mapper=mapper)[0]
     assert np.linalg.norm(rho.partial_trace(wrong_region, keep=True).to_dense() - expected) > 1.
     for invalid in ((0, 1), (0, 0, 2, 3, 4, 5), (0, 1, 2, 3, 4, True), 123):
         with pytest.raises(ValueError, match='site_order'):
-            square_lattice_dmt_regions(3, 2, mapper=mapper, site_order=invalid)
+            fixed_square_regions(3, 2, mapper=mapper, site_order=invalid)
 
 
 def test_gate_preserves_regions_of_evolved_target():
     initial, _, _ = product_mixture(9, rank=32, strength=.5)
-    regions = square_lattice_dmt_regions(3, 3)
+    regions = fixed_square_regions(3, 3)
     x = np.array([[0, 1], [1, 0]])
     z = np.diag([1, -1])
     gate = expm(-.2j * (np.kron(x, z) + .4 * np.kron(z, x)))
@@ -220,7 +221,7 @@ def test_gate_preserves_regions_of_evolved_target():
 
 def test_geometric_gate_environments_follow_nonmonotonic_sweeps():
     initial, _, _ = product_mixture(6, rank=24, strength=.5)
-    regions = square_lattice_dmt_regions(3, 2, kind='plaquettes')
+    regions = fixed_square_regions(3, 2, kind='plaquettes')
     x = np.array([[0, 1], [1, 0]])
     z = np.diag([1, -1])
     gate = expm(-.17j * (np.kron(x, z) + .37 * np.kron(z, x)))
@@ -243,7 +244,7 @@ def test_lattice_evolution_checks_each_gated_target_under_truncation(monkeypatch
     initial, _, _ = product_mixture(6, rank=24, dtype='complex128', strength=.5)
     if variant == 'operator':
         initial = initial - PauliMPO.identity(6, coefficient=1 / 64)
-    regions = square_lattice_dmt_regions(3, 2)
+    regions = fixed_square_regions(3, 2)
     x, z, eye = _P[1], _P[3], _P[0]
     hs = [np.kron(z, z) + (.2 + .03 * j) * np.kron(x, eye)
           + .17 * np.kron(eye, x) for j in range(5)]
@@ -286,7 +287,7 @@ def test_lattice_evolution_checks_each_gated_target_under_truncation(monkeypatch
 @pytest.mark.parametrize('geometric', [False, True])
 def test_rejected_persistent_gate_preserves_state_and_can_continue(geometric):
     initial, _, _ = product_mixture(6, rank=24, strength=.5)
-    regions = square_lattice_dmt_regions(3, 2) if geometric else None
+    regions = fixed_square_regions(3, 2) if geometric else None
     gate = expm(-.17j * (np.kron(_P[1], _P[3]) + .37 * np.kron(_P[3], _P[1])))
     run = PauliDMT(initial, max_bond=4, regions=regions, diagnostics=True, truncation='paper')
     run.apply_gate(gate, (0, 1))
@@ -307,7 +308,7 @@ def test_reused_geometric_environments_match_fresh_contractions(monkeypatch):
     import pepsy.operators._pauli_dmt as dmt
 
     initial, _, _ = product_mixture(9, rank=48, strength=.5)
-    regions = square_lattice_dmt_regions(3, 3, kind='plaquettes')
+    regions = fixed_square_regions(3, 3, kind='plaquettes')
     optimized, report = initial.compress_dmt(max_bond=30, regions=regions, return_report=True)
 
     def fresh_vectors(cores, bond, patterns, eye, environments):
@@ -455,7 +456,7 @@ def test_complex_backends_preserve_regions(backend, request):
     else:
         host = np.asarray
     rho = PauliMPO.from_pauli_cores(cores)
-    regions = square_lattice_dmt_regions(3, 2)
+    regions = fixed_square_regions(3, 2)
     result = rho.compress_dmt(max_bond=16, regions=regions, cutoff='auto')
     assert str(result.to_pauli_cores()[0].dtype).split('.')[-1] == 'complex128'
     before, after = host(rho.to_dense()), host(result.to_dense())
@@ -466,7 +467,7 @@ def test_complex_backends_preserve_regions(backend, request):
 
 def test_nonlocal_gate_followed_by_geometry_aware_sweep():
     initial, _, _ = product_mixture(6, rank=12, strength=.5)
-    regions = square_lattice_dmt_regions(3, 2)
+    regions = fixed_square_regions(3, 2)
     z = np.diag([1., -1.])
     gate = expm(-.2j * np.kron(z, z))
     # Sites 0 and 3 are a physical nearest-neighbor pair in this snake order.
@@ -484,7 +485,7 @@ def test_nonlocal_gate_followed_by_geometry_aware_sweep():
 
 def test_traceless_operator_regions():
     rho = PauliMPO.from_terms(6, [(1., (0, 5), 'ZX'), (.2j, (1,), 'Y')])
-    regions = square_lattice_dmt_regions(3, 2, kind='triples')
+    regions = fixed_square_regions(3, 2, kind='triples')
     result = rho.compress_dmt(max_bond=20, variant='operator', regions=regions)
     for region in regions:
         np.testing.assert_allclose(dense_marginal(result.to_dense(), 6, region),
@@ -500,7 +501,7 @@ def test_complex_virtual_gauges_with_actual_truncation():
         cores[j] = cores[j] * phases[None, :, None]
         cores[j + 1] = cores[j + 1] / phases[:, None, None]
     gauged = PauliMPO.from_pauli_cores(cores)
-    regions = square_lattice_dmt_regions(4, 3)
+    regions = fixed_square_regions(4, 3)
     result, report = gauged.compress_dmt(max_bond=40, regions=regions, return_report=True)
     assert max(b.discarded_weight for b in report.bond_reports) > 1e-8
     for region in regions:
@@ -513,7 +514,7 @@ def test_complex_virtual_gauges_with_actual_truncation():
 def test_larger_plaquettes_and_ising_energy_against_product_oracle(lx, ly, cap):
     rho, weights, local = product_mixture(lx * ly, rank=72, strength=.5)
     mapper = OneDMap(lx, ly, mode='snake')
-    regions = square_lattice_dmt_regions(lx, ly, mapper=mapper)
+    regions = fixed_square_regions(lx, ly, mapper=mapper)
     result, report = rho.compress_dmt(max_bond=cap, regions=regions, return_report=True)
     assert max(b.discarded_weight for b in report.bond_reports) > 1e-8
     assert max(result.pauli_bond_dimensions) <= cap
@@ -557,7 +558,7 @@ def test_large_square_plaquettes_trace_and_energy(lx, ly, cap, dtype):
             cores[j + 1] = cores[j + 1] / phases[:, None, None]
         rho = PauliMPO.from_pauli_cores(cores)
     mapper = OneDMap(lx, ly, mode='snake-row-major')
-    regions = square_lattice_dmt_regions(lx, ly, mapper=mapper)
+    regions = fixed_square_regions(lx, ly, mapper=mapper)
     out, report = rho.compress_dmt(max_bond=cap, cutoff='auto', regions=regions, return_report=True)
     assert max(out.pauli_bond_dimensions) <= cap
     assert any(b.input_rank > b.final_bond for b in report.bond_reports)
@@ -589,7 +590,7 @@ def test_large_square_plaquettes_trace_and_energy(lx, ly, cap, dtype):
 @pytest.mark.slow
 def test_large_square_l_shapes_against_product_oracle():
     rho, weights, local = product_mixture(25, rank=64, strength=.5)
-    regions = square_lattice_dmt_regions(5, 5, kind='l_shapes', map_mode='snake-row-major')
+    regions = fixed_square_regions(5, 5, kind='l_shapes', map_mode='snake-row-major')
     out, report = rho.compress_dmt(max_bond=40, regions=regions, return_report=True)
     assert len(regions) == 64
     assert max(b.discarded_weight for b in report.bond_reports) > 1e-12

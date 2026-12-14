@@ -20,6 +20,9 @@ preserve those reduced operators. Region entries are **MPO positions**;
 [`square_lattice_dmt_regions`](../optimizers/pauli_dmt.md#2d-regions-and-physically-local-gates)
 builds physical neighborhoods for a 2D lattice mapped to an MPO.
 Larger regions can require much larger protected bond budgets.
+For **all connected ℓ-site regions**, use `region_size=ell`
+in that helper. The [physical-region guide](pauli_mpo.md#physical-lattice-regions)
+defines connectivity, periodic seams, storage mapping and enumeration budgets.
 With explicit regions the default split is `"optimized"`. With implicit
 chain triples it is `"protected-svd"`. Set `truncation` to override either choice.
 
@@ -118,6 +121,8 @@ need not produce identical tensors across bases.
   `rel`, `abs`, `sum1`, `rsum1`, `sum2`, and `rsum2` policies act only on the
   free residual spectrum. Absolute cutoffs use physical Hilbert–Schmidt units,
   including Quimb's external exponent; squared-sum cutoffs use squared units.
+  For tiny external scales, an unrepresentably large cutoff in stored-core
+  units saturates at the largest finite float. Protected data remains retained.
   If the explicit relaxed fallback is used, its weighted and ordinary SVD
   seeds use `max_bond` with zero cutoff; the free-residual cutoff has no
   direct equivalent in that fallback.

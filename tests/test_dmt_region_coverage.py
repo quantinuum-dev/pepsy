@@ -2,16 +2,17 @@
 
 import pytest
 
-from pepsy.operators import complete_dmt_regions, square_lattice_dmt_regions
+from _dmt_test_helpers import fixed_square_regions
+from pepsy.operators import complete_dmt_regions
 from pepsy.tensors import OneDMap
 
 
 @pytest.mark.parametrize('mode', ['snake-row-major', 'row-major', 'snake'])
 def test_plaquettes_inherit_l_shapes_but_require_straight_triples(mode):
     mapper = OneDMap(4, 4, mode=mode)
-    plaquettes = square_lattice_dmt_regions(4, 4, mapper=mapper)
-    l_shapes = square_lattice_dmt_regions(4, 4, mapper=mapper, kind='l_shapes')
-    triples = square_lattice_dmt_regions(4, 4, mapper=mapper, kind='triples')
+    plaquettes = fixed_square_regions(4, 4, mapper=mapper)
+    l_shapes = fixed_square_regions(4, 4, mapper=mapper, kind='l_shapes')
+    triples = fixed_square_regions(4, 4, mapper=mapper, kind='triples')
     assert complete_dmt_regions(16, plaquettes, required=l_shapes) == plaquettes
     combined = complete_dmt_regions(16, plaquettes, required=triples)
     assert len(combined) == 25  # nine plaquettes and sixteen straight triples

@@ -5478,12 +5478,16 @@ class MpoOptimizer:
 
         return replay(self, gates, wheres, **options)
 
-    def dmt_lattice_regions(self, mapper, *, kind="plaquettes", periodic=False):
+    def dmt_lattice_regions(self, mapper, *, region_size=3, periodic=False,
+                           max_clusters=100_000):
         """Build square-lattice DMT regions in the optimizer's current storage order.
 
         ``mapper`` maps 2D coordinates to logical gate labels. An installed
         layout then maps those labels to MPO positions. ``periodic=True``
-        wraps both physical axes. Use ``kind='l_shapes'`` for corner triples.
+        wraps both physical axes. ``region_size=ell`` selects every connected
+        ell-spin region (default three); ``max_clusters`` bounds the complete
+        intermediate inventory. Geometry inventories are cached automatically
+        using canonical JSON including the current layout.
         Pass the result as ``dmt_regions`` for replay or ``regions`` for
         compression or an interval transfer.
         """
@@ -5493,7 +5497,8 @@ class MpoOptimizer:
         if not isinstance(mapper, OneDMap) or len(mapper.shape) != 2 or math.prod(mapper.shape) != self.p.L:
             raise ValueError("mapper must be a 2D OneDMap with one position per MPO site.")
         return square_lattice_dmt_regions(
-            *mapper.shape, mapper=mapper, kind=kind, periodic=periodic, site_order=self.logical_order,
+            *mapper.shape, mapper=mapper, periodic=periodic, site_order=self.logical_order,
+            region_size=region_size, max_clusters=max_clusters,
         )
 
     def compress_dmt(self, *, cutoff="auto", cutoff_mode="auto", variant="density",

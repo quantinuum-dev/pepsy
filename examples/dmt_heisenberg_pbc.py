@@ -53,7 +53,7 @@ def torus(length, map_mode):
     coordinates, positions = mapper.build()
     edges = sorted({tuple(sorted((i, positions[p]))) for i, (x, y) in coordinates.items()
                     for p in (((x + 1) % length, y), (x, (y + 1) % length))})
-    regions = square_lattice_dmt_regions(length, length, mapper=mapper, kind='triples', periodic=True)
+    regions = square_lattice_dmt_regions(length, length, mapper=mapper, region_size=3, periodic=True)
     return edges, regions, positions
 
 

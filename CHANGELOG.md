@@ -8,6 +8,20 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Connected-region DMT (API change):** `square_lattice_dmt_regions(...,
+  region_size=ell)` now selects every connected ℓ-spin region, default ℓ=3.
+  The former `kind` selector and plaquette default are removed. Geometry
+  inventories are cached automatically with canonical JSON keys including
+  boundaries, mapping, storage order and size. `MpoOptimizer.dmt_lattice_regions`
+  follows the same contract. Optimized truncation reuses protected bases and
+  fixed target checks within each cut.
+
+- **DMT fixes:** saturate absolute-cutoff conversion for tiny external MPO
+  scales, and retain the selected scalar or dense loss when enabling a
+  larger-reference accuracy report.
+  Require Autoray 0.9.1 or newer so cached native SVDs cannot bypass an
+  activated stabilized Torch policy.
+
 - **MPO DMT replay:** `dmt_max_refinement_sweeps` defaults to zero. Set a
   positive limit to enable alternating refinement of optimized splits.
 

@@ -187,28 +187,66 @@ from pepsy.operators import PauliMPO, square_lattice_dmt_regions
 from pepsy.tensors import OneDMap
 
 mapper = OneDMap(3, 3, mode="snake")
-plaquettes = square_lattice_dmt_regions(3, 3, mapper=mapper, kind="plaquettes")
-l_shapes = square_lattice_dmt_regions(3, 3, mapper=mapper, kind="l_shapes")
+regions = square_lattice_dmt_regions(3, 3, mapper=mapper, region_size=3)
 rho = PauliMPO.from_terms(9, [(2.0**-9, "I" * 9), (0.1 * 2.0**-9, (0,), "Z")])
-compressed = rho.compress_dmt(max_bond=32, regions=plaquettes + l_shapes)
+compressed = rho.compress_dmt(max_bond=40, regions=regions)
 ```
 
-`kind="triples"` includes both straight and L-shaped connected three-site
-regions. The helper generates open square-lattice neighborhoods by default.
+**ℓ is the number of spins in each connected physical region.** The helper
+selects every connected region of exactly `region_size=ell` spins, with
+`region_size=3` by default. The former `kind` selector has been removed.
+The helper generates open square-lattice neighborhoods by default.
 Set `periodic=True` to wrap both physical axes. Pass explicit MPO site
 sequences for other geometries. The mapping must match the order of `rho`.
 The same `regions` argument is accepted by `apply_gate_dmt` and `PauliDMT`.
 
-Preserving a region also preserves every subset by further partial tracing.
-On an open rectangular lattice with both dimensions at least two, all
-elementary plaquettes therefore cover single sites, nearest-neighbor and
-plaquette-diagonal pairs, and L-shaped triples. They do not cover straight
-three-site lines or joint marginals spanning several plaquettes. Add those
-requests explicitly; `plaquettes + square_lattice_dmt_regions(...,
-kind="triples")` covers straight triples too. Contained requests are removed
-from protection planning, so listing L-shapes alongside their parent
-plaquettes adds no constraints. Explicit regions still replace the default
-three-site inventory along the MPO chain.
+For example, all connected four-spin regions include more than plaquettes:
+
+```python
+mapper = OneDMap(4, 4, mode="snake")
+regions = square_lattice_dmt_regions(
+    4, 4, mapper=mapper, region_size=4,
+)
+```
+
+Connectivity uses physical nearest-neighbor lattice edges, independently
+of the MPO's chain distances.
+This includes every shape and placement: straight and bent triples, and
+branched and cyclic shapes at larger sizes. With `periodic=True`, connectivity
+includes both seams. On the connected square graph, preserving every ℓ-site
+region also preserves every smaller connected region by partial tracing.
+`max_clusters=100_000` bounds the intermediate connected-subset inventory;
+exceeding it raises without returning an incomplete list. The single
+whole-lattice region is returned directly without enumerating its subsets.
+The inventory and protected ranks can grow rapidly with ℓ.
+
+The same inventory works as `regions=` for protected SVD and `patches=` for
+`DmtOptimizer`, with the state and gates in that same chain order.
+With an installed optimizer layout, build it through
+`opt.dmt_lattice_regions(mapper, region_size=ell)` so the
+returned tuples use the current storage positions.
+
+Geometry caching is **on by default**. A bounded, process-local cache retains
+up to 128 immutable region inventories. Its canonical JSON key includes a
+schema version, lattice shape, boundary conditions, ℓ, the coordinate-to-logical
+map, storage order and enumeration budget. Equivalent mapper objects share
+entries; changed geometry or layout selects a separate entry. Budget checks
+also apply after a larger-budget request has warmed the cache. No tensor data,
+protected numerical bases or contraction results are stored in this cache.
+
+A JSON configuration uses the helper's ordinary keyword names:
+
+```python
+import json
+
+geometry_json = '{"lx":4,"ly":4,"region_size":3,"periodic":true,"map_mode":"snake"}'
+regions = square_lattice_dmt_regions(**json.loads(geometry_json))
+```
+
+Use `site_order` as a JSON array when a storage layout is installed. JSON
+describes the geometry; the cache is in memory and does not write files.
+For a lattice with fewer than three spins, supply a valid smaller size
+explicitly. `region_size` must lie between one and the lattice site count.
 
 Use `complete_dmt_regions(nsites, regions, required=supports)` to add uncovered
 observable supports and remove contained requests without inferring any
@@ -217,8 +255,8 @@ joint marginal from overlapping parents:
 ```python
 from pepsy.operators import complete_dmt_regions
 
-triples = square_lattice_dmt_regions(3, 3, mapper=mapper, kind="triples")
-regions = complete_dmt_regions(9, plaquettes, required=triples)
+regions = square_lattice_dmt_regions(4, 4, mapper=mapper, region_size=3)
+regions = complete_dmt_regions(16, regions, required=[(0, 1, 2, 5, 6, 7)])
 ```
 
 All entries are MPO storage positions. The helper preserves every supplied
