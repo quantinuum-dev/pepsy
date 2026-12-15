@@ -3,6 +3,17 @@
 Use the owning namespaces and canonical imports below. This does not imply
 that every optimizer mode, default, or supported Python version is unchanged.
 
+## Unreleased DMT error measurements
+
+`MpoOptimizer.apply_mpo_sandwich` now defaults to `measure_errors=False`,
+matching ordinary DMT compression, interval updates and replay. Pass
+`measure_errors=True` to retain the earlier automatic RDM/global distance
+measurements. With measurements disabled, `max_local_rdm_error`,
+`rms_local_rdm_error` and `global_hs_error` are `None`; requesting a report
+alone does not enable them. `check_regions` controls preservation verification
+separately and retains its existing defaults.
+[Measurement controls](../api/optimizers/mpo.md#dmt-gate-stream-replay).
+
 ## Unreleased connected-region DMT geometry
 
 `square_lattice_dmt_regions` and `MpoOptimizer.dmt_lattice_regions` now select

@@ -91,6 +91,14 @@ complex directions on the chosen side before dependencies; real state cores
 use real/imaginary spans if its covectors are complex, potentially up to 2D
 real directions. Individual channels are normalized to handle virtual gauge
 rescalings without discarding small protected directions.
+Before whole-core normalization, neighboring channel scales are balanced in
+order of their largest mismatch. This retains finite reciprocal gauges whose
+unbalanced core norms would underflow small channels. If balancing or
+normalization still erases nonzero entries at the working precision, the call
+raises `FloatingPointError` before committing the candidate.
+The same guard applies when aligning an observable to a lower-precision state.
+Complex normalization divides real and imaginary components separately, so
+nonzero subnormal cores do not overflow an intermediate complex reciprocal.
 
 The existing protected-rank reports include these extra directions. Absolute
 `protected_observable_errors` use physical unnormalized expectation units,
@@ -99,9 +107,52 @@ compare their complete input/output targets; persistent multi-gate Pauli
 reports aggregate the maximum individual split defect. Exact fitting steps
 can report zero without constructing numerical maps.
 
+State and observable exponents are combined before restoring expectation-error
+units, so large opposite exponents can cancel without intermediate overflow.
+An absolute diagnostic outside the floating-point range is reported as `inf`
+(or zero on underflow), rather than aborting a finite protected compression.
+Preservation checks still use the scaled constraints and their existing policy.
+
 Region inventories, covers and string plans are geometry caches. Observable
 environments are separately invalidated by changed tensor ranges. Numerical
 directions and rank decisions refresh after writes and gauge moves.
+Observable environment updates use native matrix products; automatic side
+selection reuses ranks only within the current cut, preserving its choices.
+
+## Prepared fixed measurements
+
+For repeated calls with fixed measurements, snapshot their inputs once:
+
+```python
+from pepsy.operators import prepare_dmt_observables
+
+protected = prepare_dmt_observables([O, *correlators])
+rho = opt.run(
+    dmt_regions=regions,
+    dmt_protected_observables=protected,
+)
+```
+
+The returned opaque snapshots also work with manual `protected_observables`
+options, `PauliDMT` and DMT seed options. Prepared and ordinary entries can be
+mixed as `[*protected, other_mpo]`. Inputs are copied when preparing; later
+source edits do not affect these snapshots. Prepare again from the original MPOs to change
+them. Ordinary MPO inputs retain their existing per-call refresh behavior,
+including detection of raw NumPy edits through rereading the input arrays.
+
+Matching calls reuse normalized weights compiled lazily on first use.
+Each snapshot retains at most four backend/dtype/device/coordinate variants;
+the usual dimension and backend-compatibility checks still apply. Prepared
+objects never cache evolving states or numerical protection directions.
+The owning workspace can retain valid observable-environment prefixes and
+suffixes, with changed tensor/gauge ranges invalidated as usual. Unrelated
+states always receive fresh environments. Constraints, cutoff choices,
+compression schedules and error-measurement defaults are unchanged.
+
+Prepared observables must be fixed constants. Trainable Torch observables
+and JAX tracers are rejected rather than detached; pass those observables
+directly. State differentiation retains its existing backend/SVD policies.
+Custom Hermitian physical bases compile fresh weights on each use.
 
 ## Replay and variational fitting
 

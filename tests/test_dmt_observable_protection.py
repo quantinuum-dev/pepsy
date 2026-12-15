@@ -1,13 +1,14 @@
 """Exact selected-region/correlator/MPO protection against independent traces."""
 
 import json
+import math
 
 import numpy as np
 import pytest
 import quimb.tensor as qtn
 from scipy.linalg import expm
 
-from pepsy.operators import PauliMPO, compress_mpo_dmt, select_dmt_regions, square_lattice_dmt_regions
+from pepsy.operators import PauliMPO, compress_mpo_dmt, prepare_dmt_observables, select_dmt_regions, square_lattice_dmt_regions
 from pepsy.optimizers import DmtOptimizer, MpoOptimizer, PauliDMT
 from pepsy.tensors import OneDMap
 from test_mpo_dmt_replay import dense as mpo_dense, embed as embed_gate, marginal
@@ -268,6 +269,109 @@ def test_observable_and_state_exponents_are_in_physical_report_units():
     assert result.exponent == state.exponent
 
 
+@pytest.mark.parametrize("exponent", [-400., 400.])
+@pytest.mark.parametrize("entry", ["compress", "sandwich", "interval", "replay"])
+@pytest.mark.parametrize("method", ["protected-svd", "optimized"])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_opposite_extreme_exponents_keep_finite_protected_expectations(exponent, entry, method, prepared):
+    initial, _, _ = product_mixture(6, rank=24, strength=.5)
+    state, obs = initial.to_mpo(), collective_z2(6).to_mpo()
+    expected = expectation(obs, state)
+    state.exponent, obs.exponent = exponent, -exponent
+    if prepared:
+        obs = prepare_dmt_observables(obs)
+    opt = MpoOptimizer(state, chi=8, mode="dmt", contraction_opt="greedy")
+    options = dict(regions=(), protected_observables=obs, cutoff=0.,
+                   truncation=method, max_refinement_sweeps=0)
+    if entry == "compress":
+        # Observables retain reports even when the caller does not request one.
+        opt.compress_dmt(**options)
+    elif entry == "sandwich":
+        opt.apply_mpo_sandwich(qtn.MPO_identity(6, dtype="complex128"), **options)
+    elif entry == "interval":
+        transfer = np.eye(4, dtype="complex128").reshape(1, 1, 4, 4)
+        opt.apply_transfer_mpo(0, [transfer] * 6, **options)
+    else:
+        # Exercise a full target, cached adjacent split, cached one-site update,
+        # and nonlocal full target with the same extreme external scale.
+        zz = np.diag([1., -1., -1., 1.])
+        gate = expm(-.13j * zz)
+        opt.set_gates([(gate, (1, 2)), (gate, (1, 2)),
+                       (np.diag([1., 1j]), (0,)), (gate, (0, 5))]).run(
+            cutoff=0., dmt_regions=(), dmt_protected_observables=obs,
+            dmt_truncation=method, fidelity_samples=0,
+        )
+    assert opt.p.exponent == exponent
+    assert opt.p.max_bond() <= 8
+    # The opposite metadata scales cancel exactly. Avoid materializing either
+    # 10**400 factor in this independent physical expectation oracle.
+    unscaled = opt.p.copy()
+    unscaled.exponent = 0.
+    np.testing.assert_allclose(expectation(collective_z2(6), unscaled), expected,
+                               atol=3e-11, rtol=3e-12)
+    reports = opt.get_dmt_reports()
+    assert reports
+    for report in reports:
+        assert all(math.isfinite(error) and error < 3e-11
+                   for error in report.protected_observable_errors)
+        assert all(math.isfinite(error) and error < 3e-11
+                   for bond in report.bond_reports for error in bond.protected_observable_errors)
+        assert not report.preservation_errors
+
+
+@pytest.mark.parametrize("log_scale", [-1000., 1000.])
+def test_observable_error_combines_external_scale_before_exponentiation(log_scale):
+    from pepsy.operators._dmt_observables import observable_errors
+
+    assert observable_errors(((.75, log_scale),), ((.5, log_scale),),
+                             log_scale=-log_scale) == pytest.approx((.25,))
+
+
+def test_unrepresentable_diagnostic_magnitudes_do_not_fail_compression():
+    from pepsy.operators._pauli_dmt import _rescale_norm
+
+    assert _rescale_norm(0., 1000.) == 0.
+    assert _rescale_norm(1., 1000.) == math.inf
+    assert _rescale_norm(1., -1000.) == 0.
+    assert _rescale_norm(1e-200, 400 * math.log(10.)) == pytest.approx(1e200)
+
+
+@pytest.mark.parametrize("method", ["protected-svd", "optimized"])
+def test_qutrit_lossy_observable_protection_and_gate_replay(method):
+    rng = np.random.default_rng(1512)
+    factor = rng.normal(size=(81, 24)) + 1j * rng.normal(size=(81, 24))
+    rho = factor @ factor.conj().T
+    rho /= np.trace(rho)
+    state = qtn.MatrixProductOperator.from_dense(rho, dims=[3] * 4, cutoff=0.)
+    observable = qtn.MPO_rand(4, 2, phys_dim=3, dtype="complex128", seed=1512)
+    operator = np.asarray(observable.to_dense())
+    result, report = compress_mpo_dmt(
+        state, max_bond=8, regions=(), protected_observables=observable, cutoff=0.,
+        truncation=method, max_refinement_sweeps=0, return_report=True,
+    )
+    actual = np.asarray(result.to_dense())
+    assert np.linalg.norm(actual - rho) > 1e-5
+    np.testing.assert_allclose(np.trace(operator @ actual), np.trace(operator @ rho), atol=1e-12)
+    opt = MpoOptimizer(result, chi=8, mode="dmt", contraction_opt="greedy")
+    for sites in ((0, 3), (1, 2)):
+        generator = rng.normal(size=(9, 9)) + 1j * rng.normal(size=(9, 9))
+        gate = expm(-.05j * (generator + generator.conj().T))
+        # Embed in physical order independently of MPO gate/transfer helpers.
+        order = list(sites) + [i for i in range(4) if i not in sites]
+        inverse = np.argsort(order)
+        full = np.kron(gate, np.eye(9)).reshape((3,) * 8)
+        full = full.transpose(tuple(inverse) + tuple(4 + inverse)).reshape(81, 81)
+        target = full @ actual @ full.conj().T
+        opt.set_gates([(gate, sites)]).run(
+            cutoff=0., dmt_regions=(), dmt_protected_observables=observable,
+            dmt_truncation=method, fidelity_samples=0,
+        )
+        actual = np.asarray(opt.p.to_dense())
+        np.testing.assert_allclose(np.trace(operator @ actual), np.trace(operator @ target), atol=1e-12)
+        assert opt.p.max_bond() <= 8
+        assert opt.get_dmt_reports()[-1].protected_observable_errors[0] < 1e-12
+
+
 def test_traceless_operator_variant_and_zero_observable():
     initial, _, _ = product_mixture(6, rank=24, strength=.5)
     initial = initial - PauliMPO.identity(6, coefficient=1 / 64)
@@ -293,6 +397,99 @@ def test_observable_virtual_gauge_does_not_remove_small_protected_channels():
     np.testing.assert_allclose(expectation(z2, result), expectation(z2, initial), atol=2e-11, rtol=2e-12)
 
 
+@pytest.mark.parametrize("ordinary", [False, True])
+@pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
+@pytest.mark.parametrize("dtype,exponent,tolerance", [("float32", 30, 2e-4), ("float64", 200, 2e-11)])
+def test_extreme_observable_channel_gauges_preserve_measurement(ordinary, backend, dtype, exponent, tolerance, request):
+    module = pytest.importorskip(backend)
+    convert = lambda a: np.asarray(a, dtype=dtype)
+    if backend == "torch":
+        convert = lambda a: module.as_tensor(a, dtype=getattr(module, dtype))
+    elif backend == "jax":
+        previous = module.config.x64_enabled
+        request.addfinalizer(lambda: module.config.update("jax_enable_x64", previous))
+        module.config.update("jax_enable_x64", True)
+        jnp = pytest.importorskip("jax.numpy")
+        convert = lambda a: jnp.asarray(a, dtype=dtype)
+    initial, _, _ = product_mixture(6, rank=24, strength=.7, dtype=dtype)
+    reference = collective_z2(6)
+    expected = expectation(reference, initial)
+    cores = list(reference.to_pauli_cores())
+    scales = np.array([10.**-exponent, 1., 10.**exponent])
+    cores[2] = cores[2] * scales[None, :, None]
+    cores[3] = cores[3] / scales[:, None, None]
+    observable = PauliMPO.from_pauli_cores([convert(a) for a in cores])
+    if ordinary:
+        state = initial.to_mpo()
+        state.apply_to_arrays(lambda a: convert(a.real))
+        observable = observable.to_mpo()
+        result, report = compress_mpo_dmt(
+            state, max_bond=8, regions=(), protected_observables=observable,
+            observable_side="left", cutoff=0., truncation="protected-svd", return_report=True)
+    else:
+        state = PauliMPO.from_pauli_cores([convert(a) for a in initial.to_pauli_cores()])
+        result, report = state.compress_dmt(
+            max_bond=8, regions=(), protected_observables=observable,
+            observable_side="left", cutoff=0., truncation="protected-svd", return_report=True)
+    assert np.linalg.norm(dense(result) - dense(state)) > 1e-5
+    np.testing.assert_allclose(expectation(reference, result), expected, atol=tolerance, rtol=tolerance)
+    assert report.protected_observable_errors[0] < tolerance
+
+
+@pytest.mark.parametrize("dtype,exponent", [("float32", 30), ("float64", 300)])
+def test_unrepresentable_observable_normalization_fails_before_commit(dtype, exponent):
+    state = qtn.MatrixProductOperator([np.eye(2, dtype=dtype) / 2])
+    observable = qtn.MatrixProductOperator([np.diag([10.**exponent, 10.**-exponent]).astype(dtype)])
+    opt = MpoOptimizer(state, chi=1, mode="dmt", inplace=True, contraction_opt="greedy")
+    before = dense(opt.p)
+    info = dict(opt.info_c)
+    with pytest.raises(FloatingPointError, match="observable normalization underflows"):
+        opt.compress_dmt(regions=(), protected_observables=observable)
+    np.testing.assert_array_equal(dense(opt.p), before)
+    assert opt.info_c == info
+
+
+def test_observable_conversion_underflow_fails_before_commit():
+    state = qtn.MatrixProductOperator([np.eye(2, dtype="float32") / 2])
+    observable = qtn.MatrixProductOperator([np.diag([1e-50, -1e-50])])
+    observable.exponent = 50.
+    opt = MpoOptimizer(state, chi=1, mode="dmt", inplace=True, contraction_opt="greedy")
+    before = dense(opt.p)
+    with pytest.raises(FloatingPointError, match="observable conversion underflows"):
+        opt.compress_dmt(regions=(), protected_observables=observable)
+    np.testing.assert_array_equal(dense(opt.p), before)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize("dtype,scale,exponent,tolerance", [
+    ("complex64", 1e-40, 40., 5e-4), ("complex128", 1e-310, 310., 3e-11),
+])
+@pytest.mark.parametrize("n", [1, 6])
+def test_subnormal_observable_cores_with_finite_physical_scale(backend, dtype, scale, exponent, tolerance, n):
+    initial, _, _ = product_mixture(6, rank=24, strength=.7)
+    state = initial.to_mpo() if n == 6 else qtn.MatrixProductOperator([np.diag([.7, .3]).astype(dtype)])
+    observable = collective_z2(6).to_mpo() if n == 6 else qtn.MatrixProductOperator([np.diag([1., -1.]).astype(dtype)])
+    expected = expectation(observable, state) * math.exp(math.log(scale) + exponent * math.log(10.))
+    state.apply_to_arrays(lambda a: np.asarray(a, dtype=dtype))
+    observable.apply_to_arrays(lambda a: np.asarray(a, dtype=dtype))
+    site = n // 2
+    observable[site].modify(data=observable[site].data * np.asarray(scale, dtype=dtype))
+    observable.exponent = exponent
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        state.apply_to_arrays(torch.as_tensor)
+        observable.apply_to_arrays(torch.as_tensor)
+    result, report = compress_mpo_dmt(
+        state, max_bond=8, regions=(), protected_observables=observable,
+        cutoff=0., max_refinement_sweeps=0, return_report=True)
+    reference = collective_z2(6).to_mpo() if n == 6 else qtn.MatrixProductOperator([np.diag([1., -1.])])
+    actual = expectation(reference, result) * math.exp(math.log(scale) + exponent * math.log(10.))
+    np.testing.assert_allclose(actual, expected, atol=tolerance, rtol=tolerance)
+    if n == 6:
+        assert np.linalg.norm(dense(result) - dense(state)) > 1e-5
+    assert all(math.isfinite(error) and error < tolerance for error in report.protected_observable_errors)
+
+
 def test_torch_observable_path_keeps_state_arrays_native(monkeypatch):
     torch = pytest.importorskip("torch")
     initial, _, _ = product_mixture(6, rank=24, strength=.5)
@@ -307,6 +504,101 @@ def test_torch_observable_path_keeps_state_arrays_native(monkeypatch):
         context.setattr(torch.Tensor, "numpy", forbidden)
         result = compress_mpo_dmt(state, max_bond=8, regions=(), protected_observables=z2)
     np.testing.assert_allclose(expectation(z2, result), expectation(z2, initial), atol=2e-11, rtol=2e-12)
+
+
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+@pytest.mark.parametrize("measure_errors", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_connected_regions_observable_list_and_cached_replay_keep_arrays_native(backend, measure_errors, prepared, monkeypatch, request):
+    from contextlib import nullcontext
+
+    import autoray as ar
+
+    from pepsy.backends import TorchLinalgConfig
+    from pepsy.optimizers.mpo import dmt as driver
+
+    module = pytest.importorskip(backend)
+    if backend == "torch":
+        convert = lambda a: module.as_tensor(a, dtype=module.complex128)
+        array_type = module.Tensor
+        policy = TorchLinalgConfig(cpu_svd="torch", cpu_qr="torch", svd_fallback="none",
+                                  qr_rank_policy="native", quimb_split_drivers=True).activated()
+    else:
+        previous = module.config.x64_enabled
+        request.addfinalizer(lambda: module.config.update("jax_enable_x64", previous))
+        module.config.update("jax_enable_x64", True)
+        jnp = pytest.importorskip("jax.numpy")
+        convert = lambda a: jnp.asarray(a, dtype=jnp.complex128)
+        array_type = module.Array
+        policy = nullcontext()
+    initial, _, _ = product_mixture(6, rank=64, strength=.7)
+    state = initial.to_mpo()
+    state.apply_to_arrays(convert)
+    references = (collective_z2(6).to_mpo(),
+                  PauliMPO.from_terms(6, [(1. + .2j, (0, 3, 5), "XYZ"), (.3j, (1, 4), "YX")]).to_mpo())
+    observables = [o.copy() for o in references]
+    for observable in observables:
+        observable.apply_to_arrays(convert)
+    if prepared:
+        observables = prepare_dmt_observables(observables)
+    regions = square_lattice_dmt_regions(2, 3, region_size=3)
+    opt = MpoOptimizer(state, chi=48, mode="dmt", contraction_opt="greedy")
+    info = opt.info_c
+    original_asarray, original_array, original_to_numpy = np.asarray, np.array, ar.to_numpy
+
+    def guarded(function):
+        def call(value, *args, **kwargs):
+            # JAX item()/tolist() use np.asarray internally. Permit scalar
+            # reports and integer planning indices, never floating core arrays.
+            metadata = any(kind in str(getattr(value, "dtype", "")) for kind in ("int", "bool"))
+            if isinstance(value, array_type) and math.prod(value.shape) != 1 and not metadata:
+                pytest.fail("DMT copied a native numerical array to NumPy")
+            return function(value, *args, **kwargs)
+        return call
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("DMT used a host matrix factorization or rebuilt its warm workspace")
+
+    with policy, monkeypatch.context() as context:
+        context.setattr(np, "asarray", guarded(original_asarray))
+        context.setattr(np, "array", guarded(original_array))
+        context.setattr(ar, "to_numpy", guarded(original_to_numpy))
+        context.setattr(np.linalg, "qr", forbidden)
+        context.setattr(np.linalg, "svd", forbidden)
+        import scipy.linalg
+        context.setattr(scipy.linalg, "qr", forbidden)
+        context.setattr(scipy.linalg, "svd", forbidden)
+        if backend == "torch":
+            context.setattr(module.Tensor, "numpy", guarded(module.Tensor.numpy))
+        compressed, report = opt.compress_dmt(
+            cutoff=0., regions=regions, protected_observables=observables,
+            truncation="protected-svd", region_selection="min_cover", max_refinement_sweeps=0,
+            check_regions=False, measure_errors=measure_errors, return_report=True)
+        context.setattr(driver, "_prepare_mpo_dmt", forbidden)
+        context.setattr(opt, "_build_mpo_target", forbidden)
+        phase = np.diag([1., 1j])
+        opt.set_gates([(phase, (2,))]).run(
+            cutoff=0., dmt_regions=regions, dmt_protected_observables=observables,
+            dmt_truncation="protected-svd", dmt_region_selection="min_cover",
+            dmt_measure_errors=measure_errors, dmt_diagnostics=True, fidelity_samples=0)
+    before, actual = dense(initial), dense(compressed)
+    delta = actual - before
+    assert np.linalg.norm(delta) > 1e-8
+    for region in regions:
+        np.testing.assert_allclose(marginal(actual, 6, region), marginal(before, 6, region), atol=3e-12)
+    for observable in references:
+        np.testing.assert_allclose(expectation(observable, compressed), expectation(observable, initial), atol=3e-11)
+    if measure_errors:
+        errors = [np.linalg.norm(marginal(delta, 6, region)) for region in regions]
+        assert report.global_hs_error == pytest.approx(np.linalg.norm(delta), abs=3e-12)
+        assert report.max_local_rdm_error == pytest.approx(max(errors), abs=3e-12)
+        assert report.rms_local_rdm_error == pytest.approx(np.linalg.norm(errors) / np.sqrt(len(errors)), abs=3e-12)
+    else:
+        assert report.global_hs_error is report.max_local_rdm_error is report.rms_local_rdm_error is None
+    assert opt.info_c is info and info["cur_orthog"] == (2, 2)
+    full = embed_gate(phase, (2,), 6)
+    np.testing.assert_allclose(dense(opt.p), full @ actual @ full.conj().T, atol=3e-12)
+    assert all(str(t.data.dtype).endswith("complex128") for t in opt.p)
 
 
 @pytest.mark.parametrize("ordinary", [False, True])

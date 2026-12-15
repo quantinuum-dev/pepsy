@@ -8,6 +8,25 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DMT throughput:** reuse fixed observable weights with
+  `pepsy.operators.prepare_dmt_observables`; keep bounded compiled variants
+  and correctly invalidated workspace environments. Ordinary inputs still
+  refresh per call. Remove redundant normalization and batch scalar checks
+  and cut-balancing order reads on NumPy/Torch/JAX.
+
+- **DMT error measurements:** `MpoOptimizer.apply_mpo_sandwich` now defaults
+  to `measure_errors=False`, matching compression, interval updates and replay.
+  Pass `True` to collect RDM/global distances; preservation checks are separate.
+
+- **DMT observable fixes:** combine state/observable exponents before restoring
+  expectation-error units; report unrepresentable absolute diagnostics without
+  an overflow exception. Use native matrix products for observable environments
+  and reuse automatic side-selection ranks within each cut. Balance extreme
+  reciprocal observable-channel gauges before normalization; reject remaining
+  normalization underflow instead of silently losing protected measurements.
+  Normalize subnormal complex observable cores without an overflowing
+  intermediate reciprocal.
+
 - **DMT selection cache:** reuse connected candidates across measurement
   support selections. Empty supports skip enumeration and its cluster budget.
 

@@ -223,7 +223,7 @@ def test_native_mpo_sandwich_reports_after_the_full_sweep(chi, inplace, unit_tra
     assert all(t.data is a for t, a in zip(opt.p.tensors, original_cores))
     result, report = opt.apply_mpo_sandwich(
         operator, regions=((0,), (1,), (2,)), cutoff=0., return_report=True,
-        constraint_mode="relaxed", check_regions=False,
+        constraint_mode="relaxed", check_regions=False, measure_errors=True,
     )
 
     assert stages == ["sweep"]

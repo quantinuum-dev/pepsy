@@ -94,6 +94,7 @@ need not produce identical tensors across bases.
   the protected subspaces. Use `regions=()` for observable/trace-only
   protection. [Measurement protection and selected regions](dmt_protection.md)
   explains side selection, stronger subspace constraints and replay options.
+  Use `prepare_dmt_observables` for reusable snapshots of fixed measurements.
 - Accepts dense NumPy, Torch or JAX `MatrixProductOperator` tensors on an
   **open chain**, with one tensor per site and uniform square local dimension
   $d$. Float32/64 and complex64/128 are supported. Native Symmray arrays and

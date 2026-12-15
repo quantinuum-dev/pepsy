@@ -28,6 +28,9 @@ Use `dmt_protected_observables=[O, ...]` for exact MPO-observable protection
 alongside `dmt_regions`. Manual compression, sandwich and interval methods
 use `protected_observables` without the prefix. Nonlocal gates with protected
 MPOs use the full-target route. [Selected-region and measurement contract](../operators/dmt_protection.md).
+For repeated fixed measurements, pass snapshots from
+`pepsy.operators.prepare_dmt_observables` to reuse observable preparation;
+ordinary MPO lists continue to refresh on each call.
 
 `MpoOptimizer(..., mode="dmt").run()` processes the queue gate by gate. For
 a bare `U`, it forms the full `U @ rho @ U.conj().T` target for that gate,
@@ -55,7 +58,8 @@ Manual `compress_dmt` and `apply_mpo_sandwich` use `truncation=...` and
 `max_refinement_sweeps=...` without the `dmt_` prefix.
 
 Replay defaults to `dmt_check_regions=False`, retaining cheap bond and density
-trace checks. Set it to `True` for full-region verification and measurements.
+trace checks. Set it to `True` for full-region preservation verification.
+RDM/global error distances are separately enabled by `dmt_measure_errors=True`.
 Use `dmt_constraint_mode="relaxed"` only when allowing local-density errors
 to fit a small cap; disabling expensive verification does not require relaxation.
 To continue and record finite preservation failures without relaxing the
@@ -187,8 +191,9 @@ exactness guarantee for the entire untruncated circuit trajectory.
   return SWAP truncations. The global measurement uses a canonical difference
   MPO. Overlapping RDMs share partial contractions within each scan.
   Measurement is opt-in and independent of preservation verification.
-  Use `measure_errors=True` on `compress_dmt` and `apply_transfer_mpo`.
-  `apply_mpo_sandwich` measures these errors by default.
+  Use `measure_errors=True` on `compress_dmt`, `apply_transfer_mpo`, or
+  `apply_mpo_sandwich`. All default to `False`; requesting a report alone
+  does not enable these distances.
 - DMT is not an orthogonal projection. Norm-survival fidelity estimates become
   `None` after DMT until `set_mpo()` starts a new reference interval. Absolute
   norms, legacy norm proxies and historical ordinary norm events remain
@@ -298,10 +303,13 @@ Thin QR/LQ sets the center at site zero before the protected sweep visits
 every bond. The transient bond sizes can reach the input density bond times
 the square of the corresponding bond of `U`.
 
-The compression options match `compress_dmt`. By default the report measures
-peak and RMS RDM errors and the global Hilbert–Schmidt distance between the
-untruncated sandwich and the completed sweep. With `return_report=False`,
-retrieve the report through `opt.get_dmt_reports()`. The state and
+The compression options match `compress_dmt`. Set `measure_errors=True` to
+measure peak and RMS RDM errors and the global Hilbert–Schmidt distance
+between the untruncated sandwich and the completed sweep. The default is
+`False`; unmeasured fields are `None`. This choice is independent of
+`check_regions`, which still defaults to `True` for preservation verification.
+With measurements enabled and `return_report=False`, retrieve the report
+through `opt.get_dmt_reports()`. The state and
 `info_c["cur_orthog"]` commit together after the sweep succeeds.
 
 The density norm guard is automatic for trace-one density targets.

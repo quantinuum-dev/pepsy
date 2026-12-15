@@ -24,6 +24,7 @@ from ._pauli_dmt import (
     _region_pattern,
     _relative_density_defect,
     _relative_scalar_defect,
+    _rescale_norm,
     _region_trace_data,
     _trace_scalar_data,
     _traced,
@@ -181,6 +182,7 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
     workspace.mpo_layouts = layouts
     workspace.mpo_dimension = d
     workspace.mpo_log_scale = log_scale
+    workspace.observable_log_scale = log_scale
     workspace.mpo_cutoff = cutoff
     return workspace, cores
 
@@ -266,21 +268,24 @@ def _compress_hermitian_dmt_cores(
 
 def _physical_report(workspace):
     report = workspace.report()
-    scale = math.exp(workspace.mpo_log_scale)
+
+    def physical(value):
+        return _rescale_norm(value, workspace.mpo_log_scale)
 
     def physical_errors(entry):
         errors = {
-            name: getattr(entry, name) * scale
+            name: physical(getattr(entry, name))
             for name in ("max_local_rdm_error", "rms_local_rdm_error", "global_hs_error")
             if getattr(entry, name) is not None
         }
-        errors["protected_observable_errors"] = tuple(error * scale for error in entry.protected_observable_errors)
+        # Observable defects already combine state and observable exponents
+        # inside the workspace, before either large scale is materialized.
         return errors
 
     return replace(report, cutoff=workspace.mpo_cutoff, **physical_errors(report), bond_reports=tuple(
-            replace(b, discarded_weight=b.discarded_weight * scale,
-                    support_discarded_weight=b.support_discarded_weight * scale,
-                    constraint_error=None if b.constraint_error is None else b.constraint_error * scale,
+            replace(b, discarded_weight=physical(b.discarded_weight),
+                    support_discarded_weight=physical(b.support_discarded_weight),
+                    constraint_error=None if b.constraint_error is None else physical(b.constraint_error),
                     **physical_errors(b))
             for b in report.bond_reports
     ))

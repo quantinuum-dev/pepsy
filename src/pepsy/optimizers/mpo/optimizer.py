@@ -5565,7 +5565,7 @@ class MpoOptimizer:
                            regions=None, return_report=False, truncation=None,
                            max_refinement_sweeps=8, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100., check_regions=True,
-                           preservation_check="raise", measure_errors=True, density_norm_guard=None,
+                           preservation_check="raise", measure_errors=False, density_norm_guard=None,
                            protected_observables=(), observable_side="auto"):
         """Apply U rho U† exactly on the current chain, then DMT-compress it.
 
@@ -5577,6 +5577,9 @@ class MpoOptimizer:
         site zero. DMT then sweeps all bonds. Error reports compare the
         completed sweep with the exact post-sandwich target. Each marginal
         scan reuses partial contractions across overlapping regions.
+        ``measure_errors=False`` skips the optional RDM/global distances;
+        set it to ``True`` to collect them. ``check_regions`` separately
+        controls preservation verification.
 
         The default enables the density norm guard for trace-one density
         targets. It checks the trace and bounds the Frobenius norm at each

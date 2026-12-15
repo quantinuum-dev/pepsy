@@ -548,7 +548,14 @@ def _relative_density_defect(before, after):
 
 
 def _rescale_norm(value, log_scale):
-    return math.exp(math.log(value) + log_scale) if value else 0.
+    if not value:
+        return 0.
+    try:
+        return math.exp(math.log(value) + log_scale)
+    except OverflowError:
+        # Diagnostics can exceed float range while the stored MPO and the
+        # protected construction remain finite. Keep that magnitude explicit.
+        return math.inf
 
 
 def _canonical_difference_norm(target, actual):
@@ -1265,6 +1272,7 @@ class _PauliDMTWorkspace:
                         if operator is not None and _cores is None else None)
         self.center = len(self.cores) - 1 if known_center is None else known_center
         self.environments = _TraceEnvironments(self.cores, _trace_vector)
+        self.observable_log_scale = 0.
         self.set_protected_observables(protected_observables, side=observable_side, basis=_observable_basis)
         if known_center is None:
             self.move_center(0)
@@ -1299,7 +1307,9 @@ class _PauliDMTWorkspace:
         if observables and self.constraint_mode != "strict":
             raise ValueError("Exact protected_observables require constraint_mode='strict'.")
         self.observable_side = side
-        self.observable_environments = prepare_observables(observables, self.cores, pauli_units=self.pauli_units, basis=basis)
+        self.observable_environments = prepare_observables(
+            observables, self.cores, pauli_units=self.pauli_units, basis=basis,
+            previous=getattr(self, "observable_environments", ()))
         self.observable_errors = None
 
     def _invalidate(self, start, stop):
@@ -1490,7 +1500,9 @@ class _PauliDMTWorkspace:
         if observable_before:
             from ._dmt_observables import observable_errors
 
-            self.observable_errors = observable_errors(observable_before, tuple(e.read(self.cores) for e in self.observable_environments))
+            self.observable_errors = observable_errors(
+                observable_before, tuple(e.read(self.cores) for e in self.observable_environments),
+                log_scale=self.observable_log_scale)
         if self.measure_errors:
             if all(a is b for a, b in zip(target_cores, self.cores)):
                 self.window_errors = (0., 0., 0.)
@@ -1608,7 +1620,8 @@ class _PauliDMTWorkspace:
                 if self.preservation_check != "off" and defect > 128 * len(self.cores) * _epsilon(matrix):
                     failures.append(_preservation_failure(self.preservation_check, "observable",
                         f"DMT cannot preserve observable {index} at bond {bond} (scaled defect {defect:.3g}).", self.warned_checks))
-            report = replace(report, protected_observable_errors=observable_errors(before, after),
+            report = replace(report, protected_observable_errors=observable_errors(
+                                 before, after, log_scale=self.observable_log_scale),
                              preservation_errors=report.preservation_errors + tuple(failures))
         if measure_errors:
             global_error = self._global_error(_float(_norm(left @ right - matrix)))
@@ -1709,7 +1722,9 @@ def _compress_checked(workspace, original, *, density_norm_limit=None):
     if observable_before:
         from ._dmt_observables import observable_errors
 
-        workspace.observable_errors = observable_errors(observable_before, tuple(e.read(workspace.cores) for e in workspace.observable_environments))
+        workspace.observable_errors = observable_errors(
+            observable_before, tuple(e.read(workspace.cores) for e in workspace.observable_environments),
+            log_scale=workspace.observable_log_scale)
 
 
 def _gate_transfer(gate, like, mode):

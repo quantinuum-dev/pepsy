@@ -147,3 +147,37 @@ def test_off_report_resolves_an_explicit_full_request_to_disabled(monkeypatch, o
         report = opt.report
     assert not report.check_regions
     assert report.max_relative_trace_error is None
+
+
+@pytest.mark.parametrize("method", ["compress", "sandwich", "interval", "replay"])
+@pytest.mark.parametrize("full_check", [False, True])
+def test_error_measurements_are_opt_in_for_every_ordinary_entry_point(monkeypatch, method, full_check):
+    initial, _, _ = mixture(6, rank=24)
+    opt = MpoOptimizer(initial, chi=8, mode="dmt", contraction_opt="greedy")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("default operation computed opt-in RDM/global errors")
+
+    monkeypatch.setattr(kernel._PauliDMTWorkspace, "_measure_update", forbidden)
+    monkeypatch.setattr(kernel._PauliDMTWorkspace, "_rdm_errors", forbidden)
+    monkeypatch.setattr(kernel, "_canonical_difference_norm", forbidden)
+    if not full_check:
+        _watch_panels(monkeypatch, "_local_trace_data", forbidden)
+        _watch_panels(monkeypatch, "_region_trace_data", forbidden)
+    options = dict(cutoff=0., check_regions=full_check, return_report=True, max_refinement_sweeps=0)
+    if method == "compress":
+        _, report = opt.compress_dmt(**options)
+    elif method == "sandwich":
+        _, report = opt.apply_mpo_sandwich(qtn.MPO_identity(6, dtype="complex128"), **options)
+    elif method == "interval":
+        transfer = np.eye(4, dtype="complex128").reshape(1, 1, 4, 4)
+        _, report = opt.apply_transfer_mpo(0, [transfer] * 6, **options)
+    else:
+        opt.set_gates([(gate(), (1, 2))]).run(
+            cutoff=0., dmt_check_regions=full_check, dmt_diagnostics=True, fidelity_samples=0)
+        report, = opt.get_dmt_reports()
+    assert report.max_local_rdm_error is None
+    assert report.rms_local_rdm_error is None
+    assert report.global_hs_error is None
+    assert all(b.max_local_rdm_error is None and b.global_hs_error is None for b in report.bond_reports)
+    assert report.check_regions == full_check
