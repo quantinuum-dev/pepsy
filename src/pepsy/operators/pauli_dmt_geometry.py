@@ -22,9 +22,41 @@ def complete_dmt_regions(nsites, regions, *, required):
     return _maximal_regions(_normalize_regions(combined, int(nsites)))
 
 
+def select_dmt_regions(nsites, regions, *, required):
+    """Select a deterministic greedy cover of requested measurement supports.
+
+    Candidates and supports use MPO storage positions. Candidates may be
+    connected ell-spin regions from ``square_lattice_dmt_regions``; selection
+    keeps their original shape/size. Every required support must be contained
+    in one selected parent. This minimizes neither numerical protected rank
+    nor globally optimal cover size. Empty requirements select no regions.
+    """
+    if isinstance(nsites, bool) or not isinstance(nsites, Integral) or nsites < 1:
+        raise ValueError("nsites must be a positive integer.")
+    candidates = _normalize_regions(regions, int(nsites), allow_empty=True)
+    supports = _normalize_regions(required, int(nsites), allow_empty=True)
+    if candidates is None or supports is None:
+        raise ValueError("regions and required must be explicit iterables.")
+    return _select_region_cover(candidates, supports)
+
+
+@lru_cache(maxsize=128)
+def _select_region_cover(candidates, supports):
+    remaining = set(supports)
+    covers = {r: {s for s in supports if set(s) <= set(r)} for r in candidates}
+    chosen = []
+    while remaining:
+        best = min(candidates, key=lambda r: (-len(covers[r] & remaining), len(r), r), default=None)
+        if best is None or not covers[best] & remaining:
+            raise ValueError("No candidate region covers every required support; increase region_size or supply explicit regions.")
+        chosen.append(best)
+        remaining.difference_update(covers[best])
+    return _maximal_regions(chosen)
+
+
 def square_lattice_dmt_regions(
     lx, ly, *, region_size=3, mapper=None, map_mode="snake", site_order=None, periodic=False,
-    max_clusters=100_000,
+    max_clusters=100_000, required_supports=None,
 ):
     """Return physical square-lattice regions as tuples of MPO site indices.
 
@@ -45,6 +77,9 @@ def square_lattice_dmt_regions(
     JSON configurations can be passed as ``**json.loads(config)`` using
     ``map_mode`` and ``site_order`` instead of a mapper object. No evolving
     tensor data or numerical protected bases are cached here.
+    ``required_supports`` selects a greedy cover of those storage-index
+    supports instead of returning every connected region. Each requested
+    support must fit in one connected ell-spin candidate.
     """
     from pepsy.tensors import OneDMap
 
@@ -79,6 +114,8 @@ def square_lattice_dmt_regions(
         logical_sites=[int(indices[x, y]) for x in range(lx) for y in range(ly)],
         site_order=[int(i) for i in order],
     )
+    if required_supports is not None:
+        geometry["required_supports"] = _normalize_regions(required_supports, nsites, allow_empty=True)
     return _square_lattice_regions_json(json.dumps(geometry, sort_keys=True, separators=(",", ":")))
 
 
@@ -93,17 +130,21 @@ def _square_lattice_regions_json(geometry_json):
     size, periodic = geometry["region_size"], geometry["periodic"]
     if size == lx * ly:
         # The connected square graph has exactly one whole-lattice region.
-        return (tuple(range(lx * ly)),)
-    lattice = ClusterLattice.square(lx, ly, cyclic=(periodic and lx > 1, periodic and ly > 1))
-    plan = ClusterPlan(lattice, cluster_size=size, max_clusters=geometry["max_clusters"])
-    positions = {logical: position for position, logical in enumerate(geometry["site_order"])}
-    indices = {(x, y): positions[geometry["logical_sites"][x * ly + y]]
-               for x in range(lx) for y in range(ly)}
-    return tuple(sorted(tuple(sorted(indices[lattice.sites[i]] for i in region))
-                        for region in plan.index_clusters if len(region) == size))
+        regions = (tuple(range(lx * ly)),)
+    else:
+        lattice = ClusterLattice.square(lx, ly, cyclic=(periodic and lx > 1, periodic and ly > 1))
+        plan = ClusterPlan(lattice, cluster_size=size, max_clusters=geometry["max_clusters"])
+        positions = {logical: position for position, logical in enumerate(geometry["site_order"])}
+        indices = {(x, y): positions[geometry["logical_sites"][x * ly + y]]
+                   for x in range(lx) for y in range(ly)}
+        regions = tuple(sorted(tuple(sorted(indices[lattice.sites[i]] for i in region))
+                               for region in plan.index_clusters if len(region) == size))
+    if "required_supports" in geometry:
+        return select_dmt_regions(lx * ly, regions, required=geometry["required_supports"])
+    return regions
 
 
-def _normalize_regions(regions, nsites):
+def _normalize_regions(regions, nsites, *, allow_empty=False):
     if regions is None:
         return None
     try:
@@ -111,6 +152,8 @@ def _normalize_regions(regions, nsites):
     except TypeError as exc:
         raise ValueError("regions must be a nonempty iterable of site sequences.") from exc
     if not regions:
+        if allow_empty:
+            return ()
         raise ValueError("regions must contain at least one region.")
     normalized = set()
     for region in regions:

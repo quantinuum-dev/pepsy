@@ -41,7 +41,7 @@ These are the names to use in new code.
 | PEPO composition | `compose_pepo_layers`, `compose_cluster_expansion_pepo` | `operators.pepo_cluster` |
 | Pauli operator algebra | `PauliMPO`, `decompose_pauli`, `PauliCompressionReport`, `PauliBondCompressionReport` | `operators.pauli_mpo` |
 | Pauli coefficient damping | `PauliDampingMPO` | `operators.pauli_damping` |
-| Protected Pauli compression | `PauliMPO.compress_dmt`, `PauliMPO.apply_gate_dmt`, `PauliDMTReport`, `square_lattice_dmt_regions` | `operators._pauli_dmt`, `operators.pauli_dmt_geometry` |
+| Protected Pauli compression | `PauliMPO.compress_dmt`, `PauliMPO.apply_gate_dmt`, `PauliDMTReport`, `square_lattice_dmt_regions`, `select_dmt_regions` | `operators._pauli_dmt`, `operators.pauli_dmt_geometry`; native observable channels and changed-range environments in `operators._dmt_observables` |
 | Protected ordinary MPO compression | `compress_mpo_dmt`, `MPODMTReport`, `MPODMTBondReport` | `operators.mpo_dmt`; shared trace-vector and protected split kernel in `operators._pauli_dmt` |
 | Exact MPO structural layer | `MPOAutomaton`, `MPOChannel`, `MPOTransition` | `operators.mpo_automaton` |
 | Native tree operators | `TreeMPO`, `TreePEPO`, `TreeSubPEPO`, `ham_tn.to_tree_mpo`, `ham_tn.to_tree_pepo` | `optimizers.tree`, `optimizers.tree_peps`, `operators.hamiltonians` |

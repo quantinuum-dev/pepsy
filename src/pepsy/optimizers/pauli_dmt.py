@@ -86,6 +86,13 @@ class PauliDMT:
     only). ``region_selection='min_cover'`` shares physical strings across
     overlapping regions.
 
+    ``protected_observables`` snapshots ordinary or Pauli MPO measurements.
+    Their expectations are protected against compression of each current
+    post-gate target. ``observable_side`` selects auto/left/right/both endpoint
+    subspaces. Exact observables require strict mode; ``regions=()`` then
+    selects observable/trace-only protection. Use ``set_protected_observables``
+    to replace the snapshot without discarding canonical state.
+
     Set ``measure_errors=True`` to report the peak and RMS physical RDM
     Frobenius errors and the global Hilbert–Schmidt distance to the current
     pre-truncation target. Measurements cover each bond and the complete
@@ -96,7 +103,7 @@ class PauliDMT:
                  mode="conjugate", diagnostics=False, trace_guard="auto", regions=None,
                  truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                  constraint_mode="strict", constraint_weight=100., check_regions=False,
-                 preservation_check="raise", measure_errors=False):
+                 preservation_check="raise", measure_errors=False, protected_observables=(), observable_side="auto"):
         if not isinstance(operator, PauliMPO):
             raise TypeError("operator must be a PauliMPO.")
         if mode not in {"conjugate", "heisenberg"}:
@@ -110,7 +117,7 @@ class PauliDMT:
             region_selection=region_selection,
             constraint_mode=constraint_mode, constraint_weight=constraint_weight,
             check_regions=check_regions, preservation_check=preservation_check,
-            measure_errors=measure_errors,
+            measure_errors=measure_errors, protected_observables=protected_observables, observable_side=observable_side,
         )
         self.info_c = {"cur_orthog": (self._workspace.center,) * 2}
 
@@ -137,6 +144,19 @@ class PauliDMT:
         self._workspace.update_errors.clear()
         self._workspace.relative_density_error = None
         self._workspace.window_errors = None
+        self._workspace.observable_errors = None
+
+    @_tracks_canonical_info
+    def set_protected_observables(self, observables, *, observable_side="auto"):
+        """Snapshot a replacement exact-observable inventory without changing state.
+
+        Inputs use current MPO storage order. Failure retains the previous
+        inventory and state; numerical maps refresh on subsequent splits.
+        """
+        candidate = self._workspace.copy()
+        candidate.set_protected_observables(observables, side=observable_side)
+        self._workspace = candidate
+        return self
 
     @_tracks_canonical_info
     def apply_gate(self, gate, where):

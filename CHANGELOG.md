@@ -8,6 +8,13 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Measurement-aware DMT:** select connected ℓ-spin regions covering chosen
+  supports with `required_supports` or `select_dmt_regions`. Add exact ordinary
+  or Pauli MPO measurements with `protected_observables`, including observable-
+  only compression and post-gate/interval protection. This is distinct from
+  finite variational observable penalties. `PauliMPO.collective_z_squared`
+  builds the collective measurement with bonds at most three.
+
 - **DMT cut planning:** cache immutable single-cut string plans across routed
   2D updates using the actual crossing inventory, cut and selection settings.
   Protection vectors and numerical ranks still refresh with the current state.

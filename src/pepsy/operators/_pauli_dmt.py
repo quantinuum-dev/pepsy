@@ -79,6 +79,8 @@ class PauliDMTBondReport:
     the actual one-cut Frobenius error, not a retained residual SVD tail.
     ``measure_errors`` reports physical distances to this split's target in
     the three optional error fields, including the Pauli normalization.
+    ``protected_observable_errors`` gives absolute expectation defects in
+    physical units, with the observable's scale included.
     """
 
     bond: int
@@ -101,6 +103,7 @@ class PauliDMTBondReport:
     rms_local_rdm_error: float | None = None
     global_hs_error: float | None = None
     density_norm_fallback: bool = False
+    protected_observable_errors: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,8 @@ class PauliDMTReport:
     disabled density-error measurements remain ``None``.
     The physical error fields describe the complete reported operation.
     Pauli TEBD with multiple gates reports errors on the individual bonds.
+    ``protected_observable_errors`` compares complete sweep/interval targets,
+    or aggregates maximum per-split defects for a multi-gate Pauli report.
     """
 
     variant: str
@@ -129,6 +134,7 @@ class PauliDMTReport:
     max_local_rdm_error: float | None = None
     rms_local_rdm_error: float | None = None
     global_hs_error: float | None = None
+    protected_observable_errors: tuple[float, ...] = ()
 
     @property
     def preservation_errors(self):
@@ -1177,7 +1183,11 @@ class _PauliDMTWorkspace:
                  _cores=None, _trace_vector=None, truncation=None, max_refinement_sweeps=8,
                  region_selection="smallest", constraint_mode="strict", constraint_weight=100.,
                  check_regions=True, preservation_check="raise", measure_errors=False,
-                 _measure_bond_errors=True):
+                 _measure_bond_errors=True, protected_observables=(), observable_side="auto",
+                 _observable_basis=None):
+        from ._dmt_observables import normalize_observables
+
+        protected_observables = normalize_observables(protected_observables)
         if not isinstance(check_regions, bool):
             raise ValueError("check_regions must be True or False.")
         if not isinstance(measure_errors, bool):
@@ -1204,7 +1214,7 @@ class _PauliDMTWorkspace:
         self.trace_vector = _trace_vector
         self.physical_dim = self.cores[0].shape[2]
         self.pauli_units = _trace_vector is None
-        self.regions = _normalize_regions(regions, len(self.cores))
+        self.regions = _normalize_regions(regions, len(self.cores), allow_empty=bool(protected_observables))
         self.region_candidate_plans = {}
         self.region_patterns = (_region_patterns(
             self.regions, len(self.cores), self.physical_dim, selection=region_selection)
@@ -1255,6 +1265,7 @@ class _PauliDMTWorkspace:
                         if operator is not None and _cores is None else None)
         self.center = len(self.cores) - 1 if known_center is None else known_center
         self.environments = _TraceEnvironments(self.cores, _trace_vector)
+        self.set_protected_observables(protected_observables, side=observable_side, basis=_observable_basis)
         if known_center is None:
             self.move_center(0)
         if variant == "density":
@@ -1279,6 +1290,23 @@ class _PauliDMTWorkspace:
         else:
             self.monitor_trace = trace_guard
 
+    def set_protected_observables(self, observables, *, side="auto", basis=None):
+        from ._dmt_observables import normalize_observables, prepare_observables
+
+        observables = normalize_observables(observables)
+        if side not in {"auto", "left", "right", "both"}:
+            raise ValueError("observable_side must be 'auto', 'left', 'right' or 'both'.")
+        if observables and self.constraint_mode != "strict":
+            raise ValueError("Exact protected_observables require constraint_mode='strict'.")
+        self.observable_side = side
+        self.observable_environments = prepare_observables(observables, self.cores, pauli_units=self.pauli_units, basis=basis)
+        self.observable_errors = None
+
+    def _invalidate(self, start, stop):
+        self.environments.invalidate(start, stop)
+        for environment in self.observable_environments:
+            environment.invalidate(start, stop)
+
     def move_center(self, target):
         # Commit each exact step so a later QR failure retains valid metadata.
         while self.center != target:
@@ -1300,7 +1328,7 @@ class _PauliDMTWorkspace:
             self.cores[i + 1] = _reshape(
                 r @ _reshape(neighbor, (dr, -1)), (r.shape[0], neighbor.shape[1], p),
             )
-            self.environments.invalidate(i, i + 2)
+            self._invalidate(i, i + 2)
         for i in range(start, target, -1):
             a = self.cores[i]
             dl, dr, _ = a.shape
@@ -1311,7 +1339,7 @@ class _PauliDMTWorkspace:
             self.cores[i - 1] = _transpose(
                 _reshape(matrix, (neighbor.shape[0], p, left.shape[1])), (0, 2, 1),
             )
-            self.environments.invalidate(i - 1, i + 1)
+            self._invalidate(i - 1, i + 1)
 
     def copy(self):
         """Copy mutable sweep metadata; array updates always replace cores."""
@@ -1326,6 +1354,8 @@ class _PauliDMTWorkspace:
         workspace.update_errors = []
         workspace.warned_checks = set(self.warned_checks)
         workspace.region_candidate_plans = dict(self.region_candidate_plans)
+        workspace.observable_environments = tuple(e.copy(workspace.cores) for e in self.observable_environments)
+        workspace.observable_errors = None
         workspace.relative_density_error = None
         workspace.window_errors = None
         return workspace
@@ -1333,6 +1363,8 @@ class _PauliDMTWorkspace:
     def _marginal_panels(self, cores):
         if self.regions is None:
             return _local_trace_data(cores, self.trace_vector)
+        if not self.regions:
+            return []
         return _region_trace_data(cores, self.regions, self.trace_vector)
 
     def _rdm_errors(self, before, after):
@@ -1343,7 +1375,7 @@ class _PauliDMTWorkspace:
         log_scales = ((len(self.cores) - .5 * size) * math.log(2.) if self.pauli_units else 0.
                       for size in sizes)
         errors = _rdm_error_norms(before, after, log_scales)
-        return max(errors), math.hypot(*errors) / math.sqrt(len(errors))
+        return (max(errors), math.hypot(*errors) / math.sqrt(len(errors))) if errors else (0., 0.)
 
     def _global_error(self, coefficient_error):
         log_scale = .5 * len(self.cores) * math.log(2.) if self.pauli_units else 0.
@@ -1396,7 +1428,7 @@ class _PauliDMTWorkspace:
             a = self.cores[i]
             self.cores[i] = _reshape(_einsum("abp,xyqp->axbyq", a, op),
                                      (a.shape[0] * op.shape[0], a.shape[1] * op.shape[1], p))
-        self.environments.invalidate(start, stop + 1)
+        self._invalidate(start, stop + 1)
         # Cached maps also define the local guards. Check their scalar target
         # independently, without paying for a complete regional-density scan.
         # A one-site interval action performs no post-target factorization or
@@ -1404,6 +1436,7 @@ class _PauliDMTWorkspace:
         # two identical full-chain trace contractions would add no check.
         target_trace = (_trace_scalar_data(self.cores, self.trace_vector)
                         if self.monitor_trace and (len(operators) > 1 or update == 'full') else None)
+        observable_before = tuple(e.read(self.cores) for e in self.observable_environments)
         target_cores = tuple(self.cores) if self.measure_errors else None
         before = self._marginal_panels(self.cores) if self.check_regions else None
         # Thin QR/LQ limits bonds to the dimensions supported by the cores.
@@ -1454,6 +1487,10 @@ class _PauliDMTWorkspace:
             self.compress_sweep()
             if before is not None:
                 after = self._check_window_regions(before, norm)
+        if observable_before:
+            from ._dmt_observables import observable_errors
+
+            self.observable_errors = observable_errors(observable_before, tuple(e.read(self.cores) for e in self.observable_environments))
         if self.measure_errors:
             if all(a is b for a, b in zip(target_cores, self.cores)):
                 self.window_errors = (0., 0., 0.)
@@ -1528,6 +1565,17 @@ class _PauliDMTWorkspace:
             before_regions = self._marginal_panels(target_cores)
         if left_map is not None and not rank_aware:
             lv, rv = _dag(left_map) @ lv, right_map @ rv
+        observable_vectors = []
+        if self.observable_environments and not exact_pair:
+            from ._dmt_observables import augment_vectors
+
+            for environment in self.observable_environments:
+                ol, opr, logarithm = environment.vectors(bond)
+                if left_map is not None:
+                    ol = _array_like(_dag(left_map), ol) @ ol
+                    opr = _array_like(right_map, opr) @ opr
+                observable_vectors.append((ol, opr, logarithm))
+            lv, rv = augment_vectors(lv, rv, observable_vectors, matrix=matrix, side=self.observable_side)
         left, right, report = _split(
             matrix, lv, rv, max_bond=self.max_bond, cutoff=self.cutoff,
             cutoff_mode=self.cutoff_mode, nsites=len(self.cores) if self.pauli_units else 0,
@@ -1543,6 +1591,25 @@ class _PauliDMTWorkspace:
             _fully_protected=self.regions is None and transfer is not None and (
                 bond == 0 or bond + 2 == len(self.cores)),
         )
+        if observable_vectors:
+            from ._dmt_observables import observable_errors
+
+            before, after, failures = [], [], []
+            for index, (ol, opr, logarithm) in enumerate(observable_vectors):
+                target = _einsum("ua,ab,bu->", _dag(ol), _array_like(matrix, ol), opr).item()
+                actual = _einsum("uk,ku->", _dag(ol) @ _array_like(left, ol), _array_like(right, opr) @ opr).item()
+                if not cmath.isfinite(target) or not cmath.isfinite(actual):
+                    raise FloatingPointError("DMT produced nonfinite protected observable data.")
+                logarithm = _float(logarithm)
+                before.append((target, logarithm))
+                after.append((actual, logarithm))
+                bound = _float(_norm(matrix)) * _float(_norm(ol)) * _float(_norm(opr))
+                defect = abs(actual - target) / (bound or 1.)
+                if self.preservation_check != "off" and defect > 128 * len(self.cores) * _epsilon(matrix):
+                    failures.append(_preservation_failure(self.preservation_check, "observable",
+                        f"DMT cannot preserve observable {index} at bond {bond} (scaled defect {defect:.3g}).", self.warned_checks))
+            report = replace(report, protected_observable_errors=observable_errors(before, after),
+                             preservation_errors=report.preservation_errors + tuple(failures))
         if measure_errors:
             global_error = self._global_error(_float(_norm(left @ right - matrix)))
         if left_map is not None:
@@ -1575,7 +1642,7 @@ class _PauliDMTWorkspace:
             )
             self.relaxation_warned = True
         self.cores[bond], self.cores[bond + 1] = new_left, new_right
-        self.environments.invalidate(bond, bond + 2)
+        self._invalidate(bond, bond + 2)
         self.center = bond + (absorb == "right")
         self.reports.append(report)
         return report
@@ -1606,6 +1673,9 @@ class _PauliDMTWorkspace:
             self.constraint_mode, self.relative_density_error, self.preservation_check, self.check_regions,
             tuple(self.update_errors),
             max_local_rdm_error=peak, rms_local_rdm_error=rms, global_hs_error=global_error,
+            protected_observable_errors=(self.observable_errors if self.observable_errors is not None else tuple(
+                max((b.protected_observable_errors[i] for b in self.reports if b.protected_observable_errors), default=0.)
+                for i in range(len(self.observable_environments)))),
         )
 
     def check_marginals(self, before, after, *, norm):
@@ -1624,6 +1694,7 @@ def _compress_checked(workspace, original, *, density_norm_limit=None):
     """Apply a protected sweep with an optional independent marginal check."""
     read_panels = workspace.check_regions or workspace.measure_errors
     before = workspace._marginal_panels(original) if read_panels else None
+    observable_before = tuple(e.read(original) for e in workspace.observable_environments)
     norm = _float(_norm(workspace.cores[workspace.center]))
     if density_norm_limit is None:
         workspace.compress_sweep()
@@ -1635,6 +1706,10 @@ def _compress_checked(workspace, original, *, density_norm_limit=None):
         after = workspace._marginal_panels(workspace.cores)
     if workspace.measure_errors:
         workspace._measure_update(original, workspace.cores, before, after)
+    if observable_before:
+        from ._dmt_observables import observable_errors
+
+        workspace.observable_errors = observable_errors(observable_before, tuple(e.read(workspace.cores) for e in workspace.observable_environments))
 
 
 def _gate_transfer(gate, like, mode):
@@ -1664,7 +1739,7 @@ def _gate_transfer(gate, like, mode):
 def compress_dmt(operator, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density",
                  inplace=False, return_report=False, regions=None, truncation=None,
                  max_refinement_sweeps=8, region_selection="smallest", constraint_mode="strict",
-                 constraint_weight=100., check_regions=True, preservation_check="raise"):
+                 constraint_weight=100., check_regions=True, preservation_check="raise", protected_observables=(), observable_side="auto"):
     workspace = _PauliDMTWorkspace(
         operator, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,
         # Density traces get the cheap scalar guard even if full checks are
@@ -1674,8 +1749,9 @@ def compress_dmt(operator, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check,
+        protected_observables=protected_observables, observable_side=observable_side,
     )
-    _compress_checked(workspace, operator.to_pauli_cores(copy=False) if workspace.check_regions else None)
+    _compress_checked(workspace, operator.to_pauli_cores(copy=False) if workspace.check_regions or workspace.observable_environments else None)
     return _finish(operator, workspace, inplace, return_report)
 
 
@@ -1695,7 +1771,7 @@ def gate_dmt(operator, gate, where, *, max_bond, cutoff=0.0, cutoff_mode="rel", 
              mode="conjugate", inplace=False, return_report=False, trace_guard="auto", regions=None,
              truncation=None, max_refinement_sweeps=8, region_selection="smallest",
              constraint_mode="strict", constraint_weight=100., check_regions=False,
-             preservation_check="raise"):
+             preservation_check="raise", protected_observables=(), observable_side="auto"):
     where = _normalize_where(where, operator.nsites)
     if len(where) != 2 or where[1] != where[0] + 1:
         raise ValueError("DMT gates require two adjacent sites in increasing order.")
@@ -1706,6 +1782,7 @@ def gate_dmt(operator, gate, where, *, max_bond, cutoff=0.0, cutoff_mode="rel", 
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check,
+        protected_observables=protected_observables, observable_side=observable_side,
     )
     transfer = _gate_transfer(gate, workspace.cores[0], mode)
     workspace.split_pair(where[0], transfer)

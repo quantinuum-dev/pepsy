@@ -200,6 +200,12 @@ target at its uncapped ranks before that sweep. Set
 `dmt_seed_options={"constraint_mode": "relaxed"}` to allow local marginal
 error when the cap is too small.
 
+It also accepts `protected_observables=[O, ...]` and `observable_side` for
+exact observable protection **in the initializer**. Later fitting iterations
+retain their configured loss/bound semantics. Exact SVD constraints and finite
+`observables` penalties are described in the
+[measurement-protection guide](../operators/dmt_protection.md).
+
 Existing stateless calls to `pepsy.fitting.DensityFit(chi).run(state, ...)`
 use the same numerical fit.
 

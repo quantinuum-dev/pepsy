@@ -225,6 +225,11 @@ larger chains/bonds. See the [measured tradeoffs](../../development/notes/2026-1
 
 ## 2D regions and physically local gates
 
+`PauliDMT(..., protected_observables=[O])` protects MPO observables during
+compression as well as selected regions. Use `set_protected_observables`
+to replace the snapshot; each accepted split uses current state environments.
+[Exact measurement-protection contract](../operators/dmt_protection.md).
+
 Use the same mapping to construct the operator and its protected regions:
 
 ```python

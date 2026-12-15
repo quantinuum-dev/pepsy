@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from functools import lru_cache
-from math import sqrt
+from math import isqrt, sqrt
 
 import autoray as ar
 import numpy as np
@@ -154,7 +154,12 @@ def _dmt_density_guess(target, max_bond, regions, optimize, options):
     # for real coordinates. Remove the complex gauge before the protected SVD.
     real = _real_mpo_guess(exact, exact.max_bond() or 1, optimize)
     cores = tuple(_site_array(real, i) for i in range(real.L))
-    cores, report = _compress_hermitian_dmt_cores(cores, max_bond=max_bond, regions=regions, **options)
+    # This layer owns the physical coefficient basis; the operator compressor
+    # needs it to contract supplied observable MPOs without a fitting import.
+    dimension = isqrt(cores[0].shape[-1])
+    cores, report = _compress_hermitian_dmt_cores(
+        cores, max_bond=max_bond, regions=regions, _observable_basis=_hermitian_basis(dimension), **options,
+    )
     if real.L == 1:
         arrays = (cores[0][0, 0],)
     else:

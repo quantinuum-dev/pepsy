@@ -4507,6 +4507,7 @@ class MpoOptimizer:
         cutoff="auto",
         cutoff_mode="auto",
         dmt_regions=None,
+        dmt_protected_observables=(), dmt_observable_side="auto",
         dmt_variant="density",
         dmt_diagnostics=False,
         dmt_measure_errors=False,
@@ -4762,8 +4763,14 @@ class MpoOptimizer:
 
         if self.mode == "dmt":
             from .dmt import validate_replay
+            from ...operators._dmt_observables import normalize_observables
             from ...operators._pauli_dmt import _preservation_policy, _refinement_options, _resolve_truncation
 
+            dmt_protected_observables = normalize_observables(dmt_protected_observables)
+            if dmt_observable_side not in {"auto", "left", "right", "both"}:
+                raise ValueError("dmt_observable_side must be 'auto', 'left', 'right' or 'both'.")
+            if dmt_protected_observables and dmt_constraint_mode != "strict":
+                raise ValueError("Exact protected observables require dmt_constraint_mode='strict'.")
             dmt_truncation = _resolve_truncation(dmt_truncation, dmt_regions)
             _refinement_options(dmt_truncation, dmt_max_refinement_sweeps, dmt_region_selection,
                                 dmt_constraint_mode, dmt_constraint_weight)
@@ -4778,9 +4785,9 @@ class MpoOptimizer:
             dmt_regions = validate_replay(
                 self, dmt_regions, dmt_variant, target_cutoff=target_cutoff,
                 submpo_method=submpo_method, compression_seed=compression_seed,
-                fit_fallback=fit_fallback, layout=layout,
+                fit_fallback=fit_fallback, layout=layout, protected_observables=dmt_protected_observables,
             )
-        elif (dmt_regions is not None or dmt_variant != "density" or dmt_diagnostics or dmt_measure_errors is not False
+        elif (dmt_protected_observables or dmt_observable_side != "auto" or dmt_regions is not None or dmt_variant != "density" or dmt_diagnostics or dmt_measure_errors is not False
               or dmt_truncation not in (None, "protected-svd", "paper") or dmt_max_refinement_sweeps != 0
               or dmt_region_selection != "smallest" or dmt_constraint_mode != "strict"
               or dmt_constraint_weight != 100. or dmt_check_regions is not False
@@ -4964,6 +4971,7 @@ class MpoOptimizer:
                 mpo_method_override=mpo_method_override,
                 compression_seed=compression_seed, compression_opts=compression_opts,
                 **(dict(dmt_regions=dmt_regions, dmt_variant=dmt_variant,
+                        dmt_protected_observables=dmt_protected_observables, dmt_observable_side=dmt_observable_side,
                         dmt_diagnostics=dmt_diagnostics, dmt_truncation=dmt_truncation,
                         dmt_measure_errors=dmt_measure_errors,
                         dmt_max_refinement_sweeps=dmt_max_refinement_sweeps,
@@ -5214,7 +5222,9 @@ class MpoOptimizer:
         self, G_seq, where_seq, *, snapshot, progbar, cutoff, cutoff_mode,
         fidelity_samples, finite_check, fit_target_strategy,
         mpo_method_override, compression_seed, compression_opts,
-        dmt_regions=None, dmt_variant="density", dmt_diagnostics=False,
+        dmt_regions=None,
+        dmt_protected_observables=(), dmt_observable_side="auto",
+        dmt_variant="density", dmt_diagnostics=False,
         dmt_truncation=None, dmt_max_refinement_sweeps=0, dmt_region_selection="smallest",
         dmt_constraint_mode="strict", dmt_constraint_weight=100.,
         dmt_check_regions=False, dmt_measure_errors=False,
@@ -5240,6 +5250,7 @@ class MpoOptimizer:
                 replay_options.pop("fit_target_strategy")
                 replay_options.update(
                     regions=dmt_regions, variant=dmt_variant,
+                    protected_observables=dmt_protected_observables, observable_side=dmt_observable_side,
                     diagnostics=bool(dmt_diagnostics),
                     truncation=dmt_truncation, max_refinement_sweeps=dmt_max_refinement_sweeps,
                     region_selection=dmt_region_selection,
@@ -5479,7 +5490,7 @@ class MpoOptimizer:
         return replay(self, gates, wheres, **options)
 
     def dmt_lattice_regions(self, mapper, *, region_size=3, periodic=False,
-                           max_clusters=100_000):
+                           max_clusters=100_000, required_supports=None):
         """Build square-lattice DMT regions in the optimizer's current storage order.
 
         ``mapper`` maps 2D coordinates to logical gate labels. An installed
@@ -5488,24 +5499,32 @@ class MpoOptimizer:
         ell-spin region (default three); ``max_clusters`` bounds the complete
         intermediate inventory. Geometry inventories are cached automatically
         using canonical JSON including the current layout.
+        ``required_supports`` optionally selects connected parents covering
+        measurement supports given in logical gate labels.
         Pass the result as ``dmt_regions`` for replay or ``regions`` for
         compression or an interval transfer.
         """
-        from ...operators.pauli_dmt_geometry import square_lattice_dmt_regions
+        from ...operators.pauli_dmt_geometry import _normalize_regions, square_lattice_dmt_regions
         from ...tensors import OneDMap
 
         if not isinstance(mapper, OneDMap) or len(mapper.shape) != 2 or math.prod(mapper.shape) != self.p.L:
             raise ValueError("mapper must be a 2D OneDMap with one position per MPO site.")
+        if required_supports is not None:
+            # Optimizer requests use logical gate labels; the geometry helper
+            # operates on storage supports after applying this installed layout.
+            required_supports = _normalize_regions(required_supports, self.p.L, allow_empty=True)
+            positions = {logical: site for site, logical in enumerate(self.logical_order)}
+            required_supports = tuple(tuple(positions[i] for i in support) for support in required_supports)
         return square_lattice_dmt_regions(
             *mapper.shape, mapper=mapper, periodic=periodic, site_order=self.logical_order,
-            region_size=region_size, max_clusters=max_clusters,
+            region_size=region_size, max_clusters=max_clusters, required_supports=required_supports,
         )
 
     def compress_dmt(self, *, cutoff="auto", cutoff_mode="auto", variant="density",
                      regions=None, return_report=False, truncation=None,
                      max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
-                     preservation_check="raise", measure_errors=False):
+                     preservation_check="raise", measure_errors=False, protected_observables=(), observable_side="auto"):
         """Protect local reduced operators while compressing the live MPO to chi.
 
         ``regions`` are physical storage positions, including noncontiguous
@@ -5514,6 +5533,9 @@ class MpoOptimizer:
         regions and protected SVD for default chain triples.
         ``max_refinement_sweeps=0`` tries only SVD seeds.
         ``region_selection='min_cover'`` shares strings across regions.
+        ``protected_observables`` adds exact MPO expectations in strict mode;
+        ``observable_side`` chooses auto/left/right/both channel subspaces.
+        ``regions=()`` then selects observable and trace protection only.
         Auto cutoff uses the state dtype; auto mode thresholds the free
         residual spectrum relatively, leaving protected directions intact.
         Return the current MPO, or ``(MPO, MPODMTReport)`` when requested.
@@ -5525,7 +5547,9 @@ class MpoOptimizer:
         The default ``'raise'`` rejects failed checks before committing.
         """
         from .dmt import compress_current
+        from ...operators._dmt_observables import normalize_observables
 
+        protected_observables = normalize_observables(protected_observables)
         with self._dmt_backend_context(mode="dmt"):
             return compress_current(
                 self, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,
@@ -5534,15 +5558,19 @@ class MpoOptimizer:
                 region_selection=region_selection,
                 constraint_mode=constraint_mode, constraint_weight=constraint_weight,
                 check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
+                protected_observables=protected_observables, observable_side=observable_side,
             )
 
     def apply_mpo_sandwich(self, U, *, cutoff="auto", cutoff_mode="auto", variant="density",
                            regions=None, return_report=False, truncation=None,
                            max_refinement_sweeps=8, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100., check_regions=True,
-                           preservation_check="raise", measure_errors=True, density_norm_guard=None):
+                           preservation_check="raise", measure_errors=True, density_norm_guard=None,
+                           protected_observables=(), observable_side="auto"):
         """Apply U rho U† exactly on the current chain, then DMT-compress it.
 
+        ``protected_observables`` and ``observable_side`` follow
+        :meth:`compress_dmt`, protecting the post-sandwich expectations.
         U is a dense open-boundary Quimb MPO in the optimizer's storage order
         with matching physical dimensions, backend, and device. Both layers
         are contracted before exact QR/LQ moves the orthogonality center to
@@ -5560,7 +5588,9 @@ class MpoOptimizer:
         Returns the MPO, or ``(MPO, MPODMTReport)`` with ``return_report=True``.
         """
         from .dmt import sandwich_current
+        from ...operators._dmt_observables import normalize_observables
 
+        protected_observables = normalize_observables(protected_observables)
         with self._dmt_backend_context(mode="dmt"):
             return sandwich_current(
                 self, U, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,
@@ -5569,6 +5599,7 @@ class MpoOptimizer:
                 constraint_mode=constraint_mode, constraint_weight=constraint_weight,
                 check_regions=check_regions, preservation_check=preservation_check,
                 measure_errors=measure_errors, density_norm_guard=density_norm_guard,
+                protected_observables=protected_observables, observable_side=observable_side,
             )
 
     def apply_transfer_mpo(self, start, transfer_cores, *, absorb="auto", update="interval",
@@ -5576,9 +5607,12 @@ class MpoOptimizer:
                            regions=None, return_report=False, truncation=None,
                            max_refinement_sweeps=8, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100.,
-                           check_regions=False, preservation_check="raise", measure_errors=False):
+                           check_regions=False, preservation_check="raise", measure_errors=False,
+                           protected_observables=(), observable_side="auto"):
         """Apply an exact physical transfer MPO and DMT-compress its interval.
 
+        ``protected_observables`` and ``observable_side`` follow
+        :meth:`compress_dmt`, protecting the post-transfer expectations.
         Transfer cores have axes ``(left, right, output, input)`` with fused
         local matrix-unit order ``(ket, bra)``. Each core encodes its local
         linear map directly.
@@ -5596,7 +5630,9 @@ class MpoOptimizer:
         unchanged. This invalidates norm-survival fidelity estimates.
         """
         from .dmt import transfer_current
+        from ...operators._dmt_observables import normalize_observables
 
+        protected_observables = normalize_observables(protected_observables)
         with self._dmt_backend_context(mode="dmt"):
             return transfer_current(
                 self, start, transfer_cores, absorb=absorb, update=update,
@@ -5605,7 +5641,8 @@ class MpoOptimizer:
                 truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
                 region_selection=region_selection, constraint_mode=constraint_mode,
                 constraint_weight=constraint_weight, check_regions=check_regions,
-                preservation_check=preservation_check, measure_errors=measure_errors)
+                preservation_check=preservation_check, measure_errors=measure_errors,
+                protected_observables=protected_observables, observable_side=observable_side)
 
     def get_dmt_reports(self):
         """Return immutable reports from the latest diagnostic DMT operation."""

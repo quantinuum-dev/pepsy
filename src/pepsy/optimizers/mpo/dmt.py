@@ -12,6 +12,7 @@ from ...operators.mpo_dmt import (
     _prepare_mpo_dmt, _transfer_mpo_dmt,
 )
 from ...operators._pauli_dmt import _options, _resolve_truncation
+from ...operators._dmt_observables import normalize_observables
 from ...operators.pauli_dmt_geometry import _normalize_regions
 from ...operators.pauli_mpo import _array_state_token
 
@@ -85,19 +86,19 @@ def _cached_workspace(opt, options, measure_errors):
     return workspace
 
 
-def validate_state(opt, regions, variant):
+def validate_state(opt, regions, variant, protected_observables=()):
     if opt.p.cyclic or opt._has_symmray_data(opt.p):
         raise NotImplementedError("MPO DMT requires a dense open-boundary MPO")
     if variant not in {"density", "operator"}:
         raise ValueError("dmt_variant must be 'density' or 'operator'")
     if opt.ind_id_k != opt.p.upper_ind_id or opt.ind_id_b != opt.p.lower_ind_id:
         raise ValueError("DMT ind_id_k/ind_id_b must match the MPO physical index IDs")
-    return _normalize_regions(regions, opt.p.L)
+    return _normalize_regions(regions, opt.p.L, allow_empty=bool(protected_observables))
 
 
 def validate_replay(opt, regions, variant, *, target_cutoff, submpo_method,
-                    compression_seed, fit_fallback, layout):
-    regions = validate_state(opt, regions, variant)
+                    compression_seed, fit_fallback, layout, protected_observables=()):
+    regions = validate_state(opt, regions, variant, protected_observables)
     if target_cutoff != 0.0 or submpo_method is not None or compression_seed is not None:
         raise ValueError("DMT requires target_cutoff=0 and no ordinary compressor overrides")
     if fit_fallback is not None:
@@ -139,7 +140,8 @@ def _promote(p, gates=()):
 def _compress(opt, candidate, *, cutoff, cutoff_mode, variant, regions, diagnostics,
               truncation=None, max_refinement_sweeps=8, region_selection="smallest",
               constraint_mode="strict", constraint_weight=100., check_regions=True,
-              preservation_check="raise", measure_errors=False, density_norm_guard=False):
+              preservation_check="raise", measure_errors=False, density_norm_guard=False,
+              protected_observables=(), observable_side="auto"):
     # The kernel writes only after the selected verification policy accepts
     # the candidate. Its wrappers are separate from the committed operator.
     _promote(candidate)
@@ -151,7 +153,7 @@ def _compress(opt, candidate, *, cutoff, cutoff_mode, variant, regions, diagnost
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
-        density_norm_guard=density_norm_guard,
+        density_norm_guard=density_norm_guard, protected_observables=protected_observables, observable_side=observable_side,
     )
     return result
 
@@ -194,7 +196,7 @@ def _compress_and_commit(opt, candidate, *, variant, regions, return_report, **o
 
 
 def compress_current(opt, *, variant, regions, return_report, **options):
-    regions = validate_state(opt, regions, variant)
+    regions = validate_state(opt, regions, variant, options.get("protected_observables", ()))
     return _compress_and_commit(
         opt, opt.p.copy(), variant=variant, regions=regions, return_report=return_report, **options,
     )
@@ -202,7 +204,7 @@ def compress_current(opt, *, variant, regions, return_report, **options):
 
 def sandwich_current(opt, operator, *, variant, regions, return_report, **options):
     """Materialize the complete U rho U† target before any protected split."""
-    regions = validate_state(opt, regions, variant)
+    regions = validate_state(opt, regions, variant, options.get("protected_observables", ()))
     if not isinstance(operator, MatrixProductOperator):
         raise TypeError("DMT requires U to be a Quimb MatrixProductOperator.")
     if operator.cyclic or opt._has_symmray_data(operator):
@@ -245,12 +247,13 @@ def sandwich_current(opt, operator, *, variant, regions, return_report, **option
 def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cutoff_mode, variant,
                      regions, return_report, truncation, max_refinement_sweeps,
                      region_selection, constraint_mode, constraint_weight, check_regions,
-                     preservation_check, measure_errors):
+                     preservation_check, measure_errors, protected_observables=(), observable_side="auto"):
     if isinstance(start, bool) or not isinstance(start, Integral):
         raise ValueError('start must be an integer MPO storage position.')
     if not isinstance(measure_errors, bool):
         raise ValueError('measure_errors must be True or False.')
-    regions = validate_state(opt, regions, variant)
+    protected_observables = normalize_observables(protected_observables)
+    regions = validate_state(opt, regions, variant, protected_observables)
     source = opt.p.copy()
     operators = _promote(source, tuple(transfer_cores))
     _, cutoff, cutoff_mode, variant = _options(
@@ -269,7 +272,11 @@ def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cuto
             truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
             region_selection=region_selection, constraint_mode=constraint_mode,
             constraint_weight=constraint_weight, check_regions=check_regions,
-            preservation_check=preservation_check, measure_errors=measure_errors)
+            preservation_check=preservation_check, measure_errors=measure_errors,
+            protected_observables=protected_observables, observable_side=observable_side)
+    else:
+        workspace = workspace.copy()
+        workspace.set_protected_observables(protected_observables, side=observable_side)
     candidate, report, workspace = _transfer_mpo_dmt(source, workspace, start, operators,
                                                    absorb=absorb, update=update)
     _commit(opt, candidate, center=workspace.center)
@@ -283,7 +290,8 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
            fidelity_samples, finite_check, regions, variant, diagnostics,
            truncation=None, max_refinement_sweeps=0, region_selection="smallest",
            constraint_mode="strict", constraint_weight=100., check_regions=False,
-           preservation_check="raise", update="canonical", measure_errors=False):
+           preservation_check="raise", update="canonical", measure_errors=False,
+           protected_observables=(), observable_side="auto"):
     from tqdm.auto import tqdm
 
     opt._dmt_reports = []
@@ -292,6 +300,10 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
         max_refinement_sweeps, region_selection, constraint_mode, constraint_weight,
         check_regions, preservation_check)
     workspace = _cached_workspace(opt, options, measure_errors) if update == "canonical" else None
+    protected_observables = normalize_observables(protected_observables)
+    if workspace is not None:
+        workspace = workspace.copy()
+        workspace.set_protected_observables(protected_observables, side=observable_side)
     sample_steps = opt._sampling_steps(len(gates), fidelity_samples)
     with tqdm(total=len(gates), desc="dmt", disable=not progbar, leave=False) as bar:
         for step, (payload, where) in enumerate(zip(gates, wheres), 1):
@@ -309,7 +321,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                     candidate, report, next_workspace = opt._timed_call(
                         "dmt.local", _gate_mpo_dmt, source, workspace, gate, bra_gate, where,
                     )
-                else:
+                elif not protected_observables:
                     try:
                         candidate, report, next_workspace = opt._timed_call(
                             "dmt.routed", _gate_mpo_dmt_routed, source, workspace, gate, bra_gate, where,
@@ -324,6 +336,9 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                 # Start with a full sweep to cap every bond. This is also the
                 # reference route for cache misses, dtype changes and a
                 # failed protected routing attempt. Targets stay untruncated.
+                # Observable MPOs remain in physical storage order: nonlocal
+                # actions use this exact route rather than permuting their
+                # virtual networks through the SWAP workspace.
                 target = opt._timed_call(
                     "dmt.target", opt._build_mpo_target, source, gate, where,
                     bra_gate, cutoff=0.0, cutoff_mode="rel", gate_cutoff=0.0,
@@ -335,6 +350,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                     region_selection=region_selection,
                     constraint_mode=constraint_mode, constraint_weight=constraint_weight,
                     check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
+                    protected_observables=protected_observables, observable_side=observable_side,
                 )
             opt._check_finite(finite_check, candidate)
             _commit(opt, candidate, center=next_workspace.center)

@@ -56,6 +56,7 @@ _GATE_EXPORTS = [
 _SYMBOL_MODULES = {name: ".gates" for name in _GATE_EXPORTS}
 _SYMBOL_MODULES["square_lattice_dmt_regions"] = ".pauli_dmt_geometry"
 _SYMBOL_MODULES["complete_dmt_regions"] = ".pauli_dmt_geometry"
+_SYMBOL_MODULES["select_dmt_regions"] = ".pauli_dmt_geometry"
 _SYMBOL_MODULES["IsingLightCone"] = ".ising_lightcone"
 _SYMBOL_MODULES["CircuitLightCone"] = ".circuit_lightcone"
 _SYMBOL_MODULES['PreparedSimpleUpdate'] = '.simple_update'
@@ -226,6 +227,7 @@ __all__ = [
     "MPODMTReport",
     "MPODMTBondReport",
     "square_lattice_dmt_regions",
+    "select_dmt_regions",
     "CircuitLightCone",
     "IsingLightCone",
     "complete_dmt_regions",

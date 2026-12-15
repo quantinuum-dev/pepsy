@@ -1452,6 +1452,32 @@ class PauliMPO:
         )
 
     @classmethod
+    def collective_z_squared(cls, nsites, *, normalized=True, like=None):
+        """Construct ``(sum_i Z_i / N)**2`` with MPO bonds at most three.
+
+        ``Z_i`` denotes Pauli Z. Set ``normalized=False`` for ``(sum_i Z_i)**2``.
+        ``like`` optionally selects array backend, dtype and device. The
+        constructor builds N small cores, without enumerating all site pairs.
+        """
+        if isinstance(nsites, bool) or not isinstance(nsites, Integral) or nsites < 1:
+            raise ValueError("nsites must be a positive integer.")
+        if not isinstance(normalized, bool):
+            raise ValueError("normalized must be True or False.")
+        nsites = int(nsites)
+        core = np.zeros((3, 3, 4))
+        core[0, 0, 0] = core[1, 1, 0] = core[2, 2, 0] = 1.
+        # The 0->2 transition supplies sum_i Z_i**2=N I. The path
+        # 0->1->2 supplies 2 sum_{i<j} Z_i Z_j in any storage ordering.
+        core[0, 1, 3], core[1, 2, 3], core[0, 2, 0] = 1., 2., 1.
+        cores = ([core[:1, 2:]] if nsites == 1 else
+                 [core[:1], *[core.copy() for _ in range(nsites - 2)], core[:, 2:]])
+        if normalized:
+            cores[0] = cores[0] / nsites**2
+        if like is not None:
+            cores = [_array_like(a, like) for a in cores]
+        return cls.from_pauli_cores(cores)
+
+    @classmethod
     def zero(cls, nsites, *, boundary="open"):
         """Construct the zero operator."""
 
@@ -1840,13 +1866,17 @@ class PauliMPO:
         self, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density", inplace=False,
         return_report=False, regions=None, truncation=None, max_refinement_sweeps=8,
         region_selection="smallest", constraint_mode="strict", constraint_weight=100., check_regions=True,
-        preservation_check="raise",
+        preservation_check="raise", protected_observables=(), observable_side="auto",
     ):
         """Compress with strict local protection or an explicit relaxed fallback.
 
         ``regions`` is an iterable of nonempty MPO-site index sequences; each
         specifies a complete reduced operator to preserve. ``None`` preserves
         all contiguous three-site partial traces, as in the original 1D DMT.
+        ``protected_observables`` adds exact MPO measurements; ``regions=()``
+        with nonempty observables protects only these and the trace.
+        ``observable_side`` selects auto/left/right/both channel subspaces.
+        Exact observable protection requires ``constraint_mode='strict'``.
 
         ``truncation=None`` selects ``'optimized'`` for explicit regions and
         ``'protected-svd'`` for default chain triples. Optimized refinement uses
@@ -1880,6 +1910,7 @@ class PauliMPO:
             region_selection=region_selection,
             constraint_mode=constraint_mode, constraint_weight=constraint_weight,
             check_regions=check_regions, preservation_check=preservation_check,
+            protected_observables=protected_observables, observable_side=observable_side,
         )
 
     def apply_gate_dmt(
@@ -1887,7 +1918,7 @@ class PauliMPO:
         mode="conjugate", inplace=False, return_report=False, trace_guard="auto", regions=None,
         truncation=None, max_refinement_sweeps=8, region_selection="smallest",
         constraint_mode="strict", constraint_weight=100., check_regions=False,
-        preservation_check="raise",
+        preservation_check="raise", protected_observables=(), observable_side="auto",
     ):
         """Apply a two-qubit gate locally, then DMT-split the acted-on bond.
 
@@ -1904,6 +1935,8 @@ class PauliMPO:
         indices; ``None`` uses the original contiguous three-site regions.
         ``truncation``, ``max_refinement_sweeps`` and ``region_selection``
         have the same meaning as in :meth:`compress_dmt`.
+        ``protected_observables`` and ``observable_side`` also follow that
+        method, preserving post-gate expectations through the split.
         ``preservation_check='warn'`` continues after finite verification
         failures and records them; ``'off'`` skips outer checks, including
         the trace guard. The library default remains ``'raise'``.
@@ -1920,6 +1953,7 @@ class PauliMPO:
             region_selection=region_selection,
             constraint_mode=constraint_mode, constraint_weight=constraint_weight,
             check_regions=check_regions, preservation_check=preservation_check,
+            protected_observables=protected_observables, observable_side=observable_side,
         )
 
     def apply_damping(self, damping, *, inplace=False):

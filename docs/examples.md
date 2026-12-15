@@ -23,6 +23,9 @@ contains the MPS magnetization example:
 - [Ordinary MPO DMT replay/compression benchmark](../examples/mpo_dmt_benchmark.py),
   with [gate-stream usage](api/optimizers/mpo.md#dmt-gate-stream-replay) and
   independent local-density checks outside timing.
+- [Selected measurement protection](../examples/dmt_measurement_protection.py),
+  combining connected regions with an exact collective Z² MPO and independent
+  pair-RDM checks. [Protection API](api/operators/dmt_protection.md).
 - [Lattice-DMT energy transport, Fig. 2 physics](../examples/dmt_lattice_fig2.py),
   with [measured scope and reference conventions](development/notes/2026-11-20-dmt-lattice-fig2.md).
 - [Lattice-DMT Heisenberg spin transport](../examples/dmt_heisenberg_lattice.py),

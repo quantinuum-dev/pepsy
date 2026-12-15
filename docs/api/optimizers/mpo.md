@@ -24,6 +24,11 @@ queue on that updated MPO. The operator retains its absolute scale.
 
 ## DMT gate-stream replay
 
+Use `dmt_protected_observables=[O, ...]` for exact MPO-observable protection
+alongside `dmt_regions`. Manual compression, sandwich and interval methods
+use `protected_observables` without the prefix. Nonlocal gates with protected
+MPOs use the full-target route. [Selected-region and measurement contract](../operators/dmt_protection.md).
+
 `MpoOptimizer(..., mode="dmt").run()` processes the queue gate by gate. For
 a bare `U`, it forms the full `U @ rho @ U.conj().T` target for that gate,
 completes the DMT update, and uses the resulting MPO as input to the next

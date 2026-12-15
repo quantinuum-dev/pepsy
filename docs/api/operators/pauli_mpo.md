@@ -177,6 +177,11 @@ print(report.final_bond_dimensions, report.max_constraint_error)
 
 ### Physical lattice regions
 
+For selected measurement supports and exact global MPO observables, see
+[measurement protection](dmt_protection.md). The geometry helper's
+`required_supports=` selects connected ℓ-spin parents, and
+`protected_observables=` adds observable constraints to DMT splits.
+
 Pass `regions` to replace the default chain-local regions with complete
 reduced-operator constraints on explicit MPO site sets. The sets may be
 noncontiguous in MPO order. For a square lattice, use the same `OneDMap` to

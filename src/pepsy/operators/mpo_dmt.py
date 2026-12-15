@@ -76,7 +76,7 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
                      variant="density", regions=None, inplace=False, return_report=False,
                      truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
-                     preservation_check="raise", measure_errors=False):
+                     preservation_check="raise", measure_errors=False, protected_observables=(), observable_side="auto"):
     """Compress a dense, ordinary MPO while preserving local partial traces.
 
     The default protects every contiguous window of up to three sites.
@@ -110,6 +110,12 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
     with ``check_regions=False``.
     ``measure_errors=True`` records peak and RMS RDM errors and the global
     Hilbert–Schmidt distance for the complete sweep.
+    ``protected_observables`` supplies ordinary or Pauli MPOs whose current
+    expectation must survive compression. Their contracted channels augment
+    the protected subspaces; ``observable_side='auto'`` chooses the smaller
+    added numerical rank. Explicit left/right/both choices are supported.
+    ``regions=()`` with nonempty observables protects only them and the trace.
+    These exact constraints require strict mode, not finite penalty weights.
     For Torch autodiff through projected SVDs, use Pepsy's explicit
     ``TorchLinalgConfig(stabilized=True)`` policy.
     """
@@ -120,6 +126,7 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
         region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
+        protected_observables=protected_observables, observable_side=observable_side,
     )
     return (result, report) if return_report else result
 
@@ -141,7 +148,7 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
                       variant, regions, diagnostics, truncation=None,
                       max_refinement_sweeps=8, region_selection="smallest",
                       constraint_mode="strict", constraint_weight=100., check_regions=True,
-                      preservation_check="raise", measure_errors=False):
+                      preservation_check="raise", measure_errors=False, protected_observables=(), observable_side="auto"):
     """Own exact canonical cores without compressing the pre-gate source."""
     cores, layouts, d = _extract_cores(mpo)
     max_bond, cutoff, cutoff_mode, variant = _options(
@@ -169,6 +176,7 @@ def _prepare_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check,
         measure_errors=measure_errors, _measure_bond_errors=False,
+        protected_observables=protected_observables, observable_side=observable_side,
     )
     workspace.mpo_layouts = layouts
     workspace.mpo_dimension = d
@@ -186,7 +194,8 @@ def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
                       variant, regions, inplace, return_report, truncation=None,
                       max_refinement_sweeps=8, region_selection="smallest",
                       constraint_mode="strict", constraint_weight=100., check_regions=True,
-                      preservation_check="raise", measure_errors=False, density_norm_guard=False):
+                      preservation_check="raise", measure_errors=False, density_norm_guard=False,
+                      protected_observables=(), observable_side="auto"):
     """Full protected sweep, retaining owned canonical state for replay."""
     if density_norm_guard is not None and not isinstance(density_norm_guard, bool):
         raise ValueError("density_norm_guard must be True, False, or None.")
@@ -197,7 +206,8 @@ def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
         regions=regions, diagnostics=return_report, truncation=truncation,
         max_refinement_sweeps=max_refinement_sweeps, region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-        check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors)
+        check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
+        protected_observables=protected_observables, observable_side=observable_side)
     # Extracted cores are owned; canonicalization replaced entries rather than
     # changing their arrays, so the original copy remains the exact reference.
     density_norm_limit = None
@@ -227,8 +237,15 @@ def _compress_hermitian_dmt_cores(
     cores, *, max_bond, regions, cutoff="auto", cutoff_mode="auto", truncation=None,
     max_refinement_sweeps=8, region_selection="smallest", constraint_mode="strict",
     constraint_weight=100., check_regions=True, preservation_check="raise",
+    protected_observables=(), observable_side="auto", _observable_basis=None,
 ):
     """Compress real orthonormal Hermitian cores with identity at label zero."""
+    from ._dmt_observables import normalize_observables
+
+    protected_observables = normalize_observables(protected_observables)
+    if protected_observables and _observable_basis is None:
+        raise ValueError("Observable protection on Hermitian coefficient cores requires their physical basis.")
+
     physical_dim = cores[0].shape[-1]
     d = math.isqrt(physical_dim)
     trace_start = _create_like("ones", 1, cores[0]) * math.sqrt(d)
@@ -240,6 +257,8 @@ def _compress_hermitian_dmt_cores(
         max_refinement_sweeps=max_refinement_sweeps, region_selection=region_selection,
         constraint_mode=constraint_mode, constraint_weight=constraint_weight,
         check_regions=check_regions, preservation_check=preservation_check,
+        protected_observables=protected_observables, observable_side=observable_side,
+        _observable_basis=_observable_basis,
     )
     _compress_checked(workspace, cores)
     return workspace.cores, workspace.report()
@@ -250,11 +269,13 @@ def _physical_report(workspace):
     scale = math.exp(workspace.mpo_log_scale)
 
     def physical_errors(entry):
-        return {
+        errors = {
             name: getattr(entry, name) * scale
             for name in ("max_local_rdm_error", "rms_local_rdm_error", "global_hs_error")
             if getattr(entry, name) is not None
         }
+        errors["protected_observable_errors"] = tuple(error * scale for error in entry.protected_observable_errors)
+        return errors
 
     return replace(report, cutoff=workspace.mpo_cutoff, **physical_errors(report), bond_reports=tuple(
             replace(b, discarded_weight=b.discarded_weight * scale,
@@ -267,7 +288,7 @@ def _physical_report(workspace):
 
 def _retain_report(workspace):
     """Keep warning evidence even when full diagnostics were not requested."""
-    return (workspace.measure_errors or workspace.constraint_mode == "relaxed" or bool(workspace.update_errors)
+    return (workspace.measure_errors or bool(workspace.observable_environments) or workspace.constraint_mode == "relaxed" or bool(workspace.update_errors)
             or any(b.preservation_errors for b in workspace.reports))
 
 
@@ -364,10 +385,10 @@ def _gate_mpo_dmt_single(mpo, previous, gate, bra_gate, where):
         if abs(trace.item()) <= 32 * max(value.shape) * _epsilon(value) * bound:
             raise ValueError("density DMT requires a numerically resolved nonzero trace.")
     workspace.cores[site] = value
-    workspace.environments.invalidate(site, site + 1)
+    workspace._invalidate(site, site + 1)
     if workspace.measure_errors:
         workspace.window_errors = (0., 0., 0.)
-    report = _physical_report(workspace) if workspace.diagnostics or workspace.measure_errors else None
+    report = _physical_report(workspace) if workspace.diagnostics or _retain_report(workspace) else None
     return _write_workspace(mpo, workspace, report), report, workspace
 
 
@@ -403,7 +424,7 @@ def _apply_pair_exact(workspace, bond, transfer=None):
     rank = left.shape[1]
     workspace.cores[bond] = _transpose(_reshape(left, (dl, p, rank)), (0, 2, 1))
     workspace.cores[bond + 1] = _transpose(_reshape(right, (rank, p, dr)), (0, 2, 1))
-    workspace.environments.invalidate(bond, bond + 2)
+    workspace._invalidate(bond, bond + 2)
     workspace.center = bond + 1
 
 
@@ -415,6 +436,8 @@ def _gate_mpo_dmt_routed(mpo, previous, gate, bra_gate, where):
     are pure permutations, so preserving the correspondingly permuted
     regions at each reverse SWAP preserves the final physical marginals.
     """
+    if previous.observable_environments:
+        raise ValueError("Protected observable MPOs require an exact full-target or interval update, without SWAP routing.")
     workspace = _copy_workspace(previous)
     n, p = len(workspace.cores), workspace.physical_dim
     original_regions, original_patterns = workspace.regions, workspace.region_patterns
@@ -514,7 +537,7 @@ def _gate_mpo_dmt_routed(mpo, previous, gate, bra_gate, where):
         # retain gradients; panel log scales cancel their detached normalizers.
         center = workspace.center
         workspace.cores[center] = workspace.cores[center] * correction
-        workspace.environments.invalidate(center, center + 1)
+        workspace._invalidate(center, center + 1)
     if read_panels:
         after = _region_trace_data(workspace.cores, regions, workspace.trace_vector)
     if workspace.constraint_mode == "strict" and workspace.check_regions:
