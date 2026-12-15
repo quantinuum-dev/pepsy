@@ -122,11 +122,20 @@ def square_lattice_dmt_regions(
 @lru_cache(maxsize=128)
 def _square_lattice_regions_json(geometry_json):
     """Plan only immutable geometry; tensor-dependent data belongs to each cut."""
+    geometry = json.loads(geometry_json)
+    lx, ly = geometry["shape"]
+    if "required_supports" in geometry:
+        required = geometry.pop("required_supports")
+        if not required:
+            return ()
+        # Different measurements share the same connected candidate inventory.
+        # Keep support selection outside its geometry-only cache key.
+        regions = _square_lattice_regions_json(json.dumps(geometry, sort_keys=True, separators=(",", ":")))
+        return select_dmt_regions(lx * ly, regions, required=required)
+
     from .cluster_plan import ClusterPlan
     from .pepo_dense import ClusterLattice
 
-    geometry = json.loads(geometry_json)
-    lx, ly = geometry["shape"]
     size, periodic = geometry["region_size"], geometry["periodic"]
     if size == lx * ly:
         # The connected square graph has exactly one whole-lattice region.
@@ -139,8 +148,6 @@ def _square_lattice_regions_json(geometry_json):
                    for x in range(lx) for y in range(ly)}
         regions = tuple(sorted(tuple(sorted(indices[lattice.sites[i]] for i in region))
                                for region in plan.index_clusters if len(region) == size))
-    if "required_supports" in geometry:
-        return select_dmt_regions(lx * ly, regions, required=geometry["required_supports"])
     return regions
 
 

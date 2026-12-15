@@ -71,6 +71,40 @@ def test_json_selected_supports_participate_in_geometry_cache():
         square_lattice_dmt_regions(**config)
 
 
+def test_empty_supports_skip_candidate_inventory_budget():
+    assert square_lattice_dmt_regions(3, 3, required_supports=[], max_clusters=1) == ()
+    with pytest.raises(ValueError, match="max_clusters"):
+        square_lattice_dmt_regions(3, 3, max_clusters=1)
+
+
+@pytest.mark.parametrize("warm_inventory", [False, True])
+def test_different_support_selections_share_candidate_inventory(monkeypatch, warm_inventory):
+    from pepsy.operators import cluster_plan, pauli_dmt_geometry as geometry
+
+    cache = geometry._square_lattice_regions_json
+    cache.cache_clear()
+    builds = []
+    original = cluster_plan.ClusterPlan
+
+    def counted(*args, **kwargs):
+        builds.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cluster_plan, "ClusterPlan", counted)
+    options = dict(lx=3, ly=3, region_size=3, map_mode="row-major")
+    try:
+        if warm_inventory:
+            square_lattice_dmt_regions(**options)
+        first = square_lattice_dmt_regions(**options, required_supports=[(0, 4)])
+        second = square_lattice_dmt_regions(**options, required_supports=[(4, 8)])
+        candidates = square_lattice_dmt_regions(**options)
+        assert len(builds) == 1
+        assert first == select_dmt_regions(9, candidates, required=[(0, 4)])
+        assert second == select_dmt_regions(9, candidates, required=[(4, 8)])
+    finally:
+        cache.cache_clear()
+
+
 @pytest.mark.parametrize("side", ["auto", "left", "right", "both"])
 @pytest.mark.parametrize("method", ["protected-svd", "optimized"])
 @pytest.mark.parametrize("ordinary", [False, True])

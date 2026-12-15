@@ -8,6 +8,9 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DMT selection cache:** reuse connected candidates across measurement
+  support selections. Empty supports skip enumeration and its cluster budget.
+
 - **Measurement-aware DMT:** select connected ℓ-spin regions covering chosen
   supports with `required_supports` or `select_dmt_regions`. Add exact ordinary
   or Pauli MPO measurements with `protected_observables`, including observable-

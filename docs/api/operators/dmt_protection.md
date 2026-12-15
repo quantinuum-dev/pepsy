@@ -30,8 +30,9 @@ Every requested support must fit inside one selected parent. Missing covers
 raise; separate overlapping parents do not imply protection of their union.
 This is a greedy physical-support cover, not a globally minimum cover or a
 minimum numerical-rank construction. Enumeration retains `max_clusters`.
-JSON geometry/cache keys include the selected supports. Empty requirements
-return an empty inventory.
+JSON selection/cache keys include the selected supports, while different
+selections reuse the same connected candidate inventory. Empty requirements
+return an empty inventory without enumeration or consuming `max_clusters`.
 
 `select_dmt_regions(nsites, candidates, required=supports)` applies the same
 selection to an existing inventory. These helpers use **storage positions**.
