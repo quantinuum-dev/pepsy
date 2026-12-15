@@ -414,6 +414,41 @@ def _mpo_gate_transfer(gate, bra_gate, where, workspace):
     return _einsum("ABab,CDcd->ACBDacbd", ket, ar.do("conj", bra))
 
 
+def _diagonal_gate_interval(gate, bra_gate, where, workspace):
+    """Return an exact interval channel for fixed diagonal two-site gates."""
+    like = workspace.cores[0]
+    if ar.infer_backend(like) not in {"numpy", "torch"}:
+        return None
+    d = workspace.mpo_dimension
+    p = d * d
+    weights = []
+    for operator in (gate, bra_gate):
+        if operator is None:
+            diagonal = _create_like("ones", p, like)
+        else:
+            # A trainable gate can have off-diagonal derivatives even when its
+            # current value is diagonal. Keep that gate on the general path.
+            if getattr(operator, "requires_grad", False) or tuple(operator.shape) not in {(p, p), (d,) * 4}:
+                return None
+            matrix = _reshape(operator, (p, p))
+            diagonal = ar.do("diag", matrix)
+            if not bool(ar.do("all", (matrix == ar.do("diag", diagonal)) & ar.do("isfinite", matrix))):
+                return None
+        weight = _reshape(diagonal, (d, d))
+        weights.append(_transpose(weight, (1, 0)) if where[0] > where[1] else weight)
+
+    # The virtual channel carries the left endpoint's fused (ket, bra)
+    # index across identity sites. The right endpoint supplies the exact
+    # multiplier for the pair of endpoint indices.
+    ket, bra = weights
+    multiplier = _reshape(_einsum("ab,cd->acbd", ket, ar.do("conj", bra)), (p, p))
+    eye = _create_like("eye", p, like)
+    left = _einsum("xq,xr->xqr", eye, eye)[None]
+    middle = _einsum("xy,qr->xyqr", eye, eye)
+    right = _einsum("xq,qr->xqr", multiplier, eye)[:, None]
+    return (left,) + (middle,) * (abs(where[0] - where[1]) - 1) + (right,)
+
+
 def _apply_pair_exact(workspace, bond, transfer=None):
     """Exact physical SWAP (default) or gate, followed by an untruncated QR."""
     if not bond <= workspace.center <= bond + 1:

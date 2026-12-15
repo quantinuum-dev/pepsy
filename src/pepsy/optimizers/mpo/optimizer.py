@@ -4642,8 +4642,10 @@ class MpoOptimizer:
             Record peak and RMS RDM errors and the global Hilbert–Schmidt
             distance to each exact post-gate target in physical units.
             Enables error reports independently of preservation verification.
-        dmt_update : {"canonical", "full"}, default="canonical"
+        dmt_update : {"canonical", "interval", "full"}, default="canonical"
             Reuse canonical DMT workspaces across gates and run calls.
+            Interval uses the exact affected span for eligible distant
+            fixed diagonal gates on NumPy and Torch.
             Full forces a complete post-gate sweep for reference comparisons.
         dmt_truncation : {None, "protected-svd", "optimized"}, default=None
             ``"protected-svd"`` truncates the free residual by SVD.
@@ -4779,8 +4781,8 @@ class MpoOptimizer:
             if not isinstance(dmt_measure_errors, bool):
                 raise ValueError("dmt_measure_errors must be True or False.")
             _preservation_policy(dmt_preservation_check)
-            if dmt_update not in {"canonical", "full"}:
-                raise ValueError("dmt_update must be 'canonical' or 'full'.")
+            if dmt_update not in {"canonical", "interval", "full"}:
+                raise ValueError("dmt_update must be 'canonical', 'interval', or 'full'.")
 
             dmt_regions = validate_replay(
                 self, dmt_regions, dmt_variant, target_cutoff=target_cutoff,

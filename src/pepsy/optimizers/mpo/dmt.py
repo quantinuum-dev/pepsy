@@ -8,10 +8,10 @@ from quimb.tensor import MatrixProductOperator, Tensor
 
 from ...backends import infer_backend_converter_from_sample, infer_backend_signature
 from ...operators.mpo_dmt import (
-    _compress_mpo_dmt, _gate_mpo_dmt, _gate_mpo_dmt_routed, _gate_mpo_dmt_single,
+    _compress_mpo_dmt, _diagonal_gate_interval, _gate_mpo_dmt, _gate_mpo_dmt_routed, _gate_mpo_dmt_single,
     _prepare_mpo_dmt, _transfer_mpo_dmt,
 )
-from ...operators._pauli_dmt import _options, _resolve_truncation
+from ...operators._pauli_dmt import _ProtectedBudgetError, _options, _resolve_truncation
 from ...operators._dmt_observables import normalize_observables
 from ...operators.pauli_dmt_geometry import _normalize_regions
 from ...operators.pauli_mpo import _array_state_token
@@ -299,7 +299,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
         opt.chi, cutoff, cutoff_mode, variant, regions, diagnostics, truncation,
         max_refinement_sweeps, region_selection, constraint_mode, constraint_weight,
         check_regions, preservation_check)
-    workspace = _cached_workspace(opt, options, measure_errors) if update == "canonical" else None
+    workspace = _cached_workspace(opt, options, measure_errors) if update != "full" else None
     protected_observables = normalize_observables(protected_observables)
     if workspace is not None:
         workspace = workspace.copy()
@@ -311,7 +311,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
             source = opt.p.copy()
             gate, bra_gate = _promote(source, (gate, bra_gate))
             next_workspace = None
-            if (workspace is not None and update == "canonical"
+            if (workspace is not None and update != "full"
                     and ar.get_dtype_name(source[0].data) == ar.get_dtype_name(workspace.cores[0])):
                 if len(where) == 1:
                     candidate, report, next_workspace = opt._timed_call(
@@ -321,6 +321,16 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                     candidate, report, next_workspace = opt._timed_call(
                         "dmt.local", _gate_mpo_dmt, source, workspace, gate, bra_gate, where,
                     )
+                elif update == "interval" and (
+                        transfer := _diagonal_gate_interval(gate, bra_gate, where, workspace)) is not None:
+                    try:
+                        candidate, report, next_workspace = opt._timed_call(
+                            "dmt.interval", _transfer_mpo_dmt, source, workspace, min(where), transfer,
+                        )
+                    except (_ProtectedBudgetError, FloatingPointError):
+                        # The interval is transactional. A full post-gate
+                        # sweep can try a different feasible split schedule.
+                        pass
                 elif not protected_observables:
                     try:
                         candidate, report, next_workspace = opt._timed_call(
@@ -336,9 +346,8 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                 # Start with a full sweep to cap every bond. This is also the
                 # reference route for cache misses, dtype changes and a
                 # failed protected routing attempt. Targets stay untruncated.
-                # Observable MPOs remain in physical storage order: nonlocal
-                # actions use this exact route rather than permuting their
-                # virtual networks through the SWAP workspace.
+                # This also handles nonlocal observable-protected gates
+                # without a successful exact interval transfer.
                 target = opt._timed_call(
                     "dmt.target", opt._build_mpo_target, source, gate, where,
                     bra_gate, cutoff=0.0, cutoff_mode="rel", gate_cutoff=0.0,

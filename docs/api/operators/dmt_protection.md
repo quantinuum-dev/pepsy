@@ -173,10 +173,11 @@ rho = opt.run(
 ```
 
 Each ordinary optimizer call refreshes observable inputs, including raw NumPy
-changes. Adjacent gates reuse canonical workspaces. Nonlocal gates with
-protected MPOs use the exact full-target/protected-sweep route, retaining
-physical storage order instead of routing the observable networks by SWAPs.
-Interval transfer MPOs provide explicit interval compression without SWAPs.
+changes. Adjacent gates reuse canonical workspaces. Distant gates with
+protected MPOs use the exact full-target sweep by default. With
+`dmt_update="interval"`, supported fixed diagonal gates use an exact transfer
+in physical storage order and compress only the span between their endpoints.
+The existing `apply_transfer_mpo` method also accepts explicit interval transfers.
 
 `DmtOptimizer` can use these options inside `dmt_seed_options` for its
 protected initializer. Its later variational updates still follow the chosen

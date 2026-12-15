@@ -166,7 +166,8 @@ def test_native_backend_observable_only_compression(backend, ordinary):
 
 
 @pytest.mark.parametrize("method", ["protected-svd", "optimized"])
-def test_replay_refreshes_current_targets_and_observable_payloads(method):
+@pytest.mark.parametrize("update", ["canonical", "interval"])
+def test_replay_refreshes_current_targets_and_observable_payloads(method, update):
     initial, _, _ = product_mixture(6, rank=24, strength=.7)
     opt = MpoOptimizer(initial.to_mpo(), chi=8, mode="dmt", contraction_opt="greedy")
     observable = collective_z2(6).to_mpo()
@@ -181,10 +182,56 @@ def test_replay_refreshes_current_targets_and_observable_payloads(method):
         target = full @ before @ full.conj().T
         opt.set_gates([(gate, sites)]).run(
             dmt_regions=(), dmt_protected_observables=[observable], dmt_truncation=method,
-            dmt_diagnostics=True, cutoff=0., fidelity_samples=0,
+            dmt_update=update, dmt_diagnostics=True, cutoff=0., fidelity_samples=0,
         )
         np.testing.assert_allclose(expectation(observable, opt.p), np.trace(dense(observable) @ target), atol=2e-11, rtol=2e-12)
         assert opt.p.max_bond() <= 8
+
+
+@pytest.mark.parametrize("separate_bra", [False, True])
+@pytest.mark.parametrize("chi", [24, 64])
+def test_distant_diagonal_interval_preserves_regions_and_observables(monkeypatch, separate_bra, chi):
+    initial, _, _ = product_mixture(6, rank=48, strength=.7)
+    regions = ((0, 1, 4), (1, 2, 4), (1, 4, 5))
+    z2 = PauliMPO.collective_z_squared(6)
+    x2 = PauliMPO.from_pauli_cores(
+        [core[..., (0, 3, 2, 1)] for core in z2.to_pauli_cores(copy=False)]
+    )
+    observables = (z2, x2)
+    x = np.array([[0., 1.], [1., 0.]])
+    opt = MpoOptimizer(initial.to_mpo(), [(expm(-.13j * x), (2,))],
+                       chi=chi, mode="dmt", contraction_opt="greedy")
+    options = dict(dmt_update="interval", dmt_regions=regions, dmt_region_selection="min_cover",
+                   dmt_protected_observables=observables, dmt_truncation="optimized",
+                   dmt_check_regions=True, dmt_measure_errors=True, cutoff=0., fidelity_samples=0)
+    opt.run(**options)
+    where = (4, 1)
+    ket = np.diag(np.exp(-1j * np.array([.17, -.12, -.23, .18])))
+    bra = np.diag(np.exp(-1j * np.array([.16, -.10, -.24, .18]))) if separate_bra else ket
+    target = embed_gate(ket, where, 6) @ dense(opt.p) @ embed_gate(bra, where, 6).conj().T
+
+    def full_target(*args, **kwargs):
+        pytest.fail("A warm diagonal gate should use the interval transfer.")
+
+    monkeypatch.setattr(opt, "_build_mpo_target", full_target)
+    payload = (ket.reshape((2,) * 4), bra) if separate_bra else ket
+    opt.set_gates([(payload, where)]).run(**options)
+    actual = dense(opt.p)
+    assert opt.p.max_bond() <= chi
+    hs_error = np.linalg.norm(actual - target)
+    if chi == 64:
+        np.testing.assert_allclose(actual, target, atol=2e-12)
+    else:
+        assert hs_error > 1e-8
+    for region in regions:
+        np.testing.assert_allclose(marginal(actual, 6, region), marginal(target, 6, region), atol=2e-11)
+    for observable in observables:
+        operator = dense(observable)
+        np.testing.assert_allclose(np.trace(operator @ actual), np.trace(operator @ target), atol=2e-11)
+    report, = opt.get_dmt_reports()
+    assert not report.preservation_errors
+    assert max(report.protected_observable_errors) < 2e-11
+    assert report.global_hs_error == pytest.approx(hs_error, abs=2e-11)
 
 
 def test_pauli_persistent_gate_and_interval_keep_post_action_observables():

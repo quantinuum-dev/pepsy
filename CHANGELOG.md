@@ -8,6 +8,10 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DMT interval replay:** opt in with `MpoOptimizer.run(dmt_update="interval")`
+  to compress the affected span of supported distant diagonal gates on NumPy
+  and Torch, including replay with protected regions and observable MPOs.
+
 - **DMT throughput:** reuse fixed observable weights with
   `pepsy.operators.prepare_dmt_observables`; keep bounded compiled variants
   and correctly invalidated workspace environments. Ordinary inputs still

@@ -26,8 +26,11 @@ queue on that updated MPO. The operator retains its absolute scale.
 
 Use `dmt_protected_observables=[O, ...]` for exact MPO-observable protection
 alongside `dmt_regions`. Manual compression, sandwich and interval methods
-use `protected_observables` without the prefix. Nonlocal gates with protected
-MPOs use the full-target route. [Selected-region and measurement contract](../operators/dmt_protection.md).
+use `protected_observables` without the prefix. For distant fixed diagonal
+gates on NumPy or Torch, opt in to exact interval replay with
+`dmt_update="interval"`. The default replay uses the full target for
+distant gates with protected MPOs.
+[Selected-region and measurement contract](../operators/dmt_protection.md).
 For repeated fixed measurements, pass snapshots from
 `pepsy.operators.prepare_dmt_observables` to reuse observable preparation;
 ordinary MPO lists continue to refresh on each call.
@@ -109,8 +112,8 @@ full target and a protected sweep to cap every bond. Later gates on adjacent
 MPO sites reuse canonical cores and trace environments, splitting only the
 acted-on bond.
 One-site gates move the cached center to that site and act exactly, with no
-DMT split or full-chain compression. Later distant gates
-use **exact forward SWAPs**, apply the gate, then protect the correspondingly
+DMT split or full-chain compression. With regional protection alone, later
+distant gates use **exact forward SWAPs**, apply the gate, then protect the correspondingly
 permuted regions during return SWAPs. Temporary protected ranks may exceed
 `chi`; any enlarged bonds are capped after restoring the original order.
 Matching replay settings retain the workspace across `run()` and gate-queue
@@ -121,8 +124,16 @@ construction use zero cutoff. DMT alone applies
 or reversed supports, explicit ket/bra pairs and ket-only/bra-only payloads;
 they retain the existing [MPO matrix convention](#gate-conventions).
 
-Compression order can change unprotected correlations, so canonical and full
-routes need not give identical global approximants after actual truncation.
+With `dmt_update="interval"`, eligible distant diagonal gates use an exact
+transfer MPO on the span between their endpoints. A warm canonical workspace
+compresses just that span and enforces the requested regional and global
+constraints against the post-gate target. The first uncached gate establishes
+the workspace with a full sweep. Unsupported gates use the ordinary replay
+routes. When an interval split raises a preservation or protected-budget
+error, replay retries the exact full target.
+
+Compression order can change unprotected correlations. Each route can
+produce a different trajectory at finite bond dimension.
 
 `info_c` remains the same dictionary across commits, resets and rollback;
 `info_c["cur_orthog"]` reflects the live committed gauge. Scratch targets
@@ -141,7 +152,7 @@ to match the default replay refinement limit.
 These dictionaries and their numerical states remain independently owned.
 
 Use `run(dmt_update="full")` to force the full-target/sweep route after every
-gate for reference comparisons. Both update routes share the truncation,
+gate for reference comparisons. The update routes share the truncation,
 dtype and preservation policies. See the
 [cache benchmark and validation](../../development/notes/2026-11-19-dmt-canonical-cache.md).
 
@@ -212,13 +223,12 @@ exactness guarantee for the entire untruncated circuit trajectory.
   Adaptive ranks and degenerate truncation boundaries remain limitations.
 
 For square lattices, a snake ordering makes many physical edges adjacent in
-MPO storage and eligible for local updates. Distant gates use protected
-routing after the first sweep, avoiding a full enlarged gate-MPO target when
-that route passes its guards. These update schedules change the approximation trajectory
-relative to resweeping every bond; both enforce the same per-step marginal
-constraints. `timing=True` separates `dmt.local`, `dmt.routed`, `dmt.target` and
-`dmt.compress` costs. A routed attempt followed by full-target stages indicates
-a fallback. Long spans, target bond growth, SVDs and region-panel
+MPO storage and eligible for local updates. The routed and interval paths
+confine compression to the gate span. Their compressed trajectories can
+differ from full sweeps at the same bond cap. `timing=True` separates
+`dmt.local`, `dmt.routed`, `dmt.interval`,
+`dmt.target` and `dmt.compress` costs. A routed or interval attempt followed by
+full-target stages for the same gate indicates a fallback. Long spans, target bond growth, SVDs and region-panel
 checks can still dominate 2D cost. This is MPO storage, not native PEPO
 evolution or a fully JIT-compiled algorithm. Use the reproducible
 [CPU benchmark](../../../examples/mpo_dmt_benchmark.py) for measured costs.
