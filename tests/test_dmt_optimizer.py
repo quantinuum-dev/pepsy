@@ -6,7 +6,7 @@ import quimb.tensor as qtn
 
 from _mps_test_helpers import _assert_canonical_center, _dense_operator_rdm, _dense_qubit_rdm, _evolve_dense_qubits
 from _dmt_test_helpers import fixed_square_regions
-from pepsy.operators import PauliMPO
+from pepsy.operators import PauliMPO, square_lattice_dmt_regions
 from pepsy.optimizers import DmtOptimizer, MpsOptimizer
 from pepsy.tensors import OneDMap
 
@@ -135,6 +135,20 @@ def test_mpo_nlopt_refines_global_fidelity_within_rdm_bound(slack, refiner):
     assert info["hilbert_schmidt_error"] == pytest.approx(np.linalg.norm(fitted - target) ** 2, abs=1e-12)
     assert result.max_bond() == 1
     assert np.trace(fitted) == pytest.approx(1.)
+
+
+def test_ell_selects_connected_periodic_patches_for_density_matching():
+    mapper = OneDMap(3, 3, mode="snake-row-major")
+    state = qtn.MPS_computational_state("0" * 9, dtype="complex128")
+    target = qtn.MPS_computational_state("1" + "0" * 8, dtype="complex128")
+    regions = square_lattice_dmt_regions(3, 3, region_size=3, mapper=mapper, periodic=True)
+    optimizer = DmtOptimizer(
+        state, chi=2, mapper=mapper, ell=3, periodic=True, n_steps=0,
+        initial_guess="previous", contraction_opt="greedy", rdm_loss="dense",
+    )
+    _, info = optimizer.run(global_target=target, return_info=True)
+    expected = 2 * sum(0 in support for support in regions) / len(regions)
+    assert info["initial_density_error"] == pytest.approx(expected, abs=2e-13)
 
 
 @pytest.mark.parametrize("mode", DmtOptimizer.supported_modes())

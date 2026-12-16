@@ -57,8 +57,10 @@ enable alternating refinement. See the
 
 The region selection default is `"smallest"`. Use
 `dmt_region_selection="min_cover"` to share protection across regions.
-Manual `compress_dmt` and `apply_mpo_sandwich` use `truncation=...` and
-`max_refinement_sweeps=...` without the `dmt_` prefix.
+`compress_dmt`, `apply_mpo_sandwich`, and `apply_transfer_mpo` use
+`truncation` and `max_refinement_sweeps` without the `dmt_` prefix.
+Both gate-update methods also default to zero refinement sweeps.
+Standalone `compress_dmt` defaults to up to eight refinement sweeps.
 
 Replay defaults to `dmt_check_regions=False`, retaining cheap bond and density
 trace checks. Set it to `True` for full-region preservation verification.
@@ -302,16 +304,56 @@ resolved at the public call boundary; explicitly conflicting values raise.
 
 ## Exact MPO sandwich followed by DMT
 
+For a circuit given as `(G, where)` pairs in application order, build the
+forward MPO with ket-only gates on an identity. This example assumes
+compatible complex dtypes for the gate arrays and the density MPO.
+
+```python
+import autoray as ar
+import quimb.tensor as qtn
+from pepsy.backends import infer_backend_converter_from_sample
+from pepsy.optimizers import MpoOptimizer
+
+sample = rho[0].data
+identity = qtn.MPO_identity_like(rho, dtype=ar.get_dtype_name(sample))
+identity.apply_to_arrays(infer_backend_converter_from_sample(sample))
+ket_gates = [((G, None), where) for G, where in gates]
+builder = MpoOptimizer(identity, ket_gates, chi=chi_U, mode="direct")
+U = builder.run(cutoff=0.0)
+```
+
+The construction cap `chi_U` controls the bond available to build `U`.
+The sandwich then uses the supplied `U` as its exact operator.
+
 ```python
 rho, report = opt.apply_mpo_sandwich(U, regions=regions, return_report=True)
 ```
 
 Pass a full open-boundary Quimb MPO `U` in the same storage order, with
-matching physical dimensions, backend, and device. Quimb attaches the two
-operator layers and contracts each site to form $U\rho U^\dagger$ exactly.
-Thin QR/LQ sets the center at site zero before the protected sweep visits
-every bond. The transient bond sizes can reach the input density bond times
-the square of the corresponding bond of `U`.
+matching physical dimensions, array backend, and device. Both DMT
+optimizers use Quimb's lazy MPO sandwich to form $U\rho U^\dagger$.
+To inspect the exact layered target before compression, call Quimb directly.
+
+```python
+target = rho.gate_sandwich_with_op_lazy(U)
+
+# Equivalent explicit upper and lower actions
+U_dagger = U.conj().partial_transpose(range(U.L))
+target = rho.gate_upper_with_op_lazy(U)
+target.gate_lower_with_op_lazy_(U_dagger)
+```
+
+The upper method multiplies from the left and the lower method multiplies
+from the right. When you supply the assembled adjoint as above, the lower
+method uses its default `transpose=False`. The equivalent call with the
+conjugated forward MPO is `target.gate_lower_with_op_lazy_(U.conj(), transpose=True)`
+on the upper-only target. Conjugation and the index transpose keep the
+tensor arrays on their original backend and device.
+
+For `MpoOptimizer.apply_mpo_sandwich`, Quimb contracts the three layers at
+each site. Thin QR/LQ sets the center at site zero before the protected
+sweep visits every bond. The transient bond sizes can reach the input
+density bond times the square of the corresponding bond of `U`.
 
 The compression options match `compress_dmt`. Set `measure_errors=True` to
 measure peak and RMS RDM errors and the global Hilbert–Schmidt distance
@@ -350,7 +392,8 @@ only after the map, including oversized spectator bonds. Matching subsequent
 calls reuse owned canonical cores and environments. `absorb="auto"` starts
 at the nearer endpoint; `"left"` and `"right"` fix the sweep direction.
 
-Options match `compress_dmt`, except `check_regions=False` by default.
+With `apply_transfer_mpo`, `check_regions` defaults to `False` and
+`max_refinement_sweeps` defaults to `0`.
 Full strict checks compare post-action and final panels once. Bond and scalar
 trace checks remain active; a one-site interval action has no post-target
 factorization, so it retains finite/nonzero-density checks without duplicate

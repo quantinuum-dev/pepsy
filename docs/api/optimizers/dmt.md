@@ -97,7 +97,8 @@ cost; a budget failure does not prove that no smaller cover exists.
 Whole-lattice patches are rejected because they duplicate global loss.
 Use explicit `patches` if that objective is intended.
 
-`patching` replaces `patches`, `patch_size`, and `lattice`; mixing them raises.
+`patching` supplies the geometry in place of `ell`, top-level `periodic`,
+`patches`, `patch_size`, and `lattice`.
 `opt.patches` contains the selected storage-index supports. `patching_info`
 and `info["patching"]` report configured geometry, candidate/selected counts,
 and the required-region count. Batched fits also carry their own reports.
@@ -252,7 +253,10 @@ the layered `W @ psi` target. The first trial that reaches the floor is
 retried from the incoming MPS with RDM fitting. A `reference_max_bond` cap
 applies to the global reference used by that fit.
 
-For a density MPO state, `W` acts by conjugation. The fit returns a
+For a density MPO state, the lazy Quimb target is $W\rho W^\dagger$.
+Pass `adjoint=True` to fit $W^\dagger\rho W$ using the same forward MPO.
+See the [upper and lower MPO actions](mpo.md#exact-mpo-sandwich-followed-by-dmt).
+The fit returns a
 trace-one Hermitian MPO and reports squared Hilbert–Schmidt error as
 `info["hilbert_schmidt_error"]`. An accepted replay trial reports
 `info["hilbert_schmidt_fidelity"]`. For gate batches and explicit MPO steps,
@@ -312,20 +316,19 @@ first-stage fit. For density MPOs, compare
 Set `initial_guess="dmt"` to start a full-chain density MPO fit from the
 protected SVD of its target. The initializer uses the same sweep as
 [`compress_mpo_dmt`](../operators/mpo_dmt.md) in real Hermitian coordinates.
-By default it protects contiguous three-site windows. Configured `patches`,
-lattice patches, and refinement patches supply the protected regions,
-including nonconsecutive sites of a mapped plaquette. Explicit regions
+By default it protects contiguous three-site windows. With a 2D `mapper`,
+`ell=3` selects all connected three-site patches on the physical lattice.
+`periodic=True` wraps both axes. Set a different `ell` for another exact
+patch size, or supply explicit `patches` for a custom inventory. Explicit regions
 default to optimized truncation. [White et al., Section III](https://arxiv.org/pdf/1707.01506)
 
 ```python
-from pepsy.operators import square_lattice_dmt_regions
 from pepsy.optimizers import DmtOptimizer
 from pepsy.tensors import OneDMap
 
 mapper = OneDMap(3, 2, mode="snake-row-major")
-regions = square_lattice_dmt_regions(3, 2, mapper=mapper, region_size=3)
 opt = DmtOptimizer(
-    rho, chi=32, mapper=mapper, patches=regions, initial_guess="dmt",
+    rho, chi=32, mapper=mapper, ell=3, periodic=True, initial_guess="dmt",
     dmt_seed_options={"region_selection": "min_cover"},
     mps_cumulative_fidelity=None,
 )

@@ -6,12 +6,11 @@ import autoray as ar
 import numpy as np
 
 from ._pauli_dmt import (
-    PauliDMTBondReport, _DensityNormError, _array_like, _basis, _constraints, _create_like, _dag, _epsilon, _float, _norm,
-    _refactor, _svd, _unit,
+    PauliDMTBondReport, _DensityNormError, _create_like, _dag, _epsilon, _float, _norm, _refactor, _svd, _unit,
 )
 
 
-def relaxed_split(m, lv, rv, *, max_bond, absorb, bond, weight, norm_limit=None, support=None):
+def relaxed_split(schmidt, *, max_bond, absorb, bond, weight, norm_limit=None):
     """Try weighted and ordinary SVD seeds, keeping a feasible trace anchor.
 
     The weighted seed minimizes ||W_L (A-M) W_R||_F at the cap before
@@ -19,17 +18,10 @@ def relaxed_split(m, lv, rv, *, max_bond, absorb, bond, weight, norm_limit=None,
     rank-preserving trace correction is checked; no constrained optimum is
     claimed after it. The rank-one trace anchor makes chi=1 available.
     """
-    rtol = max(m.shape) * _epsilon(m)
-    original, original_lv, original_rv = m, lv, rv
-    # Match the hard splitter's exact Schmidt coordinates. This avoids
-    # rank-revealing large null spectator spaces after a small-chi update.
-    if support is None:
-        outer_l, spectrum, outer_r, _ = _svd(m)
-    else:
-        outer_l, spectrum, outer_r = support
-    m = _array_like(ar.do('diag', spectrum), original)
-    lv, rv = _dag(outer_l) @ lv, outer_r @ rv
-    ql, qr = _basis(lv, rtol), _basis(rv, rtol)
+    original = schmidt.original[0]
+    rtol = max(original.shape) * _epsilon(original)
+    outer_l, spectrum, outer_r, m, lv, rv = schmidt.projected
+    ql, qr = schmidt.bases(rtol)
     a, b = _unit(lv[:, :1]), _unit(rv[:, :1])
     target_trace = _dag(a) @ m @ b
     g = 1. / math.sqrt(1. + weight)
@@ -88,10 +80,9 @@ def relaxed_split(m, lv, rv, *, max_bond, absorb, bond, weight, norm_limit=None,
     if not np.isfinite(_float(_norm(left))) or not np.isfinite(_float(_norm(right))):
         raise FloatingPointError('DMT relaxed fallback produced nonfinite factors.')
     left, right = outer_l @ left, right @ outer_r
-    violation, relative = _constraints(left, right, original, original_lv, original_rv)
     report = PauliDMTBondReport(
         bond, min(m.shape), ql.shape[1], qr.shape[1], None, left.shape[1],
-        _float(_norm(left @ right - original)), 0., violation, relative,
+        _float(_norm(left @ right - original)), 0., None, None,
         'relaxed-svd', 0, True,
     )
     return left, right, report

@@ -20,6 +20,9 @@ patch versions remain compatible.
   Evolution MPO scaling also accounts for products of core magnitudes across
   the chain.
 
+- **Dense MPS gate batching** combines long diagonal and basis-permutation
+  runs on large Torch CPU statevectors when the net permutation is the identity.
+
 - **Exact DMT gate budgets:** size post-handoff MPS batches with
   `gate_batch_max_log10_flops` and `gate_batch_max_peak_bytes`. Reuse the
   schedule for matching fixed layouts and report the estimated cost of each fit.
@@ -28,6 +31,12 @@ patch versions remain compatible.
 - **DMT interval replay:** opt in with `MpoOptimizer.run(dmt_update="interval")`
   to compress the affected span of supported distant diagonal gates on NumPy
   and Torch, including replay with protected regions and observable MPOs.
+
+- **DMT gate update defaults:** `MpoOptimizer.apply_mpo_sandwich` and
+  `apply_transfer_mpo` default to zero local alternating refinement sweeps,
+  matching gate-stream replay. Pass a positive `max_refinement_sweeps` to
+  enable them. Exact and relaxed split attempts reuse the same Schmidt data
+  within each bond update.
 
 - **DMT patching:** `DmtOptimizer(..., patching={...})` fits larger local
   sliding patches covering every requested connected ℓ-site support for
@@ -108,11 +117,21 @@ patch versions remain compatible.
   mode. A bare `U` applies `U @ O @ U†`. The full-MPO DMT sandwich now
   uses the same direction. Sub-MPO compression preserves custom physical
   indices and site tags, handles lower gates on rectangular MPOs, and
-  computes norms for gates acting on more than two sites.
+  computes norms for gates acting on more than two sites. Both DMT
+  optimizers build full-MPO targets with
+  Quimb's native lazy sandwich. DMT compression initializes the existing
+  CuPy namespace compatibility hook for native CuPy inputs.
   [Migration guide](docs/development/api-migration.md#unreleased-mpo-gate-convention).
 
 - **DMT planning:** reuse protected physical strings across sweeps with fixed
   region geometry.
+
+- **Connected DMT regions:** select a fixed size in mapped `DmtOptimizer`
+  fits with `ell`. `MpoOptimizer.dmt_lattice_regions` uses `region_size`
+  and defaults to connected triples.
+
+- **DMT refinement:** retain the best accepted split when an optional Torch
+  pseudoinverse fails to converge.
 
 - **Density MPO sandwiches:** guard the Frobenius norm of trace-one density
   targets by default. At zero cutoff, fitting bonds use QR/LQ. Relaxed
@@ -124,7 +143,7 @@ patch versions remain compatible.
 
 - **Direct MPO DMT:** expose `"protected-svd"` as the name for the original
   split, with `"paper"` as an alias. `MpoOptimizer.dmt_lattice_regions`
-  maps periodic plaquettes and triples through the active MPO layout.
+  maps periodic connected supports through the active MPO layout.
   `dmt_measure_errors=True` reports local RDM and global Hilbert–Schmidt
   errors for each complete gate update.
 

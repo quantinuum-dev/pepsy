@@ -34,8 +34,7 @@ def _operator_vectors(state, step, operators, dimensions, convert, *, previous=F
     if step is None:
         target = state
     else:
-        adjoint = step.H.partial_transpose(range(step.L))
-        target = step.apply(state, contract=False).apply(adjoint, contract=False)
+        target = state.gate_sandwich_with_op_lazy(step)
     if gates:
         from ..operators.circuit_lightcone import _apply_density_gate, _convert_gate, _density_gate_factors
 

@@ -994,6 +994,10 @@ class MpoOptimizer:
         center = self.p.L // 2
         self._dmt_canonical_cache = None
         self.info_c.clear()
+        if self.array_backend == "cupy":
+            from ...backends.config import _patch_unhashable_device_namespace_key
+
+            _patch_unhashable_device_namespace_key()
         with self._dmt_backend_context():
             self.p.canonicalize_([center], cur_orthog="calc", info=self.info_c)
         self._current_orthog(self.p)
@@ -5565,7 +5569,7 @@ class MpoOptimizer:
 
     def apply_mpo_sandwich(self, U, *, cutoff="auto", cutoff_mode="auto", variant="density",
                            regions=None, return_report=False, truncation=None,
-                           max_refinement_sweeps=8, region_selection="smallest",
+                           max_refinement_sweeps=0, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100., check_regions=True,
                            preservation_check="raise", measure_errors=False, density_norm_guard=None,
                            protected_observables=(), observable_side="auto"):
@@ -5582,6 +5586,8 @@ class MpoOptimizer:
         ``measure_errors=False`` skips the optional RDM/global distances;
         set it to ``True`` to collect them. ``check_regions`` separately
         controls preservation verification.
+        ``max_refinement_sweeps=0`` uses the splitter's SVD candidates by
+        default. A positive limit enables local alternating refinement.
 
         The default enables the density norm guard for trace-one density
         targets. It checks the trace and bounds the Frobenius norm at each
@@ -5610,7 +5616,7 @@ class MpoOptimizer:
     def apply_transfer_mpo(self, start, transfer_cores, *, absorb="auto", update="interval",
                            cutoff="auto", cutoff_mode="auto", variant="density",
                            regions=None, return_report=False, truncation=None,
-                           max_refinement_sweeps=8, region_selection="smallest",
+                           max_refinement_sweeps=0, region_selection="smallest",
                            constraint_mode="strict", constraint_weight=100.,
                            check_regions=False, preservation_check="raise", measure_errors=False,
                            protected_observables=(), observable_side="auto"):
@@ -5627,6 +5633,8 @@ class MpoOptimizer:
         performs a full protected sweep. ``absorb='auto'`` starts at the
         nearer interval endpoint.
         ``truncation=None`` follows the same region default as ``compress_dmt``.
+        ``max_refinement_sweeps=0`` uses the splitter's SVD candidates by
+        default. A positive limit enables local alternating refinement.
         ``measure_errors=True`` reports physical distances to the exact
         post-transfer target for the complete update.
         An uncached oversized input is capped only after the exact action.

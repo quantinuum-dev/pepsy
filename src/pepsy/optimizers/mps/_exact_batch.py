@@ -17,6 +17,7 @@ from ...backends import infer_backend_converter_from_sample
 
 _DENSE_QUBITS = 4
 _DIAGONAL_QUBITS = 12
+_AFFINE_PHASE_MIN_SIZE = 1 << 24
 _BACKENDS = frozenset({"numpy", "torch", "cupy"})
 
 
@@ -241,6 +242,8 @@ def _structured_matrix(gate):
         return None
     side = isqrt(elements)
     matrix = ar.do("reshape", gate, (side, side))
+    if ar.infer_backend(matrix) == "torch":
+        matrix = matrix.resolve_conj().resolve_neg()
     host = np.asarray(ar.to_numpy(matrix))
     return host if np.all(np.isfinite(host)) else None
 
@@ -327,8 +330,34 @@ def _two_class_worthwhile(entries, backend, state_size):
     return state_size >= 1 << 18 and (passes >= 3 or state_size >= 1 << 21)
 
 
+def _iter_affine_or_basic_batches(entries):
+    from ._exact_affine import affine_phase_batch, monomial_columns
+
+    matrices = [_structured_matrix(gate) for gate, _, _ in entries]
+    columns = [monomial_columns(matrix) for matrix in matrices]
+    start = 0
+    i = 0
+    while i < len(entries):
+        end = i
+        while end < len(entries) and columns[end] is not None:
+            end += 1
+        if end - i >= 128:
+            block = entries[i:end]
+            block_columns = columns[i:end]
+            supports = {ix for _, where, _ in block for ix in where}
+            permutations = sum(np.any(rows != np.arange(len(rows))) for rows, _ in block_columns)
+            if len(supports) > _DIAGONAL_QUBITS and permutations > 4 * len(supports):
+                batch = affine_phase_batch(block, block_columns)
+                if batch is not None:
+                    yield from _iter_basic_batches(entries[start:i], matrices[start:i])
+                    yield batch
+                    start = end
+        i = max(i + 1, end)
+    yield from _iter_basic_batches(entries[start:], matrices[start:])
+
+
 def iter_exact_batches(gates, locations, format_ind, *, backend=None,
-                       state_size=0, bounded_torch_cpu=False):
+                       state_size=0, bounded_torch_cpu=False, affine_phase_torch_cpu=False):
     """Fuse ordered gates, selecting structural kernels when worthwhile.
 
     Gate values and classifications are rebuilt on replay so mutable payloads
@@ -343,6 +372,9 @@ def iter_exact_batches(gates, locations, format_ind, *, backend=None,
     structured = (backend == "cupy" or
                   (backend in {"numpy", "torch"} and find_spec("numba")))
     structured = structured and (backend != "torch" or bounded_torch_cpu)
+    if affine_phase_torch_cpu and state_size >= _AFFINE_PHASE_MIN_SIZE:
+        yield from _iter_affine_or_basic_batches(entries)
+        return
     if not structured or state_size < 1 << 16:
         yield from _iter_basic_batches(entries)
         return

@@ -8796,11 +8796,18 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                 colour=self._PROGBAR_COLORS["exact-batch"],
             )
         try:
+            backend = ar.infer_backend(tensor.data)
+            affine_phase_torch_cpu = (
+                backend == "torch" and not bounded_cpu
+                and tensor.data.device.type == "cpu" and not tensor.data.requires_grad
+                and str(tensor.data.dtype) in {"torch.complex64", "torch.complex128"}
+            )
             for batch in iter_exact_batches(
                 G_seq, where_seq, self._format_ind,
-                backend=ar.infer_backend(tensor.data),
+                backend=backend,
                 state_size=int(np.prod(tensor.data.shape)),
                 bounded_torch_cpu=bounded_cpu,
+                affine_phase_torch_cpu=affine_phase_torch_cpu,
             ):
                 if bounded_cpu and not batch.bounded_cpu:
                     raise ValueError("bounded exact-batch has an unsupported gate block")

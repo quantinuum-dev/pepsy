@@ -426,10 +426,12 @@ passes justify their setup cost.
 Consecutive parity-preserving gates on the same pair (including RXX/RYY/RZZ)
 can use one two-sector update. The planner keeps the ordinary
 bounded blocks when these patterns are absent or a backend lacks the optional
-kernel. Commuting diagonal factors can be combined within an uninterrupted
-diagonal run; nothing moves across a non-diagonal gate, measurement, reset,
-cap, feed-forward, or trajectory boundary. `k_2q_batch` continues
-to configure DMRG only; no batching option is needed here.
+kernel. Measurements, resets, caps, feed-forward, and trajectory events
+end a gate segment. Large Torch CPU states can also
+combine long runs of fixed diagonal and basis-permutation gates whose net
+permutation is the identity. The compiler tracks parity and evaluates the
+combined diagonal factor in the current tensor order. This temporary can be
+as large as the statevector. `k_2q_batch` continues to configure DMRG only.
 
 Each block produces a new state array without modifying aliased input arrays.
 Dense contractions retain their natural tensor-index order instead of adding

@@ -52,6 +52,59 @@ def test_basis_retry_reuses_unchanged_schmidt_decomposition(monkeypatch):
     assert len(calls) == 1
 
 
+def test_relaxed_retry_reuses_the_optimized_split_bases(monkeypatch):
+    import pepsy.operators._pauli_dmt as dmt
+
+    calls, original = [], dmt._basis
+
+    def observe(vectors, tolerance):
+        calls.append(tolerance)
+        return original(vectors, tolerance)
+
+    monkeypatch.setattr(dmt, '_basis', observe)
+    matrix = np.diag(np.linspace(1., .2, 12))
+    protected = np.eye(12)
+    left, right, report = dmt._split(
+        matrix, protected, protected, max_bond=4, cutoff=0., variant='operator',
+        absorb='right', bond=0, diagnostics=True, truncation='optimized',
+        max_refinement_sweeps=0, constraint_mode='relaxed',
+    )
+    assert report.constraints_relaxed
+    assert report.constraint_error > 0.
+    assert left.shape[1] == 4
+    assert (left @ right)[0, 0] == pytest.approx(matrix[0, 0], abs=1e-14)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('backend', ['numpy', 'torch'])
+def test_region_batches_normalize_tiny_and_zero_directions_independently(backend):
+    from pepsy.operators._pauli_dmt import _region_vectors, _TraceEnvironments
+
+    shapes = [(1, 2, 4)] + [(2, 2, 4)] * 4 + [(2, 1, 4)]
+    cores = [np.zeros(shape, dtype=np.complex128) for shape in shapes]
+    cores[0][0, 0, 0] = cores[5][0, 0, 0] = 1
+    cores[0][0, 1, 1] = cores[5][1, 0, 1] = 1j
+    cores[1][:, :, 0] = cores[4][:, :, 0] = np.diag([1, 1e-200])
+    cores[2][:, :, 0] = cores[3][:, :, 0] = np.eye(2)
+    patterns = (
+        ((), ((0, 1),), ((0, 2),), ((0, 1), (2, 3))),
+        ((), ((5, 1),), ((5, 2),), ((3, 3), (5, 1))),
+    )
+    eye = np.eye(4, dtype=np.complex128)
+    if backend == 'torch':
+        torch = pytest.importorskip('torch')
+        cores = [torch.from_numpy(core) for core in cores]
+        eye = torch.from_numpy(eye)
+
+    left, right = _region_vectors(cores, 2, patterns, eye, _TraceEnvironments(cores))
+    expected_left = np.zeros((8, 4), dtype=np.complex128)
+    expected_left[0, 0], expected_left[4, 1], expected_left[7, 3] = 1, -1j, -1j
+    expected_right = np.zeros((8, 4), dtype=np.complex128)
+    expected_right[0, 0], expected_right[1, 1], expected_right[7, 3] = 1, 1j, 1j
+    np.testing.assert_allclose(left, expected_left, atol=1e-14)
+    np.testing.assert_allclose(right, expected_right, atol=1e-14)
+
+
 def test_standalone_compression_does_not_build_unused_gate_trace_guard(monkeypatch):
     import pepsy.operators._pauli_dmt as dmt
 

@@ -11,7 +11,7 @@ import cmath
 from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import product
 import math
 from numbers import Integral, Real
@@ -362,6 +362,27 @@ def _preservation_failure(policy, kind, message, warned=None):
     return message
 
 
+class _SchmidtCut:
+    """Share projections and bases between attempts on the same bond matrix."""
+
+    def __init__(self, matrix, left_vectors, right_vectors):
+        self.original = matrix, left_vectors, right_vectors
+        self._bases = {}
+
+    @cached_property
+    def projected(self):
+        matrix, left_vectors, right_vectors = self.original
+        u, spectrum, vh, _ = _svd(matrix)
+        diagonal = _array_like(ar.do("diag", spectrum), matrix)
+        return u, spectrum, vh, diagonal, _dag(u) @ left_vectors, vh @ right_vectors
+
+    def bases(self, tolerance):
+        if tolerance not in self._bases:
+            *_, left_vectors, right_vectors = self.projected
+            self._bases[tolerance] = _basis(left_vectors, tolerance), _basis(right_vectors, tolerance)
+        return self._bases[tolerance]
+
+
 def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
            variant, absorb, bond, diagnostics, cutoff_mode="rel", nsites=0,
            monitor_trace=False, _fully_protected=False, _strict_basis=False,
@@ -380,25 +401,16 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
     scaled = matrix / safe
     working_cutoff = _scaled_cutoff(cutoff, cutoff_mode, value, nsites)
     norm_limit = None if density_norm_limit is None else density_norm_limit / value
-    support = None
-
-    def get_support():
-        # Every retry sees the same matrix at this cut. Fitting bonds take
-        # the QR path without materializing its Schmidt decomposition.
-        nonlocal support
-        if support is None:
-            u, s, vh, _ = _svd(scaled)
-            support = u, s, vh
-        return support
+    schmidt = _SchmidtCut(scaled, left_vectors, right_vectors)
 
     def relaxed(norm_fallback=False):
         from ._dmt_relax import relaxed_split
 
         # Score norm-driven retries by physical Frobenius error.
         left, right, report = relaxed_split(
-            scaled, left_vectors, right_vectors, max_bond=max_bond,
+            schmidt, max_bond=max_bond,
             absorb=absorb, bond=bond, weight=0. if norm_fallback else constraint_weight,
-            norm_limit=norm_limit, support=get_support(),
+            norm_limit=norm_limit,
         )
         if norm_fallback:
             report = replace(report, density_norm_fallback=True)
@@ -408,9 +420,10 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         left, right, report = _split_scaled(
             scaled, left_vectors, right_vectors, max_bond=max_bond,
             cutoff=working_cutoff, cutoff_mode=cutoff_mode, variant=variant, absorb=absorb, bond=bond,
-            diagnostics=diagnostics, _fully_protected=_fully_protected, _strict_basis=_strict_basis,
+            # The final diagnostic is computed below in the original bond basis.
+            diagnostics=False, _fully_protected=_fully_protected, _strict_basis=_strict_basis,
             truncation=method, max_refinement_sweeps=max_refinement_sweeps,
-            norm_limit=norm_limit, _get_support=get_support,
+            norm_limit=norm_limit, _schmidt=schmidt,
         )
         # The factor away from the center is isometric.
         if norm_limit is not None and not _float(_norm(right if absorb == "right" else left)) <= norm_limit:
@@ -864,65 +877,77 @@ def _region_cover(regions, bond, physical_dim, identity_label, *, reverse=False)
     return result[::-1] if reverse else result
 
 
+@lru_cache(maxsize=128)
+def _region_projection_plan(patterns, boundary, from_right):
+    """Group unique string prefixes by site and physical projection."""
+    layers, columns = {}, []
+    step = -1 if from_right else 1
+    for pattern in patterns:
+        ordered = pattern[::-1] if from_right else pattern
+        boundary_label = None
+        if ordered and ordered[-1][0] == boundary:
+            ordered, boundary_label = ordered[:-1], ordered[-1][1]
+        columns.append((ordered, boundary_label))
+        if not ordered:
+            continue
+        end = 0
+        for site in range(ordered[0][0], boundary, step):
+            parent = ordered[:end]
+            label = None
+            if end < len(ordered) and ordered[end][0] == site:
+                label = ordered[end][1]
+                end += 1
+            layers.setdefault(site, {}).setdefault(label, {})[ordered[:end]] = parent
+    return tuple(
+        (site, tuple((label, tuple(paths.items())) for label, paths in groups.items()))
+        for site, groups in sorted(layers.items(), reverse=from_right)
+    ), tuple(columns)
+
+
 def _region_vectors(cores, bond, patterns, eye, environments):
     """Map physical strings to the active two-site virtual bases."""
-    left_patterns, right_patterns = patterns
-    left, right = [], []
     trace_vector = environments.trace_vector
-    transfers = {}
 
-    def physical(site, labels):
-        if site in labels:
-            return eye[:, labels[site]]
-        return eye[:, 0] if trace_vector is None else trace_vector
+    def physical(label):
+        return eye[:, label] if label is not None else (
+            eye[:, 0] if trace_vector is None else trace_vector)
 
-    def transfer(site, labels):
-        label = labels.get(site)
-        if trace_vector is None:
-            return cores[site][:, :, 0 if label is None else label]
-        # Overlapping plaquettes reuse the same one-site projections many
-        # times. Cache only within this active pair: no value survives a core
-        # write or gauge move, and the native arrays/gradient graph are kept.
-        key = site, label
-        if key not in transfers:
-            transfers[key] = _traced(cores[site], trace_vector if label is None else eye[:, label])
-        return transfers[key]
+    def project(side_patterns, boundary, from_right):
+        layers, columns = _region_projection_plan(side_patterns, boundary, from_right)
+        seeds = environments.right if from_right else environments.left
+        offset = int(from_right)
+        previous = {}
+        for site, groups in layers:
+            current = {}
+            for label, paths in groups:
+                inputs = [previous[parent] if parent else seeds[site + offset]
+                          for _, parent in paths]
+                transfer = (_traced(cores[site], physical(label)) if trace_vector is not None
+                            else cores[site][:, :, 0 if label is None else label])
+                if len(inputs) == 1:
+                    vector, = inputs
+                    values = (_unit(transfer @ vector if from_right else vector @ transfer),)
+                else:
+                    batch = ar.do("stack", inputs)
+                    values = batch @ (_transpose(transfer, (1, 0)) if from_right else transfer)
+                    # Normalize each direction using the same scaled norm as _unit.
+                    scale = ar.do("amax", ar.do("abs", values), axis=1, keepdims=True)
+                    safe = ar.do("where", scale > 0, scale, ar.do("ones_like", scale))
+                    norms = scale * ar.do("linalg.norm", values / safe, axis=1, keepdims=True)
+                    values = values / ar.do("where", norms > 0, norms, ar.do("ones_like", norms))
+                current.update((prefix, value) for (prefix, _), value in zip(paths, values))
+            previous = current
 
+        virtual = ar.do("stack", [previous[path] if path else seeds[boundary + offset]
+                                  for path, _ in columns], axis=1)
+        local = ar.do("stack", [physical(label) for _, label in columns], axis=1)
+        products = (local[:, None, :] * virtual[None, :, :] if from_right
+                    else ar.do("conj", virtual)[:, None, :] * local[None, :, :])
+        return _reshape(products, (-1, len(columns)))
+
+    # Only the string plans are cached. Each batch uses the current cores.
     environments.at(bond, bond + 2)
-    # Many strings differ only on a site closer to the cut. Share their
-    # normalized partial contractions, including the intervening traced gaps.
-    # These arrays belong only to this call: a tensor write or gauge move can
-    # change every projected direction even when the physical plan is unchanged.
-    prefixes, suffixes = {}, {}
-    for pattern in left_patterns:
-        labels = dict(pattern)
-        first = next((site for site, _ in pattern if site < bond), bond)
-        v = environments.left[first]
-        end = 0
-        for j in range(first, bond):
-            if end < len(pattern) and pattern[end][0] == j:
-                end += 1
-            key = j, pattern[:end]
-            if key not in prefixes:
-                prefixes[key] = _unit(v @ transfer(j, labels))
-            v = prefixes[key]
-        v = _einsum("a,p->ap", ar.do("conj", v), physical(bond, labels))
-        left.append(_reshape(v, (-1,)))
-    for pattern in right_patterns:
-        labels = dict(pattern)
-        last = max((site for site, _ in pattern if site > bond + 1), default=bond + 1)
-        v = environments.right[last + 1]
-        start = len(pattern)
-        for j in range(last, bond + 1, -1):
-            if start and pattern[start - 1][0] == j:
-                start -= 1
-            key = j, pattern[start:]
-            if key not in suffixes:
-                suffixes[key] = _unit(transfer(j, labels) @ v)
-            v = suffixes[key]
-        v = _einsum("p,b->pb", physical(bond + 1, labels), v)
-        right.append(_reshape(v, (-1,)))
-    return ar.do("stack", left, axis=1), ar.do("stack", right, axis=1)
+    return project(patterns[0], bond, False), project(patterns[1], bond + 1, True)
 
 
 def _check_local_trace_data(before, after, *, norm, epsilon, n,
@@ -951,8 +976,8 @@ def _check_local_trace_data(before, after, *, norm, epsilon, n,
 
 def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
                   variant, absorb, bond, diagnostics, cutoff_mode="rel", _strict_basis=False,
-                  _support=None, _fully_protected=False, truncation="paper",
-                  max_refinement_sweeps=8, norm_limit=None, _get_support=None, _bases=None):
+                  _fully_protected=False, truncation="paper",
+                  max_refinement_sweeps=8, norm_limit=None, _schmidt=None):
     # Protect the physical trace directions in the *original* canonical bond
     # basis, before doing any lossy SVD. An initial global-norm support cutoff
     # loses resolved local data on long chains (notably normalized mixtures).
@@ -960,7 +985,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
     k = min(matrix.shape)
     lv, rv, m = left_vectors, right_vectors, matrix
     support_error = 0.0
-    if variant == "density" and _support is None:
+    if variant == "density":
         a, b = lv[:, :1], rv[:, :1]
         tau = _dag(a) @ m @ b
         denominator = _float(_norm(a)) * _float(_norm(m)) * _float(_norm(b))
@@ -977,23 +1002,17 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             bond, k, 0, 0, 0, k, 0.0, support_error,
             violation, relative,
         )
-    # Do not discard Schmidt support before identifying protected directions.
-    # A stricter protected-basis retry changes no Schmidt data. Reuse this
-    # exact same decomposition locally; never cache it across tensor writes.
-    if _support is not None:
-        u, s, vh = _support
-    elif _get_support is not None:
-        u, s, vh = _get_support()
-    else:
-        u, s, vh, _ = _svd(matrix)
-    lv, rv = _dag(u) @ left_vectors, vh @ right_vectors
-    m = _array_like(ar.do("diag", s), matrix)
+    # Identify every protected direction in the full Schmidt support.
+    schmidt = _SchmidtCut(matrix, left_vectors, right_vectors) if _schmidt is None else _schmidt
+    u, s, vh, m, lv, rv = schmidt.projected
     if variant == "density":
         a, b = lv[:, :1], rv[:, :1]
         tau = _dag(a) @ m @ b
-    condition = _float(s[0] / s[-1]) if _float(s[-1]) else 1.0
-    basis_rtol = rtol if _strict_basis or truncation == "optimized" else min(1., 64 * rtol * max(1., condition))
-    ql, qr = (_basis(lv, basis_rtol), _basis(rv, basis_rtol)) if _bases is None else _bases
+    basis_rtol = rtol
+    if not _strict_basis and truncation != "optimized":
+        condition = _float(s[0] / s[-1]) if _float(s[-1]) else 1.0
+        basis_rtol = min(1., 64 * rtol * max(1., condition))
+    ql, qr = schmidt.bases(basis_rtol)
     p, q = ql.shape[1], qr.shape[1]
     if k <= max_bond and (p == k or q == k):
         # A complete protected side leaves no unprotected block to truncate.
@@ -1021,10 +1040,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             pl, pr, _ = _split_scaled(
                 matrix, left_vectors, right_vectors, max_bond=max_bond, cutoff=cutoff,
                 cutoff_mode=cutoff_mode, variant=variant, absorb=absorb, bond=bond,
-                diagnostics=diagnostics, _strict_basis=True, _support=(u, s, vh),
-                # Both seeds use this exact support and strict rank tolerance.
-                # Reuse only within this immutable cut, never across a sweep.
-                _bases=(ql, qr),
+                diagnostics=False, _strict_basis=True, _schmidt=schmidt,
             )
             paper = _dag(u) @ pl, pr @ _dag(vh)
         except _ProtectedBudgetError:
@@ -1033,7 +1049,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             m, lv, rv, ql, qr, paper, max_bond=max_bond, bond=bond, cutoff=cutoff,
             cutoff_mode=cutoff_mode, absorb=absorb, max_sweeps=max_refinement_sweeps, norm_limit=norm_limit,
         )
-        violation, relative = _constraints(left, right, m, lv, rv)
+        violation, relative = _constraints(left, right, m, lv, rv) if diagnostics else (None, None)
         report = PauliDMTBondReport(
             bond, k, p, q, None, left.shape[1], discarded,
             support_error, violation if diagnostics else None,
@@ -1098,7 +1114,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         return _split_scaled(
             matrix, left_vectors, right_vectors, max_bond=max_bond,
             cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant, absorb=absorb, bond=bond,
-            diagnostics=diagnostics, _strict_basis=True, _support=(u, s, vh),
+            diagnostics=diagnostics, _strict_basis=True, _schmidt=schmidt,
         )
     report = PauliDMTBondReport(
         bond, k, p, q, residual_rank, left.shape[1], discarded,
@@ -1229,6 +1245,10 @@ class _PauliDMTWorkspace:
         backends = {ar.infer_backend(a) for a in self.cores}
         if len(backends) != 1 or "symmray" in backends:
             raise TypeError("DMT requires homogeneous dense backend arrays.")
+        if "cupy" in backends:
+            from ..backends.config import _patch_unhashable_device_namespace_key
+
+            _patch_unhashable_device_namespace_key()
         if any(ar.get_dtype_name(a) not in {"float32", "float64", "complex64", "complex128"}
                for a in self.cores):
             raise TypeError("DMT requires floating-point or complex coefficient cores.")

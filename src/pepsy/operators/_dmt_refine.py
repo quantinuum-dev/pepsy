@@ -1,6 +1,7 @@
 """Rank-revealing completion and guarded fixed-border bond refinement."""
 
 import math
+import warnings
 
 import autoray as ar
 
@@ -11,15 +12,24 @@ from ._pauli_dmt import (
 from .pauli_mpo import _create_like, _zeros
 
 
+class _PinvConvergenceError(FloatingPointError):
+    """A native Torch solve failed during optional refinement."""
+
+
 def _pinv(x, rtol, scale=0.):
     """Native truncated inverse; the threshold is numerical, not physical."""
     if 0 in x.shape:
         return _dag(x)
     if ar.infer_backend(x) == "torch":
+        from torch.linalg import LinAlgError
+
         # Torch's structured pinv derivative is phase invariant. Expanding
         # it into singular vectors can make complex backward fail at the
         # exact null directions inherent in constrained least squares.
-        return ar.do("linalg.pinv", x, rtol=rtol, atol=rtol * scale)
+        try:
+            return ar.do("linalg.pinv", x, rtol=rtol, atol=rtol * scale)
+        except LinAlgError as exc:
+            raise _PinvConvergenceError from exc
     u, s, vh, _ = _svd(x)
     rank = _rank_above(s, rtol * max(scale, _float(s[0])))
     return (_dag(vh[:rank]) / s[:rank]) @ _dag(u[:, :rank])
@@ -174,28 +184,37 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
         left, right = best
         for sweep in range(max_sweeps):
             previous_error = best_error
-            # delta_L G=0 and Q_L^dagger delta_L=0, G=R Q_R.
-            g = right @ qr
-            identity = _create_like("eye", right.shape[0], m)
-            null = identity - g @ _pinv(g, rtol)
-            residual = m - left @ right
-            residual = residual - ql @ (_dag(ql) @ residual)
-            delta = residual @ _pinv(null @ right, rtol, _float(_norm(right))) @ null
-            candidate = left + delta
-            if accept(candidate, right):
-                left, right = best
-            # H delta_R=0 and delta_R Q_R=0, H=Q_L^dagger L.
-            h = _dag(ql) @ left
-            null = identity - _pinv(h, rtol) @ h
-            residual = m - left @ right
-            residual = residual - (residual @ qr) @ _dag(qr)
-            candidate = right + null @ _pinv(left @ null, rtol, _float(_norm(left))) @ residual
-            if accept(left, candidate):
-                left, right = best
-            completed = sweep + 1
+            pinv_failed = False
+            try:
+                # delta_L G=0 and Q_L^dagger delta_L=0, G=R Q_R.
+                g = right @ qr
+                identity = _create_like("eye", right.shape[0], m)
+                null = identity - g @ _pinv(g, rtol)
+                residual = m - left @ right
+                residual = residual - ql @ (_dag(ql) @ residual)
+                delta = residual @ _pinv(null @ right, rtol, _float(_norm(right))) @ null
+                if accept(left + delta, right):
+                    left, right = best
+                # H delta_R=0 and delta_R Q_R=0, H=Q_L^dagger L.
+                h = _dag(ql) @ left
+                null = identity - _pinv(h, rtol) @ h
+                residual = m - left @ right
+                residual = residual - (residual @ qr) @ _dag(qr)
+                delta = null @ _pinv(left @ null, rtol, _float(_norm(left))) @ residual
+                if accept(left, right + delta):
+                    left, right = best
+                completed = sweep + 1
+            except _PinvConvergenceError:
+                # A failed optional solve has no candidate. Keep the seed
+                # or a later split that already passed every guard.
+                pinv_failed = True
+                warnings.warn(
+                    "Torch pseudoinverse failed during optional DMT refinement. Keeping the best accepted split.",
+                    RuntimeWarning, stacklevel=2,
+                )
             if previous_error - best_error > rtol * max(norm, previous_error):
                 strategy = strategy.split('+')[0] + '+als'
-            if previous_error - best_error <= rtol * max(norm, previous_error):
+            if pinv_failed or previous_error - best_error <= rtol * max(norm, previous_error):
                 break
     left, right = best
     return left, right, best_error, strategy, completed

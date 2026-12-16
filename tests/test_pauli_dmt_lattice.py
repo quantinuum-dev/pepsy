@@ -7,7 +7,7 @@ import pytest
 from scipy.linalg import expm
 
 from _dmt_test_helpers import fixed_square_regions
-from pepsy.operators import PauliMPO
+from pepsy.operators import PauliMPO, square_lattice_dmt_regions
 from pepsy.operators._pauli_dmt import _PauliDMTWorkspace
 from pepsy.optimizers import PauliDMT
 from pepsy.tensors import OneDMap
@@ -54,6 +54,21 @@ def test_explicit_regions_validate_and_failure_is_transactional():
     for invalid in ([], [()], [(0, 0)], [(-1, 1)], [(0, 9)], [(True, 1)]):
         with pytest.raises(ValueError, match='region'):
             initial.compress_dmt(max_bond=20, regions=invalid)
+
+
+def test_connected_region_size_selects_all_shapes_and_periodic_placements():
+    mapper = OneDMap(5, 6, mode="snake-row-major")
+    options = dict(mapper=mapper, periodic=True)
+    triples = square_lattice_dmt_regions(5, 6, region_size=3, **options)
+    assert len(triples) == 180
+    assert triples == fixed_square_regions(5, 6, kind="triples", **options)
+
+    quads = square_lattice_dmt_regions(5, 6, region_size=4, **options)
+    assert len(quads) == 570
+    _, positions = mapper.build()
+    wrapped_line = tuple(sorted(positions[x, 0] for x in (4, 0, 1, 2)))
+    assert wrapped_line in quads
+    assert wrapped_line not in square_lattice_dmt_regions(5, 6, region_size=4, mapper=mapper)
 
 
 def test_lattice_inventory_respects_mapper_and_geometry():

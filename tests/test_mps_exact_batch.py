@@ -83,6 +83,46 @@ def test_exact_batch_bounded_torch_cpu_matches_fused_replay():
     torch.testing.assert_close(state.to_dense().ravel(), expected_input)
 
 
+@pytest.mark.parametrize("final_permutation", [False, True])
+def test_exact_batch_affine_phase_fuses_identity_permutation(monkeypatch, final_permutation):
+    from pepsy.optimizers.mps._exact_affine import ExactAffinePhaseBatch
+
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(batch_module, "_AFFINE_PHASE_MIN_SIZE", 1)
+    calls = []
+    apply = ExactAffinePhaseBatch.apply
+
+    def observe(batch, tensor):
+        calls.append(len(batch.locations))
+        apply(batch, tensor)
+
+    monkeypatch.setattr(ExactAffinePhaseBatch, "apply", observe)
+    dtype = torch.complex128
+    state = qtn.MPS_rand_state(13, 2, dtype="complex128", seed=17)
+    state.apply_to_arrays(lambda array: torch.as_tensor(array, dtype=dtype))
+    initial = state.to_dense().clone()
+    cnot = torch.tensor(np.asarray(qu.CNOT()), dtype=dtype)
+    flip = torch.tensor([[0, 1], [1, 0]], dtype=dtype)
+    # The borrowed parity bit is restored after each pair of CNOTs. Moderate
+    # weights preserve a measurable output through a long stream.
+    weights = torch.tensor([1.001, -0.34j, 0.49j, 0.998], dtype=dtype)
+    phase = torch.diag(weights / weights.abs().pow(0.99))
+    gates = []
+    for i in range(13):
+        a, b, c = i, (i + 3) % 13, (i + 7) % 13
+        gates.extend([(flip, (b,)), (cnot, (b, a)), (phase, (a, c)),
+                      (cnot, (b, a)), (flip, (b,))] * 3)
+    if final_permutation:
+        gates.append((cnot, (0, 1)))
+    reference = MpsOptimizer(state, gates, mode="exact", chi=1)
+    batched = MpsOptimizer(state, gates, mode="exact-batch", chi=1)
+    reference.run()
+    batched.run()
+    assert calls == ([] if final_permutation else [len(gates)])
+    torch.testing.assert_close(batched.to_dense(), reference.to_dense(), rtol=2e-12, atol=2e-13)
+    torch.testing.assert_close(state.to_dense(), initial, rtol=0, atol=0)
+
+
 def test_exact_batch_bounded_torch_cpu_owns_dense_input():
     torch = pytest.importorskip("torch")
     convert = backend_torch(dtype=torch.complex64)

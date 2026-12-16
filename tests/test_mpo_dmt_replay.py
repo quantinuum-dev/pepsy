@@ -422,7 +422,7 @@ def test_target_gate_factorization_has_no_hidden_cutoff(monkeypatch):
     assert cutoffs and all(c == 0. for c in cutoffs)
 
 
-@pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
+@pytest.mark.parametrize("backend", ["numpy", "torch", "jax", pytest.param("cupy", marks=pytest.mark.optional)])
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
 def test_native_backend_replay_and_numpy_gate_constants(backend, dtype, request):
     module = pytest.importorskip(backend)
@@ -435,6 +435,13 @@ def test_native_backend_replay_and_numpy_gate_constants(backend, dtype, request)
         module.config.update("jax_enable_x64", True)
         jnp = pytest.importorskip("jax.numpy")
         initial.apply_to_arrays(jnp.asarray)
+    elif backend == "cupy":
+        try:
+            if not module.cuda.runtime.getDeviceCount():
+                pytest.skip("No CUDA device.")
+        except module.cuda.runtime.CUDARuntimeError:
+            pytest.skip("CUDA runtime unavailable.")
+        initial.apply_to_arrays(module.asarray)
     g = gate().astype(dtype)
     before = dense(initial)
     queue = [(g, (0, 3)), (g, (2, 1)), (g, (3, 0))]
@@ -878,6 +885,26 @@ def test_dmt_replay_refinement_budget_defaults_to_zero(options, expected_sweeps)
     report, = opt.get_dmt_reports()
     assert opt._dmt_canonical_cache.workspace.max_refinement_sweeps == expected_sweeps
     assert bool(sum(bond.refinement_sweeps for bond in report.bond_reports)) == bool(expected_sweeps)
+
+
+@pytest.mark.parametrize("update", ["sandwich", "transfer"])
+@pytest.mark.parametrize("options, expected_sweeps", [({}, 0), ({"max_refinement_sweeps": 2}, 2)])
+def test_direct_dmt_gate_refinement_budget_defaults_to_zero(update, options, expected_sweeps):
+    initial, _, _ = mixture(4, rank=12)
+    opt = MpoOptimizer(initial, chi=16, mode="dmt", contraction_opt="greedy")
+    regions = [(0, 2, 3)]
+
+    if update == "sandwich":
+        identity = qtn.MPO_identity(4, dtype="complex128")
+        opt.apply_mpo_sandwich(identity, regions=regions, cutoff=0., **options)
+    else:
+        transfer = np.eye(4).reshape(1, 1, 4, 4)
+        opt.apply_transfer_mpo(1, (transfer,), regions=regions, cutoff=0., **options)
+
+    workspace = opt._dmt_canonical_cache.workspace
+    assert workspace.truncation == "optimized"
+    assert workspace.max_refinement_sweeps == expected_sweeps
+    np.testing.assert_allclose(dense(opt.p), dense(initial), atol=2e-13)
 
 
 @pytest.mark.parametrize("change", ["array", "transpose", "state", "set_mpo", "canonize", "sync",

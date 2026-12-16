@@ -5,7 +5,7 @@ import math
 import numpy as np
 import quimb.tensor as qtn
 
-from ..._internal.validation import is_strict_integer
+from ..._internal.validation import is_strict_integer, normalize_integer
 from ...operators.circuit_lightcone import _qubit_support
 from ..mps._streams import _prepare_gate_stream
 from ._fit import (
@@ -29,7 +29,9 @@ class DmtOptimizer(_DmtFit):
     evolution. Gate entries accept matrix/support pairs and MPS symbolic
     gates. An MPO step can be supplied directly to ``run(mpo=...)`` for
     either an MPS or a density MPO. Fit settings such as ``patches``,
-    ``solver``, and ``n_steps`` are constructor keywords. Fits restore the
+    ``solver``, and ``n_steps`` are constructor keywords. Use ``ell`` with a
+    two-dimensional ``mapper`` to select every connected patch of that size.
+    ``periodic=True`` wraps both mapped lattice axes. Fits restore the
     canonical center independently of the solver. MPS fits default to a
     fixed bond profile. Density MPOs can opt in. Use
     ``compress_mpo_variational`` for a one-off constrained density MPO fit.
@@ -47,7 +49,7 @@ class DmtOptimizer(_DmtFit):
 
     def __init__(self, p, gates=None, chi=None, mode="gate-compressed", contraction_opt=None, *,
                  to_backend=None, mps_cumulative_fidelity=1., solver="scipy", fixed_bond_layout=None,
-                 center_site=None, patching=None, **fit_options):
+                 center_site=None, mapper=None, ell=None, periodic=False, patching=None, **fit_options):
         if chi is None:
             if not is_strict_integer(gates):
                 raise TypeError("Use DmtOptimizer(p, gates, chi) or DmtOptimizer(p, chi) for an empty queue.")
@@ -56,20 +58,41 @@ class DmtOptimizer(_DmtFit):
             raise TypeError("to_backend must be callable or None.")
         kind = qtn.MatrixProductOperator if isinstance(p, qtn.MatrixProductOperator) else qtn.MatrixProductState
         _validate_network(p, kind)
+        if not isinstance(periodic, bool):
+            raise ValueError("periodic must be True or False.")
         self._patch_plan = None
         if patching is not None:
+            if ell is not None or periodic:
+                raise ValueError("Choose ell and periodic or use region_size and periodic inside patching.")
             from ._patching import _make_patch_plan
 
             if any(fit_options.get(name) is not None for name in ("patches", "lattice")) or "patch_size" in fit_options:
                 raise ValueError("patching replaces patches, lattice, and patch_size; use patching region_size.")
-            mapper, self._patch_plan = _make_patch_plan(patching, fit_options.get("mapper"))
+            mapper, self._patch_plan = _make_patch_plan(patching, mapper)
             if p.L != mapper.shape[0] * mapper.shape[1]:
                 raise ValueError("The patching lattice and state must have the same number of sites.")
-            fit_options.update(mapper=mapper, patches=self._patch_plan.patches)
+            fit_options["patches"] = self._patch_plan.patches
+        if periodic and (ell is None or mapper is None or fit_options.get("lattice") is not None):
+            raise ValueError("periodic requires ell and a square-lattice mapper without a separate lattice.")
+        if ell is not None:
+            ell = normalize_integer(ell, name="ell")
+            if not 1 <= ell <= p.L:
+                raise ValueError("ell must be between one and the number of state sites.")
+            if fit_options.get("patches") is not None or "patch_size" in fit_options:
+                raise ValueError("Choose ell or explicit patch settings.")
+            fit_options["patch_size"] = ell
+            if mapper is not None and fit_options.get("lattice") is None:
+                from ...operators import ClusterLattice
+                from ...tensors import OneDMap
+
+                if not isinstance(mapper, OneDMap) or len(mapper.shape) != 2 or math.prod(mapper.shape) != p.L:
+                    raise ValueError("ell with a mapper requires a 2D OneDMap with one position per state site.")
+                lx, ly = mapper.shape
+                fit_options["lattice"] = ClusterLattice.square(lx, ly, cyclic=(periodic and lx > 1, periodic and ly > 1))
         self.center_site = _validate_center_site(center_site, p.L)
         rdm_fixed_layout = (kind is qtn.MatrixProductState) if fixed_bond_layout is None else fixed_bond_layout
         super().__init__(chi, contraction_opt=contraction_opt, solver=solver,
-                         fixed_bond_layout=rdm_fixed_layout, **fit_options)
+                         fixed_bond_layout=rdm_fixed_layout, mapper=mapper, **fit_options)
         # Enable the fixed layout by default for fitting while retaining the
         # smaller ranks of the accepted startup replay until the handoff.
         self._fixed_replay_layout = bool(fixed_bond_layout)

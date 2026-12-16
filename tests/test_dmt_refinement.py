@@ -399,6 +399,31 @@ def test_torch_als_stays_native(monkeypatch):
     torch.testing.assert_close(defect @ v, torch.zeros_like(m[:, :2]), atol=2e-12, rtol=0)
 
 
+def test_torch_pinv_failure_keeps_the_validated_refinement_seed(monkeypatch):
+    torch = pytest.importorskip('torch')
+    from pepsy.operators import _dmt_refine
+
+    rng = torch.Generator().manual_seed(2)
+    matrix = torch.randn((10, 10), dtype=torch.complex128, generator=rng)
+    matrix[:2, :2] = torch.diag(torch.tensor([10., 2.], dtype=matrix.dtype))
+    basis = torch.eye(10, dtype=matrix.dtype)[:, :2]
+    options = dict(max_bond=6, cutoff=.8, cutoff_mode='rel', variant='density',
+                   absorb='right', bond=0, diagnostics=True, truncation='optimized')
+    seed_l, seed_r, _ = _split_scaled(matrix, basis, basis, max_refinement_sweeps=0, **options)
+    dispatch = _dmt_refine.ar.do
+
+    def fail_pinv(operation, *args, **kwargs):
+        if operation == "linalg.pinv":
+            raise torch.linalg.LinAlgError("Injected native pseudoinverse convergence failure")
+        return dispatch(operation, *args, **kwargs)
+
+    monkeypatch.setattr(_dmt_refine.ar, "do", fail_pinv)
+    with pytest.warns(RuntimeWarning, match="Keeping the best accepted split"):
+        left, right, report = _split_scaled(matrix, basis, basis, max_refinement_sweeps=2, **options)
+    torch.testing.assert_close(left @ right, seed_l @ seed_r, atol=2e-12, rtol=0)
+    assert report.refinement_sweeps == 0
+
+
 @pytest.mark.parametrize('options', [{'truncation':'wrong'}, {'max_refinement_sweeps':-1},
                                     {'max_refinement_sweeps':True}, {'region_selection':'wrong'}])
 def test_options_fail_transactionally(options):

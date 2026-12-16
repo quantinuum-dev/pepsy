@@ -656,7 +656,7 @@ def test_density_fit_torch_preserves_backend_and_fixed_rank(method, dtype, expec
     )
 
     assert fitted[0].data.dtype == getattr(torch, expected)
-    assert fitted[0].data.device == state[0].data.device
+    assert getattr(fitted[0].data, "device", None) == getattr(state[0].data, "device", None)
     assert fitted.max_bond() <= 2
     assert info["loss"] < info["initial_loss"]
     norm = fitted.to_dense().norm()
@@ -989,14 +989,25 @@ def test_density_fit_can_start_from_previous_state(density_mpo):
     assert info["history"] == info["refinement_history"] == []
 
 
-def test_density_mpo_can_apply_adjoint_step():
-    pytest.importorskip("jax")
-    rho = np.array([[.7, .15j], [-.15j, .3]])
-    unitary = np.array([[1., -1.], [1., 1.]]) / np.sqrt(2.)
-    fitted = DensityFit(1, n_steps=0).run(
-        qtn.MPO_product_operator([rho]), qtn.MPO_product_operator([unitary]), adjoint=True,
-    )
-    np.testing.assert_allclose(fitted.to_dense(), unitary.conj().T @ rho @ unitary, atol=1e-12)
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize("adjoint", [False, True])
+def test_density_mpo_sandwich_direction_and_backend(backend, adjoint):
+    rho = np.array([[.7, .15j], [-.15j, .3]], dtype=np.complex128)
+    unitary = np.array([[1., -1j], [1., 1j]]) / np.sqrt(2.)
+    state = qtn.MPO_product_operator([rho], upper_ind_id="ket{}", lower_ind_id="bra{}")
+    gate = qtn.MPO_product_operator([unitary], site_tag_id="gate{}")
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        for mpo in (state, gate):
+            mpo.apply_to_arrays(torch.as_tensor)
+
+    fitted = DensityFit(1, n_steps=0, solver="dmrg", contraction_opt="greedy").run(state, gate, adjoint=adjoint)
+    assert type(fitted[0].data) is type(state[0].data)
+    assert fitted[0].data.dtype == state[0].data.dtype
+    assert fitted[0].data.device == state[0].data.device
+    if adjoint:
+        unitary = unitary.conj().T
+    np.testing.assert_allclose(fitted.to_dense(), unitary @ rho @ unitary.conj().T, atol=1e-12)
 
 
 @pytest.mark.parametrize("backend,slack", [("jax", 0.), ("torch", .02)])
