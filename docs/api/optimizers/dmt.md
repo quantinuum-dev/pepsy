@@ -70,6 +70,35 @@ fits once. Per-batch losses and gate indices are in `info["batches"]` for
 batched runs. Use `set_mode(mode)` or `run(mode=mode)` to switch policies.
 [Exact and adaptive batch options](../fitting/local.md#exact-gate-targets).
 
+### Contraction-budget batching
+
+For a fixed-layout MPS in `mode="gate-exact"` with input bonds within
+`chi`, pass either or both contraction limits to `run()`.
+
+```python
+psi, info = opt.run(
+    gate_batch_max_log10_flops=8.5,
+    gate_batch_max_peak_bytes=8 * 2**20,
+    mps_min_cumulative_fidelity=0.998,
+    return_info=True,
+)
+```
+
+After the fidelity handoff, the planner grows each chronological prefix
+while its estimated log₁₀ FLOPs stay below the limit and peak live tensor
+bytes stay within the limit. It counts exact patch targets, layered global
+targets, and one forward global evaluation. Solver iterations and allocator
+memory have separate costs. An explicit `gate_batch_size` caps the prefix
+length. If a single gate exceeds the budget, the run raises before applying
+that gate.
+
+Planning uses the optimizer's contraction search. The default runs 256
+parallel Cotengra trials and reuses its stored paths. Matching gate schedules
+and fixed layouts reuse the batch plan. Each fitted batch reports
+`info["batches"][i]["contraction_cost"]`. The run reports
+`info["gate_batch_plan_reused"]` and `info["gate_batch_plan_seconds"]` when
+it uses a budget.
+
 ## Canonical RDM updates
 
 After the handoff, full-chain fits start and end in mixed canonical form.
@@ -134,8 +163,8 @@ and dtype controls.
 
 Use `local_slack=0` to fit the patch RDMs first and preserve the resulting
 mean squared RDM error as the upper bound during refinement. Positive slack
-allows a fractional increase in that bound. Choose `refine_solver="mma"`
-or `refine_solver="ccsaq"` for NLopt refinement. The `"mma-ccsaq"` option
+allows a fractional increase in that bound. NLopt supports `refine_solver="mma"`,
+`"ccsaq"`, and derivative-free `"cobyla"`. The `"mma-ccsaq"` option
 uses MMA first and passes its best feasible result to CCSAQ under one budget.
 Set
 `refine_objective="fidelity"` to minimize global infidelity.

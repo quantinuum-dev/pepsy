@@ -283,8 +283,9 @@ $$
 The second solve defaults to NLopt MMA with autodiff objective and constraint
 gradients. When NLopt is unavailable, the default uses SciPy `trust-constr`.
 Set `refine_solver="mma"` to require NLopt MMA, `refine_solver="ccsaq"` to
-select NLopt's conservative quadratic models, or `refine_solver="trust-constr"`
-to use exact autodiff Hessian-vector products with SciPy. The default
+select conservative quadratic models, or `refine_solver="cobyla"` for
+derivative-free NLopt refinement. Use `refine_solver="trust-constr"` for
+exact autodiff Hessian-vector products with SciPy. The default
 objective is global infidelity for an MPS and squared Hilbert–Schmidt
 distance for a density MPO. Set
 `refine_objective="fidelity"` to minimize global infidelity on either
@@ -464,8 +465,8 @@ If the seed exceeds a bound, autodiff searches for a feasible point and
 checks candidates along the path back to the seed. With an active global
 or soft-observable objective, a feasible candidate starts a constrained
 solve of their weighted sum. The default for explicit bounds is
-`trust-constr`. Use `refine_solver="mma"` or `refine_solver="ccsaq"` to select
-an NLopt solver. The fit keeps the feasible candidate if the second solve
+`trust-constr`. NLopt options include `refine_solver="mma"`, `"ccsaq"`, and
+`"cobyla"`. The fit keeps the feasible candidate if the second solve
 finds no improvement.
 `n_steps` budgets each solve, and zero
 checks the seed alone. A failed feasibility search raises `RuntimeError`.

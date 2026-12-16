@@ -8,6 +8,7 @@ from itertools import accumulate
 from math import isfinite, prod, sqrt
 from os import environ
 from pathlib import Path
+from time import perf_counter
 
 import autoray as ar
 import numpy as np
@@ -556,7 +557,8 @@ class _DmtFit:
     selects a second set of RDMs as the refinement objective. ``refine_steps=0``
     runs the RDM fit alone. ``refine_solver='auto'`` uses NLopt MMA for
     RDM-first refinement when installed, with SciPy ``trust-constr`` as
-    the fallback. Select NLopt CCSAQ with ``refine_solver='ccsaq'`` or restart
+    the fallback. Select NLopt CCSAQ with ``refine_solver='ccsaq'`` or
+    derivative-free NLopt COBYLA with ``refine_solver='cobyla'``. Restart
     CCSAQ from MMA's best feasible result with ``refine_solver='mma-ccsaq'``.
     Select matrix-free curvature for pure MPS global infidelity with
     ``refine_solver='gauss-newton'``. ``refine_objective='fidelity'`` uses
@@ -678,7 +680,9 @@ class _DmtFit:
         )
         self.refine_steps = None if refine_steps is None else normalize_integer(refine_steps, name="refine_steps")
         if refine_solver not in ("auto", *_NLOPT_REFINERS, "trust-constr", "gauss-newton"):
-            raise ValueError("refine_solver must be 'auto', 'mma', 'ccsaq', 'mma-ccsaq', 'trust-constr', or 'gauss-newton'.")
+            raise ValueError(
+                "refine_solver must be 'auto', 'mma', 'ccsaq', 'cobyla', 'mma-ccsaq', 'trust-constr', or 'gauss-newton'."
+            )
         self.refine_solver = refine_solver
         if refine_solver_options is not None and not isinstance(refine_solver_options, Mapping):
             raise TypeError("refine_solver_options must be a mapping or None.")
@@ -743,6 +747,7 @@ class _DmtFit:
         # Adaptive batches can revisit an earlier rank profile.
         self._target_layouts = OrderedDict()
         self._loss_layouts = OrderedDict()
+        self._gate_budget_plans = OrderedDict()
         self._gate_window_layout = None
 
     def _fit_dtype(self):
@@ -851,6 +856,7 @@ class _DmtFit:
             return_info=False, rdm_targets=None, global_target=None, gate_window=None,
             reference_rdms=None, reference_mode=None, reference_check_max_bond=None,
             gate_mode=None, gate_batching="auto", gate_batch_size=None, min_local_fidelity=None,
+            gate_batch_max_log10_flops=None, gate_batch_max_peak_bytes=None,
             max_batch_infidelity=None, gate_order=None, center_site=None, mps_cumulative_fidelity=None,
             mps_min_local_fidelity=0.9999, mps_min_cumulative_fidelity=0.9995):
         """Fit a post-step state or externally computed RDMs.
@@ -869,6 +875,11 @@ class _DmtFit:
         the global overlap and automatic MPO expectations. The fitted state
         becomes the input to the next batch. ``gate_mode="gate-compressed"``
         selects the default fidelity-based replay policy.
+
+        On a fixed-layout MPS, set ``gate_batch_max_log10_flops`` or
+        ``gate_batch_max_peak_bytes`` to size exact gate batches by the
+        planned target contractions and one forward global evaluation.
+        An explicit ``gate_batch_size`` also caps the number of gates.
 
         Start optional fidelity-gated replay with ``mps_cumulative_fidelity=1.`` and
         carry the returned value across steps. A supplied evolution MPO uses
@@ -937,6 +948,19 @@ class _DmtFit:
             raise ValueError("initial_guess='dmt' requires a full-chain density MPO fit.")
         exact_gates = gate_mode == "gate-exact"
         batch_exact = exact_gates and gate_batching == "auto" and rdm_targets is None and gate_window is None
+        limits = None
+        if gate_batch_max_log10_flops is not None or gate_batch_max_peak_bytes is not None:
+            if not batch_exact or density_mpo or not self.fixed_bond_layout:
+                raise ValueError("A gate contraction budget requires a fixed-layout MPS with automatic "
+                                 "gate-exact batching and automatic targets.")
+            if gate_batch_max_log10_flops is not None:
+                gate_batch_max_log10_flops = _nonnegative(gate_batch_max_log10_flops, "gate_batch_max_log10_flops")
+            if gate_batch_max_peak_bytes is not None:
+                gate_batch_max_peak_bytes = normalize_integer(gate_batch_max_peak_bytes,
+                                                             name="gate_batch_max_peak_bytes")
+                if gate_batch_max_peak_bytes < 1:
+                    raise ValueError("gate_batch_max_peak_bytes must be positive.")
+            limits = gate_batch_max_log10_flops, gate_batch_max_peak_bytes
         if gate_batch_size is not None:
             if not batch_exact:
                 raise ValueError("gate_batch_size requires gate_mode='gate-exact', gate_batching='auto', "
@@ -995,7 +1019,8 @@ class _DmtFit:
                              "require gate_batching='adaptive'.")
         if batch_exact:
             return self._run_exact_gate_batches(
-                state, gates, gate_batch_size or 8, adjoint=adjoint, center_site=center_site, return_info=return_info,
+                state, gates, gate_batch_size if limits is not None else gate_batch_size or 8,
+                adjoint=adjoint, center_site=center_site, return_info=return_info, limits=limits,
                 cumulative=mps_cumulative_fidelity, local_floor=mps_min_local_fidelity,
                 cumulative_floor=mps_min_cumulative_fidelity,
             )
@@ -1582,13 +1607,14 @@ class _DmtFit:
         return result, offset, retained if offset == len(gates) else None, replay, replay_center
 
     def _run_exact_gate_batches(self, state, gates, batch_size, *, adjoint, center_site, return_info,
-                                cumulative, local_floor, cumulative_floor):
+                                cumulative, local_floor, cumulative_floor, limits=None):
         gates = tuple(gates)
         indices = tuple(range(len(gates)))
         if adjoint:
             indices = indices[::-1]
         result, batches = state, []
         offset, replay, replay_center = 0, None, None
+        prepared = None
         if gates and cumulative is not None:
             if self.density_tolerance is not None or self.expectation_constraints:
                 raise ValueError("Fidelity-gated replay cannot skip explicit hard bounds.")
@@ -1598,9 +1624,27 @@ class _DmtFit:
                 state, prepared, indices, center_site, cumulative=cumulative,
                 local_floor=local_floor, cumulative_floor=cumulative_floor,
             )
-        # Keep the identity fit for an empty gate list.
-        for start in range(offset, max(1, len(gates)), batch_size):
-            batch_indices = indices[start:start + batch_size]
+        reused_plan, planning_seconds = None, None
+        if limits is not None and offset < len(gates):
+            from ._gate_budget import plan_exact_gate_batches
+
+            if (result.max_bond() or 1) > self.max_bond:
+                raise ValueError("A fixed-layout gate contraction budget requires input bonds within chi.")
+            if prepared is None:
+                prepared = self._prepare_gate_batch_stream(result, gates, adjoint=adjoint)
+            if ar.infer_backend(result.tensors[0].data) not in {"numpy", "torch", "jax", "cupy"}:
+                raise TypeError("An exact DMT contraction budget requires a dense MPS.")
+            result, _ = _set_fixed_bonds(result.copy(), self.max_bond)
+            started = perf_counter()
+            schedule, reused_plan = plan_exact_gate_batches(self, result, prepared[offset:], batch_size, limits)
+            planning_seconds = perf_counter() - started
+            windows = ((offset + first, offset + last, cost) for first, last, cost in schedule)
+        else:
+            # Keep the identity fit for an empty gate list.
+            width = batch_size or 8
+            windows = ((start, start + width, None) for start in range(offset, max(1, len(gates)), width))
+        for start, stop, cost in windows:
+            batch_indices = indices[start:stop]
             # Execute adjoint batches from the end of the circuit. The
             # whole-block fit reverses and conjugates each original slice.
             input_indices = batch_indices[::-1] if adjoint else batch_indices
@@ -1609,7 +1653,10 @@ class _DmtFit:
                                    adjoint=adjoint, center_site=center_site, return_info=return_info)
             if return_info:
                 result, fit_info = fitted
-                batches.append({"gate_indices": batch_indices, "fit": fit_info})
+                batch_info = {"gate_indices": batch_indices, "fit": fit_info}
+                if cost is not None:
+                    batch_info["contraction_cost"] = cost.copy()
+                batches.append(batch_info)
             else:
                 result = fitted
         if not return_info:
@@ -1618,6 +1665,8 @@ class _DmtFit:
         info = last_fit.copy() if len(batches) == 1 else {"center_site": last_fit["center_site"]}
         info.update(batches=tuple(batches), gate_indices=indices, gate_batch_size=batch_size,
                     mps_replay=replay, mps_cumulative_fidelity=cumulative if gates else None)
+        if limits is not None:
+            info.update(gate_batch_plan_reused=reused_plan, gate_batch_plan_seconds=planning_seconds)
         return result, info
 
     def run_adaptive(self, state, gates, *, min_local_fidelity=0.999995, max_batch_infidelity=5e-6,

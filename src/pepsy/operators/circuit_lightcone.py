@@ -1,5 +1,6 @@
 """Exact patch targets from unitary circuits over a dense MPS."""
 
+from contextlib import contextmanager
 from functools import cached_property, lru_cache
 from math import log10, log2
 from os import environ
@@ -78,12 +79,17 @@ class _LightConeContractions:
             directory=None if directory is False else str(Path(directory).expanduser()),
         )
 
-    def contract(self, inputs, output, arrays, costs):
+    def plan(self, inputs, output, arrays):
         shapes = tuple(array.shape for array in arrays)
         expression, flops, peak_elements, reduced_shapes = self._expression(inputs, output, shapes)
         dtype = np.dtype(ar.get_dtype_name(arrays[0]))
         # Use Cotengra's real/complex FLOP convention for the working dtype.
-        costs.append((int(flops) * (4 if dtype.kind == "c" else 2), int(peak_elements) * dtype.itemsize))
+        cost = int(flops) * (4 if dtype.kind == "c" else 2), int(peak_elements) * dtype.itemsize
+        return expression, reduced_shapes, cost
+
+    def contract(self, inputs, output, arrays, costs):
+        expression, reduced_shapes, cost = self.plan(inputs, output, arrays)
+        costs.append(cost)
         if reduced_shapes is not None:
             arrays = tuple(array.reshape(shape) for array, shape in zip(arrays, reduced_shapes))
         return expression(*arrays)
@@ -280,12 +286,16 @@ class CircuitLightCone:
         """
         return self._contractions.stats()
 
-    def _contract(self, network, costs, output=()):
+    @staticmethod
+    def _contraction_operands(network, output):
         labels = {}
         inputs = tuple(tuple(labels.setdefault(ix, len(labels)) for ix in tensor.inds) for tensor in network)
         output = tuple(labels[ix] for ix in output)
         arrays = tuple(tensor.data for tensor in network)
-        return self._contractions.contract(inputs, output, arrays, costs)
+        return inputs, output, arrays
+
+    def _contract(self, network, costs, output=()):
+        return self._contractions.contract(*self._contraction_operands(network, output), costs)
 
     def __call__(self, state):
         """Evaluate fixed circuit RDMs from the current input state."""
@@ -299,6 +309,13 @@ class CircuitLightCone:
         )
         if any(dim != 2 for dim in dims):
             raise TypeError("CircuitLightCone requires qubit physical dimensions.")
+        with self._working_source(state) as (source, convert, tolerance):
+            return self._evaluate_mpo(source, convert, tolerance) if density_mpo else self._evaluate(
+                source, convert, tolerance,
+            )
+
+    @contextmanager
+    def _working_source(self, state):
         complex_required = any("complex" in ar.get_dtype_name(gate) for gate, _ in self._gates)
         with _dense_backend_arrays((tensor.data for tensor in state), complex_required=complex_required) as prepared:
             arrays, convert, tolerance = prepared
@@ -306,9 +323,7 @@ class CircuitLightCone:
             iterator = iter(arrays)
             source.apply_to_arrays(lambda _: next(iterator))
             source.exponent = 0.
-            return self._evaluate_mpo(source, convert, tolerance) if density_mpo else self._evaluate(
-                source, convert, tolerance,
-            )
+            yield source, convert, tolerance
 
     def _evaluate_mpo(self, source, convert, tolerance):
         backend = ar.infer_backend(source.tensors[0].data)
@@ -332,13 +347,9 @@ class CircuitLightCone:
         self._contractions.record(costs)
         return result
 
-    def _evaluate(self, source, convert, tolerance):
+    def _mps_patch_networks(self, source, convert):
         backend = ar.infer_backend(source.tensors[0].data)
         gates = tuple((_convert_gate(gate, backend, convert), sites) for gate, sites in self._gates)
-        costs = []
-        norm = self._contract(source.make_norm(), costs).reshape(())
-        valid = _positive_real_condition(norm, tolerance)
-        result = {}
         for patch, selected in zip(self.patches, self._cones):
             ket = source.copy()
             for index in selected:
@@ -349,8 +360,24 @@ class CircuitLightCone:
             ket_inds = tuple(ket.site_ind(site) for site in patch)
             bra_inds = tuple(qtn.rand_uuid() for _ in patch)
             network.select(bra_tag).reindex_(dict(zip(ket_inds, bra_inds)))
+            yield patch, network, ket_inds + bra_inds
+
+    def _plan_mps_contractions(self, state):
+        """Read the same MPS light-cone trees without evaluating the RDMs."""
+        with self._working_source(state) as (source, convert, _):
+            costs = [self._contractions.plan(*self._contraction_operands(source.make_norm(), ()))[2]]
+            for _, network, output in self._mps_patch_networks(source, convert):
+                costs.append(self._contractions.plan(*self._contraction_operands(network, output))[2])
+        return sum(flops for flops, _ in costs), max(peak for _, peak in costs)
+
+    def _evaluate(self, source, convert, tolerance):
+        costs = []
+        norm = self._contract(source.make_norm(), costs).reshape(())
+        valid = _positive_real_condition(norm, tolerance)
+        result = {}
+        for patch, network, output in self._mps_patch_networks(source, convert):
             size = 2 ** len(patch)
-            panel = self._contract(network, costs, ket_inds + bra_inds).reshape(size, size)
+            panel = self._contract(network, costs, output).reshape(size, size)
             result[patch], panel_valid = _normalized_rdm(panel, tolerance)
             valid = valid & panel_valid
         # One compact validation transfer per call, rather than synchronizing

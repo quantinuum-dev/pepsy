@@ -8,6 +8,10 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Exact DMT gate budgets:** size post-handoff MPS batches with
+  `gate_batch_max_log10_flops` and `gate_batch_max_peak_bytes`. Reuse the
+  schedule for matching fixed layouts and report the estimated cost of each fit.
+
 - **DMT interval replay:** opt in with `MpoOptimizer.run(dmt_update="interval")`
   to compress the affected span of supported distant diagonal gates on NumPy
   and Torch, including replay with protected regions and observable MPOs.
@@ -72,6 +76,7 @@ patch versions remain compatible.
   MMA and CCSAQ reuse traced Torch contractions for scalar MPS RDM targets.
   `refine_solver_options` exposes a wall-time limit and value-only inner trials.
   `refine_solver="mma-ccsaq"` shares one refinement budget across both solvers.
+  `refine_solver="cobyla"` adds derivative-free constrained refinement.
 
 - **MPO replay:** dense gate pairs `(U, Y)` apply `U @ O @ Y†` in every
   mode. A bare `U` applies `U @ O @ U†`. The full-MPO DMT sandwich now

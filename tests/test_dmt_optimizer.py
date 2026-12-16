@@ -6,11 +6,63 @@ import quimb.tensor as qtn
 
 from _mps_test_helpers import _assert_canonical_center, _dense_operator_rdm, _dense_qubit_rdm, _evolve_dense_qubits
 from _dmt_test_helpers import fixed_square_regions
+from pepsy.operators import PauliMPO
 from pepsy.optimizers import DmtOptimizer, MpsOptimizer
 from pepsy.tensors import OneDMap
 
 
 pytestmark = pytest.mark.mps
+
+
+@pytest.mark.parametrize("adjoint, limit_key, cost_key", [
+    (False, "gate_batch_max_log10_flops", "log10_flops"),
+    (True, "gate_batch_max_peak_bytes", "peak_memory_bytes"),
+])
+def test_exact_gate_cost_budget_reuses_the_fixed_layout_plan(adjoint, limit_key, cost_key):
+    state = qtn.MPS_computational_state("0010", dtype="complex128")
+    gates = [("H", 0), ("rzz", .24, 0, 3), ("rzz", .31, 1, 2), ("H", 3)]
+    moment = PauliMPO.collective_z_squared(state.L).to_mpo()
+    settings = dict(chi=4, mode="gate-exact", n_steps=0, solver="dmrg", contraction_opt="greedy",
+                    mps_cumulative_fidelity=None, patches=((0, 2, 3), (0,)), initial_guess="fit",
+                    observables=((moment, 1.),))
+    probe = DmtOptimizer(state, gates, **settings)
+    _, singles = probe.run(adjoint=adjoint, gate_batch_size=1, return_info=True, gate_batch_max_log10_flops=20.)
+    limit = max(b["contraction_cost"][cost_key] for b in singles["batches"])
+    if cost_key == "log10_flops":
+        limit += 1e-12
+
+    fitter = DmtOptimizer(state, gates, **settings)
+    stream = tuple(fitter.gate_stream)
+    if adjoint:
+        stream = tuple((np.asarray(gate).conj().T, sites) for gate, sites in reversed(stream))
+    expected = state.to_dense().ravel()
+    for reused in (False, True):
+        expected = _evolve_dense_qubits(expected, stream, state.L)
+        _, info = fitter.run(adjoint=adjoint, return_info=True, **{limit_key: limit})
+        assert info["gate_batch_plan_reused"] is reused
+        assert len(info["batches"]) > 1
+        assert tuple(i for batch in info["batches"] for i in batch["gate_indices"]) == info["gate_indices"]
+        for batch in info["batches"]:
+            assert batch["contraction_cost"][cost_key] <= limit
+        assert abs(np.vdot(expected, fitter.to_dense())) ** 2 == pytest.approx(1., abs=2e-11)
+
+    original = fitter.to_dense().copy()
+    with pytest.raises(ValueError, match="exceeds the exact DMT contraction budget"):
+        fitter.run(gate_batch_max_peak_bytes=1)
+    np.testing.assert_array_equal(fitter.to_dense(), original)
+
+
+def test_exact_gate_cost_budget_only_sizes_the_post_handoff_gates():
+    state = qtn.MPS_computational_state("0000", dtype="complex128")
+    entangle = np.sqrt(.99) * np.eye(4) + .1j * np.kron(np.eye(2)[::-1], np.eye(2)[::-1])
+    gates = [("X", 0), (entangle, (1, 2)), ("X", 3)]
+    fitter = DmtOptimizer(state, gates, chi=1, mode="gate-exact", n_steps=0, solver="dmrg",
+                          contraction_opt="greedy", initial_guess="fit")
+    _, info = fitter.run(gate_batch_max_log10_flops=8.5, mps_min_cumulative_fidelity=.998, return_info=True)
+    assert info["mps_replay"]["gate_indices"] == (0,)
+    assert info["mps_replay"]["rejected_gate_index"] == 1
+    assert info["mps_cumulative_fidelity"] is None
+    assert tuple(i for batch in info["batches"] for i in batch["gate_indices"]) == (1, 2)
 
 
 @pytest.mark.parametrize("slack", [0., .05])

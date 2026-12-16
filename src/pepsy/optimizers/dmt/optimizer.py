@@ -254,6 +254,9 @@ class DmtOptimizer(_DmtFit):
         can also supply a fit. The current state and diagnostics are
         available in ``p`` and ``info`` after a successful run.
         Pass ``center_site`` to override the configured center for this run.
+        For fixed-layout MPS replay in ``mode="gate-exact"``, pass
+        ``gate_batch_max_log10_flops`` or ``gate_batch_max_peak_bytes`` to
+        choose each post-handoff batch from its estimated contractions.
 
         Batched gates and MPO evolution start with bond-``chi`` DMRG-SRC
         replay and switch to DMT at cumulative fidelity 0.9995. Density

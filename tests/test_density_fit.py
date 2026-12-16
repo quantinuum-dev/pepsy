@@ -1050,7 +1050,7 @@ def test_density_fit_refines_larger_connected_patches_with_a_local_bound(backend
     np.testing.assert_allclose(np.asarray(state.to_dense()), before, atol=1e-14)
 
 
-@pytest.mark.parametrize("backend,solver", [("torch", "mma"), ("jax", "mma-ccsaq")])
+@pytest.mark.parametrize("backend,solver", [("torch", "mma"), ("jax", "mma-ccsaq"), ("jax", "cobyla")])
 def test_nlopt_refinement_skips_gradients_on_value_only_trials(backend, solver, monkeypatch):
     nlopt = pytest.importorskip("nlopt")
     library = pytest.importorskip(backend)
@@ -1095,13 +1095,17 @@ def test_nlopt_refinement_skips_gradients_on_value_only_trials(backend, solver, 
 
     assert method == solver
     algorithms = [opt.get_algorithm() for opt in optimizers]
-    assert algorithms == ([nlopt.LD_MMA] if solver == "mma" else [nlopt.LD_MMA, nlopt.LD_CCSAQ])
+    assert algorithms == {
+        "mma": [nlopt.LD_MMA],
+        "mma-ccsaq": [nlopt.LD_MMA, nlopt.LD_CCSAQ],
+        "cobyla": [nlopt.LN_COBYLA],
+    }[solver]
     assert len(history) <= 60
     x = np.asarray(result["x"])
     assert x @ x <= .5
     np.testing.assert_allclose(x, [.5, .5], atol=2e-4, rtol=0.)
     for evaluated in calls:
-        assert evaluated["gradient"]
+        assert bool(evaluated["gradient"]) == (solver != "cobyla")
         assert set(evaluated["value"]) - set(evaluated["gradient"])
 
 

@@ -10,7 +10,7 @@ import numpy as np
 from ..solvers.gradient import _host_problem, _nlopt_stop_reason, _param_ordered_items, _torch_unpack_from_flat
 
 
-_NLOPT_REFINERS = ("mma", "ccsaq", "mma-ccsaq")
+_NLOPT_REFINERS = ("mma", "ccsaq", "cobyla", "mma-ccsaq")
 
 
 def _mixed_product(function, unpack, grad, jvp):
@@ -117,8 +117,9 @@ def _refine_density_fit(initial, objective, bounds, *, n_steps, method="auto", g
                 method = "mma"
 
     use_nlopt = method in _NLOPT_REFINERS
+    use_gradient = method != "cobyla"
     if options and not use_nlopt:
-        raise ValueError("DensityFit refine_solver_options require NLopt MMA or CCSAQ.")
+        raise ValueError("DensityFit refine_solver_options require an NLopt solver.")
     options = {} if options is None else options
     if unknown := options.keys() - {"inner_gradients", "maxtime"}:
         keys = ", ".join(sorted(map(str, unknown)))
@@ -237,10 +238,12 @@ def _refine_density_fit(initial, objective, bounds, *, n_steps, method="auto", g
             raise
         except nlopt.RoundoffLimited:
             return _nlopt_stop_reason(nlopt.ROUNDOFF_LIMITED)
-        consider(x, opt.last_optimum_value())
+        consider(x, opt.last_optimum_value(), use_gradient)
         return _nlopt_stop_reason(opt.last_optimize_result())
 
     def run_nlopt():
+        if method == "cobyla":
+            return minimize_nlopt(nlopt.LN_COBYLA, x0, n_steps, maxtime)
         if method == "ccsaq":
             return minimize_nlopt(nlopt.LD_CCSAQ, x0, n_steps, maxtime)
         if method == "mma" or n_steps < 2:
@@ -283,7 +286,7 @@ def _refine_density_fit(initial, objective, bounds, *, n_steps, method="auto", g
         return str(result.message)
 
     try:
-        best_value = objective_at(x0)[0]
+        best_value = objective_at(x0, use_gradient)[0]
         if best_value <= 0.0:
             return initial, [best_value], "refinement objective reached its lower bound", method
         reason = run_nlopt() if use_nlopt else minimize_trust_constr()
@@ -294,9 +297,9 @@ def _refine_density_fit(initial, objective, bounds, *, n_steps, method="auto", g
             for _ in range(8):
                 step = (left + right) / 2
                 x = x0 + step * (best_trial - x0)
-                if feasible(x):
+                if feasible(x, use_gradient):
                     left = step
-                    value = objective_at(x)[0]
+                    value = objective_at(x, use_gradient)[0]
                     if value < best_value:
                         best_x, best_value = x, value
                 else:
