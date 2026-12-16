@@ -604,11 +604,14 @@ class _DmtFit:
     _normalize_input = False
 
     def _prepare_state(self, state, convert):
-        prepared = _prepare(state, convert)
-        if self._normalize_input:
-            from ._normalization import normalize_dmt_input
+        if not self._normalize_input:
+            return _prepare(state, convert)
 
-            prepared = normalize_dmt_input(prepared, copy=False)
+        from ._normalization import normalize_dmt_input
+
+        # A lower-precision fit can only represent extreme inputs after rescaling.
+        prepared = normalize_dmt_input(state)
+        prepared.apply_to_arrays(convert)
         return prepared
 
     def __init__(
@@ -763,6 +766,16 @@ class _DmtFit:
         if self.dtype == "auto":
             return "complex128" if _uses_lbfgs(self.solver, self.solver_options) else None
         return self.dtype
+
+    def _use_scalar_rdms(self, tensor_target, *, supplied_rdms=False):
+        # Warm-up sweeps and supplied RDMs use the dense matrix interface.
+        eligible = not (self.warmup_sweeps or supplied_rdms)
+        if self.rdm_loss == "scalar":
+            if not eligible:
+                raise ValueError("rdm_loss='scalar' requires warmup_sweeps=0 and tensor-network targets.")
+            if not tensor_target:
+                raise ValueError("rdm_loss='scalar' requires an evolution MPO or a shared MPS reference.")
+        return self.rdm_loss != "dense" and eligible and tensor_target
 
     def tdvp_step(self, state, hamiltonian, dt, *, derivative="contraction",
                   cg_rtol=None, cg_maxiter=100, return_info=False):
@@ -1064,20 +1077,12 @@ class _DmtFit:
         input_backend = ar.infer_backend(state.tensors[0].data)
         solver = self.solver
         dmrg = isinstance(solver, str) and solver.strip().lower() == "dmrg"
-        scalar_eligible = not (self.warmup_sweeps or rdm_targets is not None)
         shared_reference = reference_rdms or (gates is None and global_target is not None)
         patch_plan = getattr(self, "_patch_plan", None)
         scalar_target = mpo is not None or shared_reference or (
             density_mpo and (gates is None or gate_window is None and self.rdm_loss == "scalar")
         ) or (patch_plan is not None and gate_window is None)
-        scalar_rdms = self.rdm_loss == "scalar" or (
-            self.rdm_loss == "auto" and scalar_eligible and scalar_target
-        )
-        if self.rdm_loss == "scalar":
-            if not scalar_eligible:
-                raise ValueError("rdm_loss='scalar' requires warmup_sweeps=0 and tensor-network targets.")
-            if not scalar_target:
-                raise ValueError("rdm_loss='scalar' requires an evolution MPO or a shared MPS reference.")
+        scalar_rdms = self._use_scalar_rdms(scalar_target, supplied_rdms=rdm_targets is not None)
         scalar_circuit = gates is not None and scalar_rdms and not reference_rdms and (
             density_mpo or patch_plan is not None
         )
@@ -1221,7 +1226,9 @@ class _DmtFit:
         try_mpo_replay = mps_cumulative_fidelity is not None and mps_cumulative_fidelity > mps_min_cumulative_fidelity
         defer_mpo_reference = try_mpo_replay and reference_max_bond is not None
         needs_gate_state = global_enabled or implicit_expectations or self.initial_guess in {"fit", "dmt"}
-        layered_gates = scalar_circuit or (exact_gates and needs_gate_state)
+        layered_gates = scalar_circuit or (exact_gates and needs_gate_state) or (
+            circuit_rdms and implicit_expectations
+        )
         if density_mpo and circuit_rdms and (global_target is None or protected_seed):
             layered_gates |= needs_gate_state
         if reference_max_bond is not None and not defer_mpo_reference:
@@ -1325,14 +1332,17 @@ class _DmtFit:
                     working_backend=ar.infer_backend(source.tensors[0].data), coordinate_to_site=self._coordinate_to_site,
                 )
             if global_target is not None:
-                read_evolution_rdms = not scalar_rdms and rdm_targets is None and bool(target_patches)
-                if step is not None and (read_evolution_rdms or implicit_expectations):
-                    # The separate reference replaces the global target.
-                    # RDMs and implicit expectations use the evolved state.
+                read_evolution_rdms = (
+                    step is not None and not scalar_rdms and rdm_targets is None and bool(target_patches)
+                )
+                if read_evolution_rdms or (implicit_expectations and (step is not None or layered_gates)):
+                    # Keep evolution-derived expectations with the local
+                    # targets when a different state supplies global agreement.
                     read = _trace_and_densities if density_mpo else self._read_mps_densities
                     read_patches = target_patches if read_evolution_rdms else ()
                     normalization, evolution_densities = read(target, read_patches, self.contraction_opt)
-                    target_name = "evolution MPO local target" if read_evolution_rdms else "evolution MPO observable target"
+                    target_name = ("evolution MPO local target" if read_evolution_rdms else
+                                   "evolution MPO observable target" if step is not None else "circuit observable target")
                     _validate_target_normalization(normalization, density_mpo, target_name)
                     if read_evolution_rdms:
                         rdm_targets = evolution_densities
@@ -1358,7 +1368,7 @@ class _DmtFit:
                 else:
                     _align_site_indices(reference, source.site_ind_id)
                     target = reference
-                    if scalar_rdms and target_patches and step is None:
+                    if scalar_rdms and target_patches and step is None and not layered_gates:
                         replica_target = reference
                     if self.initial_guess is None:
                         guess = reference.copy()

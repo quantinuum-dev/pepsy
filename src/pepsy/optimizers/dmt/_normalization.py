@@ -1,12 +1,10 @@
 """Native, scale-safe normalization of owned DMT input states."""
 
-from math import isfinite
+from math import exp, fsum, isfinite, log
 
 import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
-
-from ...backends.convert import to_float
 
 
 def _component_max(array):
@@ -32,7 +30,7 @@ def _safe_scale(array):
     return ar.do("where", valid, scale, ar.do("ones_like", scale)), valid
 
 
-def normalize_dmt_input(state, *, copy=True):
+def normalize_dmt_input(state):
     """Return a trace-one MPO or unit-norm MPS without changing its ranks.
 
     Only positive scalar factors move between cores. Rescaled directional
@@ -42,19 +40,13 @@ def normalize_dmt_input(state, *, copy=True):
     """
     from ._fit import _working_arrays
 
-    state = state.copy() if copy else state
+    state = state.copy()
     state.exponent = 0.
     context, convert = _working_arrays(state, (state,), preserve_numpy=True)
     operator = isinstance(state, qtn.MatrixProductOperator)
     if operator and any(state.phys_dim(i, which="upper") != state.phys_dim(i, which="lower") for i in range(state.L)):
         raise ValueError("A density MPO requires equal ket and bra dimensions.")
     quantity = "positive real trace" if operator else "positive norm"
-
-    def checked(scale):
-        value = to_float(scale)
-        if not isfinite(value) or value <= 0:
-            raise ValueError(f"The DMT input must have a finite, {quantity}.")
-        return scale
 
     with context:
         state.apply_to_arrays(convert)
@@ -63,6 +55,7 @@ def normalize_dmt_input(state, *, copy=True):
         if not operator:
             environment = environment.reshape(1, 1)
         valid = True
+        divisors = []
         for site in range(state.L):
             tensor = state[site]
             left = tuple(qtn.bonds(state[site - 1], tensor)) if site else ()
@@ -85,17 +78,33 @@ def normalize_dmt_input(state, *, copy=True):
             scale, finite_environment = _safe_scale(environment)
             valid = valid & finite_environment
             environment = _divide_real(environment, scale)
-            divisor = scale if operator else ar.do("sqrt", scale)
-            tensor.modify(data=_divide_real(data, divisor), left_inds=None)
+            divisors.append(scale if operator else ar.do("sqrt", scale))
         final = environment.reshape(-1)[0]
         # A finite trace alone does not detect NaNs on traced-out off-diagonal
         # entries. Combine the native per-core flags in this single readout.
-        real = checked(ar.do("where", valid, final.real, ar.do("zeros_like", final.real)))
-        if operator:
-            tolerance = 64 * state.L * np.finfo(ar.get_dtype_name(sample)).eps
-            imaginary = to_float(final.imag) if ar.get_dtype_name(final).startswith("complex") else 0.
-            if abs(imaginary) > tolerance * to_float(real):
-                raise ValueError("The density MPO input must have a finite, positive real trace.")
-        divisor = real if operator else ar.do("sqrt", real)
-        tensor.modify(data=_divide_real(tensor.data, divisor), left_inds=None)
+        zero = ar.do("zeros_like", final.real)
+        real = ar.do("where", valid & (final.real > 0), final.real, zero)
+        imaginary = final.imag if operator and ar.get_dtype_name(final).startswith("complex") else zero
+        divisors[-1] = divisors[-1] * (real if operator else ar.do("sqrt", real))
+        stacked = ar.do("stack", divisors)
+        minimum = ar.do("min", stacked)
+        real, imaginary, minimum = ar.do("stack", (real, imaginary, minimum)).tolist()
+        if not isfinite(real) or real <= 0.:
+            raise ValueError(f"The DMT input must have a finite, {quantity}.")
+        precision = np.finfo(ar.get_dtype_name(sample))
+        if abs(imaginary) > 64 * state.L * precision.eps * real:
+            raise ValueError("The density MPO input must have a finite, positive real trace.")
+        if minimum < precision.tiny:
+            # A trace environment can be tiny while its core still carries
+            # order-one traceless entries. Spread the scale before dividing
+            # to keep those entries finite. Logs avoid an underflowing product.
+            if minimum <= 0.:
+                raise ValueError("The DMT input normalization scale is unrepresentable.")
+            shared = exp(fsum(log(value) for value in stacked.tolist()) / state.L)
+            if shared < precision.tiny:
+                raise ValueError("The DMT input normalization scale is unrepresentable.")
+            divisors = (shared,) * state.L
+        for site, divisor in enumerate(divisors):
+            tensor = state[site]
+            tensor.modify(data=_divide_real(tensor.data, divisor), left_inds=None)
     return state

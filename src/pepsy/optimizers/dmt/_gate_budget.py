@@ -8,7 +8,7 @@ import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
-from ...fitting._density_objective import _network_layout
+from ...fitting._density_objective import _network_layout, _swap_replica_windows
 from ...operators import FirstDegreeMPO
 from ...operators.circuit_lightcone import CircuitLightCone, _LightConeContractions
 
@@ -43,6 +43,19 @@ def _scalar_networks(state, operators):
     for operator in operators:
         acted = state.gate_with_op_lazy(operator)
         yield acted.make_overlap(state, layer_tags=None)
+
+
+def _uncontracted_patch_replicas(state, patches):
+    # Keep the uncontracted exteriors in the cost graph. Planning must not
+    # execute potentially over-budget contractions to build the environments.
+    ket_tag, bra_tag = qtn.rand_uuid(), qtn.rand_uuid()
+    norm = state.make_norm(mangle_append=True, layer_tags=(ket_tag, bra_tag))
+    return tuple((norm, tuple(state.site_ind(site) for site in patch), bra_tag) for patch in patches)
+
+
+def _scalar_patch_cost(first, second, optimize):
+    pairs = (_swap_replica_windows(a, b) for a, b in zip(first, second, strict=True))
+    return _scalar_cost(((left | right).squeeze() for left, right in pairs), optimize)
 
 
 def _contraction_cost(target, forward, rdm=(0, 0)):
@@ -83,14 +96,16 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits):
     readout = tuple(use for _, use in measured)
     optimize = fitter.contraction_opt
     weighted_global = bool(fitter.global_weight)
-    layered = weighted_global or any(readout) or fitter.initial_guess == "fit"
+    scalar_patches = fitter._use_scalar_rdms(getattr(fitter, "_patch_plan", None) is not None) and bool(patches)
+    layered = scalar_patches or weighted_global or any(readout) or fitter.initial_guess == "fit"
     sample = state.tensors[0].data
     dmrg = isinstance(fitter.solver, str) and fitter.solver.strip().lower() == "dmrg"
     preserve_numpy = dmrg or fitter.fit_init_strategy == "guess-src"
     fit_dtype = fitter._fit_dtype()
     signature = (id(optimize), ar.infer_backend(sample), str(getattr(sample, "device", None)),
                  _network_layout(state), _gate_signature(gates), cap, limits, patches, readout,
-                 tuple(map(_network_layout, operators)), weighted_global, layered, fit_dtype, preserve_numpy)
+                 tuple(map(_network_layout, operators)), weighted_global, layered, scalar_patches,
+                 fit_dtype, preserve_numpy)
     cache = fitter._gate_budget_plans
     if signature in cache:
         cache.move_to_end(signature)
@@ -100,12 +115,12 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits):
                                        dtype=fit_dtype, preserve_numpy=preserve_numpy)
     with ExitStack() as stack:
         stack.enter_context(context)
-        source = _prepare(state, convert)
+        source = fitter._prepare_state(state, convert)
         rdm_source = state
-        if patches and fit_dtype is not None:
+        if patches and not scalar_patches and (fit_dtype is not None or fitter._normalize_input):
             rdm_context, to_rdm = _working_arrays(state, (state,), dtype=fit_dtype, preserve_numpy=True)
             stack.enter_context(rdm_context)
-            rdm_source = _prepare(state, to_rdm)
+            rdm_source = fitter._prepare_state(state, to_rdm)
         measured = tuple(_order_network_cores(_prepare(op, convert, normalize=False), "lrud") for op in operators)
         for op in measured:
             _align_site_tags(op, source.site_tag_id)
@@ -114,6 +129,10 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits):
         contractions = _LightConeContractions(optimize, cache_dir=None)
         # Candidate-only contractions have the same shape for every prefix.
         candidate = _scalar_cost(_scalar_networks(source, measured), optimize)
+        if scalar_patches:
+            candidate_windows = _uncontracted_patch_replicas(source, patches)
+            purity = _scalar_patch_cost(candidate_windows, candidate_windows, optimize)
+            candidate = candidate[0] + purity[0], max(candidate[1], purity[1])
         schedule = []
         start = 0
         while start < len(gates):
@@ -129,7 +148,13 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits):
                 total = _contraction_cost(target_cost, fit_cost)
                 if not _within_budget(total, limits):
                     break
-                if patches:
+                if scalar_patches:
+                    target_windows = _uncontracted_patch_replicas(target, patches)
+                    rdm_cost = _scalar_patch_cost(target_windows, target_windows, optimize)
+                    cross = _scalar_patch_cost(candidate_windows, target_windows, optimize)
+                    fit_cost = fit_cost[0] + cross[0], max(fit_cost[1], cross[1])
+                    total = _contraction_cost(target_cost, fit_cost, rdm_cost)
+                elif patches:
                     cone = CircuitLightCone._from_prepared_gates(source.L, batch, patches, optimize)
                     cone._contractions = contractions
                     total = _contraction_cost(target_cost, fit_cost, cone._plan_mps_contractions(rdm_source))

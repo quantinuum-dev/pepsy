@@ -66,8 +66,6 @@ class DmtOptimizer(_DmtFit):
             if p.L != mapper.shape[0] * mapper.shape[1]:
                 raise ValueError("The patching lattice and state must have the same number of sites.")
             fit_options.update(mapper=mapper, patches=self._patch_plan.patches)
-            if fit_options.get("rdm_loss", "auto") == "auto":
-                fit_options["rdm_loss"] = "scalar"
         self.center_site = _validate_center_site(center_site, p.L)
         rdm_fixed_layout = (kind is qtn.MatrixProductState) if fixed_bond_layout is None else fixed_bond_layout
         super().__init__(chi, contraction_opt=contraction_opt, solver=solver,

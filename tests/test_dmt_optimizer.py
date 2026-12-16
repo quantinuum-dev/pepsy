@@ -65,6 +65,36 @@ def test_exact_gate_cost_budget_only_sizes_the_post_handoff_gates():
     assert tuple(i for batch in info["batches"] for i in batch["gate_indices"]) == (1, 2)
 
 
+def test_exact_gate_cost_budget_accounts_for_scalar_patches():
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    gates = [("H", 0), ("rzz", .22, 0, 3)]
+    options = dict(chi=2, mode="gate-exact", solver="dmrg", n_steps=0, initial_guess="previous",
+                   mps_cumulative_fidelity=None, contraction_opt="greedy",
+                   patching=dict(lattice_shape=(2, 3), region_size=2, patch_shape=(2, 2)))
+    fit = DmtOptimizer(state, gates, **options)
+    limits = dict(gate_batch_size=1, gate_batch_max_log10_flops=20., return_info=True)
+    _, scalar = fit.run(**limits)
+    assert scalar["batches"][0]["fit"]["local_target_source"] == "layered_circuit"
+    _, repeat = fit.run(**limits)
+    assert repeat["gate_batch_plan_reused"]
+
+    fit.rdm_loss = "dense"
+    _, dense = fit.run(**limits)
+    assert dense["batches"][0]["fit"]["local_target_source"] == "circuit_lightcone"
+    assert not dense["gate_batch_plan_reused"]
+    scalar_limit = max(batch["contraction_cost"]["log10_flops"] for batch in scalar["batches"])
+    dense_limit = max(batch["contraction_cost"]["log10_flops"] for batch in dense["batches"])
+    assert dense_limit < scalar_limit
+
+    # A budget that fits a dense readout cannot admit the same scalar schedule.
+    fit.rdm_loss = "auto"
+    before = fit.p
+    with pytest.raises(ValueError, match="exceeds the exact DMT contraction budget"):
+        fit.run(gate_batch_size=1, gate_batch_max_log10_flops=(scalar_limit + dense_limit) / 2)
+    assert fit.p is before
+    assert fit.info is dense
+
+
 @pytest.mark.parametrize("slack", [0., .05])
 @pytest.mark.parametrize("refiner", ["mma", "ccsaq"])
 def test_mpo_nlopt_refines_global_fidelity_within_rdm_bound(slack, refiner):

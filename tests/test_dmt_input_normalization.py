@@ -77,6 +77,33 @@ def test_canceling_extreme_core_gauges_preserve_normalized_input(operator):
 
 
 @pytest.mark.parametrize("operator", [False, True], ids=["mps", "mpo"])
+@pytest.mark.parametrize("scale", [1e-250, 1e250])
+def test_fit_step_normalizes_input_before_conversion_to_complex64(operator, scale):
+    state = (qtn.MPO_product_operator([np.diag([1., 0.])] * 3) if operator else
+             qtn.MPS_computational_state("000", dtype="float64"))
+    opt = DmtOptimizer(state, chi=2, dtype="complex64", solver="dmrg", n_steps=0, contraction_opt="greedy")
+    scaled = state.copy()
+    scaled[0].modify(data=scaled[0].data * scale)
+
+    with np.errstate(over="raise", invalid="raise"):
+        out = opt.fit_step(scaled)
+    assert ar.get_dtype_name(out[0].data) == "complex64"
+    np.testing.assert_allclose(out.to_dense(), state.to_dense(), atol=2e-6)
+
+
+def test_tiny_mpo_trace_does_not_overflow_traceless_bond_channels():
+    left = np.array([[[1e-310, 0.], [0., 0.]], [[0., 1.], [1., 0.]]])
+    right = np.array([[[1., 0.], [0., 0.]], [[0., 0.], [0., 0.]]])
+    state = qtn.MatrixProductOperator([left, right], shape="lrud")
+    with np.errstate(over="raise", invalid="raise"):
+        opt = DmtOptimizer(state, chi=2, contraction_opt="greedy")
+
+    assert opt.p.bond_sizes() == state.bond_sizes()
+    assert all(np.isfinite(tensor.data).all() for tensor in opt.p)
+    np.testing.assert_allclose(opt.to_dense(), np.diag([1., 0., 0., 0.]), atol=3e-12)
+
+
+@pytest.mark.parametrize("operator", [False, True], ids=["mps", "mpo"])
 @pytest.mark.parametrize("route", ["gate-exact", "gate-compressed", "mpo"])
 def test_targets_built_from_normalized_inputs(operator, route, monkeypatch):
     import pepsy.optimizers.dmt._fit as fitting

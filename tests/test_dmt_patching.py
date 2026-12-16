@@ -113,7 +113,7 @@ def test_constructor_rejects_ambiguous_geometry_and_exposes_configuration():
     options = dict(lattice_shape=(2, 3), region_size=2, patch_shape=(2, 2))
     opt = DmtOptimizer(state, chi=2, patching=options, contraction_opt="greedy")
     assert opt.patching_info["patch_count"] == 2
-    assert opt.rdm_loss == "scalar"
+    assert opt.rdm_loss == "auto"
     for extra in ({"patches": ((0,),)}, {"patch_size": 2}, {"lattice": object()}):
         with pytest.raises(ValueError, match="patching replaces"):
             DmtOptimizer(state, chi=2, patching=options, **extra)
@@ -328,6 +328,80 @@ def test_direct_state_patch_compression_without_evolution(density_mpo):
     assert info["density_error"] == pytest.approx(np.mean(errors), abs=2e-12)
     assert info["loss"] == pytest.approx(global_error + np.mean(errors), abs=2e-12)
     np.testing.assert_array_equal(state.to_dense(), source)
+
+
+@pytest.mark.parametrize("density_mpo", [False, True], ids=["mps", "mpo"])
+def test_patched_optimizer_accepts_explicit_rdm_targets(density_mpo):
+    local = np.diag([1., 0.])
+    state = (qtn.MPO_product_operator([local] * 6) if density_mpo else
+             qtn.MPS_computational_state("000000", dtype="complex128"))
+    opt = DmtOptimizer(
+        state, chi=2, solver="dmrg", n_steps=0,
+        patching=dict(lattice_shape=(2, 3), region_size=2, patch_shape=(2, 2)),
+        initial_guess="previous", contraction_opt="greedy",
+    )
+    target = np.diag([0.] * 15 + [1.])
+    result, info = opt.run(rdm_targets={patch: target for patch in opt.patches}, return_info=True)
+    assert result is opt.p
+    assert info["local_target_source"] == "supplied_rdms"
+    assert info["initial_density_error"] == pytest.approx(2.)
+
+
+def test_patched_mps_uses_dense_targets_for_gate_window():
+    pytest.importorskip("jax")
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    opt = DmtOptimizer(
+        state, [("X", 0)], chi=2, n_steps=0, contraction_opt="greedy",
+        patching=dict(lattice_shape=(2, 3), region_size=2, patch_shape=(2, 2)),
+    )
+    result, info = opt.run(gate_window="touching", return_info=True)
+    assert info["gate_window"] == (0, 1)
+    np.testing.assert_allclose(result.to_dense(), qtn.MPS_computational_state("100000").to_dense(), atol=1e-12)
+
+
+def test_patched_mps_uses_dense_targets_for_warmup_sweeps():
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    opt = DmtOptimizer(
+        state, [("X", 0)], chi=2, mode="gate-exact", solver="dmrg", n_steps=0,
+        warmup_sweeps=1, contraction_opt="greedy",
+        patching=dict(lattice_shape=(2, 3), region_size=2, patch_shape=(2, 2)),
+    )
+    _, info = opt.run(gate_batching="whole", return_info=True)
+    assert info["local_target_source"] == "circuit_lightcone"
+    assert info["warmup_density_errors"] == pytest.approx([0., 0.])
+    assert info["fidelity"] == pytest.approx(1.)
+
+
+@pytest.mark.parametrize("density_mpo", [False, True], ids=["mps", "mpo"])
+@pytest.mark.parametrize("rdm_loss", ["auto", "dense"])
+def test_patched_fit_keeps_exact_gate_targets_with_a_separate_global_reference(density_mpo, rdm_loss):
+    state = (qtn.MPO_product_operator([np.diag([1., 0.])] * 6) if density_mpo else
+             qtn.MPS_computational_state("000000", dtype="complex128"))
+    gates = [(np.array([[0., 1.], [1., 0.]]), (0,))]
+    observable = qtn.MPO_product_operator([np.diag([1., -1.])] + [np.eye(2)] * 5)
+    opt = DmtOptimizer(
+        state, gates, chi=2, solver="dmrg", n_steps=0,
+        patching=dict(lattice_shape=(2, 3), region_size=2, patch_shape=(2, 2)),
+        initial_guess="previous", mps_cumulative_fidelity=None, contraction_opt="greedy",
+        rdm_loss=rdm_loss, observables=((observable, .7), (observable, .3, 0.)),
+    )
+    _, info = opt.run(gate_batching="whole", reference_rdms=False, global_target=state, return_info=True)
+
+    source = qtn.MPS_computational_state("000000").to_dense().ravel()
+    target = _evolve_dense_qubits(source, gates, state.L)
+    errors = [np.linalg.norm(_dense_qubit_rdm(source, patch, 6) - _dense_qubit_rdm(target, patch, 6)) ** 2
+              for patch in opt.patches]
+    assert info["local_target_source"] == ("layered_circuit" if rdm_loss == "auto" else "circuit_lightcone")
+    assert info["global_target_source"] == "supplied_reference"
+    if density_mpo:
+        assert info["initial_hilbert_schmidt_error"] == pytest.approx(0.)
+    else:
+        assert info["initial_fidelity"] == pytest.approx(1.)
+    assert info["initial_density_error"] == pytest.approx(np.mean(errors), abs=2e-12)
+    op = observable.to_dense()
+    before = np.vdot(source, op @ source)
+    after = np.vdot(target, op @ target)
+    assert info["initial_observable_error"] == pytest.approx(.7 * abs(before - after)**2 + .3 * abs(before)**2)
 
 
 @pytest.mark.parametrize("density_mpo", [False, True], ids=["mps", "mpo"])

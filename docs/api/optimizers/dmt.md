@@ -66,11 +66,17 @@ $$
 Use `global_weight` and `density_weight` for $\lambda_g$ and $\lambda_P$.
 For a pure MPS, $\widehat\rho=|x\rangle\langle x|/\langle x|x\rangle$
 and the global term is the existing normalized infidelity. Candidate
-normalization remains inside the loss. The default `rdm_loss="auto"` becomes
-`"scalar"` for patching: target and candidate patch overlaps stay as closed
-networks, including exact MPS gate batches. No dense patch RDM is needed for
-the ordinary weighted fit. Explicit `"dense"`, hard-bound residual checks,
-and optional reference-accuracy diagnostics retain their existing readouts.
+normalization remains inside the loss. The default `rdm_loss="auto"` uses
+closed scalar contractions for the ordinary weighted fit, including exact MPS
+gate batches. It uses dense RDMs for supplied `rdm_targets`, gate windows, and
+warm-up sweeps. Explicit `rdm_loss="scalar"` requires full-chain tensor-network
+targets and zero warm-up sweeps. Hard-bound residual checks and optional
+reference-accuracy diagnostics can still read RDMs when needed.
+
+In a whole-block gate fit with `reference_rdms=False`, the evolved circuit
+supplies the local patches and automatic observable references. A separate
+`global_target` supplies global agreement. Explicit observable references
+retain their supplied values.
 
 | `patching` key | Meaning |
 | --- | --- |
@@ -168,10 +174,12 @@ psi, info = opt.run(
 After the fidelity handoff, the planner grows each chronological prefix
 while its estimated log₁₀ FLOPs stay below the limit and peak live tensor
 bytes stay within the limit. It counts exact patch targets, layered global
-targets, and one forward global evaluation. Solver iterations and allocator
-memory have separate costs. An explicit `gate_batch_size` caps the prefix
-length. If a single gate exceeds the budget, the run raises before applying
-that gate.
+targets, and one forward global evaluation. For scalar patch losses it
+estimates target and candidate patch purities and their cross contractions
+using full replica networks before reuse of traced exteriors. Hard-bound
+residuals, solver iterations, and allocator memory have separate costs.
+An explicit `gate_batch_size` caps the prefix length. If a single gate exceeds
+the budget, the run raises before applying that gate.
 
 Planning uses the optimizer's contraction search. The default runs 256
 parallel Cotengra trials and reuses its stored paths. Matching gate schedules
@@ -197,8 +205,10 @@ The optimizer retains normalized target readouts for general nonunitary
 evolution MPOs and compressed references. The varying candidate is normalized
 inside every loss evaluation. Input normalization rescales chain cores without
 QR/SVD, bond truncation or dense state/RDM construction; it preserves the
-backend and device. Zero-norm MPS inputs and unresolved, nonpositive or complex
-density-MPO traces raise before fitting.
+backend and device. It runs before conversion to the requested fitting dtype.
+When a tiny trace factor would overflow a single MPO core, normalization
+distributes the scale across the chain. Zero-norm MPS inputs and unresolved,
+nonpositive or complex density-MPO traces raise before fitting.
 
 After the handoff, full-chain fits start and end in mixed canonical form.
 Normalization lives on the center tensor. An MPS uses unit norm and a density

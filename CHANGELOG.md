@@ -13,10 +13,13 @@ patch versions remain compatible.
   Scaled native chain contractions avoid extreme-amplitude overflow without
   changing bond ranks or caller tensors. Candidate normalization stays inside
   the loss; general nonunitary MPO targets retain normalized readouts.
+  Normalize before converting to fit precision and redistribute very small
+  trace factors to keep MPO cores finite.
 
 - **Exact DMT gate budgets:** size post-handoff MPS batches with
   `gate_batch_max_log10_flops` and `gate_batch_max_peak_bytes`. Reuse the
   schedule for matching fixed layouts and report the estimated cost of each fit.
+  Scalar patch fits plan replica contractions and cache their own schedules.
 
 - **DMT interval replay:** opt in with `MpoOptimizer.run(dmt_update="interval")`
   to compress the affected span of supported distant diagonal gates on NumPy
@@ -29,6 +32,10 @@ patch versions remain compatible.
   gate targets without dense RDMs. Reports expose coverage counts, and the
   protected initializer keeps the original small-region constraints.
   Direct MPS compression through `fit_step(state)` also uses scalar targets.
+  Scalar MPS fits keep exact circuit patches with a separate global reference.
+  Automatic loss selection supports explicit RDM targets, gate windows, and
+  warm-up sweeps. Whole-block circuit fits keep automatic observable targets
+  tied to the evolution when supplied a separate global reference.
   Squeeze unit axes before closed contractions to support long product states.
 
 - **DMT throughput:** reuse fixed observable weights with
