@@ -13,7 +13,9 @@ _RDM_RESIDUAL_BLOCK_ELEMENTS = 4096
 
 def _window_environments(network, patches, optimize):
     if not patches:
-        return {}, {}, network.contract(all, optimize=optimize).real
+        # Product-state layers can leave hundreds of size-one ports. Remove
+        # them before planning so harmless unit axes cannot hit backend ndim limits.
+        return {}, {}, network.squeeze().contract(all, optimize=optimize).real
     left = network.compute_left_environments(optimize=optimize) if network.L > 1 else {}
     # Quimb's right sweep does not forward the optimizer on every bond.
     # Stop once the right environment of the earliest patch end is ready.
@@ -172,7 +174,7 @@ def _swap_replica_windows(first, second):
 def _replica_trace(first, second, optimize):
     """Trace the product of two patches by swapping their bra connections."""
     a, b = _swap_replica_windows(first, second)
-    return (a | b).contract(all, optimize=optimize).real
+    return (a | b).squeeze().contract(all, optimize=optimize).real
 
 
 def _replica_traces(pairs, optimize, plans):
@@ -189,7 +191,9 @@ def _replica_traces(pairs, optimize, plans):
     groups = {}
     for index, (first, second) in enumerate(pairs):
         a, b = _swap_replica_windows(first, second)
-        tensors = (*a.tensors, *b.tensors)
+        # Squeeze only the closed evaluation network. Open replica windows
+        # also feed DMRG gradients, whose active-core axes must stay intact.
+        tensors = (a | b).squeeze().tensors
         labels = {}
         inputs = tuple(tuple(labels.setdefault(ix, len(labels)) for ix in t.inds) for t in tensors)
         shapes = tuple(t.shape for t in tensors)
@@ -210,7 +214,7 @@ def _replica_traces(pairs, optimize, plans):
             chunk = group[start:start + limit]
             if len(chunk) == 1:
                 index, a, b, _ = chunk[0]
-                values[index] = (a | b).contract(all, optimize=optimize).real
+                values[index] = (a | b).squeeze().contract(all, optimize=optimize).real
                 continue
             arrays = tuple(row[3] for row in chunk)
             results = _map_replica_expression(tree, arrays, backend)
@@ -355,7 +359,7 @@ def _trace_normalized_overlap(ket, bra, ket_trace, bra_trace, optimize):
     for layer, trace in ((ket_layer, ket_trace), (bra_layer, bra_trace)):
         tensor = layer.tensors[0]
         tensor.modify(data=tensor.data / trace)
-    return network.contract(all, optimize=optimize).real
+    return network.squeeze().contract(all, optimize=optimize).real
 
 
 def _network_layout(network):
@@ -576,7 +580,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
                 error = 1 - _square_norm(amplitude)
                 return distance, ar.do("clip", error, 0., None, like=error)
             return distance, distance
-        overlap = target.make_overlap(candidate, layer_tags=None).contract(all, optimize=optimize)
+        overlap = target.make_overlap(candidate, layer_tags=None).squeeze().contract(all, optimize=optimize)
         # Take the ratio before squaring. Both norms and the overlap can be
         # finite even when the squared overlap or product of norms overflows.
         amplitude = overlap / (ar.do("sqrt", norm) * ar.do("sqrt", target_norm))

@@ -33,6 +33,12 @@ class DmtOptimizer(_DmtFit):
     canonical center independently of the solver. MPS fits default to a
     fixed bond profile. Density MPOs can opt in. Use
     ``compress_mpo_variational`` for a one-off constrained density MPO fit.
+
+    ``patching`` groups connected physical regions into larger local sliding
+    patches for either representation. Supply a mapping with ``region_size``,
+    ``patch_shape`` (or ``patch_shapes``), and optional ``stride``, ``selection``
+    and ``max_patches``. Geometry comes from ``mapper`` or ``lattice_shape``
+    in the mapping. ``patching_info`` reports the checked cover and term counts.
     """
 
     _center_on_last_gate = False
@@ -40,7 +46,7 @@ class DmtOptimizer(_DmtFit):
 
     def __init__(self, p, gates=None, chi=None, mode="gate-compressed", contraction_opt=None, *,
                  to_backend=None, mps_cumulative_fidelity=1., solver="scipy", fixed_bond_layout=None,
-                 center_site=None, **fit_options):
+                 center_site=None, patching=None, **fit_options):
         if chi is None:
             if not is_strict_integer(gates):
                 raise TypeError("Use DmtOptimizer(p, gates, chi) or DmtOptimizer(p, chi) for an empty queue.")
@@ -49,6 +55,18 @@ class DmtOptimizer(_DmtFit):
             raise TypeError("to_backend must be callable or None.")
         kind = qtn.MatrixProductOperator if isinstance(p, qtn.MatrixProductOperator) else qtn.MatrixProductState
         _validate_network(p, kind)
+        self._patch_plan = None
+        if patching is not None:
+            from ._patching import _make_patch_plan
+
+            if any(fit_options.get(name) is not None for name in ("patches", "lattice")) or "patch_size" in fit_options:
+                raise ValueError("patching replaces patches, lattice, and patch_size; use patching region_size.")
+            mapper, self._patch_plan = _make_patch_plan(patching, fit_options.get("mapper"))
+            if p.L != mapper.shape[0] * mapper.shape[1]:
+                raise ValueError("The patching lattice and state must have the same number of sites.")
+            fit_options.update(mapper=mapper, patches=self._patch_plan.patches)
+            if fit_options.get("rdm_loss", "auto") == "auto":
+                fit_options["rdm_loss"] = "scalar"
         self.center_site = _validate_center_site(center_site, p.L)
         rdm_fixed_layout = (kind is qtn.MatrixProductState) if fixed_bond_layout is None else fixed_bond_layout
         super().__init__(chi, contraction_opt=contraction_opt, solver=solver,
@@ -69,6 +87,11 @@ class DmtOptimizer(_DmtFit):
     def chi(self):
         """The bond cap of the fitted state."""
         return self.max_bond
+
+    @property
+    def patching_info(self):
+        """Configured local cover and term counts, independent of the target state."""
+        return None if self._patch_plan is None else self._patch_plan.report()
 
     @staticmethod
     def supported_modes():
@@ -285,6 +308,8 @@ class DmtOptimizer(_DmtFit):
                 global_target=global_target, rdm_targets=rdm_targets,
                 center_site=self.center_site if center_site is None else center_site, return_info=True, **fit_options,
             )
+        if self._patch_plan is not None:
+            info["patching"] = self.patching_info
         self.p, self.info, self.mode = result, info, mode
         self.mps_cumulative_fidelity = info.get("mps_cumulative_fidelity")
         return (result, info) if return_info else result

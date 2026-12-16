@@ -16,6 +16,15 @@ patch versions remain compatible.
   to compress the affected span of supported distant diagonal gates on NumPy
   and Torch, including replay with protected regions and observable MPOs.
 
+- **DMT patching:** `DmtOptimizer(..., patching={...})` fits larger local
+  sliding patches covering every requested connected ℓ-site support for
+  density MPOs and pure MPSs. Configure shapes, stride, greedy selection and
+  a term-count limit; invalid covers raise. Scalar losses include exact MPS
+  gate targets without dense RDMs. Reports expose coverage counts, and the
+  protected initializer keeps the original small-region constraints.
+  Direct MPS compression through `fit_step(state)` also uses scalar targets.
+  Squeeze unit axes before closed contractions to support long product states.
+
 - **DMT throughput:** reuse fixed observable weights with
   `pepsy.operators.prepare_dmt_observables`; keep bounded compiled variants
   and correctly invalidated workspace environments. Ordinary inputs still

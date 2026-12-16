@@ -27,6 +27,87 @@ use `density_tolerance_mode="per_patch"` with a positive `density_tolerance`
 for individual hard bounds. For exact protected-SVD constraints after each
 gate, use [MpoOptimizer DMT replay](mpo.md#dmt-gate-stream-replay).
 
+## DMT patching
+
+Group every connected ℓ-site support into larger overlapping **local** patches
+with `patching`. This works on both a pure MPS and a density MPO:
+
+```python
+from pepsy.optimizers import DmtOptimizer
+from pepsy.tensors import OneDMap
+
+opt = DmtOptimizer(
+    state, gates, chi=32, mode="gate-exact", mapper=OneDMap(8, 8),
+    patching={"region_size": 4, "patch_shape": (4, 4), "stride": (1, 1)},
+    initial_guess="previous", mps_cumulative_fidelity=None,
+)
+print(opt.patching_info)  # 801 required supports, 25 fitting patches
+state, info = opt.run(gate_batch_size=1, return_info=True)
+```
+
+Here `state` is an open-chain MPS or density MPO in the mapper's site order;
+`gates` is its unitary gate stream. Without `mapper`, supply
+`"lattice_shape": (8, 8)` in `patching` to use the default snake map.
+An evolution MPO also works through `opt.run(mpo=W)`.
+For direct compression without evolution, use
+`compressed, info = opt.fit_step(state, return_info=True)`; this fits the
+supplied MPS or density MPO without updating `opt.p`.
+
+For normalized target density $\rho$ and candidate density $\widehat\rho$,
+the weighted density-MPO objective is
+
+$$
+\mathcal L={\color{blue}\lambda_g\|\rho-\widehat\rho\|_F^2}
++{\color{purple}\frac{\lambda_P}{|\mathcal P|}\sum_{P\in\mathcal P}
+\|\rho_P-\widehat\rho_P\|_F^2},
+\qquad \widehat\rho=\frac{X}{\operatorname{Tr}X}.
+$$
+
+Use `global_weight` and `density_weight` for $\lambda_g$ and $\lambda_P$.
+For a pure MPS, $\widehat\rho=|x\rangle\langle x|/\langle x|x\rangle$
+and the global term is the existing normalized infidelity. Candidate
+normalization remains inside the loss. The default `rdm_loss="auto"` becomes
+`"scalar"` for patching: target and candidate patch overlaps stay as closed
+networks, including exact MPS gate batches. No dense patch RDM is needed for
+the ordinary weighted fit. Explicit `"dense"`, hard-bound residual checks,
+and optional reference-accuracy diagnostics retain their existing readouts.
+
+| `patching` key | Meaning |
+| --- | --- |
+| `region_size` | Required connected support size ℓ; default 3 |
+| `patch_shape` | One rectangle `(h, w)`; default `(min(ell, lx), min(ell, ly))` |
+| `patch_shapes` | Multiple candidate shapes, e.g. `((3, 4), (4, 3))`; alternative to `patch_shape` |
+| `stride` | Two positive sliding steps; default `(1, 1)` |
+| `selection` | `"all"` retains every candidate; `"greedy"` selects a deterministic support cover |
+| `max_patches` | Positive limit on selected terms; raises if exceeded, without dropping supports |
+| `periodic` | Wrap physical lattice edges and patch coordinates; default `False` |
+| `max_clusters` | Connected-support enumeration budget; default 100000 |
+
+Open boundaries include a final edge-aligned window if the stride does not
+land on it. Coverage is checked against every connected ℓ-site support,
+including bent shapes and periodic seams. An uncovered support raises.
+Greedy selection minimizes neither the global cover size nor contraction
+cost; a budget failure does not prove that no smaller cover exists.
+Whole-lattice patches are rejected because they duplicate global loss.
+Use explicit `patches` if that objective is intended.
+
+`patching` replaces `patches`, `patch_size`, and `lattice`; mixing them raises.
+`opt.patches` contains the selected storage-index supports. `patching_info`
+and `info["patching"]` report configured geometry, candidate/selected counts,
+and the required-region count. Batched fits also carry their own reports.
+Geometry is built once per optimizer and reused with fresh target states.
+Startup fidelity-gated replay is unchanged; the example disables it to fit
+patches immediately after each gate.
+
+Matching each selected patch exactly matches its contained local RDMs.
+Finite penalties also score larger correlations and change the objective
+relative to fitting every small support separately. Larger patches do not
+add replica layers; cost still depends on ranks, chain spans, contractions
+and reuse. Benchmark time and original-support errors rather than term count
+alone. With `initial_guess="dmt"`, exact initialization protects the original
+ℓ-site supports (plus explicit refinement supports), not the enlarged fitting
+patches. Later hard bounds, if requested, apply to the fitting patches.
+
 ## Gate streams and batching
 
 Pass `(matrix, sites)` pairs, symbolic entries such as `("H", 0)`, or a

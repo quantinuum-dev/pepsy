@@ -1057,9 +1057,10 @@ class _DmtFit:
         dmrg = isinstance(solver, str) and solver.strip().lower() == "dmrg"
         scalar_eligible = not (self.warmup_sweeps or rdm_targets is not None)
         shared_reference = reference_rdms or (gates is None and global_target is not None)
+        patch_plan = getattr(self, "_patch_plan", None)
         scalar_target = mpo is not None or shared_reference or (
             density_mpo and (gates is None or gate_window is None and self.rdm_loss == "scalar")
-        )
+        ) or (patch_plan is not None and gate_window is None)
         scalar_rdms = self.rdm_loss == "scalar" or (
             self.rdm_loss == "auto" and scalar_eligible and scalar_target
         )
@@ -1068,7 +1069,9 @@ class _DmtFit:
                 raise ValueError("rdm_loss='scalar' requires warmup_sweeps=0 and tensor-network targets.")
             if not scalar_target:
                 raise ValueError("rdm_loss='scalar' requires an evolution MPO or a shared MPS reference.")
-        scalar_circuit = density_mpo and gates is not None and scalar_rdms and not reference_rdms
+        scalar_circuit = gates is not None and scalar_rdms and not reference_rdms and (
+            density_mpo or patch_plan is not None
+        )
         dmrg_tolerances = None
         if dmrg:
             options = _with_fit_tolerances(self.solver_options)
@@ -1301,7 +1304,11 @@ class _DmtFit:
                         mode=reference_mode, return_info=False,
                     )
             seed_target = target if protected_seed and (step is not None or layered_gates) else None
-            replica_target = target if scalar_rdms and target_patches and (step is not None or density_mpo) else None
+            # Direct patched MPS compression uses the input state itself as
+            # the fixed replica target, even without a gate or evolution MPO.
+            replica_target = target if scalar_rdms and target_patches and (
+                step is not None or density_mpo or scalar_circuit or patch_plan is not None
+            ) else None
             replica_target_name = "evolution MPO local target" if step is not None else "scalar patch target"
             if rdm_targets is not None:
                 rdm_targets = _prepare_rdm_targets(
@@ -1357,7 +1364,11 @@ class _DmtFit:
 
                 # Keep the original paper policy for default chain triples.
                 regions = None
-                if self.patches is not None or self.lattice is not None or self.patch_size != 3 or refine_patches:
+                if patch_plan is not None:
+                    # Enlarged fitting patches are finite penalties, not extra
+                    # exact SVD constraints with a potentially much larger rank.
+                    regions = complete_dmt_regions(source.L, (), required=patch_plan.required + refine_patches)
+                elif self.patches is not None or self.lattice is not None or self.patch_size != 3 or refine_patches:
                     regions = complete_dmt_regions(source.L, (), required=patches + refine_patches) or None
                 guess, seed_report = _dmt_density_guess(
                     target if seed_target is None else seed_target,
@@ -1417,6 +1428,8 @@ class _DmtFit:
             info["reference_accuracy"]["check_max_bond"] = reference_check_max_bond
         if mps_cumulative_fidelity is not None:
             info.update(mps_replay=mps_replay, mps_cumulative_fidelity=None)
+        if getattr(self, "_patch_plan", None) is not None:
+            info["patching"] = self._patch_plan.report()
         return (result, info) if return_info else result
 
     def _try_mps_mpo(self, source, step, target, center, cumulative, local_floor, cumulative_floor):
