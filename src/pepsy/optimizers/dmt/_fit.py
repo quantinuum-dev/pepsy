@@ -601,6 +601,15 @@ class _DmtFit:
     _read_mps_densities = staticmethod(_norm_and_densities)
     _center_on_last_gate = True
     _center_density_mpo = False
+    _normalize_input = False
+
+    def _prepare_state(self, state, convert):
+        prepared = _prepare(state, convert)
+        if self._normalize_input:
+            from ._normalization import normalize_dmt_input
+
+            prepared = normalize_dmt_input(prepared, copy=False)
+        return prepared
 
     def __init__(
         self, max_bond, *, patches=None, patch_size=3, density_weight=1.0,
@@ -820,7 +829,7 @@ class _DmtFit:
         restore = None
         with ExitStack() as stack:
             stack.enter_context(context)
-            state = _prepare(state, convert)
+            state = self._prepare_state(state, convert)
             hamiltonian = _prepare(hamiltonian, convert, normalize=False)
             _align_site_tags(hamiltonian, state.site_tag_id)
             # MPO application reuses the state's physical names for its outputs.
@@ -1186,12 +1195,12 @@ class _DmtFit:
                 if distinct_patches:
                     cone = CircuitLightCone._from_prepared_gates(state.L, gates, distinct_patches, self.contraction_opt)
                     fit_dtype = self._fit_dtype()
-                    if fit_dtype is None:
+                    if fit_dtype is None and not self._normalize_input:
                         rdm_targets = cone(state)
                     else:
                         context, convert = _working_arrays(state, (state,), preserve_numpy=True, dtype=fit_dtype)
                         with context:
-                            rdm_targets = cone(_prepare(state, convert))
+                            rdm_targets = cone(self._prepare_state(state, convert))
                 else:
                     rdm_targets = {}
             if gate_window is not None:
@@ -1238,7 +1247,7 @@ class _DmtFit:
                                            preserve_numpy=numpy_seed or dmrg, dtype=self._fit_dtype())
         _ensure_dense_backend_dispatch(input_backend)
         with context:
-            source = _prepare(state, convert)
+            source = self._prepare_state(state, convert)
             prepared = tuple(_prepare(op, convert, normalize=i < len(steps)) for i, op in enumerate(operators))
             if self.fixed_bond_layout:
                 prepared = tuple(_order_network_cores(op, "lrud") for op in prepared)
@@ -1589,7 +1598,7 @@ class _DmtFit:
                                            preserve_numpy=True, dtype=self._fit_dtype())
         result, replay_center = state, None
         with context:
-            source = _prepare(state, convert)
+            source = self._prepare_state(state, convert)
             options = dict(max_bond=self.max_bond, mode="dmrg", min_local_fidelity=local_floor,
                            max_batch_infidelity=budget, starting_fidelity=cumulative,
                            min_cumulative_fidelity=cumulative_floor)
@@ -1768,7 +1777,7 @@ class _DmtFit:
             context, convert = _working_arrays(result, (result,), complex_required=complex_gates,
                                                preserve_numpy=True, dtype=self._fit_dtype())
             with context:
-                source = _prepare(result, convert)
+                source = self._prepare_state(result, convert)
                 remaining = (scheduled[i] for i in range(offset, len(scheduled)))
                 options = dict(max_bond=cap, mode=reference_mode, min_local_fidelity=min_local_fidelity,
                                max_batch_infidelity=max_batch_infidelity)
@@ -1812,7 +1821,7 @@ class _DmtFit:
             solver=solver, options=_with_fit_tolerances(self.solver_options), n_steps=self.n_steps,
         )
         with context:
-            seed = _prepare(state, convert)
+            seed = self._prepare_state(state, convert)
             source = seed
             backend = ar.infer_backend(seed.tensors[0].data)
             _ensure_dense_backend_dispatch(backend)
@@ -1892,7 +1901,7 @@ class _DmtFit:
         context, convert = _working_arrays(state, networks, complex_required=complex_gates or density_mpo,
                                            preserve_numpy=True, dtype=self._fit_dtype())
         with context:
-            source = _prepare(state, convert)
+            source = self._prepare_state(state, convert)
             if mpo is not None:
                 mpo = _prepare(mpo, convert)
                 _align_site_tags(mpo, source.site_tag_id)

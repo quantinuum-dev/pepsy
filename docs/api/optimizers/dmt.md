@@ -182,6 +182,24 @@ it uses a budget.
 
 ## Canonical RDM updates
 
+`DmtOptimizer` normalizes its owned input copy at construction and normalizes
+working inputs before target construction. The caller's tensors are retained:
+
+$$
+{\color{blue}\rho_{\rm in}\leftarrow\rho_{\rm in}/\operatorname{Tr}\rho_{\rm in}},
+\qquad
+{\color{purple}|\psi_{\rm in}\rangle\leftarrow
+|\psi_{\rm in}\rangle/\sqrt{\langle\psi_{\rm in}|\psi_{\rm in}\rangle}}.
+$$
+
+Unitary gates preserve the target's trace or norm up to numerical roundoff.
+The optimizer retains normalized target readouts for general nonunitary
+evolution MPOs and compressed references. The varying candidate is normalized
+inside every loss evaluation. Input normalization rescales chain cores without
+QR/SVD, bond truncation or dense state/RDM construction; it preserves the
+backend and device. Zero-norm MPS inputs and unresolved, nonpositive or complex
+density-MPO traces raise before fitting.
+
 After the handoff, full-chain fits start and end in mixed canonical form.
 Normalization lives on the center tensor. An MPS uses unit norm and a density
 MPO uses unit trace. The center defaults to `L // 2`. Set

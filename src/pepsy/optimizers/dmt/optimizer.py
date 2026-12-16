@@ -43,6 +43,7 @@ class DmtOptimizer(_DmtFit):
 
     _center_on_last_gate = False
     _center_density_mpo = True
+    _normalize_input = True
 
     def __init__(self, p, gates=None, chi=None, mode="gate-compressed", contraction_opt=None, *,
                  to_backend=None, mps_cumulative_fidelity=1., solver="scipy", fixed_bond_layout=None,
@@ -74,7 +75,9 @@ class DmtOptimizer(_DmtFit):
         # Enable the fixed layout by default for fitting while retaining the
         # smaller ranks of the accepted startup replay until the handoff.
         self._fixed_replay_layout = bool(fixed_bond_layout)
-        self.p = p.copy()
+        from ._normalization import normalize_dmt_input
+
+        self.p = normalize_dmt_input(p)
         self.info = None
         self.mps_cumulative_fidelity, _, _ = _mps_replay_thresholds(
             mps_cumulative_fidelity, _MPS_FIDELITY_FLOOR, _MPS_FIDELITY_FLOOR,

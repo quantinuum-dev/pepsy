@@ -8,6 +8,12 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **DMT input normalization:** normalize owned MPS inputs to unit norm and
+  density MPO inputs to unit trace before constructing evolution targets.
+  Scaled native chain contractions avoid extreme-amplitude overflow without
+  changing bond ranks or caller tensors. Candidate normalization stays inside
+  the loss; general nonunitary MPO targets retain normalized readouts.
+
 - **Exact DMT gate budgets:** size post-handoff MPS batches with
   `gate_batch_max_log10_flops` and `gate_batch_max_peak_bytes`. Reuse the
   schedule for matching fixed layouts and report the estimated cost of each fit.
