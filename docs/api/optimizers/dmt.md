@@ -211,10 +211,11 @@ distributes the scale across the chain. Zero-norm MPS inputs and unresolved,
 nonpositive or complex density-MPO traces raise before fitting.
 State references supplied through `global_target` use the same preparation.
 
-For an evolution MPO, positive core scales that would risk overflow or
-underflow are removed before dtype conversion. This preserves the normalized
-action for general nonunitary MPOs. Observable MPOs retain their physical
-scales in the loss.
+For an evolution MPO, the optimizer checks the combined core magnitudes
+before dtype conversion. It removes positive scales when their products
+could overflow or underflow, including intermediate products with
+compensating gauges. This preserves the normalized action for general
+nonunitary MPOs. Observable MPOs retain their physical scales in the loss.
 
 After the handoff, full-chain fits start and end in mixed canonical form.
 Normalization lives on the center tensor. An MPS uses unit norm and a density

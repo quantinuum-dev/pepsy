@@ -136,6 +136,38 @@ def test_fit_normalizes_references_and_rescales_evolution_before_downcast(operat
 
 
 @pytest.mark.parametrize("operator", [False, True], ids=["mps", "mpo"])
+@pytest.mark.parametrize("scales", [(1e6,) * 8, (1e-6,) * 8, (1e6,) * 4 + (1e-6,) * 4],
+                         ids=["large-product", "small-product", "canceling-gauges"])
+def test_evolution_rescales_accumulated_mpo_core_factors(operator, scales):
+    if operator:
+        zero, one = np.diag([1., 0.]), np.diag([0., 1.])
+        state = qtn.MPO_product_operator([zero] * 8)
+        target = qtn.MPO_product_operator([zero] * 7 + [one])
+    else:
+        state = qtn.MPS_computational_state("00000000", dtype="float64")
+        target = qtn.MPS_computational_state("00000001", dtype="float64")
+    gates = [np.eye(2)] * 7 + [np.array([[0., 2.], [1., 0.]])]
+    step = qtn.MPO_product_operator([scale * gate for scale, gate in zip(scales, gates, strict=True)])
+    opt = DmtOptimizer(state, chi=2, dtype="complex64", solver="dmrg", n_steps=0,
+                       contraction_opt="greedy", mps_cumulative_fidelity=None, patches=((0,), (7,)))
+
+    with np.errstate(over="raise", invalid="raise"):
+        result, info = opt.run(mpo=step, return_info=True)
+    np.testing.assert_allclose(result.to_dense(), target.to_dense(), atol=2e-6)
+    assert info["loss"] == pytest.approx(0., abs=2e-6)
+
+
+def test_evolution_scale_estimate_uses_complex_moduli_for_unitary_phases():
+    from pepsy.optimizers.dmt._normalization import rescale_dmt_evolution
+
+    phase = np.exp(.25j * np.pi)
+    mpo = qtn.MPO_product_operator([phase * np.eye(2)] * 80)
+    prepared = rescale_dmt_evolution(mpo, "complex64")
+    for source, scaled in zip(mpo.tensors, prepared.tensors, strict=True):
+        np.testing.assert_allclose(scaled.data, source.data, atol=1e-15, rtol=0.)
+
+
+@pytest.mark.parametrize("operator", [False, True], ids=["mps", "mpo"])
 @pytest.mark.parametrize("route", ["gate-exact", "gate-compressed", "mpo"])
 def test_targets_built_from_normalized_inputs(operator, route, monkeypatch):
     import pepsy.optimizers.dmt._fit as fitting

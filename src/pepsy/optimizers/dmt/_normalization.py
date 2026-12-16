@@ -38,19 +38,36 @@ def rescale_dmt_evolution(mpo, dtype):
     mpo.exponent = 0.
     context, convert = _working_arrays(mpo, (mpo,), preserve_numpy=True)
 
-    def rescale(array):
-        array = convert(array)
-        scale, _ = _safe_scale(array)
-        precision = np.finfo(dtype or ar.get_dtype_name(array))
-        # A density overlap can contain four copies of an evolution core.
-        # Keep the gauge of ordinary steps and rescale before those products
-        # approach the fit precision's limits.
-        unsafe = (scale < precision.tiny ** .25) | (scale > precision.max ** .25)
-        divisor = ar.do("where", unsafe, scale, ar.do("ones_like", scale))
-        return _divide_real(array, divisor)
-
     with context:
-        mpo.apply_to_arrays(rescale)
+        mpo.apply_to_arrays(convert)
+        tensors = mpo.tensors
+        native_dtype = ar.get_dtype_name(tensors[0].data)
+        complex_cores = native_dtype.startswith("complex")
+        components, valid = zip(*(_safe_scale(tensor.data) for tensor in tensors))
+        scales = ar.do("stack", components)
+        log_magnitudes = ar.do("log", scales)
+        if complex_cores:
+            # Measure the modulus after component scaling so neither large
+            # complex entries nor long chains of unit phases trigger spurious
+            # overflow from the scale check itself.
+            magnitudes = ar.do("stack", tuple(
+                ar.do("max", ar.do("abs", _divide_real(tensor.data, scale)))
+                for tensor, scale in zip(tensors, components, strict=True)
+            ))
+            relative_scales = ar.do("where", ar.do("stack", valid), magnitudes, ar.do("ones_like", scales))
+            log_magnitudes = log_magnitudes + ar.do("log", relative_scales)
+        # Contractions can combine several cores before their compensating
+        # factors, and a density overlap can contain four copies of the MPO.
+        precision = np.finfo(dtype or native_dtype)
+        unsafe = ar.do("sum", ar.do("abs", log_magnitudes)) > -.25 * log(precision.tiny)
+        divisors = ar.do("where", unsafe, scales, ar.do("ones_like", scales))
+        if complex_cores:
+            relative_divisors = ar.do("where", unsafe, relative_scales, ar.do("ones_like", scales))
+        for i, tensor in enumerate(tensors):
+            array = _divide_real(tensor.data, divisors[i])
+            if complex_cores:
+                array = array / relative_divisors[i]
+            tensor.modify(data=array)
     return mpo
 
 
