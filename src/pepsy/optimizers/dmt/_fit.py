@@ -614,6 +614,18 @@ class _DmtFit:
         prepared.apply_to_arrays(convert)
         return prepared
 
+    def _prepare_evolution_mpo(self, mpo, convert):
+        if not self._normalize_input:
+            return _prepare(mpo, convert)
+
+        from ._normalization import rescale_dmt_evolution
+
+        # An evolution MPO can be nonunitary or traceless. Its positive
+        # overall scale cancels when the fit reads the evolved state.
+        prepared = rescale_dmt_evolution(mpo, self._fit_dtype())
+        prepared.apply_to_arrays(convert)
+        return prepared
+
     def __init__(
         self, max_bond, *, patches=None, patch_size=3, density_weight=1.0,
         observables=(), fit_sweeps=2, n_steps=None, solver="scipy",
@@ -1255,7 +1267,8 @@ class _DmtFit:
         _ensure_dense_backend_dispatch(input_backend)
         with context:
             source = self._prepare_state(state, convert)
-            prepared = tuple(_prepare(op, convert, normalize=i < len(steps)) for i, op in enumerate(operators))
+            prepared = tuple(self._prepare_evolution_mpo(op, convert) if i < len(steps)
+                             else _prepare(op, convert, normalize=False) for i, op in enumerate(operators))
             if self.fixed_bond_layout:
                 prepared = tuple(_order_network_cores(op, "lrud") for op in prepared)
             source_indices = set(source.outer_inds())
@@ -1352,7 +1365,7 @@ class _DmtFit:
                             target, measured, normalization, self.contraction_opt,
                             references=expectation_references,
                         )
-                reference = _prepare(global_target, convert)
+                reference = self._prepare_state(global_target, convert)
                 _align_site_tags(reference, source.site_tag_id)
                 if self.fixed_bond_layout:
                     reference, _ = _set_fixed_bonds(reference, reference_max_bond or reference.max_bond() or 1)
@@ -1373,7 +1386,7 @@ class _DmtFit:
                     if self.initial_guess is None:
                         guess = reference.copy()
             if comparison is not None:
-                comparison = _prepare(comparison, convert)
+                comparison = self._prepare_state(comparison, convert)
                 _align_site_tags(comparison, source.site_tag_id)
                 if density_mpo:
                     comparison, _, _, _ = _operator_vectors(comparison, None, (), dimensions, convert)
@@ -1913,7 +1926,7 @@ class _DmtFit:
         with context:
             source = self._prepare_state(state, convert)
             if mpo is not None:
-                mpo = _prepare(mpo, convert)
+                mpo = self._prepare_evolution_mpo(mpo, convert)
                 _align_site_tags(mpo, source.site_tag_id)
                 _rename_colliding_bonds(mpo, set(source.outer_inds()))
                 if adjoint:

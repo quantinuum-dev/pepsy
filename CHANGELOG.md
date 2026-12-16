@@ -15,6 +15,8 @@ patch versions remain compatible.
   the loss; general nonunitary MPO targets retain normalized readouts.
   Normalize before converting to fit precision and redistribute very small
   trace factors to keep MPO cores finite.
+  Supplied references and evolution MPOs with extreme core scales are
+  prepared before conversion to the fit dtype.
 
 - **Exact DMT gate budgets:** size post-handoff MPS batches with
   `gate_batch_max_log10_flops` and `gate_batch_max_peak_bytes`. Reuse the

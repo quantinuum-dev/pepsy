@@ -30,6 +30,30 @@ def _safe_scale(array):
     return ar.do("where", valid, scale, ar.do("ones_like", scale)), valid
 
 
+def rescale_dmt_evolution(mpo, dtype):
+    """Remove unsafe positive core scales from a normalized MPO action."""
+    from ._fit import _working_arrays
+
+    mpo = mpo.copy()
+    mpo.exponent = 0.
+    context, convert = _working_arrays(mpo, (mpo,), preserve_numpy=True)
+
+    def rescale(array):
+        array = convert(array)
+        scale, _ = _safe_scale(array)
+        precision = np.finfo(dtype or ar.get_dtype_name(array))
+        # A density overlap can contain four copies of an evolution core.
+        # Keep the gauge of ordinary steps and rescale before those products
+        # approach the fit precision's limits.
+        unsafe = (scale < precision.tiny ** .25) | (scale > precision.max ** .25)
+        divisor = ar.do("where", unsafe, scale, ar.do("ones_like", scale))
+        return _divide_real(array, divisor)
+
+    with context:
+        mpo.apply_to_arrays(rescale)
+    return mpo
+
+
 def normalize_dmt_input(state):
     """Return a trace-one MPO or unit-norm MPS without changing its ranks.
 

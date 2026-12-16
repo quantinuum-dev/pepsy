@@ -104,6 +104,38 @@ def test_tiny_mpo_trace_does_not_overflow_traceless_bond_channels():
 
 
 @pytest.mark.parametrize("operator", [False, True], ids=["mps", "mpo"])
+@pytest.mark.parametrize("scale", [1e-250, 1e250])
+@pytest.mark.parametrize(("route", "reference_cap"), [("global_target", None), ("mpo", None), ("mpo", 2)])
+def test_fit_normalizes_references_and_rescales_evolution_before_downcast(operator, scale, route, reference_cap):
+    if operator:
+        zero, one = np.diag([1., 0.]), np.diag([0., 1.])
+        state = qtn.MPO_product_operator([zero] * 3)
+        target = qtn.MPO_product_operator([zero, one, zero])
+    else:
+        state = qtn.MPS_computational_state("000", dtype="float64")
+        target = qtn.MPS_computational_state("010", dtype="float64")
+    identity = np.eye(2)
+    # A traceless, nonunitary MPO is valid for evolution, and its scale
+    # cancels in the normalized target.
+    step = qtn.MPO_product_operator([identity, np.array([[0., 2.], [1., 0.]]), identity])
+    operand = (target if route == "global_target" else step).copy()
+    operand[1].modify(data=operand[1].data * scale)
+    operand.exponent = 400.
+    saved = operand[1].data.copy()
+    observable = 3. * qtn.MPO_product_operator([identity, np.diag([1., -1.]), identity])
+    opt = DmtOptimizer(state, chi=2, dtype="complex64", solver="dmrg", n_steps=0,
+                       contraction_opt="greedy", mps_cumulative_fidelity=None,
+                       observables=((observable, 1., -3.),))
+    with np.errstate(over="raise", invalid="raise"):
+        result, info = opt.run(**{route: operand}, reference_max_bond=reference_cap, return_info=True)
+
+    np.testing.assert_allclose(result.to_dense(), target.to_dense(), atol=2e-6)
+    assert info["loss"] == pytest.approx(0., abs=2e-6)
+    np.testing.assert_array_equal(operand[1].data, saved)
+    assert operand.exponent == 400.
+
+
+@pytest.mark.parametrize("operator", [False, True], ids=["mps", "mpo"])
 @pytest.mark.parametrize("route", ["gate-exact", "gate-compressed", "mpo"])
 def test_targets_built_from_normalized_inputs(operator, route, monkeypatch):
     import pepsy.optimizers.dmt._fit as fitting
