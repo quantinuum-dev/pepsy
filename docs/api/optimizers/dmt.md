@@ -170,7 +170,9 @@ state and queue intact. An adjoint plan reports the original gate indices
 in reverse application order.
 
 ```python
-plan = opt.plan_gate_batches(gate_batch_size=10, gate_batch_max_peak_bytes=128 * 2**20)
+plan = opt.plan_gate_batches(
+    gate_batch_size=10, gate_batch_max_log10_flops=8.5, gate_batch_max_log2_peak_bytes=27,
+)
 for batch in plan["batches"]:
     cost = batch["contraction_cost"]
     print(batch["gate_indices"], cost["log10_flops"], cost["log2_peak_memory_bytes"])
@@ -185,22 +187,22 @@ the plan estimates the fixed batches directly.
 With a FLOP or memory limit, the planner searches prefixes that fit the limits.
 Use `gate_batch_max_log2_peak_bytes` to give the planning memory limit as
 a base-2 logarithm of bytes.
-Set `contraction_opt="auto-hq"` at construction to use the preset for both
+Set `contraction_opt="auto-hq"` at construction to use the high-quality profile for both
 planning and fitting, or supply a reusable Cotengra optimizer with a disk
 cache. Each call uses the contraction optimizer configured on `opt`.
 
 ```python
 psi, info = opt.run(
     gate_batch_max_log10_flops=8.5,
-    gate_batch_max_peak_bytes=8 * 2**20,
+    gate_batch_max_log2_peak_bytes=23,
     mps_min_cumulative_fidelity=0.998,
     return_info=True,
 )
 ```
 
 After the fidelity handoff, the planner grows each chronological prefix
-while its estimated log₁₀ FLOPs stay below the limit and peak live tensor
-bytes stay within the limit. It counts exact patch targets, layered global
+while its estimated log₁₀ FLOPs and log₂ peak live tensor bytes stay within
+their limits. It counts exact patch targets, layered global
 targets, and one forward global evaluation. For scalar patch losses it
 estimates target and candidate patch purities and their cross contractions
 using full replica networks before reuse of traced exteriors. Hard-bound
@@ -254,10 +256,11 @@ For `plan_step`, the default `cost_scope="gates"` counts the exact layered
 overlap and the capped candidate norm. The candidate norm uses a fixed
 left-to-right chain contraction. This scope uses the unitary invariance of
 the target norm. Layered contractions use the configured optimizer. By default,
-DMT uses Cotengra's CMA-ES search with a 256-trial cap and an on-disk path cache.
-The explicit setting `contraction_opt="cmaes"` selects the same default.
-`contraction_opt="auto-hq"` selects Cotengra's alternate preset, which
-reuses hyper-optimization results in memory by default. Use
+DMT uses Cotengra's CMA-ES search with 256 trials and an on-disk path cache.
+Set `contraction_opt="optuna"` to use Optuna with its own cache. Install
+`optuna` to select that backend. `contraction_opt="auto-hq"` uses
+Cotengra's in-memory high-quality optimizer. These options use trial
+counts to terminate search. Use
 `cost_scope="fit"` to include the configured RDM target preparation,
 scalar RDM loss contractions, and observable contractions. The report
 separates `overlap_flops`, `candidate_norm_flops`, `rdm_target_flops`, and
@@ -273,33 +276,34 @@ For a CMA-ES preflight without a disk cache, pass this optimizer as
 from cotengra import ReusableHyperOptimizer
 
 contraction_opt = ReusableHyperOptimizer(
-    progbar=False, minimize="combo-64", max_time="rate:7e8",
+    progbar=False, minimize="combo-64", max_time=None,
     max_repeats=256, parallel="auto", optlib="cmaes",
     directory=None, hash_method="b", overwrite=False, on_trial_error="ignore",
     slicing_opts=None, reconf_opts=None, slicing_reconf_opts=None,
 )
 ```
 
-The `rate` setting stops each path search when elapsed search time exceeds
-the best trial's raw Cotengra FLOPs divided by the rate. The combo score
-weights tensor writes alongside work. Pepsy checks the selected tree against
-the requested limits using Cotengra's real or complex FLOP convention and
-its peak live tensor elements multiplied by the array item size.
+The combo score weights tensor writes alongside work. Pepsy checks the
+selected tree using Cotengra's real or complex FLOP convention and its
+peak live tensor elements multiplied by the array item size.
 [Cotengra optimizer configuration](https://cotengra.readthedocs.io/en/main/advanced.html)
 
 When a Cotengra hyper-optimizer's overlap path exceeds either batch limit,
-Pepsy can retry that overlap with a feasibility-first CMA-ES objective.
-The retry charges the other estimated contractions against the batch FLOP
-budget and uses the same peak byte cap. Among affordable trials it selects
-the lowest combo-64 score. It runs serially for up to `budget_path_trials`
-(32 by default) and checks a 0.25-second cutoff after each trial. An affordable
-configured path takes the ordinary route. Set `budget_path_trials=0`
-to use only the configured optimizer.
+Pepsy runs independent searches focused on FLOPs and peak live tensor
+size. Both prioritize paths that meet the remaining batch FLOP allowance
+and peak tensor limit. Pepsy compares the two winners using the same
+feasibility checks and the combo-64 score. The searches split
+`budget_path_trials` (256 by default) and run without a time cutoff.
+`budget_path_optlib` can select `"cmaes"` or `"optuna"` for custom
+Cotengra optimizers. With the built-in options, the retry normally uses
+the same search library. Set `budget_path_trials=0` to use the configured
+optimizer alone.
 
-Fast batching uses one wider-prefix retry at each boundary. A blocked
-single gate gets up to one second, with the same trial cap. The planner
-also checks a two-gate prefix before failing at that boundary. Exact
-partition search can retry every estimated batch.
+Each retry uses the full estimated work for the batch, including the
+configured RDM work in fit scope. The shared candidate and RDM estimates
+can exhaust the budget before an overlap search. A blocked single gate
+prompts a check of wider prefixes within the batch cap because their
+contraction costs can be lower.
 
 The batch's `overlap_path_search` records retry counts, elapsed time,
 cache hits, and whether a trial qualified. A failure reports the same
@@ -350,6 +354,11 @@ paths, as well as the physical-to-chain layout. Lower-level calls can
 pass a batch's `overlap_contraction` to an exact whole-block `fit_step`.
 Fits record `reused_planned_overlap_path`. Sliced trees stay in the
 contraction optimizer's path cache.
+
+The plan records the effective fit precision, including promotion by
+observable MPOs with `dtype=None`. Density-MPO replay uses the fixed
+chain contraction for the squared norm of the Hermitian-coordinate
+candidate.
 
 For repeated JAX-backed SciPy fits, `run_plan` retains enough layout-cache
 entries for the batch schedule. Each batch gets the current MPS and

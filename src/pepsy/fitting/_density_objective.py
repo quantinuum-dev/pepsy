@@ -42,9 +42,16 @@ def _chain_norm_path(length):
     return tuple(path)
 
 
-def _chain_norm_network(state):
+def _has_chain_norm(state):
+    return isinstance(state, qtn.MatrixProductState) and not state.cyclic and state.num_tensors == state.L
+
+
+def _chain_norm_network(state, *, scale=None):
     """Build an open MPS norm with its fixed left-to-right path."""
     norm, ket, bra = state.make_norm(layer_tags=None, return_all=True)
+    if scale is not None:
+        for tensor in (ket[0], bra[0]):
+            tensor.modify(data=tensor.data / scale)
     ordered = qtn.TensorNetwork(tuple(t for i in range(state.L) for t in (ket[i], bra[i])))
     ordered.exponent = norm.exponent
     return ordered.squeeze(), _chain_norm_path(state.L)
@@ -52,8 +59,7 @@ def _chain_norm_network(state):
 
 def _norm_and_densities(state, patches, optimize):
     """Contract normalized RDMs while keeping the state layers separate."""
-    if (not patches and isinstance(state, qtn.MatrixProductState)
-            and not state.cyclic and state.num_tensors == state.L):
+    if not patches and _has_chain_norm(state):
         network, path = _chain_norm_network(state)
         return network.contract(all, optimize=path).real, ()
     bra_tag = qtn.rand_uuid()
@@ -401,6 +407,9 @@ def _patch_residual_squared(first, second, optimize):
 def _trace_normalized_overlap(ket, bra, ket_trace, bra_trace, optimize):
     # Applying the scales to the copied layers keeps their raw second
     # moments from overflowing or underflowing before normalization.
+    if ket is bra and ket_trace is bra_trace and _has_chain_norm(ket):
+        network, path = _chain_norm_network(ket, scale=ket_trace)
+        return network.contract(all, optimize=path).real
     network, ket_layer, bra_layer = ket.make_overlap(bra, layer_tags=None, return_all=True)
     for layer, trace in ((ket_layer, ket_trace), (bra_layer, bra_trace)):
         tensor = layer.tensors[0]

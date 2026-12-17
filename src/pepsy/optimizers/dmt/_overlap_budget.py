@@ -1,6 +1,6 @@
-"""Bounded CMA-ES retries for exact layered DMT overlaps."""
+"""Cotengra path searches for exact layered DMT overlaps."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite, log10, log2
 from time import perf_counter
 
@@ -12,18 +12,15 @@ from ...fitting._density_objective import _contraction_layout
 from ...tensors.contractions import _resolve_optlib
 
 
-_RETRY_SECONDS = 0.25
-_SINGLE_GATE_RETRY_SECONDS = 1.0
-
-
 @dataclass(frozen=True)
 class _OverlapObjective:
-    """Rank affordable trees first, using combo-64 within that group."""
+    """Rank affordable trees first, then optimize one tree cost."""
 
     fixed_flops: int
     limits: tuple
     flop_factor: int
     itemsize: int
+    metric: str = "combo"
 
     def fits(self, flops, peak):
         log_flops, peak_bytes = self.limits
@@ -41,21 +38,19 @@ class _OverlapObjective:
     def __call__(self, trial):
         tree = trial["tree"]
         trial.update(tree.contract_stats())
-        combo = log2(1 + trial["flops"] + 64 * trial["write"])
-        rank = combo / (1 + combo)
         peak = tree.peak_size()
+        cost = {"flops": trial["flops"], "peak": peak, "combo": trial["flops"] + 64 * trial["write"]}[self.metric]
+        score = log2(1 + cost)
+        rank = score / (1 + score)
         if self.fits(trial["flops"], peak):
             return rank
         return 2 + self.overrun(trial["flops"], peak) + 0.001 * rank
 
 
-def _search_overlap_tree(network, objective, max_trials, max_seconds):
-    # The rate cutoff can expire before the first result on a cold worker.
-    # Allow several cheap trials within a fixed time and avoid worker startup.
-    optlib = _resolve_optlib("cmaes")
+def _search_overlap_tree(network, objective, max_trials, optlib):
     search = ctg.HyperOptimizer(
         minimize=objective, optlib=optlib, max_repeats=max_trials,
-        max_time=max_seconds, parallel=False, progbar=False, on_trial_error="ignore",
+        max_time=None, parallel=False, progbar=False, on_trial_error="ignore",
         simulated_annealing_opts=None, slicing_opts=None, reconf_opts=None, slicing_reconf_opts=None,
     )
     started = perf_counter()
@@ -65,23 +60,28 @@ def _search_overlap_tree(network, objective, max_trials, max_seconds):
         if exc.args != ("tree",) or any(isfinite(score) for score in search.scores):
             raise
         tree = None
-    report = dict(trials=len(search.scores), valid_trials=sum(map(isfinite, search.scores)),
-                  max_trials=max_trials, max_seconds=max_seconds, seconds=perf_counter() - started,
-                  optimizer=optlib)
+    report = dict(objective=objective.metric, trials=len(search.scores),
+                  valid_trials=sum(map(isfinite, search.scores)), seconds=perf_counter() - started)
+    if tree is not None:
+        flops, peak = tree.total_flops(), tree.peak_size()
+        work = objective.fixed_flops + objective.flop_factor * flops
+        report.update(feasible=objective.fits(flops, peak),
+                      log10_batch_flops=log10(work) if work else float("-inf"),
+                      log2_overlap_peak_bytes=log2(peak * objective.itemsize))
     return tree, report
 
 
 def _can_retry_overlap(optimize, max_trials):
-    return (max_trials > 0 and isinstance(optimize, (ctg.HyperOptimizer, ctg.ReusableHyperOptimizer))
+    return (max_trials > 0 and isinstance(optimize, (ctg.HyperOptimizer, ctg.ReusableHyperOptimizer,
+                                                    ctg.AutoHQOptimizer))
             and not getattr(optimize, "cache_only", False))
 
 
-def _retry_overlap_tree(network, initial, fixed_flops, limits, max_trials, cache, *, single_gate):
+def _retry_overlap_tree(network, initial, fixed_flops, limits, max_trials, cache, *, optlib):
     """Repair an over-budget path, retaining the closest trial for diagnostics."""
     dtype = np.dtype(ar.get_dtype_name(network.tensors[0].data))
     objective = _OverlapObjective(fixed_flops, limits, 4 if dtype.kind == "c" else 2, dtype.itemsize)
-    max_seconds = _SINGLE_GATE_RETRY_SECONDS if single_gate else _RETRY_SECONDS
-    key = (_contraction_layout(network), objective, max_trials, max_seconds)
+    key = (_contraction_layout(network), objective, max_trials, optlib)
     if key in cache:
         cache.move_to_end(key)
         path, report = cache[key]
@@ -95,7 +95,20 @@ def _retry_overlap_tree(network, initial, fixed_flops, limits, max_trials, cache
             report = dict(trials=0, valid_trials=0, max_trials=max_trials, seconds=0.,
                           reason="unsliced overlap inputs exceed the peak byte limit", input_bytes=input_bytes)
         else:
-            tree, report = _search_overlap_tree(network, objective, max_trials, max_seconds)
+            library = _resolve_optlib(optlib)
+            trees, attempts = [], []
+            # Use independent search histories for work and peak live tensor size.
+            for metric, count in (("flops", (max_trials + 1) // 2), ("peak", max_trials // 2)):
+                if count:
+                    tree, attempt = _search_overlap_tree(network, replace(objective, metric=metric), count, library)
+                    if tree is not None:
+                        trees.append(tree)
+                    attempts.append(attempt)
+            tree = min(trees, key=lambda candidate: objective({"tree": candidate}), default=None)
+            report = dict(trials=sum(attempt["trials"] for attempt in attempts),
+                          valid_trials=sum(attempt["valid_trials"] for attempt in attempts),
+                          seconds=sum(attempt["seconds"] for attempt in attempts), max_trials=max_trials,
+                          optimizer=library, objectives=tuple(attempts))
         path = None if tree is None else tree.get_path()
         report = dict(report, cached=False)
         cache[key] = path, report

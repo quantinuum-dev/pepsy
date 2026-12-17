@@ -57,12 +57,13 @@ patch versions remain compatible.
   The planner now uses a fixed open-chain norm contraction, retains all
   automatic order trials on warm repeats, and offers an exact partition
   search for short streams. Replaying a newly saved plan checks the
-  inferred state precision when the fit uses the input dtype.
+  fit precision inferred from the state and observable MPOs.
   An infeasible search reports both requested limits and the blocking
   contraction estimate.
-  An over-budget layered overlap can retry with a bounded,
-  feasibility-first CMA-ES search. The plan saves the selected path
-  and reports retry effort.
+  Over-budget overlaps can retry with independent FLOP and peak-tensor
+  searches using CMA-ES or Optuna. Path search uses trial counts and
+  saves the selected overlap path. Replay uses the planned norm path
+  for the density-MPO candidate and accepts a log2 peak tensor limit.
 
 - **DMT interval replay:** opt in with `MpoOptimizer.run(dmt_update="interval")`
   to compress the affected span of supported distant diagonal gates on NumPy

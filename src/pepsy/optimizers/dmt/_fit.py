@@ -5,12 +5,13 @@ from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache, partial
 from itertools import accumulate
-from math import isfinite, prod, sqrt
+from math import exp2, isfinite, log2, prod, sqrt
 from os import environ
 from pathlib import Path
 from time import perf_counter
 
 import autoray as ar
+import cotengra as ctg
 import numpy as np
 import quimb.tensor as qtn
 from quimb.utils import tree_map
@@ -65,6 +66,28 @@ def _nonnegative(value, name):
     if not isfinite(value) or value < 0:
         raise ValueError(f"{name} must be finite and nonnegative.")
     return value
+
+
+def _gate_peak_limit(peak_bytes, log2_peak_bytes):
+    if log2_peak_bytes is not None:
+        if peak_bytes is not None:
+            raise ValueError("Supply the peak limit in bytes or log2 bytes.")
+        log2_peak = _nonnegative(log2_peak_bytes, "gate_batch_max_log2_peak_bytes")
+        try:
+            limit = exp2(log2_peak)
+        except OverflowError as exc:
+            raise ValueError("gate_batch_max_log2_peak_bytes is too large.") from exc
+        peak_bytes = int(limit)
+        # A limit copied from the log2 report should include the original byte count.
+        if limit != peak_bytes and log2(peak_bytes + 1) == log2_peak:
+            peak_bytes += 1
+        elif log2(peak_bytes) > log2_peak:
+            peak_bytes -= 1
+    if peak_bytes is not None:
+        peak_bytes = normalize_integer(peak_bytes, name="gate_batch_max_peak_bytes")
+        if peak_bytes < 1:
+            raise ValueError("gate_batch_max_peak_bytes must be positive.")
+    return peak_bytes
 
 
 def _validate_center_site(site, length):
@@ -232,6 +255,12 @@ def _jax_precision(dtype):
         yield
 
 
+def _working_dtype(arrays, dtype, *, complex_required):
+    dtype = (np.result_type(*(ar.get_dtype_name(array) for array in arrays), np.float32)
+             if dtype is None else np.dtype(dtype))
+    return np.result_type(dtype, np.complex64) if complex_required else dtype
+
+
 def _working_arrays(state, networks, *, complex_required=False, preserve_numpy=False, dtype=None):
     sample = state.tensors[0].data
     backend = ar.infer_backend(sample)
@@ -240,12 +269,7 @@ def _working_arrays(state, networks, *, complex_required=False, preserve_numpy=F
         ar.infer_backend(array) not in {"numpy", backend} for array in arrays
     ):
         raise TypeError("DMT fitting requires dense NumPy, JAX, Torch or CuPy networks on a common backend.")
-    if dtype is None:
-        dtype = np.result_type(*(ar.get_dtype_name(array) for array in arrays), np.float32)
-    else:
-        dtype = np.dtype(dtype)
-    if complex_required:
-        dtype = np.result_type(dtype, np.complex64)
+    dtype = _working_dtype(arrays, dtype, complex_required=complex_required)
     if backend == "numpy" and preserve_numpy:
         return nullcontext(), lambda array: np.asarray(array, dtype=dtype)
     if backend == "cupy":
@@ -660,7 +684,8 @@ class _DmtFit:
         refine_solver="auto", refine_objective="auto", refine_solver_options=None,
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
         fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True, rdm_loss="auto", dtype="auto",
-        fixed_bond_layout=False, dmt_seed_options=None, layout_cache_size=4, budget_path_trials=32,
+        fixed_bond_layout=False, dmt_seed_options=None, layout_cache_size=4, budget_path_trials=256,
+        budget_path_optlib=None,
     ):
         if rdm_loss not in ("auto", "dense", "scalar"):
             raise ValueError("rdm_loss must be 'auto', 'dense', or 'scalar'.")
@@ -783,15 +808,20 @@ class _DmtFit:
         if n_steps is None:
             n_steps = 500 if _uses_lbfgs(solver, self.solver_options) else 100
         self.n_steps = n_steps
-        if contraction_opt is None or isinstance(contraction_opt, str) and contraction_opt == "cmaes":
+        optlib = "optuna" if isinstance(contraction_opt, str) and contraction_opt == "optuna" else "cmaes"
+        if contraction_opt is None or isinstance(contraction_opt, str) and contraction_opt in {"cmaes", "optuna"}:
             cache_root = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").expanduser()
             # Keep full-budget paths in a cache separate from the earlier rate-limited search.
+            cache_profile = "parallel-256" if optlib == "cmaes" else "optuna-parallel-256"
             contraction_opt = build_optimizer(
-                directory=str(cache_root / "pepsy" / "cotengra" / "density-fit" / "parallel-256"),
+                directory=str(cache_root / "pepsy" / "cotengra" / "density-fit" / cache_profile),
+                optlib=optlib,
                 parallel=True,
                 max_repeats=256,
                 max_time=None,
             )
+        elif isinstance(contraction_opt, str) and contraction_opt == "auto-hq":
+            contraction_opt = ctg.AutoHQOptimizer(max_time=None)
         self.contraction_opt = contraction_opt
         self.layout_cache_size = normalize_integer(layout_cache_size, name="layout_cache_size")
         if self.layout_cache_size < 1:
@@ -799,6 +829,9 @@ class _DmtFit:
         self.budget_path_trials = normalize_integer(budget_path_trials, name="budget_path_trials")
         if self.budget_path_trials < 0:
             raise ValueError("budget_path_trials must be nonnegative.")
+        if budget_path_optlib not in {None, "cmaes", "optuna"}:
+            raise ValueError("budget_path_optlib must be 'cmaes' or 'optuna'.")
+        self.budget_path_optlib = optlib if budget_path_optlib is None else budget_path_optlib
         # Keep JIT functions alive for the layouts revisited during replay.
         self._target_layouts = OrderedDict()
         self._loss_layouts = OrderedDict()
@@ -810,6 +843,21 @@ class _DmtFit:
         if self.dtype == "auto":
             return "complex128" if _uses_lbfgs(self.solver, self.solver_options) else None
         return self.dtype
+
+    def _expectation_inputs(self):
+        observables = tuple(term for term in _observable_terms(self.observables) if term[1])
+        constraints = self.expectation_constraints
+        operators = tuple(
+            op.to_mpo() if isinstance(op, FirstDegreeMPO) else op
+            for op in (*(term[0] for term in observables), *(op for op, _, _ in constraints))
+        )
+        references = (tuple(term[2] if len(term) == 3 else None for term in observables)
+                      + tuple(reference for _, reference, _ in constraints))
+        return observables, operators, references
+
+    def _gate_fit_dtype(self, state, operators):
+        arrays = (tensor.data for network in (state, *operators) for tensor in network)
+        return _working_dtype(arrays, self._fit_dtype(), complex_required=True).name
 
     def _use_scalar_rdms(self, tensor_target, *, supplied_rdms=False):
         # Warm-up sweeps and supplied RDMs use the dense matrix interface.
@@ -922,7 +970,7 @@ class _DmtFit:
             return_info=False, rdm_targets=None, global_target=None, gate_window=None,
             reference_rdms=None, reference_mode=None, reference_check_max_bond=None,
             gate_mode=None, gate_batching="auto", gate_batch_size=None, min_local_fidelity=None,
-            gate_batch_max_log10_flops=None, gate_batch_max_peak_bytes=None,
+            gate_batch_max_log10_flops=None, gate_batch_max_peak_bytes=None, gate_batch_max_log2_peak_bytes=None,
             max_batch_infidelity=None, gate_order=None, center_site=None, mps_cumulative_fidelity=None,
             mps_min_local_fidelity=0.9999, mps_min_cumulative_fidelity=0.9995, overlap_contraction=None):
         """Fit a post-step state or externally computed RDMs.
@@ -943,7 +991,7 @@ class _DmtFit:
         selects the default fidelity-based replay policy.
 
         On a fixed-layout MPS, set ``gate_batch_max_log10_flops`` or
-        ``gate_batch_max_peak_bytes`` to size exact gate batches by the
+        ``gate_batch_max_log2_peak_bytes`` to size exact gate batches by the
         planned target contractions and one forward global evaluation.
         An explicit ``gate_batch_size`` also caps the number of gates.
 
@@ -1019,18 +1067,15 @@ class _DmtFit:
             raise ValueError("overlap_contraction requires a full-chain gate-exact whole-batch fit.")
         batch_exact = exact_gates and gate_batching == "auto" and rdm_targets is None and gate_window is None
         limits = None
-        if gate_batch_max_log10_flops is not None or gate_batch_max_peak_bytes is not None:
+        if (gate_batch_max_log10_flops is not None or gate_batch_max_peak_bytes is not None
+                or gate_batch_max_log2_peak_bytes is not None):
             if not batch_exact or not self.fixed_bond_layout:
                 raise ValueError("A gate contraction budget requires a fixed-layout MPS or MPO with automatic "
                                  "gate-exact batching and automatic targets.")
             if gate_batch_max_log10_flops is not None:
                 gate_batch_max_log10_flops = _nonnegative(gate_batch_max_log10_flops, "gate_batch_max_log10_flops")
-            if gate_batch_max_peak_bytes is not None:
-                gate_batch_max_peak_bytes = normalize_integer(gate_batch_max_peak_bytes,
-                                                             name="gate_batch_max_peak_bytes")
-                if gate_batch_max_peak_bytes < 1:
-                    raise ValueError("gate_batch_max_peak_bytes must be positive.")
-            limits = gate_batch_max_log10_flops, gate_batch_max_peak_bytes
+            limits = gate_batch_max_log10_flops, _gate_peak_limit(gate_batch_max_peak_bytes,
+                                                                gate_batch_max_log2_peak_bytes)
         if gate_batch_size is not None:
             if not batch_exact:
                 raise ValueError("gate_batch_size requires gate_mode='gate-exact', gate_batching='auto', "
@@ -1162,19 +1207,12 @@ class _DmtFit:
         if global_target is not None:
             _validate_network(global_target, qtn.MatrixProductOperator if density_mpo else qtn.MatrixProductState,
                               dimensions)
-        observables = tuple(term for term in _observable_terms(self.observables) if term[1])
+        observables, operators, expectation_references = self._expectation_inputs()
         constraints = self.expectation_constraints
-        expectation_references = (
-            tuple(term[2] if len(term) == 3 else None for term in observables)
-            + tuple(reference for _, reference, _ in constraints)
-        )
         if dmrg and (constraints or self.local_slack is not None or self.density_tolerance is not None):
             raise ValueError("solver='dmrg' supports weighted losses without hard constraints.")
-        steps = () if mpo is None else (mpo,)
-        operators = tuple(
-            op.to_mpo() if isinstance(op, FirstDegreeMPO) else op
-            for op in (*steps, *(term[0] for term in observables), *(op for op, _, _ in constraints))
-        )
+        steps = () if mpo is None else (mpo.to_mpo() if isinstance(mpo, FirstDegreeMPO) else mpo,)
+        operators = steps + operators
         for op in operators:
             _validate_network(op, qtn.MatrixProductOperator, dimensions)
         if self.lattice is not None and len(self.lattice.sites) != state.L:

@@ -1,7 +1,7 @@
 """Shape-based budgets for exact MPS gate batches."""
 
 from contextlib import ExitStack
-from functools import lru_cache, partial
+from functools import lru_cache
 from hashlib import blake2b
 from itertools import chain, groupby
 from math import log10, log2, prod
@@ -18,7 +18,6 @@ from ...fitting._density_objective import (
     _select_identity_coordinates,
     _swap_replica_windows,
 )
-from ...operators import FirstDegreeMPO
 from ...operators.circuit_lightcone import (
     CircuitLightCone,
     _backward_support_cones,
@@ -125,7 +124,7 @@ def select_gate_batch_order(fitter, state, gates, cap, limits, *, gate_order, co
         for site in patch:
             masks[site] |= 1 << i
     masks = tuple(masks)
-    estimates, seen, orders_by_name, failure = [], set(), {}, None
+    estimates, seen, orders_by_name = [], set(), {}
     for name in orders:
         order = (tuple(range(len(gates))) if name == "input" else
                  _compiled_gate_order(supports, diagonal, name, coords, shape, fitter._gate_periodic, masks))
@@ -135,7 +134,6 @@ def select_gate_batch_order(fitter, state, gates, cap, limits, *, gate_order, co
         orders_by_name[name] = order
 
     def attempt(name, order, *, screening=False, preferred_widths=None):
-        nonlocal failure
         ordered = tuple(gates[i] for i in order)
         stage = "screening" if screening else "configured"
         try:
@@ -145,8 +143,6 @@ def select_gate_batch_order(fitter, state, gates, cap, limits, *, gate_order, co
                 batch_search=batch_search,
             )
         except _DmtContractionBudgetError as exc:
-            if not screening and failure is None:
-                failure = _DmtContractionBudgetError(f"{exc} The tested gate order was {name!r}.")
             estimates.append(dict(gate_order=name, stage=stage, feasible=False, diagnostic=str(exc)))
             return None
         sizes = tuple(stop - start for start, stop, _ in schedule)
@@ -190,7 +186,9 @@ def select_gate_batch_order(fitter, state, gates, cap, limits, *, gate_order, co
         configured = [attempt(name, order) for name, order in orders_by_name.items()]
         best = min((item for item in configured if item is not None), default=None)
         if best is None:
-            raise failure
+            diagnostics = (f"{item['diagnostic']} The tested gate order was {item['gate_order']!r}."
+                           for item in estimates if item["stage"] == "configured")
+            raise _DmtContractionBudgetError(" ".join(diagnostics))
     _, selected, order, schedule, reused = best
     return selected, order, schedule, reused, tuple(estimates)
 
@@ -275,8 +273,8 @@ def _optimal_batch_schedule(estimate, length, cap, limits):
 
 
 def _budget_summary(cost):
-    summary = (f"{cost['flops']:,} FLOPs (log10 {cost['log10_flops']:.3f}), "
-               f"{cost['peak_memory_bytes']:,} peak bytes (log2 {cost['log2_peak_memory_bytes']:.3f})")
+    summary = (f"log10 FLOPs {cost['log10_flops']:.3f}, "
+               f"log2 peak tensor bytes {cost['log2_peak_memory_bytes']:.3f}")
     searches = cost.get("overlap_path_search", ())
     for search in searches:
         if search["reason"] is not None:
@@ -288,13 +286,18 @@ def _budget_summary(cost):
             outcome = "found a feasible path" if search["feasible"] else "found no feasible path"
             summary += (f". Budget-aware {search['optimizer']} overlap retry evaluated {count} trials "
                         f"({valid} valid) {source} and {outcome}")
+            for trial in search.get("objectives", ()):
+                if trial["valid_trials"]:
+                    summary += (f". The {trial['objective']} search reached batch log10 FLOPs "
+                                f"{trial['log10_batch_flops']:.3f} and overlap log2 peak tensor bytes "
+                                f"{trial['log2_overlap_peak_bytes']:.3f}")
     return summary
 
 
 def _batch_budget_error(chi, limits, search, detail):
     log_flops, peak_bytes = limits
     flop_limit = "unbounded" if log_flops is None else f"<= {log_flops:g}"
-    peak_limit = "unbounded" if peak_bytes is None else f"<= {log2(peak_bytes):g} ({peak_bytes:,} B)"
+    peak_limit = "unbounded" if peak_bytes is None else f"<= {log2(peak_bytes):g}"
     return _DmtContractionBudgetError(
         f"The {search} search found no feasible DMT gate batching at chi={chi} "
         f"for log10 FLOPs {flop_limit} and log2 peak tensor bytes {peak_limit}. {detail}"
@@ -385,7 +388,6 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
         _align_site_tags,
         _gate_replica_targets,
         _layered_gate_target,
-        _observable_terms,
         _order_network_cores,
         _prepare,
         _rename_colliding_bonds,
@@ -393,18 +395,16 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
         _working_arrays,
     )
 
-    patches, measured = (), []
-    if cost_scope == "fit":
-        patches = _fitting_patches(fitter, state)
-        measured = [(term[0], len(term) == 2 or term[2] is None)
-                    for term in _observable_terms(fitter.observables) if term[1]]
-        measured.extend((op, reference is None) for op, reference, _ in fitter.expectation_constraints)
-    operators = tuple(op.to_mpo() if isinstance(op, FirstDegreeMPO) else op for op, _ in measured)
-    for op in operators:
+    _, fit_operators, references = fitter._expectation_inputs()
+    for op in fit_operators:
         _validate_network(op, qtn.MatrixProductOperator, (2,) * state.L)
-    readout = tuple(use for _, use in measured)
+    fit_scope = cost_scope == "fit"
+    patches = _fitting_patches(fitter, state) if fit_scope else ()
+    operators = fit_operators if fit_scope else ()
+    readout = tuple(reference is None for reference in references) if fit_scope else ()
     optimize = fitter.contraction_opt if path_optimizer is None else path_optimizer
     max_path_trials = fitter.budget_path_trials
+    optlib = fitter.budget_path_optlib
     retry_overlap = _can_retry_overlap(optimize, max_path_trials)
     density_mpo = isinstance(state, qtn.MatrixProductOperator)
     dimensions = (2,) * state.L
@@ -414,10 +414,11 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
     layered = scalar_patches or weighted_global or any(readout) or fitter.initial_guess == "fit"
     sample = state.tensors[0].data
     fit_dtype = fitter._fit_dtype()
+    working_dtype = fitter._gate_fit_dtype(state, fit_operators)
     signature = (id(optimize), ar.infer_backend(sample), str(getattr(sample, "device", None)),
                  _network_layout(state), _gate_signature(gates), cap, limits, backoff, cost_scope, patches, readout,
                  tuple(map(_network_layout, operators)), weighted_global, layered, scalar_patches,
-                 fit_dtype, batch_search, max_path_trials,
+                 fit_dtype, working_dtype, batch_search, max_path_trials, optlib,
                  None if preferred_widths is None else tuple(preferred_widths.items()))
     cache = fitter._gate_budget_plans
     if signature in cache:
@@ -425,8 +426,7 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
         return cache[signature], True
 
     # A NumPy preflight needs gate factors and tensor shapes, not a JAX device.
-    context, convert = _working_arrays(state, (state, *operators), complex_required=True,
-                                       dtype=fit_dtype, preserve_numpy=True)
+    context, convert = _working_arrays(state, (state, *fit_operators), dtype=working_dtype, preserve_numpy=True)
     with ExitStack() as stack:
         stack.enter_context(context)
         source = fitter._prepare_state(state, convert)
@@ -453,6 +453,9 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
         contractions = _LightConeContractions(optimize, cache_dir=None)
         # Candidate-only contractions have the same shape for every prefix.
         norm, norm_path = _chain_norm_network(candidate_source)
+        if density_mpo:
+            # The fitted Hermitian coefficients are real in this contraction.
+            norm.apply_to_arrays(lambda array: array.real)
         norm_cost, _ = _scalar_tree_cost(norm, norm_path)
         observable_cost = _scalar_cost(_observable_networks(candidate_source, measured, density_mpo=density_mpo),
                                        optimize)
@@ -471,7 +474,7 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
             )
         bounded = any(limit is not None for limit in limits)
 
-        def estimate(start, end, *, allow_path_search=None):
+        def estimate(start, end):
             batch = gates[start:end]
             if density_mpo and layered:
                 target, _, _, _ = _operator_vectors(source, None, (), dimensions, convert, gates=batch)
@@ -488,52 +491,52 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
                 target_cost = _scalar_cost(chain((target_norm,), observables), optimize)
             network, tree, overlap = None, None, (0, 0)
             path_kind = None
-            searches = []
             if weighted_global:
                 network = target.make_overlap(candidate_source, layer_tags=None).squeeze()
                 overlap, tree = _scalar_tree_cost(network, optimize)
                 path_kind = "greedy" if isinstance(optimize, str) and optimize == "greedy" else "configured"
 
-            def assemble(rdm=(0, 0), cross=(0, 0), *, retry=False, include_overlap=True, details=True):
-                nonlocal overlap, path_kind, tree
+            def assemble(rdm=(0, 0), cross=(0, 0), *, include_overlap=True, details=True):
                 work = candidate[0] + cross[0]
                 peak = max(candidate[1], cross[1])
                 fixed = _contraction_cost(target_cost, (work, peak), rdm)
                 if not include_overlap:
                     return fixed
-                forward = work + overlap[0], max(peak, overlap[1])
+                overlap_flops, overlap_peak = overlap
+                forward = work + overlap_flops, max(peak, overlap_peak)
                 if not details:
                     return _contraction_cost(target_cost, forward, rdm)
-                if (retry and retry_overlap and tree is not None
+                selected, kind, searches = tree, path_kind, ()
+                if (retry_overlap and tree is not None
                         and not _within_budget(_contraction_cost(target_cost, forward, rdm), limits)):
                     if _within_budget(fixed, limits):
-                        if allow_path_search is None or allow_path_search(end):
-                            selected, report = _retry_overlap_tree(
-                                network, tree, fixed["flops"], limits, max_path_trials, fitter._gate_overlap_paths,
-                                single_gate=end == start + 1,
-                            )
-                            searches.append(dict(report, reason=report.get("reason")))
-                            if selected is not tree:
-                                tree = selected
-                                path_kind = "budget-search"
-                                overlap = _tree_cost(network, tree)
-                                forward = work + overlap[0], max(peak, overlap[1])
+                        selected, report = _retry_overlap_tree(
+                            network, tree, fixed["flops"], limits, max_path_trials, fitter._gate_overlap_paths,
+                            optlib=optlib,
+                        )
+                        searches = (dict(report, reason=report.get("reason")),)
+                        if selected is not tree:
+                            kind = "budget-search"
+                            overlap_flops, overlap_peak = _tree_cost(network, selected)
+                            forward = work + overlap_flops, max(peak, overlap_peak)
                     else:
-                        searches.append(dict(trials=0, valid_trials=0, feasible=False,
-                                             reason="the other estimated contractions already exceed the limits"))
+                        searches = (dict(trials=0, valid_trials=0, feasible=False, reason=(
+                            f"the other estimated contractions already exceed the limits ({_budget_summary(fixed)})"
+                        )),)
                 path = None
                 # The saved pairwise path does not encode slicing.
-                if tree is not None and not tree.sliced_inds:
-                    path = dict(layout=_contraction_layout(network), path=tree.get_path())
+                if selected is not None and not selected.sliced_inds:
+                    path = dict(layout=_contraction_layout(network), path=selected.get_path())
                 return _contraction_cost(
-                    target_cost, forward, rdm, overlap_flops=overlap[0], candidate_norm_flops=norm_cost[0],
+                    target_cost, forward, rdm, overlap_flops=overlap_flops, candidate_norm_flops=norm_cost[0],
                     rdm_forward_flops=purity[0] + cross[0] if scalar_patches else None if patches else 0,
-                    overlap_path=path_kind, overlap_contraction=path, overlap_path_search=tuple(searches),
+                    overlap_path=kind, overlap_contraction=path, overlap_path_search=searches,
                 )
 
-            total = assemble(retry=True)
-            if not _within_budget(total, limits):
-                return total
+            if not patches or not _within_budget(
+                assemble(include_overlap=not retry_overlap, details=False), limits,
+            ):
+                return assemble()
             if scalar_patches:
                 groups, cone_counts = _gate_replica_targets(source, target, batch, patches, convert)
                 by_patch = {
@@ -546,26 +549,24 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
                 rdm_cost = _scalar_patch_cost(target_windows, target_windows, optimize)
                 partial = assemble(rdm_cost, include_overlap=not retry_overlap, details=False)
                 if len(batch) > 1 and not _within_budget(partial, limits):
-                    return assemble(rdm_cost, retry=True)
+                    return assemble(rdm_cost)
                 cross = _scalar_patch_cost(candidate_windows, target_windows, optimize)
-                return dict(assemble(rdm_cost, cross, retry=True), rdm_cone_gate_counts=cone_counts)
-            if patches:
-                cone = CircuitLightCone._from_prepared_gates(source.L, batch, patches, optimize)
-                cone._contractions = contractions
-                plan_contractions = cone._plan_mpo_contractions if density_mpo else cone._plan_mps_contractions
+                return dict(assemble(rdm_cost, cross), rdm_cone_gate_counts=cone_counts)
 
-                def overspent(flops, peak):
-                    return not _within_budget(
-                        assemble((flops, peak), include_overlap=not retry_overlap, details=False), limits,
-                    )
+            cone = CircuitLightCone._from_prepared_gates(source.L, batch, patches, optimize)
+            cone._contractions = contractions
+            plan_contractions = cone._plan_mpo_contractions if density_mpo else cone._plan_mps_contractions
 
-                # Keep the full single-gate diagnosis, but stop probing larger
-                # batches as soon as their running cost is already too high.
-                stop_when = overspent if bounded and len(batch) > 1 else None
-                rdm_cost = plan_contractions(rdm_source, stop_when=stop_when)
-                cost = assemble(rdm_cost, retry=True)
-                return dict(cost, rdm_cone_gate_counts=cone.cone_gate_counts)
-            return total
+            def overspent(flops, peak):
+                return not _within_budget(
+                    assemble((flops, peak), include_overlap=not retry_overlap, details=False), limits,
+                )
+
+            # Keep the full single-gate diagnosis, but stop probing larger
+            # batches as soon as their running cost is already too high.
+            stop_when = overspent if bounded and len(batch) > 1 else None
+            rdm_cost = plan_contractions(rdm_source, stop_when=stop_when)
+            return dict(assemble(rdm_cost), rdm_cone_gate_counts=cone.cone_gate_counts)
 
         if batch_search == "exact" and gates:
             try:
@@ -578,18 +579,12 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
             width_hint = 8
             while start < len(gates):
                 stop = len(gates) if cap is None else min(start + cap, len(gates))
-                retried = False
+                estimates = {}
 
-                def allow_path_search(end):
-                    nonlocal retried
-                    # Recover a blocked single gate even when a wider
-                    # prefix has already used the fast-search retry.
-                    if retried and end > start + 1:
-                        return False
-                    retried = True
-                    return True
-
-                probe = partial(estimate, allow_path_search=allow_path_search)
+                def probe(start, end):
+                    if end not in estimates:
+                        estimates[end] = estimate(start, end)
+                    return estimates[end]
                 if backoff and bounded:
                     screened_width = None if preferred_widths is None else preferred_widths.get(start)
                     hint = width_hint if screened_width is None else screened_width
@@ -602,14 +597,14 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
                         if not _within_budget(total, limits):
                             break
                         accepted = end, total
+                if accepted is None and retry_overlap:
+                    # A wider interval can have a cheaper contraction path.
+                    for end in range(start + 2, stop + 1):
+                        cost = probe(start, end)
+                        if _within_budget(cost, limits):
+                            accepted = end, cost
+                            break
                 if accepted is None:
-                    if retry_overlap and stop > start + 1:
-                        pair = estimate(start, start + 2)
-                        if _within_budget(pair, limits):
-                            schedule.append((start, start + 2, pair))
-                            start += 2
-                            width_hint = 2
-                            continue
                     raise _batch_budget_error(
                         fitter.max_bond, limits, batch_search,
                         f"Gate at ordered offset {start} exceeds the exact DMT contraction budget "

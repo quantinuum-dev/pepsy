@@ -17,6 +17,7 @@ from ..mps._streams import _prepare_gate_stream
 from ._fit import (
     _DmtFit,
     _chain_support,
+    _gate_peak_limit,
     _mps_replay_thresholds,
     _nonnegative,
     _observable_terms,
@@ -306,6 +307,7 @@ class DmtOptimizer(_DmtFit):
         state_dtype = None
         if fit_dtype is None:
             state_dtype = np.result_type(np.complex64, *(ar.get_dtype_name(t.data) for t in self.p)).name
+        _, operators, _ = self._expectation_inputs()
         return dict(
             state_kind="mpo" if density_mpo else "mps",
             site_count=self.p.L, lattice_shape=None if self.mapper is None else list(self.mapper.shape),
@@ -313,7 +315,8 @@ class DmtOptimizer(_DmtFit):
             periodic=self._gate_periodic, region_size=region_size,
             rdm_patches=[list(patch) for patch in patches], rdm_patch_count=len(patches),
             rdm_loss=self.rdm_loss, scalar_rdms=bool(patches) and self._use_scalar_rdms(scalar_target),
-            fit_dtype=fit_dtype, state_dtype=state_dtype, uses_global_term=bool(self.global_weight),
+            fit_dtype=fit_dtype, state_dtype=state_dtype, working_dtype=self._gate_fit_dtype(self.p, operators),
+            uses_global_term=bool(self.global_weight),
         )
 
     def plan_gate_batches(self, gates=None, *, gate_batch_size=None, gate_batch_max_log10_flops=None,
@@ -357,19 +360,8 @@ class DmtOptimizer(_DmtFit):
                 raise ValueError("gate_batch_size must be positive.")
         if gate_batch_max_log10_flops is not None:
             gate_batch_max_log10_flops = _nonnegative(gate_batch_max_log10_flops, "gate_batch_max_log10_flops")
-        if gate_batch_max_log2_peak_bytes is not None:
-            if gate_batch_max_peak_bytes is not None:
-                raise ValueError("Supply the peak limit in bytes or log2 bytes.")
-            log2_peak = _nonnegative(gate_batch_max_log2_peak_bytes, "gate_batch_max_log2_peak_bytes")
-            try:
-                gate_batch_max_peak_bytes = int(math.exp2(log2_peak))
-            except OverflowError as exc:
-                raise ValueError("gate_batch_max_log2_peak_bytes is too large.") from exc
-        if gate_batch_max_peak_bytes is not None:
-            gate_batch_max_peak_bytes = normalize_integer(gate_batch_max_peak_bytes, name="gate_batch_max_peak_bytes")
-            if gate_batch_max_peak_bytes < 1:
-                raise ValueError("gate_batch_max_peak_bytes must be positive.")
-        limits = gate_batch_max_log10_flops, gate_batch_max_peak_bytes
+        limits = gate_batch_max_log10_flops, _gate_peak_limit(gate_batch_max_peak_bytes,
+                                                            gate_batch_max_log2_peak_bytes)
         if gate_batch_size is None and limits == (None, None) and batch_search == "fast":
             gate_batch_size = 8
         entries = self.gate_stream if gates is None else self._prepare_stream(gates)
@@ -433,7 +425,7 @@ class DmtOptimizer(_DmtFit):
         available in ``p`` and ``info`` after a successful run.
         Pass ``center_site`` to override the configured center for this run.
         For fixed-layout MPS or MPO replay in ``mode="gate-exact"``, pass
-        ``gate_batch_max_log10_flops`` or ``gate_batch_max_peak_bytes`` to
+        ``gate_batch_max_log10_flops`` or ``gate_batch_max_log2_peak_bytes`` to
         choose each post-handoff batch from its estimated contractions.
 
         Batched gates and MPO evolution start with bond-``chi`` DMRG-SRC
@@ -568,8 +560,18 @@ class BudgetedDmtOptimizer(DmtOptimizer):
 
         center = self.p.L // 2 if self.center_site is None else self.center_site
         layout = self._gate_plan_layout()
-        # Reports saved before the precision check carry the prior layout fields.
-        layout_changed = any(layout.get(key) != value for key, value in plan["layout"].items())
+        saved_layout = plan["layout"]
+        scope = plan["cost_scope"]
+        # Dense RDM inputs can keep their original dtype before the fit promotes it.
+        checks_input_dtype = ("working_dtype" not in saved_layout
+                              or scope == "fit" and layout["rdm_patch_count"] and not layout["scalar_rdms"])
+        layout_changed = any(layout.get(key) != value for key, value in saved_layout.items()
+                             if key != "state_dtype" or checks_input_dtype)
+        # Older gate-only estimates used state precision even if readouts promoted it.
+        legacy_dtype = saved_layout.get("state_dtype")
+        if (scope == "gates" and "working_dtype" not in saved_layout
+                and legacy_dtype is not None and legacy_dtype != layout["working_dtype"]):
+            layout_changed = True
         if (not self.fixed_bond_layout or (self.p.max_bond() or 1) > self.chi or plan["chi"] != self.chi
                 or plan["center_site"] != center or layout_changed):
             raise ValueError("The gate plan requires matching state layout, chi, center, precision, and RDM geometry.")
