@@ -27,3 +27,8 @@
   preserving gradients on the live MPS. A separate probe reused four
   connected triples from `DmtOptimizer.patches`. Ruff and whitespace checks
   passed.
+
+The [4×4 open Ising follow-up](../docs/development/notes/2026-12-16-mps-rdm-fidelity-4x4.md)
+compares products of local RDM fidelities with the exact statevector
+trajectory through $t=5$. The benchmark and independent audit are
+reproducible from the linked examples.
