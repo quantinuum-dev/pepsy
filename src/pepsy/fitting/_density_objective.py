@@ -1,5 +1,6 @@
 """Normalized tensor-network readouts and differentiable DensityFit objectives."""
 
+from hashlib import blake2b
 from itertools import product
 from math import prod, sqrt
 from threading import Lock
@@ -148,6 +149,29 @@ class _ReplicaWindows:
             network, *exteriors = (qtn.unpack(raw, shell) for raw, shell in zip(params, skeletons))
             return _ReplicaWindows(network, dict(zip(left_sites, exteriors[:split])),
                                    dict(zip(right_sites, exteriors[split:])), norm, site_inds, layer_tags)
+
+        return arrays, unpack
+
+
+class _ReplicaWindowGroups:
+    """Share traced environments among patches with the same active gates."""
+
+    def __init__(self, groups):
+        self.groups = groups
+        self.by_patch = {patch: windows for patches, windows in groups for patch in patches}
+        self.norm = tuple(windows.norm for _, windows in groups)
+
+    def window(self, patch):
+        return self.by_patch[patch].window(patch)
+
+    def pack(self):
+        patches = tuple(patches for patches, _ in self.groups)
+        arrays, unpackers = zip(*(windows.pack() for _, windows in self.groups))
+
+        def unpack(params, norms):
+            return _ReplicaWindowGroups(tuple((group, rebuild(values, norm))
+                                              for group, rebuild, values, norm in
+                                              zip(patches, unpackers, params, norms, strict=True)))
 
         return arrays, unpack
 
@@ -378,6 +402,14 @@ def _network_layout(network):
     )
 
 
+def _contraction_layout(network):
+    """Identify the ordered input terms of a scalar contraction path."""
+    indices = {}
+    terms = tuple((tensor.shape, tuple(indices.setdefault(ix, len(indices)) for ix in tensor.inds))
+                  for tensor in network.tensors)
+    return blake2b(repr(terms).encode("ascii"), digest_size=16).hexdigest()
+
+
 def _read_target(target, operators, patches, optimize, references, density_mpo, read_densities, global_enabled=True):
     normalization, densities = read_densities(target, patches, optimize)
     if density_mpo:
@@ -494,10 +526,11 @@ def _rdm_kernel(candidate_skeleton, patches, optimize, read_densities):
 def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches, refine_patches, optimize,
                 local_first, density_constrained, constraint_count, density_mpo, read_densities,
                 unpack_replica_target=None, *, individual_density_bounds=False, refine_fidelity=False,
-                target_dtype=None, replica_dtype=None, operator_dtypes=()):
+                target_dtype=None, replica_dtype=None, operator_dtypes=(), overlap_path=None):
     all_patches = patches + refine_patches
     n_local = len(patches)
     replica_plans = {}
+    overlap_optimize = optimize if overlap_path is None else overlap_path
 
     def mean_error(densities, target_densities):
         if hasattr(densities, "shape") and hasattr(target_densities, "shape"):
@@ -572,7 +605,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             trace, squared_norm = target_norm
             candidate_squared = _trace_normalized_overlap(candidate, candidate, norm, norm, optimize)
             match_dtype(candidate, target_dtype)
-            overlap = _trace_normalized_overlap(target, candidate, trace, norm, optimize)
+            overlap = _trace_normalized_overlap(target, candidate, trace, norm, overlap_optimize)
             error = squared_norm + candidate_squared - 2 * overlap
             distance = ar.do("clip", error, 0., None, like=error)
             if refine_fidelity:
@@ -580,7 +613,7 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
                 error = 1 - _square_norm(amplitude)
                 return distance, ar.do("clip", error, 0., None, like=error)
             return distance, distance
-        overlap = target.make_overlap(candidate, layer_tags=None).squeeze().contract(all, optimize=optimize)
+        overlap = target.make_overlap(candidate, layer_tags=None).squeeze().contract(all, optimize=overlap_optimize)
         # Take the ratio before squaring. Both norms and the overlap can be
         # finite even when the squared overlap or product of norms overflows.
         amplitude = overlap / (ar.do("sqrt", norm) * ar.do("sqrt", target_norm))

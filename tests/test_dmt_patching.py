@@ -392,6 +392,7 @@ def test_patched_fit_keeps_exact_gate_targets_with_a_separate_global_reference(d
     errors = [np.linalg.norm(_dense_qubit_rdm(source, patch, 6) - _dense_qubit_rdm(target, patch, 6)) ** 2
               for patch in opt.patches]
     assert info["local_target_source"] == ("layered_circuit" if rdm_loss == "auto" else "circuit_lightcone")
+    assert set(info["rdm_cone_gate_counts"]) == {0, 1}
     assert info["global_target_source"] == "supplied_reference"
     if density_mpo:
         assert info["initial_hilbert_schmidt_error"] == pytest.approx(0.)

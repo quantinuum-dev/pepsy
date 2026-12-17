@@ -4,7 +4,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 
-_SYMBOL_MODULES = {"DmtOptimizer": ".optimizer"}
+_SYMBOL_MODULES = {"DmtOptimizer": ".optimizer", "BudgetedDmtOptimizer": ".optimizer"}
 _SUBMODULES = ("optimizer",)
 
 __all__ = [*_SYMBOL_MODULES, *_SUBMODULES]
@@ -25,4 +25,4 @@ def __getattr__(name):
 
 
 if TYPE_CHECKING:
-    from .optimizer import DmtOptimizer  # noqa: F401
+    from .optimizer import BudgetedDmtOptimizer, DmtOptimizer  # noqa: F401

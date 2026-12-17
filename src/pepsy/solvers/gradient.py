@@ -1148,6 +1148,7 @@ class _LossWithData:
 
     function: Callable
     data: tuple
+    jax_evaluators: dict | None = None
 
     def __call__(self, params):
         return self.function(params, *self.data)
@@ -1229,7 +1230,14 @@ class _JaxHostProblem:
 
         self.data = loss_fn.data if isinstance(loss_fn, _LossWithData) else ()
         if isinstance(loss_fn, _LossWithData):
-            evaluators = _cached_jax_host_evaluators(loss_fn.function, tuple(self.specs))
+            key = loss_fn.function, tuple(self.specs)
+            cache = loss_fn.jax_evaluators
+            if cache is None:
+                evaluators = _cached_jax_host_evaluators(*key)
+            else:
+                if key not in cache:
+                    cache[key] = _jax_host_evaluators(*key)
+                evaluators = cache[key]
         else:
             evaluators = _jax_host_evaluators(loss_fn, self.specs)
         self.unpack, self.evaluate_value, self.evaluate, self.evaluate_hessian, self.evaluate_hessp = evaluators

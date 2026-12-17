@@ -160,8 +160,34 @@ batched runs. Use `set_mode(mode)` or `run(mode=mode)` to switch policies.
 
 ### Contraction-budget batching
 
-For a fixed-layout MPS in `mode="gate-exact"` with input bonds within
-`chi`, pass either or both contraction limits to `run()`.
+For a fixed-layout MPS or density MPO in `mode="gate-exact"` with input
+bonds within `chi`, pass either or both contraction limits to `run()`.
+
+`plan_gate_batches()` estimates batches for the queued gates before a fit.
+Pass an optional gate stream to inspect a different sequence. The planner
+uses the bond profile at `chi` and starts in DMT, leaving the optimizer's
+state and queue intact. An adjoint plan reports the original gate indices
+in reverse application order.
+
+```python
+plan = opt.plan_gate_batches(gate_batch_size=10, gate_batch_max_peak_bytes=128 * 2**20)
+for batch in plan["batches"]:
+    cost = batch["contraction_cost"]
+    print(batch["gate_indices"], cost["log10_flops"], cost["log2_peak_memory_bytes"])
+```
+
+Each `contraction_cost` always includes `flops`, `log10_flops`,
+`peak_memory_bytes`, and `log2_peak_memory_bytes`. The plan-wide maxima are
+`max_flops`, `max_log10_flops`, `peak_memory_bytes`, and `log2_peak_memory_bytes`.
+Memory logarithms use bytes, so 27 means 128 MiB. An empty plan has zero raw
+counts and negative infinity for both logarithms. With a gate cap alone,
+the plan estimates the fixed batches directly.
+With a FLOP or memory limit, the planner searches prefixes that fit the limits.
+Use `gate_batch_max_log2_peak_bytes` to give the planning memory limit as
+a base-2 logarithm of bytes.
+Set `contraction_opt="auto-hq"` at construction to use the preset for both
+planning and fitting, or supply a reusable Cotengra optimizer with a disk
+cache. Each call uses the contraction optimizer configured on `opt`.
 
 ```python
 psi, info = opt.run(
@@ -188,6 +214,106 @@ and fixed layouts reuse the batch plan. Each fitted batch reports
 `info["batches"][i]["contraction_cost"]`. The run reports
 `info["gate_batch_plan_reused"]` and `info["gate_batch_plan_seconds"]` when
 it uses a budget.
+
+### Chain-ordered budget planning
+
+`BudgetedDmtOptimizer` defaults to exact gates, a fixed bond layout, and the
+midpoint canonical center for an MPS or a density MPO. Supply `chi` and an
+optional `center_site` in chain coordinates. The state's sites already
+follow the supplied `OneDMap`. Matrix gate entries may use physical
+coordinates or resolved chain indices. Symbolic gates use chain indices.
+
+```python
+from pepsy.optimizers import BudgetedDmtOptimizer
+from pepsy.tensors import OneDMap
+
+geometry = dict(
+    mapper=OneDMap(5, 6, mode="snake"), center_site=15,
+    ell=3, periodic=True, patching={"patch_shape": (3, 3)},
+)
+optimizer = BudgetedDmtOptimizer(state, step_gates, chi=16, **geometry)
+plan = optimizer.plan_gate_batches(
+    gate_batch_max_log10_flops=flop_limit,
+    gate_batch_max_log2_peak_bytes=peak_limit,
+    cost_scope="fit",
+)
+state, info = optimizer.run_plan(plan, return_info=True)
+```
+
+An `ell` value selects connected physical regions. With `patching`, those
+regions are covered by sliding patches. Without `patching`, they are the
+RDM terms. `periodic=True` wraps both physical axes. Each fit returns the
+state in mixed canonical form at the requested center.
+
+`BudgetedDmtOptimizer.plan_step(state, chi, gates, ...)` provides the same
+planner without a retained optimizer. It accepts `max_log10_flops`,
+`max_log2_peak_bytes`, and the same geometry keywords. The result includes
+resolved `gate_batches`. Use `plan_path` to also save the metadata to JSON.
+
+For `plan_step`, the default `cost_scope="gates"` counts the exact layered
+overlap and the capped candidate norm. The unitary target retains the input
+norm. Final estimates use the configured contraction optimizer. By default,
+DMT uses Cotengra's CMA-ES search with a 256-trial cap and an on-disk path cache.
+The explicit setting `contraction_opt="cmaes"` selects the same default.
+`contraction_opt="auto-hq"` selects Cotengra's alternate preset, which
+reuses hyper-optimization results in memory by default. Use
+`cost_scope="fit"` to include the configured RDM target preparation,
+scalar RDM loss contractions, and observable contractions. The report
+separates `overlap_flops`, `candidate_norm_flops`, `rdm_target_flops`, and
+`rdm_forward_flops`. The last field is `None` for dense candidate RDM
+readout, which lies outside the current forward estimate.
+`plan_gate_batches` and `run` default to the fit estimate.
+
+The default `gate_order="auto"` compares orders of contiguous two-site
+diagonal blocks such as RZZ layers. `"input"` preserves the original order,
+`"chain"` sorts by increasing span, and `"sweep"` sorts by leftmost site.
+With a 2D mapper, `"lattice"` groups physical orientations by their chain
+spans, sets periodic seams apart, and prefers nearby gates that share
+active patches. Noncommuting gates preserve the boundaries of each block.
+The budgeted planner prefers fewer fits among the schedules it finds,
+using lower total FLOPs and peak bytes to break ties. It reports each trial
+in `order_estimates`. With `order_search="auto"`, a gate-only stream of 64 or
+more gates first ranks the orders using a greedy path search. The planner
+then validates the leading schedule with the configured contraction
+optimizer and splits batches as needed. Use `order_search="fast"` to do
+this on smaller gate-only streams, or `"full"` to evaluate each order with
+the configured optimizer. The gate order and backward cone topology can
+be reused across bond caps. Contraction costs use the fixed ranks at each
+`chi`.
+
+For each order, the budgeted planner checks shared work before searching.
+It starts with up to eight gates, uses the last accepted batch width as
+the next guess, and probes between affordable and over-budget widths.
+Each accepted batch fits both limits. This is a heuristic search over
+commuting orders and batch widths. If the search cannot fit a single-gate
+prefix, it reports the blocking cost.
+
+`run_plan` accepts an in-memory report or its deserialized JSON. Queue
+the original gate stream and use the same fit settings on the replay
+optimizer. Each batch uses the saved gate order, checks the exact RDM
+light cones, and reuses the saved overlap path on matching tensor layouts.
+The report contains the original gate indices, per-batch estimates and
+paths, as well as the physical-to-chain layout. Lower-level calls can
+pass a batch's `overlap_contraction` to an exact whole-block `fit_step`.
+Fits record `reused_planned_overlap_path`. Sliced trees stay in the
+contraction optimizer's path cache.
+
+For repeated JAX-backed SciPy fits, `run_plan` retains enough layout-cache
+entries for the batch schedule. Each batch gets the current MPS and
+freshly computed RDM targets. The budgets estimate contraction-tree
+work and peak tensor bytes. Solver iterations, compilation, and actual
+allocator memory can be measured during replay.
+
+Each batch with local RDMs reports `rdm_cone_gate_counts` and
+`distinct_rdm_cones`, including in gate-only planning.
+`rdm_cone_gate_indices` lists the original gate indices for each patch,
+in the order of `layout["rdm_patches"]`. Exact gate fits use
+those backward cones for both dense and
+scalar RDM targets. Patches with the same active gates share the layered
+target, and scalar fits also share its traced environments. This keeps
+large patches in scalar contractions when `rdm_loss="scalar"` is selected.
+For an 8×8 torus with four-site support coverage and sliding 4×4 patches,
+pass `patching={"region_size": 4, "patch_shape": (4, 4), "periodic": True}`.
 
 ## Canonical RDM updates
 

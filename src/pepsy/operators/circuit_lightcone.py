@@ -204,6 +204,32 @@ def _is_diagonal_gate(gate):
         return bool(ar.do("count_nonzero", matrix) == ar.do("count_nonzero", ar.do("diagonal", matrix)))
 
 
+def _backward_gate_cones(gates, patches):
+    supports = tuple(sites for _, sites in gates)
+    diagonal = tuple(_is_diagonal_gate(gate) for gate, _ in gates)
+    return _backward_support_cones(supports, diagonal, patches)
+
+
+@lru_cache(maxsize=128)
+def _backward_support_cones(supports, diagonal, patches):
+    cones = []
+    for patch in patches:
+        active, off_diagonal, selected = set(patch), set(patch), []
+        for index in range(len(supports) - 1, -1, -1):
+            sites = supports[index]
+            # Sites added by a diagonal gate carry diagonal factors. Earlier
+            # diagonal gates commute through those factors and cancel.
+            required = off_diagonal if diagonal[index] else active
+            if required.isdisjoint(sites):
+                continue
+            if not diagonal[index]:
+                off_diagonal.update(sites)
+            active.update(sites)
+            selected.append(index)
+        cones.append(tuple(reversed(selected)))
+    return tuple(cones)
+
+
 class CircuitLightCone:
     """Compile backward light cones for a unitary qubit gate list.
 
@@ -248,24 +274,7 @@ class CircuitLightCone:
         return cone
 
     def _compile(self, contraction_opt, cache_dir):
-        diagonal = tuple(_is_diagonal_gate(gate) for gate, _ in self._gates)
-        cones = []
-        for patch in self.patches:
-            active, off_diagonal, selected = set(patch), set(patch), []
-            for index in range(len(self._gates) - 1, -1, -1):
-                sites = self._gates[index][1]
-                # A diagonal gate can enlarge the support of a backward
-                # observable, but the new sites carry only diagonal factors.
-                # Earlier diagonal gates commute on those sites and cancel.
-                required = off_diagonal if diagonal[index] else active
-                if required.isdisjoint(sites):
-                    continue
-                if not diagonal[index]:
-                    off_diagonal.update(sites)
-                active.update(sites)
-                selected.append(index)
-            cones.append(tuple(reversed(selected)))
-        self._cones = tuple(cones)
+        self._cones = _backward_gate_cones(self._gates, self.patches)
         self._contractions = _LightConeContractions(contraction_opt, cache_dir)
 
     @property
@@ -325,20 +334,43 @@ class CircuitLightCone:
             source.exponent = 0.
             yield source, convert, tolerance
 
-    def _evaluate_mpo(self, source, convert, tolerance):
+    def _mpo_patch_networks(self, source, convert):
         backend = ar.infer_backend(source.tensors[0].data)
         gates = tuple(_density_gate_factors(
             ((_convert_gate(gate, backend, convert), sites) for gate, sites in self._gates), source.site_tag_id,
         ))
+        targets = {}
+        for patch, selected in zip(self.patches, self._cones):
+            if selected not in targets:
+                target = source.copy()
+                for index in selected:
+                    _apply_density_gate(target, gates[index])
+                targets[selected] = target
+            target = targets[selected].copy()
+            target.reindex_({target.lower_ind(i): target.upper_ind(i) for i in range(source.L) if i not in patch})
+            output = tuple(target.upper_ind(i) for i in patch) + tuple(target.lower_ind(i) for i in patch)
+            yield patch, target, output
+
+    def _plan_patch_contractions(self, trace, networks, stop_when):
+        flops, peak = self._contractions.plan(*self._contraction_operands(trace, ()))[2]
+        for _, network, output in networks:
+            if stop_when is not None and stop_when(flops, peak):
+                break
+            work, live = self._contractions.plan(*self._contraction_operands(network, output))[2]
+            flops += work
+            peak = max(peak, live)
+        return flops, peak
+
+    def _plan_mpo_contractions(self, state, *, stop_when=None):
+        with self._working_source(state) as (source, convert, _):
+            trace = source.reindex(dict(zip(source.lower_inds, source.upper_inds)))
+            return self._plan_patch_contractions(trace, self._mpo_patch_networks(source, convert), stop_when)
+
+    def _evaluate_mpo(self, source, convert, tolerance):
         costs, result = [], {}
         trace = self._contract(source.reindex(dict(zip(source.lower_inds, source.upper_inds))), costs).reshape(())
         valid = _positive_real_condition(trace, tolerance)
-        for patch, selected in zip(self.patches, self._cones):
-            target = source.copy()
-            for index in selected:
-                _apply_density_gate(target, gates[index])
-            target.reindex_({target.lower_ind(i): target.upper_ind(i) for i in range(source.L) if i not in patch})
-            output = tuple(target.upper_ind(i) for i in patch) + tuple(target.lower_ind(i) for i in patch)
+        for patch, target, output in self._mpo_patch_networks(source, convert):
             size = 2 ** len(patch)
             result[patch], panel_valid = _normalized_rdm(self._contract(target, costs, output).reshape(size, size),
                                                          tolerance)
@@ -350,25 +382,28 @@ class CircuitLightCone:
     def _mps_patch_networks(self, source, convert):
         backend = ar.infer_backend(source.tensors[0].data)
         gates = tuple((_convert_gate(gate, backend, convert), sites) for gate, sites in self._gates)
+        targets = {}
         for patch, selected in zip(self.patches, self._cones):
-            ket = source.copy()
-            for index in selected:
-                gate, sites = gates[index]
-                ket.gate_(gate, sites, contract=len(sites) == 1)
-            bra_tag = qtn.rand_uuid()
-            network = ket.make_norm(mangle_append=True, layer_tags=(qtn.rand_uuid(), bra_tag))
-            ket_inds = tuple(ket.site_ind(site) for site in patch)
+            if selected not in targets:
+                ket = source.copy()
+                for index in selected:
+                    gate, sites = gates[index]
+                    ket.gate_(gate, sites, contract=len(sites) == 1)
+                bra_tag = qtn.rand_uuid()
+                targets[selected] = ket.make_norm(mangle_append=True, layer_tags=(qtn.rand_uuid(), bra_tag)), bra_tag
+            norm, bra_tag = targets[selected]
+            network = norm.copy()
+            ket_inds = tuple(source.site_ind(site) for site in patch)
             bra_inds = tuple(qtn.rand_uuid() for _ in patch)
             network.select(bra_tag).reindex_(dict(zip(ket_inds, bra_inds)))
             yield patch, network, ket_inds + bra_inds
 
-    def _plan_mps_contractions(self, state):
+    def _plan_mps_contractions(self, state, *, stop_when=None):
         """Read the same MPS light-cone trees without evaluating the RDMs."""
         with self._working_source(state) as (source, convert, _):
-            costs = [self._contractions.plan(*self._contraction_operands(source.make_norm(), ()))[2]]
-            for _, network, output in self._mps_patch_networks(source, convert):
-                costs.append(self._contractions.plan(*self._contraction_operands(network, output))[2])
-        return sum(flops for flops, _ in costs), max(peak for _, peak in costs)
+            return self._plan_patch_contractions(
+                source.make_norm(), self._mps_patch_networks(source, convert), stop_when,
+            )
 
     def _evaluate(self, source, convert, tolerance):
         costs = []

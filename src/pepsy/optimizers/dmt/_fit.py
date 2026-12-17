@@ -31,7 +31,9 @@ from ...fitting._density_mpo import (
 )
 from ...fitting._density_objective import (
     _RDM_RESIDUAL_BLOCK_ELEMENTS,
+    _ReplicaWindowGroups,
     _ReplicaWindows,
+    _contraction_layout,
     _expectations,
     _global_fidelity_kernel,
     _loss_parts,
@@ -314,6 +316,29 @@ def _layered_gate_target(source, gates, convert):
         else:
             target.gate_(gate, sites, contract=False, propagate_tags="register")
     return target
+
+
+def _gate_replica_targets(source, target, gates, patches, convert):
+    """Build one layered target per distinct exact local light cone."""
+    from ...operators.circuit_lightcone import _backward_gate_cones
+
+    cones = _backward_gate_cones(gates, patches)
+    groups = {}
+    for patch, selected in zip(patches, cones, strict=True):
+        groups.setdefault(selected, []).append(patch)
+    density_mpo = isinstance(source, qtn.MatrixProductOperator)
+    targets = []
+    for selected, supports in groups.items():
+        if len(selected) == len(gates):
+            local_target = target
+        else:
+            local_gates = tuple(gates[i] for i in selected)
+            if density_mpo:
+                local_target, _, _, _ = _operator_vectors(source, None, (), (2,) * source.L, convert, gates=local_gates)
+            else:
+                local_target = _layered_gate_target(source, local_gates, convert)
+        targets.append((tuple(supports), local_target))
+    return tuple(targets), tuple(map(len, cones))
 
 
 def _cupy_autodiff(backend, dtype):
@@ -635,7 +660,7 @@ class _DmtFit:
         refine_solver="auto", refine_objective="auto", refine_solver_options=None,
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
         fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True, rdm_loss="auto", dtype="auto",
-        fixed_bond_layout=False, dmt_seed_options=None,
+        fixed_bond_layout=False, dmt_seed_options=None, layout_cache_size=4,
     ):
         if rdm_loss not in ("auto", "dense", "scalar"):
             raise ValueError("rdm_loss must be 'auto', 'dense', or 'scalar'.")
@@ -758,7 +783,7 @@ class _DmtFit:
         if n_steps is None:
             n_steps = 500 if _uses_lbfgs(solver, self.solver_options) else 100
         self.n_steps = n_steps
-        if contraction_opt is None:
+        if contraction_opt is None or isinstance(contraction_opt, str) and contraction_opt == "cmaes":
             cache_root = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").expanduser()
             # Keep full-budget paths in a cache separate from the earlier rate-limited search.
             contraction_opt = build_optimizer(
@@ -768,7 +793,10 @@ class _DmtFit:
                 max_time=None,
             )
         self.contraction_opt = contraction_opt
-        # Adaptive batches can revisit an earlier rank profile.
+        self.layout_cache_size = normalize_integer(layout_cache_size, name="layout_cache_size")
+        if self.layout_cache_size < 1:
+            raise ValueError("layout_cache_size must be positive.")
+        # Keep JIT functions alive for the layouts revisited during replay.
         self._target_layouts = OrderedDict()
         self._loss_layouts = OrderedDict()
         self._gate_budget_plans = OrderedDict()
@@ -892,7 +920,7 @@ class _DmtFit:
             gate_mode=None, gate_batching="auto", gate_batch_size=None, min_local_fidelity=None,
             gate_batch_max_log10_flops=None, gate_batch_max_peak_bytes=None,
             max_batch_infidelity=None, gate_order=None, center_site=None, mps_cumulative_fidelity=None,
-            mps_min_local_fidelity=0.9999, mps_min_cumulative_fidelity=0.9995):
+            mps_min_local_fidelity=0.9999, mps_min_cumulative_fidelity=0.9995, overlap_contraction=None):
         """Fit a post-step state or externally computed RDMs.
 
         Supply an evolution MPO or a sequence of numerical unitary qubit
@@ -926,6 +954,8 @@ class _DmtFit:
         Density MPO fidelity is the squared normalized Hilbert–Schmidt overlap.
 
         Set ``gate_batching="whole"`` to fit once after the gate list.
+        For an exact whole-batch fit, pass the plan's ``overlap_contraction``
+        to reuse its global overlap path when the ordered layouts match.
         ``reference_rdms=False`` uses exact circuit patch targets.
         On the compressed path, exact patch targets, external targets, fixed
         windows, and larger-cap checks select whole-block fitting by default.
@@ -981,11 +1011,13 @@ class _DmtFit:
         if protected_seed and (not density_mpo or gate_window is not None):
             raise ValueError("initial_guess='dmt' requires a full-chain density MPO fit.")
         exact_gates = gate_mode == "gate-exact"
+        if overlap_contraction is not None and not (exact_gates and gate_batching == "whole" and gate_window is None):
+            raise ValueError("overlap_contraction requires a full-chain gate-exact whole-batch fit.")
         batch_exact = exact_gates and gate_batching == "auto" and rdm_targets is None and gate_window is None
         limits = None
         if gate_batch_max_log10_flops is not None or gate_batch_max_peak_bytes is not None:
-            if not batch_exact or density_mpo or not self.fixed_bond_layout:
-                raise ValueError("A gate contraction budget requires a fixed-layout MPS with automatic "
+            if not batch_exact or not self.fixed_bond_layout:
+                raise ValueError("A gate contraction budget requires a fixed-layout MPS or MPO with automatic "
                                  "gate-exact batching and automatic targets.")
             if gate_batch_max_log10_flops is not None:
                 gate_batch_max_log10_flops = _nonnegative(gate_batch_max_log10_flops, "gate_batch_max_log10_flops")
@@ -1179,6 +1211,7 @@ class _DmtFit:
         if self.local_slack is not None and self.refine_steps and not (global_enabled or refine_patches or observables):
             raise ValueError("Refinement requires a global term, refinement patches, or weighted observables.")
         target_patches = active_patches + refine_patches
+        local_gate_counts = None
         if gates is not None:
             from ...operators.circuit_lightcone import CircuitLightCone, _prepare_qubit_gates
 
@@ -1211,6 +1244,7 @@ class _DmtFit:
                 distinct_patches = tuple(dict.fromkeys(target_patches))
                 if distinct_patches:
                     cone = CircuitLightCone._from_prepared_gates(state.L, gates, distinct_patches, self.contraction_opt)
+                    local_gate_counts = cone.cone_gate_counts
                     fit_dtype = self._fit_dtype()
                     if fit_dtype is None and not self._normalize_input:
                         rdm_targets = cone(state)
@@ -1338,6 +1372,10 @@ class _DmtFit:
             replica_target = target if scalar_rdms and target_patches and (
                 step is not None or density_mpo or scalar_circuit or patch_plan is not None
             ) else None
+            replica_groups = None
+            if replica_target is not None and scalar_circuit:
+                local_patches = tuple(dict.fromkeys(target_patches))
+                replica_groups, local_gate_counts = _gate_replica_targets(target_source, target, gates, local_patches, convert)
             replica_target_name = "evolution MPO local target" if step is not None else "scalar patch target"
             if rdm_targets is not None:
                 rdm_targets = _prepare_rdm_targets(
@@ -1431,7 +1469,8 @@ class _DmtFit:
                                          center_site=center_site,
                                          rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
                                          dmrg_tolerances=dmrg_tolerances, reference_comparison=comparison,
-                                         replica_target=replica_target, replica_target_name=replica_target_name)
+                                         replica_target=replica_target, replica_target_name=replica_target_name,
+                                         replica_groups=replica_groups, overlap_contraction=overlap_contraction)
                 if protected_seed:
                     info["dmt_seed"] = seed_report
                 if restore_arrays is not None:
@@ -1454,6 +1493,8 @@ class _DmtFit:
                                           "supplied_reference" if global_target is not None else
                                           "layered_circuit" if exact_gates or layered_gates else
                                           "evolution_mpo" if steps else "state") if global_enabled else None)
+        if local_gate_counts is not None:
+            info["rdm_cone_gate_counts"] = local_gate_counts
         if reference_replay is not None:
             info["reference_replay"] = reference_replay
         if reference_check_max_bond is not None:
@@ -1678,10 +1719,12 @@ class _DmtFit:
             if prepared is None:
                 prepared = self._prepare_gate_batch_stream(result, gates, adjoint=adjoint)
             if ar.infer_backend(result.tensors[0].data) not in {"numpy", "torch", "jax", "cupy"}:
-                raise TypeError("An exact DMT contraction budget requires a dense MPS.")
+                raise TypeError("An exact DMT contraction budget requires a dense MPS or MPO.")
             result, _ = _set_fixed_bonds(result.copy(), self.max_bond)
             started = perf_counter()
-            schedule, reused_plan = plan_exact_gate_batches(self, result, prepared[offset:], batch_size, limits)
+            schedule, reused_plan = plan_exact_gate_batches(
+                self, result, prepared[offset:], batch_size, limits, backoff=getattr(self, "_gate_plan_backoff", False),
+            )
             planning_seconds = perf_counter() - started
             windows = ((offset + first, offset + last, cost) for first, last, cost in schedule)
         else:
@@ -1695,7 +1738,8 @@ class _DmtFit:
             input_indices = batch_indices[::-1] if adjoint else batch_indices
             batch = tuple(gates[i] for i in input_indices)
             fitted = self.fit_step(result, gates=batch, gate_mode="gate-exact", gate_batching="whole",
-                                   adjoint=adjoint, center_site=center_site, return_info=return_info)
+                                   adjoint=adjoint, center_site=center_site, return_info=return_info,
+                                   overlap_contraction=None if cost is None else cost["overlap_contraction"])
             if return_info:
                 result, fit_info = fitted
                 batch_info = {"gate_indices": batch_indices, "fit": fit_info}
@@ -2030,7 +2074,8 @@ class _DmtFit:
     def _fit(self, target, patches, refine_patches, operators, observable_weights, references, *,
              guess, density_mpo, center_site, rdm_targets=None, global_enabled=True, to_solver=None,
              dmrg_tolerances=None,
-             reference_comparison=None, replica_target=None, replica_target_name="scalar patch target"):
+             reference_comparison=None, replica_target=None, replica_target_name="scalar patch target",
+             replica_groups=None, overlap_contraction=None):
         optimize = self.contraction_opt
         solver = self.solver
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
@@ -2071,8 +2116,11 @@ class _DmtFit:
         )
         all_patches = patches + refine_patches
         replica_layout = None if replica_target is None else _network_layout(replica_target)
+        group_layout = None if replica_groups is None else tuple(
+            (supports, _network_layout(network)) for supports, network in replica_groups
+        )
         target_layout = (patches, refine_patches, id(optimize), backend, density_mpo, read_densities, replica_layout,
-                         _network_layout(target), global_enabled, rdm_targets is not None,
+                         group_layout, _network_layout(target), global_enabled, rdm_targets is not None,
                          tuple(_network_layout(op) for op in operators))
         read_patches = all_patches if rdm_targets is None and replica_target is None else ()
         # Read local targets separately from the optional global overlap data.
@@ -2086,7 +2134,7 @@ class _DmtFit:
             read_target = _target_readout(read_skeleton, operator_skeletons, read_patches, optimize,
                                           density_mpo, read_target_densities, global_enabled)
             cached_target = self._target_layouts[target_layout] = jax.jit(read_target)
-            if len(self._target_layouts) > 4:
+            if len(self._target_layouts) > self.layout_cache_size:
                 self._target_layouts.popitem(last=False)
 
         if cached_target is not None and (reuse_target or compile_on_first_fit):
@@ -2126,8 +2174,16 @@ class _DmtFit:
         unpack_replica_target = None
         replica_sweep_targets = None
         if replica_target is not None:
-            windows = _ReplicaWindows.from_state(replica_target, all_patches, optimize, density_mpo=density_mpo)
-            _validate_target_normalization(windows.norm, density_mpo, replica_target_name)
+            if replica_groups is None:
+                windows = _ReplicaWindows.from_state(replica_target, all_patches, optimize, density_mpo=density_mpo)
+                _validate_target_normalization(windows.norm, density_mpo, replica_target_name)
+            else:
+                windows = _ReplicaWindowGroups(tuple(
+                    (supports, _ReplicaWindows.from_state(network, supports, optimize, density_mpo=density_mpo))
+                    for supports, network in replica_groups
+                ))
+                for norm in windows.norm:
+                    _validate_target_normalization(norm, density_mpo, replica_target_name)
             replica_arrays, unpack_replica_target = windows.pack()
             bounded = len(patches) if density_constrained or self.local_slack is not None else 0
             purities = (None,) * bounded + _replica_purities(windows, all_patches[bounded:], optimize)
@@ -2166,6 +2222,11 @@ class _DmtFit:
         refine_fidelity = density_mpo and self.refine_objective == "fidelity"
         approximate_curvature = self.refine_solver == "gauss-newton"
         guess_layout = _network_layout(guess)
+        overlap_path = None
+        if global_enabled and overlap_contraction is not None:
+            network = target.make_overlap(guess, layer_tags=None).squeeze()
+            if _contraction_layout(network) == overlap_contraction["layout"]:
+                overlap_path = tuple(map(tuple, overlap_contraction["path"]))
         trace_torch_loss = (
             dmrg_tolerances is None and backend == "torch"
             and (unpack_replica_target is not None
@@ -2180,7 +2241,7 @@ class _DmtFit:
             # supports tracing the normalization even for a patch-free term.
             read_densities = _norm_and_densities
         layout = (target_layout, backend, local_first, refine_fidelity, density_constrained, individual_density_bounds,
-                  constraint_count, guess_layout, read_densities, approximate_curvature)
+                  constraint_count, guess_layout, read_densities, approximate_curvature, overlap_path)
         density_dtypes = {}
         if density_mpo:
             density_dtypes["target_dtype"] = ar.get_dtype_name(target.tensors[0].data)
@@ -2188,12 +2249,13 @@ class _DmtFit:
             if replica_target is not None:
                 density_dtypes["replica_dtype"] = ar.get_dtype_name(replica_target.tensors[0].data)
 
-        def make_parts(shell):
+        def make_parts(shell, path=None):
             return _loss_parts(
                 shell, target_skeleton, operator_skeletons, patches, refine_patches, optimize, local_first,
                 density_constrained, constraint_count, density_mpo, read_densities, unpack_replica_target,
                 individual_density_bounds=individual_density_bounds,
                 refine_fidelity=refine_fidelity,
+                overlap_path=path,
                 **density_dtypes,
             )
 
@@ -2202,11 +2264,12 @@ class _DmtFit:
         if reused:
             self._loss_layouts.move_to_end(layout)
             (parts, loss, local_error, refine_loss, refine_score, constraint_losses,
-             compiled_parts, traces, kernel, patch_kernel) = cached
+             compiled_parts, traces, kernel, patch_kernel, jax_evaluators) = cached
         else:
-            parts, loss, local_error, refine_loss, refine_score, constraint_losses = make_parts(skeleton)
+            parts, loss, local_error, refine_loss, refine_score, constraint_losses = make_parts(skeleton, overlap_path)
             compiled_parts = None
             traces = {}
+            jax_evaluators = {}
             kernel = (_global_fidelity_kernel(skeleton, target_skeleton, optimize)
                       if approximate_curvature and global_enabled and not (density_mpo or refine_patches) else None)
             patch_kernel = None
@@ -2218,8 +2281,8 @@ class _DmtFit:
             if backend == "jax" and (compiled_readout or to_solver is not None):
                 compiled_parts = jax.jit(lambda params, *args: jax.numpy.stack(parts(params, *args)))
             self._loss_layouts[layout] = (parts, loss, local_error, refine_loss, refine_score,
-                                          constraint_losses, compiled_parts, traces, kernel, patch_kernel)
-            if len(self._loss_layouts) > 4:
+                                          constraint_losses, compiled_parts, traces, kernel, patch_kernel, jax_evaluators)
+            if len(self._loss_layouts) > self.layout_cache_size:
                 self._loss_layouts.popitem(last=False)
         data = (target_params, operator_params, target_norm, patch_data, target_values,
                 density_weight, weights, bounds, global_weight)
@@ -2303,7 +2366,7 @@ class _DmtFit:
             elif trace_torch_loss:
                 objective = bind_trace(loss)
             else:
-                objective = _LossWithData(loss, data)
+                objective = _LossWithData(loss, data, jax_evaluators)
             solve = GradientOptimizer(
                 solver=solver, options=_with_fit_tolerances(self.solver_options),
                 n_steps=self.n_steps,
@@ -2393,6 +2456,8 @@ class _DmtFit:
             "history": history,
             "solver_reason": solver_reason,
             "reused_loss_layout": reused,
+            "reused_target_layout": reuse_target,
+            "reused_planned_overlap_path": overlap_path is not None,
             "warmup_density_errors": warmup_errors,
         }
         if center_site is not None:

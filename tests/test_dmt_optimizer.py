@@ -1,5 +1,7 @@
 """Stateful DMT replay on the shared unitary gate stream."""
 
+import json
+
 import numpy as np
 import pytest
 import quimb.tensor as qtn
@@ -7,11 +9,318 @@ import quimb.tensor as qtn
 from _mps_test_helpers import _assert_canonical_center, _dense_operator_rdm, _dense_qubit_rdm, _evolve_dense_qubits
 from _dmt_test_helpers import fixed_square_regions
 from pepsy.operators import PauliMPO, square_lattice_dmt_regions
-from pepsy.optimizers import DmtOptimizer, MpsOptimizer
+from pepsy.optimizers import BudgetedDmtOptimizer, DmtOptimizer, MpsOptimizer
 from pepsy.tensors import OneDMap
 
 
 pytestmark = pytest.mark.mps
+
+
+@pytest.mark.parametrize("contraction_opt", ["greedy", "auto-hq"])
+def test_plan_gate_batches_estimates_without_changing_the_replay(contraction_opt):
+    state = qtn.MPS_computational_state("0010", dtype="complex128")
+    queued = [("H", 0)]
+    gates = [("H", 1), ("rzz", .24, 0, 3), ("H", 3)]
+    opt = DmtOptimizer(state, queued, chi=4, mode="gate-exact", contraction_opt=contraction_opt)
+    owned_state, owned_queue = opt.p, opt.gate_stream
+    plan = opt.plan_gate_batches(gates, gate_batch_size=2, adjoint=True)
+    assert [batch["gate_indices"] for batch in plan["batches"]] == [(2, 1), (0,)]
+    assert plan["max_flops"] == max(batch["contraction_cost"]["flops"] for batch in plan["batches"])
+    assert plan["peak_memory_bytes"] == max(batch["contraction_cost"]["peak_memory_bytes"]
+                                           for batch in plan["batches"])
+    assert plan["max_log10_flops"] == pytest.approx(np.log10(plan["max_flops"]))
+    assert plan["log2_peak_memory_bytes"] == pytest.approx(np.log2(plan["peak_memory_bytes"]))
+    for batch in plan["batches"]:
+        cost = batch["contraction_cost"]
+        assert cost["log10_flops"] == pytest.approx(np.log10(cost["flops"]))
+        assert cost["log2_peak_memory_bytes"] == pytest.approx(np.log2(cost["peak_memory_bytes"]))
+    assert opt.plan_gate_batches(gates, gate_batch_size=2, adjoint=True)["gate_batch_plan_reused"]
+    assert opt.plan_gate_batches()["batches"][0]["gate_indices"] == (0,)
+    empty = opt.plan_gate_batches([])
+    assert empty["max_flops"] == empty["peak_memory_bytes"] == 0
+    assert empty["max_log10_flops"] == empty["log2_peak_memory_bytes"] == -np.inf
+    with pytest.raises(ValueError, match="exceeds the exact DMT contraction budget"):
+        opt.plan_gate_batches(gate_batch_max_peak_bytes=1)
+    assert opt.p is owned_state
+    assert opt.gate_stream is owned_queue
+    assert opt.mps_cumulative_fidelity == 1.
+    assert opt.info is None
+
+
+def test_budgeted_dmt_reorders_only_commuting_blocks_and_checks_the_budget():
+    state = qtn.MPS_computational_state("0010", dtype="complex128")
+    gates = [("rzz", .31, 0, 3), ("rzz", .2, 2, 3), ("rzz", .17, 0, 1),
+             ("H", 0), ("rzz", .3, 1, 3), ("rzz", .15, 0, 1)]
+    opt = BudgetedDmtOptimizer(state, gates, chi=4, center_site=1, contraction_opt="greedy")
+    singles = opt.plan_gate_batches(gate_batch_size=1, gate_order="chain")
+    limit = max(batch["contraction_cost"]["log10_flops"] for batch in singles["batches"]) + 1e-12
+    plan = opt.plan_gate_batches(gate_batch_size=4, gate_batch_max_log10_flops=limit, gate_order="chain")
+    assert plan["ordered_gate_indices"] == (2, 1, 0, 3, 5, 4)
+    assert plan["center_site"] == 1 and plan["chi"] == 4
+    assert 1 < len(plan["batches"]) <= len(gates)
+    assert all(batch["contraction_cost"]["log10_flops"] <= limit for batch in plan["batches"])
+    stream = opt.gate_stream
+    initial = state.to_dense().ravel()
+    ordered = tuple(stream[i] for i in plan["ordered_gate_indices"])
+    np.testing.assert_allclose(_evolve_dense_qubits(initial, ordered, state.L),
+                               _evolve_dense_qubits(initial, stream, state.L), atol=1e-14)
+
+    step_plan = BudgetedDmtOptimizer.plan_step(
+        state, 4, gates, max_log10_flops=limit, max_log2_peak_bytes=25, contraction_opt="greedy",
+        gate_order="chain",
+    )
+    assert step_plan["max_log10_flops"] < limit
+    assert step_plan["log2_peak_memory_bytes"] <= 25
+    assert step_plan["ordered_gate_indices"] == plan["ordered_gate_indices"]
+    assert step_plan["batch_sizes"] == tuple(map(len, step_plan["gate_batches"]))
+    returned = tuple(gate for batch in step_plan["gate_batches"] for gate in batch)
+    assert len(returned) == len(gates)
+    np.testing.assert_allclose(_evolve_dense_qubits(initial, returned, state.L),
+                               _evolve_dense_qubits(initial, stream, state.L), atol=1e-14)
+
+
+def test_budgeted_dmt_checks_candidate_only_cost_before_layering_gates(monkeypatch):
+    from pepsy.optimizers.dmt import _fit
+
+    def unexpected_target(*_args, **_options):
+        pytest.fail("An infeasible candidate-only cost should prevent gate target construction.")
+
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    monkeypatch.setattr(_fit, "_layered_gate_target", unexpected_target)
+    with pytest.raises(ValueError, match=r"Candidate-only work exceeds .*log10 .*log2"):
+        BudgetedDmtOptimizer.plan_step(state, 4, [("rzz", .2, 0, 5)], max_log10_flops=0,
+                                       max_log2_peak_bytes=25, contraction_opt="greedy")
+
+
+def test_budgeted_dmt_grows_affordable_batches_past_the_initial_guess():
+    state = qtn.MPS_computational_state("0010", dtype="complex128")
+    gates = [("rzz", .17, i % 3, i % 3 + 1) for i in range(12)]
+    plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, max_log10_flops=12,
+                                          max_log2_peak_bytes=25, contraction_opt="greedy")
+    assert plan["batch_sizes"] == (12,)
+
+
+def test_budgeted_dmt_fills_the_gap_between_affordable_and_rejected_widths():
+    from pepsy.optimizers.dmt._gate_budget import _budgeted_prefix
+
+    def estimate(start, end):
+        return dict(log10_flops=2, peak_memory_bytes=8 * (end - start))
+
+    for hint in (4, 8):
+        (end, cost), _ = _budgeted_prefix(estimate, 2, 12, hint, limits=(3, 56))
+        assert end == 9 and cost["peak_memory_bytes"] == 56
+
+
+def test_dmt_step_compares_orders_using_gate_costs_and_can_include_the_rdm_fit():
+    state = qtn.MPS_computational_state("000000", dtype="complex128")
+    gates = [("rzz", .2, 1, 5), ("rzz", .2, 3, 4), ("rzz", .2, 0, 5), ("H", 1)]
+    options = dict(max_log10_flops=12, max_log2_peak_bytes=25, contraction_opt="greedy", gate_batch_size=2)
+    plan = BudgetedDmtOptimizer.plan_step(state, 4, gates, **options)
+    assert plan["cost_scope"] == "gates"
+    assert {entry["gate_order"] for entry in plan["order_estimates"]} == {"input", "chain", "sweep"}
+    assert (len(plan["batches"]), plan["total_flops"]) == min(
+        (len(entry["batch_sizes"]), entry["total_flops"]) for entry in plan["order_estimates"]
+    )
+    assert plan["ordered_gate_indices"][-1] == 3
+    assert all(batch["contraction_cost"]["rdm_target_flops"] == 0 for batch in plan["batches"])
+    fit_report = BudgetedDmtOptimizer.plan_step(state, 4, gates, cost_scope="fit", **options)
+    assert all(batch["contraction_cost"]["rdm_target_flops"] > 0 for batch in fit_report["batches"])
+
+    screened = BudgetedDmtOptimizer.plan_step(state, 4, gates, order_search="fast", **options)
+    order_reports = screened["order_estimates"]
+    assert any(entry["stage"] == "screening" for entry in order_reports)
+    checked = [entry for entry in order_reports if entry["stage"] == "configured" and entry["feasible"]]
+    assert len(checked) == 1 and checked[0]["total_flops"] == screened["total_flops"]
+    assert screened["max_log10_flops"] < 12 and screened["log2_peak_memory_bytes"] <= 25
+
+
+def test_budgeted_dmt_prefers_fewer_feasible_batches_to_lower_total_flops(monkeypatch):
+    from pepsy.optimizers.dmt import _gate_budget
+
+    def estimate(_fitter, _state, ordered, *_args, **_kwargs):
+        if ordered[0][1] == (0, 4):
+            return tuple((i, i + 1, _gate_budget._contraction_cost((0, 0), (64, 16))) for i in range(3)), False
+        return ((0, 2, _gate_budget._contraction_cost((0, 0), (512, 16))),
+                (2, 3, _gate_budget._contraction_cost((0, 0), (64, 16)))), False
+
+    monkeypatch.setattr(_gate_budget, "plan_exact_gate_batches", estimate)
+    state = qtn.MPS_computational_state("00000", dtype="complex128")
+    gates = [("rzz", .19, 0, 4), ("rzz", .2, 1, 2), ("rzz", .2, 2, 4)]
+    plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, max_log10_flops=3, contraction_opt="greedy")
+    assert plan["gate_order"] == "chain"
+    assert plan["batch_sizes"] == (2, 1)
+    assert plan["total_flops"] > min(entry["total_flops"] for entry in plan["order_estimates"])
+
+
+def test_saved_step_paths_and_jax_evaluators_are_reused_for_the_schedule(tmp_path, monkeypatch):
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    from pepsy.solvers import gradient
+
+    builds = []
+    get_evaluators = gradient._jax_host_evaluators
+
+    def count_evaluators(*args):
+        builds.append(args[0])
+        return get_evaluators(*args)
+
+    def unexpected_global_cache(*_args):
+        pytest.fail("DMT's compiled evaluations should be retained by the layout cache.")
+
+    monkeypatch.setattr(gradient, "_jax_host_evaluators", count_evaluators)
+    monkeypatch.setattr(gradient, "_cached_jax_host_evaluators", unexpected_global_cache)
+    state = qtn.MPS_rand_state(6, 2, seed=12, dtype="complex64")
+    gates = [("rzz", .2, a, b) for a, b in [(0, 1), (0, 2), (0, 3), (0, 4), (1, 2)]]
+    options = dict(patching=dict(lattice_shape=(2, 3), region_size=2, patch_shape=(2, 2)), rdm_loss="scalar",
+                   solver="scipy-L-BFGS-B", n_steps=1, initial_guess="previous", contraction_opt="greedy",
+                   dtype="complex64")
+    plan_path = tmp_path / "plan.json"
+    plan = BudgetedDmtOptimizer.plan_step(
+        state, 2, gates, gate_batch_size=1, max_log10_flops=8, max_log2_peak_bytes=25,
+        gate_order="input", plan_path=plan_path, **options,
+    )
+    stored = json.loads(plan_path.read_text())
+    assert stored["batch_sizes"] == [1] * len(gates)
+    assert stored["max_log10_flops"] == plan["max_log10_flops"]
+    assert stored["log2_peak_memory_bytes"] == plan["log2_peak_memory_bytes"]
+
+    device = jax.devices("cpu")[0]
+    state.apply_to_arrays(lambda array: jax.device_put(jnp.asarray(array), device))
+    fitter = BudgetedDmtOptimizer(state, tuple(g for batch in plan["gate_batches"] for g in batch), chi=2, **options)
+    first_losses = []
+    for period in range(2):
+        _, fitted = fitter.run_plan(stored, return_info=True)
+        for i, batch in enumerate(fitted["batches"]):
+            info, cost = batch["fit"], batch["contraction_cost"]
+            assert info["reused_planned_overlap_path"]
+            assert info["local_target_source"] == "layered_circuit"
+            assert info["rdm_cone_gate_counts"] == tuple(cost["rdm_cone_gate_counts"])
+            assert info["reused_loss_layout"] is bool(period)
+            assert info["reused_target_layout"] is bool(period)
+            if period == 0:
+                first_losses.append(info["initial_loss"])
+            else:
+                assert info["initial_loss"] != pytest.approx(first_losses[i], abs=1e-7)
+    assert len(builds) == len(gates)
+
+
+def test_budgeted_dmt_persists_the_configured_cmaes_paths(tmp_path):
+    import cotengra as ctg
+
+    pytest.importorskip("cmaes")
+    optimizer_options = dict(directory=str(tmp_path / "contractions"), optlib="cmaes", parallel=False,
+                             max_repeats=4, hash_method="b", progbar=False)
+    state = qtn.MPS_rand_state(4, 2, seed=12, dtype="complex128")
+    gates = [("rzz", .17, 0, 2), ("rzz", .2, 1, 3)]
+    options = dict(gate_order="input", max_log10_flops=8, max_log2_peak_bytes=25)
+    plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, **options,
+                                          contraction_opt=ctg.ReusableHyperOptimizer(**optimizer_options))
+    cached_plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, **options,
+                                                 contraction_opt=ctg.ReusableHyperOptimizer(
+                                                     cache_only=True, **optimizer_options))
+    cost = plan["batches"][0]["contraction_cost"]
+    assert cost["overlap_path"] == "configured"
+    assert cost == cached_plan["batches"][0]["contraction_cost"]
+
+    fitter = BudgetedDmtOptimizer(state, chi=2, n_steps=0, contraction_opt="greedy")
+    _, info = fitter.fit_step(state, gates=plan["gate_batches"][0], gate_mode="gate-exact",
+                              gate_batching="whole", return_info=True,
+                              overlap_contraction=cost["overlap_contraction"])
+    assert info["reused_planned_overlap_path"]
+    _, info = fitter.fit_step(state, gates=plan["gate_batches"][0][:1], gate_mode="gate-exact",
+                              gate_batching="whole", return_info=True,
+                              overlap_contraction=cost["overlap_contraction"])
+    assert not info["reused_planned_overlap_path"]
+
+
+def test_mapped_budgeted_plan_replays_from_json_and_rejects_a_changed_queue(tmp_path):
+    mapper = OneDMap(2, 3, mode="snake")
+    state = qtn.MPS_rand_state(6, 2, seed=4, dtype="complex128")
+    zz = np.array([1, -1, -1, 1])
+    gates = [(np.diag(np.exp(-.15j * zz)), ((0, 0), (0, 2))),
+             (np.diag(np.exp(-.1j * zz)), ((0, 1), (1, 1))),
+             (np.array([[1, 1], [1, -1]]) / np.sqrt(2), ((0, 1),))]
+    options = dict(mapper=mapper, ell=2, periodic=True, patching=dict(patch_shape=(2, 2)), center_site=2,
+                   contraction_opt="greedy", n_steps=0, initial_guess="previous")
+    path = tmp_path / "plan.json"
+    plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, max_log10_flops=12, max_log2_peak_bytes=27,
+                                          gate_batch_size=2, cost_scope="fit", plan_path=path, **options)
+    stored = json.loads(path.read_text())
+    assert stored["center_site"] == 2
+    layout = stored["layout"]
+    assert layout["periodic"] and layout["region_size"] == 2
+    assert layout["rdm_patch_count"] == 3 and layout["lattice_shape"] == [2, 3]
+    assert stored["max_log10_flops_limit"] == 12 and stored["max_log2_peak_bytes_limit"] == 27
+    for batch in stored["batches"]:
+        cost = batch["contraction_cost"]
+        assert all(set(cone) <= set(batch["gate_indices"]) for cone in cost["rdm_cone_gate_indices"])
+        assert list(map(len, cost["rdm_cone_gate_indices"])) == cost["rdm_cone_gate_counts"]
+
+    fitter = BudgetedDmtOptimizer(state, gates, chi=2, **options)
+    result, info = fitter.run_plan(stored, return_info=True)
+    assert info["gate_indices"] == plan["ordered_gate_indices"]
+    assert result is fitter.p
+    assert all(batch["fit"]["reused_planned_overlap_path"] for batch in info["batches"])
+    _assert_canonical_center(result, center=2)
+
+    fitter.set_gates(gates[::-1])
+    with pytest.raises(ValueError, match="same queued gate stream"):
+        fitter.run_plan(stored)
+    assert fitter.p is result
+
+
+def test_lattice_gate_order_reuses_topology_at_different_bond_caps():
+    from pepsy.optimizers.dmt._gate_budget import _compiled_gate_order
+
+    mapper = OneDMap(4, 4, mode="row-major")
+    _, sites = mapper.build()
+    first = sites[0, 0]
+    along, across = sorted((sites[1, 0], sites[0, 1]), key=lambda site: abs(site - first))
+    gates = [("rzz", .2, first, sites[3, 0]), ("rzz", .2, first, across), ("rzz", .2, first, along),
+             ("H", first), ("rzz", .2, first, sites[0, 3])]
+    state = qtn.MPS_computational_state("0" * 16, dtype="complex128")
+    options = dict(gate_order="lattice", gate_batch_size=2, max_log10_flops=12, max_log2_peak_bytes=25,
+                   mapper=mapper, patching=dict(region_size=3, patch_shape=(3, 3), periodic=True),
+                   contraction_opt="greedy")
+    first_plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, **options)
+    before = _compiled_gate_order.cache_info().hits
+    second_plan = BudgetedDmtOptimizer.plan_step(state, 4, gates, **options)
+    assert _compiled_gate_order.cache_info().hits > before
+    assert first_plan["ordered_gate_indices"] == second_plan["ordered_gate_indices"] == (2, 1, 0, 3, 4)
+    assert first_plan["total_flops"] != second_plan["total_flops"]
+    assert first_plan["patching"]["patch_count"] == 16
+    for batch in second_plan["batches"]:
+        counts = batch["contraction_cost"]["rdm_cone_gate_counts"]
+        assert len(counts) == 16
+        assert 1 <= batch["contraction_cost"]["distinct_rdm_cones"] <= 16
+        assert max(counts) <= len(batch["gate_indices"])
+
+
+@pytest.mark.parametrize("rdm_loss", ["dense", "scalar"])
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_budgeted_dmt_plans_density_mpo_batches(rdm_loss, backend):
+    density = qtn.MPO_identity(4, dtype="complex128") / 16
+    dense = density.to_dense()
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        density.apply_to_arrays(torch.as_tensor)
+    opt = BudgetedDmtOptimizer(density, [("rzz", .31, 0, 3), ("H", 1)], chi=3,
+                               rdm_loss=rdm_loss, contraction_opt="greedy", n_steps=0,
+                               initial_guess="previous", mps_cumulative_fidelity=None)
+    plan = opt.plan_gate_batches()
+    assert plan["ordered_gate_indices"] == (0, 1)
+    assert plan["batches"][0]["contraction_cost"]["rdm_target_flops"] > 0
+    assert plan["peak_memory_bytes"] > 0
+    _, info = opt.fit_step(density, gates=opt.gate_stream, gate_mode="gate-exact", gate_batching="whole",
+                           overlap_contraction=plan["batches"][0]["contraction_cost"]["overlap_contraction"],
+                           return_info=True)
+    assert info["reused_planned_overlap_path"]
+    np.testing.assert_allclose(opt.to_dense(), dense)
+    result, info = opt.run(gate_batch_size=2, gate_batch_max_peak_bytes=plan["peak_memory_bytes"],
+                           return_info=True)
+    assert len(info["batches"]) == 1
+    np.testing.assert_allclose(result.to_dense(), dense, atol=1e-13)
 
 
 @pytest.mark.parametrize("adjoint, limit_key, cost_key", [
@@ -43,7 +352,9 @@ def test_exact_gate_cost_budget_reuses_the_fixed_layout_plan(adjoint, limit_key,
         assert len(info["batches"]) > 1
         assert tuple(i for batch in info["batches"] for i in batch["gate_indices"]) == info["gate_indices"]
         for batch in info["batches"]:
-            assert batch["contraction_cost"][cost_key] <= limit
+            cost = batch["contraction_cost"]
+            assert cost[cost_key] <= limit
+            assert cost["log2_peak_memory_bytes"] == pytest.approx(np.log2(cost["peak_memory_bytes"]))
         assert abs(np.vdot(expected, fitter.to_dense())) ** 2 == pytest.approx(1., abs=2e-11)
 
     original = fitter.to_dense().copy()

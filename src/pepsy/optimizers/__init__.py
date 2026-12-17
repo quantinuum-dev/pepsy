@@ -10,6 +10,7 @@ import warnings
 
 _SYMBOL_MODULES = {
     "BoundaryChiLimitError": "._boundary_control",
+    "BudgetedDmtOptimizer": ".dmt",
     "DmtOptimizer": ".dmt",
     "EnergyEstimate": ".energy",
     "MpsEnergyOptimizer": ".energy",

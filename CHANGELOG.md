@@ -27,6 +27,29 @@ patch versions remain compatible.
   `gate_batch_max_log10_flops` and `gate_batch_max_peak_bytes`. Reuse the
   schedule for matching fixed layouts and report the estimated cost of each fit.
   Scalar patch fits plan replica contractions and cache their own schedules.
+  `DmtOptimizer.plan_gate_batches()` estimates the queued or supplied gate
+  stream without evolving the MPS or starting a fit.
+  Batch costs include the base-10 logarithm of FLOPs and the base-2 logarithm
+  of peak tensor bytes.
+  `BudgetedDmtOptimizer` plans fixed-layout MPS and MPO gate streams, orders
+  commuting two-site diagonal blocks by chain span, and backs off over-budget
+  batches. `plan_step` returns the gate batches for one supplied step and
+  a log10 FLOP budget. It accepts a log2 peak byte budget and reuses affordable
+  batch sizes to limit contraction searches. Its gate-contraction budget can
+  compare commuting gate orders by FLOPs, with full RDM costing available
+  through `cost_scope="fit"`.
+  Auto ordering can group mapped gates by physical orientation and periodic
+  seam and screen large gate streams before validating their budgets.
+  Exact scalar RDM targets share environments by backward light cone.
+  `plan_step(plan_path=...)` saves per-batch estimates and the selected
+  overlap paths. A matching whole-batch fit can reuse the estimated path.
+  `layout_cache_size` retains compiled JAX objective and gradient functions
+  across a repeated SciPy batch schedule.
+  Budgeted plans take the canonical center, OneDMap, connected region size
+  and boundary conditions alongside the patch cover. The planner probes
+  more batch widths and prefers fewer feasible fits. `run_plan` replays
+  the reported batches, validates the gate stream and RDM geometry,
+  and retains the schedule's compiled layouts.
 
 - **DMT interval replay:** opt in with `MpoOptimizer.run(dmt_update="interval")`
   to compress the affected span of supported distant diagonal gates on NumPy
