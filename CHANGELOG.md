@@ -23,6 +23,10 @@ patch versions remain compatible.
 - **Dense MPS gate batching** combines long diagonal and basis-permutation
   runs on large Torch CPU statevectors when the net permutation is the identity.
 
+- **MPS regional RDM diagnostics** report RMS and worst-region Frobenius
+  errors at replay checkpoints. Enable them with `rdm_diagnostics=True` and
+  supply logical regions through `rdm_regions`.
+
 - **Exact DMT gate budgets:** size post-handoff MPS batches with
   `gate_batch_max_log10_flops` and `gate_batch_max_peak_bytes`. Reuse the
   schedule for matching fixed layouts and report the estimated cost of each fit.

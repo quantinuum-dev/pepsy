@@ -1630,3 +1630,35 @@ chain sentence, or other text. The styling follows Quimb's axis-free schematic
 drawings while retaining Pepsy's ordinary `(fig, ax)` return value.
 Pass `show_order_labels=False` to hide the position labels, or use
 `show_chain_label=True` and `show_title=True` for additional annotations.
+
+## Regional RDM errors
+
+Enable `rdm_diagnostics=True` on `run()` to measure RDM errors at the end of
+that call. Pass `rdm_regions` as logical site tuples. For example, use an
+explicit list, an existing `DmtOptimizer.patches` list in the same logical
+order, or all connected regions of size `ell` from
+`square_lattice_dmt_regions(lx, ly, mapper=mapper, region_size=ell)`.
+
+```python
+regions = [(0, 1, 2), (0, 3, 4)]
+opt.run(rdm_diagnostics=True, rdm_regions=regions, progbar=True)
+report = opt.get_rdm_diagnostics()
+print(report["rms_local_rdm_error"], report["max_local_rdm_error"])
+```
+
+For a region $A$, the error is $\|\rho_A - \rho_A^{\mathrm{ref}}\|_F$.
+Both RDMs have unit trace and use `auto-hq` contractions. The report also
+includes `region_errors` and `worst_region` in logical labels, including after
+permutation replay or layout changes. With progress enabled, RMS and maximum
+errors are shown alongside `~F` at completion.
+
+The default reference uses circuit light cones to evaluate the unitary gates
+in the selected replay order from the open-boundary dense qubit MPS at entry
+to `run()`.
+For accumulated error across multiple calls, advance an independent reference
+under the same gate sequence and pass its state at each checkpoint as
+`rdm_reference`.
+Use a raw MPS in logical order or an optimizer whose logical layout is
+tracked. A supplied reference is also required for sub-MPO and nonunitary
+streams. The diagnostic applies to single-state replay with a fixed site set
+and is disabled by default.

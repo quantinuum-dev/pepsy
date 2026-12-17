@@ -131,7 +131,7 @@ from ..._internal.quimb import (
 from ...tensors.observables import mps_entanglement_entropy as _mps_entanglement_entropy
 from ...tensors.observables import tn_fidelity
 from ...operators.gates import gate as apply_gate
-from . import _execution, _layout_execution
+from . import _execution, _layout_execution, _rdm
 from ._progress import make_progress_bar as _make_progress_bar
 from ._streams import (  # noqa: F401 -- historical import aliases
     _MpsStreamPlan,
@@ -1144,6 +1144,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         self._mix_dmrg_failed_sweep = None
         self._last_dmrg_fit_diagnostics = None
         self._last_nonunitary_diagnostics = None
+        self._last_rdm_diagnostics = None
         self.measurements = []
         self._control_operator_cache = None
         self._rng = np.random.default_rng()
@@ -2108,6 +2109,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         )
         self.p = new_p
         self._last_nonunitary_diagnostics = None
+        self._last_rdm_diagnostics = None
         self._invalidate_replay_metadata()
         self._initial_p = self.p.copy()
         self._initial_mps_length = int(getattr(self.p, "L", 0))
@@ -2302,6 +2304,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         copied._last_dmrg_fit_diagnostics = deepcopy(
             self._last_dmrg_fit_diagnostics
         )
+        copied._last_rdm_diagnostics = deepcopy(self._last_rdm_diagnostics)
         copied.measurements = deepcopy(self.measurements)
         copied._unitary_previous_norm = self._unitary_previous_norm
         copied._trajectory_diagnostics = deepcopy(
@@ -3209,6 +3212,9 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         fit_single_pair_n_iter=None,
         finite_check=False,
         fit_overlap_diagnostics=False,
+        rdm_diagnostics=False,
+        rdm_regions=None,
+        rdm_reference=None,
         stabilize_unitary=False,
         fit_stabilize_unitary=_DEPRECATED_OPTION,
         timing=False,
@@ -3497,6 +3503,19 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             tensor-network contraction after each successful DMRG FIT update;
             when disabled, the overlap fields remain ``None`` while the
             ordinary FIT convergence metadata is still collected.
+        rdm_diagnostics : bool, default=False
+            Measure RMS and maximum regional RDM errors once after replay.
+            Both states use trace-one RDMs contracted with ``"auto-hq"``.
+            Read the latest result with :meth:`get_rdm_diagnostics`.
+        rdm_regions : iterable of site sequences, optional
+            Requested regions in logical site labels. Required when RDM
+            diagnostics are enabled. A DmtOptimizer patch list or any explicit
+            collection of logical supports may be used.
+        rdm_reference : MatrixProductState or MpsOptimizer, optional
+            Independently evolved state at the end of this replay interval.
+            A raw MPS is in logical order. A reference MpsOptimizer supplies
+            its own layout. By default exact light cones evaluate the queued
+            unitary gates from the state at entry to this call.
         stabilize_unitary : bool, default=False
             By default, retain the raw norm change after each unitary FIT or
             mixed/MPO/swap/permutation/SVD compression so norm loss remains
@@ -3620,6 +3639,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         if not isinstance(finite_check, (bool, np.bool_)):
             raise TypeError("finite_check must be a boolean.")
         finite_check = bool(finite_check)
+        if not isinstance(rdm_diagnostics, (bool, np.bool_)):
+            raise TypeError("rdm_diagnostics must be a boolean.")
         replay_options = locals()
         if self._shot_runner_requested(
             shots,
@@ -3640,6 +3661,9 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             observable=observable,
             memory_budget=memory_budget,
         ):
+            if rdm_diagnostics:
+                raise ValueError("RDM diagnostics require a single-state replay.")
+            self._last_rdm_diagnostics = None
             if mode is not None:
                 self.set_mode(mode)
             run_kwargs = self._resolve_shot_replay_options(replay_options, run_kwargs)
@@ -3709,30 +3733,42 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         G_seq = list(self.G)
         where_seq = list(self.where)
         event_seq = list(self.event_types)
+        has_cap = any(
+            _control_event_contains_cap(event_type, payload)
+            for payload, event_type in zip(G_seq, event_seq)
+        )
+        if rdm_diagnostics and has_cap:
+            raise ValueError("RDM diagnostics require the same logical sites throughout replay.")
+        self._last_rdm_diagnostics = None
         if self.mode == "mix":
             self.mix_history = []
             self.last_mix_summary = None
             self._mix_dmrg_disabled_reason = None
             self._mix_dmrg_failed_sweep = None
         if not G_seq:
+            if rdm_diagnostics:
+                rdm_comparison = self._prepare_rdm_comparison(
+                    rdm_regions, rdm_reference, G_seq, where_seq, event_seq,
+                    non_unitary=non_unitary or _trajectory_non_unitary,
+                )
+
             def run_empty():
                 return self.p
 
-            return self._run_with_fit_copy_policy(
+            result = self._run_with_fit_copy_policy(
                 run_empty,
                 enabled=timing,
                 finite_check=finite_check,
                 event_count=0,
                 sync_device=timing_sync_device,
             )
+            if rdm_diagnostics:
+                self._finish_rdm_comparison(rdm_comparison, progbar)
+            return result
         self._validate_symmray_mode_support()
         self._validate_event_stream_for_run(G_seq, where_seq, event_seq)
         has_control = any(
             event_type in _CONTROL_EVENT_NAMES for event_type in event_seq
-        )
-        has_cap = any(
-            _control_event_contains_cap(event_type, payload)
-            for payload, event_type in zip(G_seq, event_seq)
         )
         (
             G_seq,
@@ -3799,7 +3835,14 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             quality_check_repair=quality_check_repair,
         )
 
-        return self._run_prepared_replay(
+        if rdm_diagnostics:
+            # Replay may reorder the queue through a layout plan. Use its
+            # selected gate order with the state and site labels at entry.
+            rdm_comparison = self._prepare_rdm_comparison(
+                rdm_regions, rdm_reference, G_seq, logical_where_seq, event_seq,
+                non_unitary=non_unitary or _trajectory_non_unitary,
+            )
+        result = self._run_prepared_replay(
             G_seq,
             where_seq,
             event_seq,
@@ -3815,6 +3858,9 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             timing=timing,
             timing_sync_device=timing_sync_device,
         )
+        if rdm_diagnostics:
+            self._finish_rdm_comparison(rdm_comparison, progbar)
+        return result
 
     def _resolve_run_mode_options(
         self,
@@ -4741,6 +4787,57 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
 
     _compact_norm_summary = _norm._compact_norm_summary
 
+    def _prepare_rdm_comparison(self, regions, reference, gates, wheres, events, *, non_unitary):
+        site_order = self.scheduled_site_order or self.logical_order
+        regions = _rdm.normalize_regions(regions, len(site_order))
+        if reference is None:
+            if non_unitary or any(event != "gate" for event in events):
+                raise ValueError("Supply rdm_reference for replay outside a unitary gate stream.")
+            # Compiled schedules already express gate targets in storage order.
+            if self.scheduled_site_order is None:
+                wheres = _rdm.physical_regions(wheres, site_order)
+            expected = _rdm.exact_run_rdms(self.p, site_order, gates, wheres, regions)
+            return regions, expected, "exact_run"
+
+        if isinstance(reference, MpsOptimizer):
+            state = reference.p
+            reference_order = reference.scheduled_site_order or reference.logical_order
+            ind_id = reference.ind_id
+        elif isinstance(reference, qtn.MatrixProductState):
+            state, reference_order, ind_id = reference, tuple(range(reference.L)), None
+        else:
+            raise TypeError("rdm_reference must be a Quimb MPS or MpsOptimizer.")
+        if set(reference_order) != set(site_order):
+            raise ValueError("rdm_reference must have the same logical sites as the live state.")
+        expected = _rdm.read_rdms(state, regions, site_order=reference_order, ind_id=ind_id)
+        return regions, expected, "supplied"
+
+    def _finish_rdm_comparison(self, comparison, progbar):
+        regions, expected, reference = comparison
+        site_order = self.scheduled_site_order or self.logical_order
+        actual = _rdm.read_rdms(self.p, regions, site_order=site_order, ind_id=self.ind_id)
+        report = _rdm.error_report(regions, actual, expected, reference)
+        self._last_rdm_diagnostics = report
+        if progbar:
+            fidelity = self._format_progress_scalar(self._cumulative_fidelity())
+            rms = report["rms_local_rdm_error"]
+            peak = report["max_local_rdm_error"]
+            if callable(getattr(progbar, "set_postfix", None)):
+                progbar.set_postfix({"~F": fidelity, "RDM RMS": f"{rms:.3g}", "RDM max": f"{peak:.3g}"})
+            else:
+                from tqdm import tqdm
+
+                tqdm.write(f"~F={fidelity}, RDM RMS={rms:.3g}, RDM max={peak:.3g}")
+
+    def get_rdm_diagnostics(self):
+        """Return a copy of the latest run's regional RDM report or None.
+
+        The report includes each region's Frobenius error, the RMS and
+        maximum errors across regions, the worst logical region, and the
+        reference source. Reading the report performs no contractions.
+        """
+        return deepcopy(self._last_rdm_diagnostics)
+
     def norm_diagnostics(self, *, include_history=True):
         """Return automatic norm-based compression diagnostics.
 
@@ -4761,7 +4858,10 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         summarizes append-only events. Do not edit committed event dictionaries
         when using this polling path. Full historical output remains the default.
         """
-        return _norm.norm_diagnostics(self, include_history=include_history)
+        result = _norm.norm_diagnostics(self, include_history=include_history)
+        if self._last_rdm_diagnostics is not None:
+            result["rdm_diagnostics"] = self.get_rdm_diagnostics()
+        return result
 
     _accumulate_exponent = staticmethod(_norm._accumulate_exponent)
 
