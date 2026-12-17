@@ -54,6 +54,15 @@ patch versions remain compatible.
   more batch widths and prefers fewer feasible fits. `run_plan` replays
   the reported batches, validates the gate stream and RDM geometry,
   and retains the schedule's compiled layouts.
+  The planner now uses a fixed open-chain norm contraction, retains all
+  automatic order trials on warm repeats, and offers an exact partition
+  search for short streams. Replaying a newly saved plan checks the
+  inferred state precision when the fit uses the input dtype.
+  An infeasible search reports both requested limits and the blocking
+  contraction estimate.
+  An over-budget layered overlap can retry with a bounded,
+  feasibility-first CMA-ES search. The plan saves the selected path
+  and reports retry effort.
 
 - **DMT interval replay:** opt in with `MpoOptimizer.run(dmt_update="interval")`
   to compress the affected span of supported distant diagonal gates on NumPy

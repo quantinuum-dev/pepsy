@@ -251,8 +251,9 @@ planner without a retained optimizer. It accepts `max_log10_flops`,
 resolved `gate_batches`. Use `plan_path` to also save the metadata to JSON.
 
 For `plan_step`, the default `cost_scope="gates"` counts the exact layered
-overlap and the capped candidate norm. The unitary target retains the input
-norm. Final estimates use the configured contraction optimizer. By default,
+overlap and the capped candidate norm. The candidate norm uses a fixed
+left-to-right chain contraction. This scope uses the unitary invariance of
+the target norm. Layered contractions use the configured optimizer. By default,
 DMT uses Cotengra's CMA-ES search with a 256-trial cap and an on-disk path cache.
 The explicit setting `contraction_opt="cmaes"` selects the same default.
 `contraction_opt="auto-hq"` selects Cotengra's alternate preset, which
@@ -263,6 +264,49 @@ separates `overlap_flops`, `candidate_norm_flops`, `rdm_target_flops`, and
 `rdm_forward_flops`. The last field is `None` for dense candidate RDM
 readout, which lies outside the current forward estimate.
 `plan_gate_batches` and `run` default to the fit estimate.
+
+For a CMA-ES preflight without a disk cache, pass this optimizer as
+`contraction_opt`. Cotengra's `directory=None` is the equivalent of
+`directory=False` in Pepsy's `build_optimizer`.
+
+```python
+from cotengra import ReusableHyperOptimizer
+
+contraction_opt = ReusableHyperOptimizer(
+    progbar=False, minimize="combo-64", max_time="rate:7e8",
+    max_repeats=256, parallel="auto", optlib="cmaes",
+    directory=None, hash_method="b", overwrite=False, on_trial_error="ignore",
+    slicing_opts=None, reconf_opts=None, slicing_reconf_opts=None,
+)
+```
+
+The `rate` setting stops each path search when elapsed search time exceeds
+the best trial's raw Cotengra FLOPs divided by the rate. The combo score
+weights tensor writes alongside work. Pepsy checks the selected tree against
+the requested limits using Cotengra's real or complex FLOP convention and
+its peak live tensor elements multiplied by the array item size.
+[Cotengra optimizer configuration](https://cotengra.readthedocs.io/en/main/advanced.html)
+
+When a Cotengra hyper-optimizer's overlap path exceeds either batch limit,
+Pepsy can retry that overlap with a feasibility-first CMA-ES objective.
+The retry charges the other estimated contractions against the batch FLOP
+budget and uses the same peak byte cap. Among affordable trials it selects
+the lowest combo-64 score. It runs serially for up to `budget_path_trials`
+(32 by default) and checks a 0.25-second cutoff after each trial. An affordable
+configured path takes the ordinary route. Set `budget_path_trials=0`
+to use only the configured optimizer.
+
+Fast batching uses one wider-prefix retry at each boundary. A blocked
+single gate gets up to one second, with the same trial cap. The planner
+also checks a two-gate prefix before failing at that boundary. Exact
+partition search can retry every estimated batch.
+
+The batch's `overlap_path_search` records retry counts, elapsed time,
+cache hits, and whether a trial qualified. A failure reports the same
+information for the blocking batch. The retry uses unsliced paths, and
+the selected path is saved in the plan for exact replay. Repeated probes
+reuse their results in memory without changing the configured optimizer's
+path cache.
 
 The default `gate_order="auto"` compares orders of contiguous two-site
 diagonal blocks such as RZZ layers. `"input"` preserves the original order,
@@ -275,9 +319,10 @@ using lower total FLOPs and peak bytes to break ties. It reports each trial
 in `order_estimates`. With `order_search="auto"`, a gate-only stream of 64 or
 more gates first ranks the orders using a greedy path search. The planner
 then validates the leading schedule with the configured contraction
-optimizer and splits batches as needed. Use `order_search="fast"` to do
-this on smaller gate-only streams, or `"full"` to evaluate each order with
-the configured optimizer. The gate order and backward cone topology can
+optimizer. It keeps feasible screened widths and splits batches that
+exceed either limit. Use `order_search="fast"` to screen smaller streams
+or estimates that include RDM work. Use `"full"` to evaluate each order
+with the configured optimizer. The gate order and backward cone topology can
 be reused across bond caps. Contraction costs use the fixed ranks at each
 `chi`.
 
@@ -286,7 +331,15 @@ It starts with up to eight gates, uses the last accepted batch width as
 the next guess, and probes between affordable and over-budget widths.
 Each accepted batch fits both limits. This is a heuristic search over
 commuting orders and batch widths. If the search cannot fit a single-gate
-prefix, it reports the blocking cost.
+prefix, it reports both requested limits and the blocking estimate.
+
+Set `batch_search="exact"` for a short stream or to check the fast planner.
+It uses dynamic programming to find the minimum batch count, then the
+minimum total estimated FLOPs and peak bytes, over contiguous partitions
+of each tested gate order. Each estimate uses the configured optimizer.
+With `gate_order="auto"`, this evaluates all distinct candidate orders.
+The number of interval estimates grows with the stream length times the
+batch cap. Use the fast search for large cold-cache preflights.
 
 `run_plan` accepts an in-memory report or its deserialized JSON. Queue
 the original gate stream and use the same fit settings on the replay

@@ -98,3 +98,16 @@ five JAX batch layouts.
 The pre-push review corrected the shape-only MPO candidate to preserve
 the input backend when fusing the physical axes. The dense and scalar
 MPO planning regressions now cover both NumPy and Torch.
+
+A follow-up [planner audit](../docs/development/notes/2026-12-16-dmt-planner-audit.md)
+compared 240 small partitions to an exhaustive oracle, checked the
+reported paths and light cones independently, and recorded cold and warm
+preflights through 100 sites. It uses a fixed chain path for the
+candidate norm, keeps the complete automatic search in the plan cache,
+and adds an exact partition search and budget-failure diagnostics.
+
+A bounded CMA-ES retry now ranks feasible layered overlap trees before
+the remaining over-budget candidates. It uses residual batch allowances
+after the other estimated contractions, preserves the ordinary path
+cache, and saves the chosen path for replay. The previous 112-gate 8×8
+fixed-order stress case now fits both limits with the retry enabled.

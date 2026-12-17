@@ -302,6 +302,10 @@ class DmtOptimizer(_DmtFit):
         if self._patch_plan is not None:
             region_size = self._patch_plan.region_size
         scalar_target = self._patch_plan is not None or density_mpo and self.rdm_loss == "scalar"
+        fit_dtype = self._fit_dtype()
+        state_dtype = None
+        if fit_dtype is None:
+            state_dtype = np.result_type(np.complex64, *(ar.get_dtype_name(t.data) for t in self.p)).name
         return dict(
             state_kind="mpo" if density_mpo else "mps",
             site_count=self.p.L, lattice_shape=None if self.mapper is None else list(self.mapper.shape),
@@ -309,12 +313,13 @@ class DmtOptimizer(_DmtFit):
             periodic=self._gate_periodic, region_size=region_size,
             rdm_patches=[list(patch) for patch in patches], rdm_patch_count=len(patches),
             rdm_loss=self.rdm_loss, scalar_rdms=bool(patches) and self._use_scalar_rdms(scalar_target),
-            fit_dtype=self._fit_dtype(), uses_global_term=bool(self.global_weight),
+            fit_dtype=fit_dtype, state_dtype=state_dtype, uses_global_term=bool(self.global_weight),
         )
 
     def plan_gate_batches(self, gates=None, *, gate_batch_size=None, gate_batch_max_log10_flops=None,
                           gate_batch_max_peak_bytes=None, gate_batch_max_log2_peak_bytes=None,
-                          gate_order="input", cost_scope="fit", order_search="auto", adjoint=False):
+                          gate_order="input", cost_scope="fit", order_search="auto", batch_search="fast",
+                          adjoint=False):
         """Estimate exact DMT batches at the fixed MPS or MPO bond profile.
 
         Each batch reports original gate indices in application order and
@@ -325,6 +330,8 @@ class DmtOptimizer(_DmtFit):
         ``cost_scope="gates"`` budgets the layered gate target and overlap;
         ``"fit"`` also counts the configured RDM and observable contractions.
         ``gate_order="auto"`` compares commuting gate orders by total FLOPs.
+        ``batch_search="exact"`` minimizes the number of batches, then total
+        work and peak bytes, over contiguous partitions of each tested order.
         The plan starts in DMT and leaves the state, queue, and fidelity carry
         intact. See ``run`` for the matching gate count and contraction limits.
         """
@@ -342,6 +349,8 @@ class DmtOptimizer(_DmtFit):
             raise ValueError("cost_scope must be 'gates' or 'fit'.")
         if order_search not in {"auto", "fast", "full"}:
             raise ValueError("order_search must be 'auto', 'fast', or 'full'.")
+        if batch_search not in {"fast", "exact"}:
+            raise ValueError("batch_search must be 'fast' or 'exact'.")
         if gate_batch_size is not None:
             gate_batch_size = normalize_integer(gate_batch_size, name="gate_batch_size")
             if gate_batch_size < 1:
@@ -361,7 +370,7 @@ class DmtOptimizer(_DmtFit):
             if gate_batch_max_peak_bytes < 1:
                 raise ValueError("gate_batch_max_peak_bytes must be positive.")
         limits = gate_batch_max_log10_flops, gate_batch_max_peak_bytes
-        if gate_batch_size is None and limits == (None, None):
+        if gate_batch_size is None and limits == (None, None) and batch_search == "fast":
             gate_batch_size = 8
         entries = self.gate_stream if gates is None else self._prepare_stream(gates)
         started = perf_counter()
@@ -373,6 +382,7 @@ class DmtOptimizer(_DmtFit):
             selected_order, order, schedule, reused, order_estimates = select_gate_batch_order(
                 self, fixed, prepared, gate_batch_size, limits, gate_order=gate_order,
                 cost_scope=cost_scope, backoff=self._gate_plan_backoff, order_search=order_search,
+                batch_search=batch_search,
             )
             indices = tuple(len(entries) - 1 - i if adjoint else i for i in order)
             batch_reports = []
@@ -388,7 +398,7 @@ class DmtOptimizer(_DmtFit):
             batches=batches, gate_batch_plan_reused=reused, gate_batch_plan_seconds=perf_counter() - started,
             batch_sizes=tuple(len(batch["gate_indices"]) for batch in batches), ordered_gate_indices=indices,
             chi=self.chi, patching=self.patching_info, cost_scope=cost_scope,
-            gate_order=selected_order, order_estimates=order_estimates, adjoint=adjoint,
+            gate_order=selected_order, order_estimates=order_estimates, adjoint=adjoint, batch_search=batch_search,
             layout=self._gate_plan_layout(), gate_stream_fingerprint=_gate_stream_fingerprint(entries),
             max_log10_flops_limit=limits[0], max_peak_bytes_limit=limits[1],
             max_log2_peak_bytes_limit=None if limits[1] is None else math.log2(limits[1]),
@@ -494,11 +504,11 @@ class BudgetedDmtOptimizer(DmtOptimizer):
     def plan_step(cls, state, chi, gates, *, max_log10_flops, gate_batch_size=None,
                   max_peak_bytes=None, max_log2_peak_bytes=None,
                   center_site=None, mapper=None, ell=None, periodic=None, patching=None,
-                  gate_order="auto", cost_scope="gates", order_search="auto",
+                  gate_order="auto", cost_scope="gates", order_search="auto", batch_search="fast",
                   contraction_opt=None, plan_path=None, **fit_options):
         """Plan one supplied gate step for an MPS or density MPO at ``chi``.
 
-        Each batch has estimated log10 FLOPs below ``max_log10_flops``.
+        Each batch has estimated log10 FLOPs at or below ``max_log10_flops``.
         ``gate_batches`` contains the resolved (matrix, chain sites) pairs
         in application order. The corresponding ``batches`` entries carry
         their gate indices and costs, and ``batch_sizes`` lists their sizes.
@@ -510,7 +520,9 @@ class BudgetedDmtOptimizer(DmtOptimizer):
         ``center_site`` sets the canonical center in chain coordinates.
         The default budgets the gate contractions and compares commuting
         gate orders. Use ``cost_scope="fit"`` to include the configured RDM
-        and observable contractions in each budget check. Supply
+        and observable contractions in each budget check. Set
+        ``batch_search="exact"`` to exhaustively optimize the contiguous
+        partition of each tested gate order. Supply
         ``plan_path`` to write the estimates, ordered gate indices and
         reusable overlap paths as JSON.
         """
@@ -521,7 +533,7 @@ class BudgetedDmtOptimizer(DmtOptimizer):
         report = opt.plan_gate_batches(
             gate_batch_size=gate_batch_size, gate_batch_max_log10_flops=max_log10_flops,
             gate_batch_max_peak_bytes=max_peak_bytes, gate_batch_max_log2_peak_bytes=max_log2_peak_bytes,
-            gate_order=gate_order, cost_scope=cost_scope, order_search=order_search,
+            gate_order=gate_order, cost_scope=cost_scope, order_search=order_search, batch_search=batch_search,
         )
         if plan_path is not None:
             path = Path(plan_path)
@@ -555,9 +567,12 @@ class BudgetedDmtOptimizer(DmtOptimizer):
         from ._gate_budget import _gate_stream_fingerprint
 
         center = self.p.L // 2 if self.center_site is None else self.center_site
+        layout = self._gate_plan_layout()
+        # Reports saved before the precision check carry the prior layout fields.
+        layout_changed = any(layout.get(key) != value for key, value in plan["layout"].items())
         if (not self.fixed_bond_layout or (self.p.max_bond() or 1) > self.chi or plan["chi"] != self.chi
-                or plan["center_site"] != center or plan["layout"] != self._gate_plan_layout()):
-            raise ValueError("The gate plan requires matching state layout, chi, center, and RDM geometry.")
+                or plan["center_site"] != center or layout_changed):
+            raise ValueError("The gate plan requires matching state layout, chi, center, precision, and RDM geometry.")
         if plan["gate_stream_fingerprint"] != _gate_stream_fingerprint(self.gate_stream):
             raise ValueError("The gate plan requires the same queued gate stream.")
         batches = plan["batches"]

@@ -660,7 +660,7 @@ class _DmtFit:
         refine_solver="auto", refine_objective="auto", refine_solver_options=None,
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
         fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True, rdm_loss="auto", dtype="auto",
-        fixed_bond_layout=False, dmt_seed_options=None, layout_cache_size=4,
+        fixed_bond_layout=False, dmt_seed_options=None, layout_cache_size=4, budget_path_trials=32,
     ):
         if rdm_loss not in ("auto", "dense", "scalar"):
             raise ValueError("rdm_loss must be 'auto', 'dense', or 'scalar'.")
@@ -796,10 +796,14 @@ class _DmtFit:
         self.layout_cache_size = normalize_integer(layout_cache_size, name="layout_cache_size")
         if self.layout_cache_size < 1:
             raise ValueError("layout_cache_size must be positive.")
+        self.budget_path_trials = normalize_integer(budget_path_trials, name="budget_path_trials")
+        if self.budget_path_trials < 0:
+            raise ValueError("budget_path_trials must be nonnegative.")
         # Keep JIT functions alive for the layouts revisited during replay.
         self._target_layouts = OrderedDict()
         self._loss_layouts = OrderedDict()
         self._gate_budget_plans = OrderedDict()
+        self._gate_overlap_paths = OrderedDict()
         self._gate_window_layout = None
 
     def _fit_dtype(self):

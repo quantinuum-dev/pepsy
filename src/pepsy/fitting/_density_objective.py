@@ -1,5 +1,6 @@
 """Normalized tensor-network readouts and differentiable DensityFit objectives."""
 
+from functools import lru_cache
 from hashlib import blake2b
 from itertools import product
 from math import prod, sqrt
@@ -32,8 +33,29 @@ def _window_environments(network, patches, optimize):
     return left, right, last.contract(all, optimize=optimize).real
 
 
+@lru_cache(maxsize=128)
+def _chain_norm_path(length):
+    path = [(0, 1)]
+    for remaining in range(2 * (length - 1), 0, -2):
+        # The left environment is last. Absorb the ket, then the bra.
+        path.extend(((0, remaining), (0, remaining - 1)))
+    return tuple(path)
+
+
+def _chain_norm_network(state):
+    """Build an open MPS norm with its fixed left-to-right path."""
+    norm, ket, bra = state.make_norm(layer_tags=None, return_all=True)
+    ordered = qtn.TensorNetwork(tuple(t for i in range(state.L) for t in (ket[i], bra[i])))
+    ordered.exponent = norm.exponent
+    return ordered.squeeze(), _chain_norm_path(state.L)
+
+
 def _norm_and_densities(state, patches, optimize):
     """Contract normalized RDMs while keeping the state layers separate."""
+    if (not patches and isinstance(state, qtn.MatrixProductState)
+            and not state.cyclic and state.num_tensors == state.L):
+        network, path = _chain_norm_network(state)
+        return network.contract(all, optimize=path).real, ()
     bra_tag = qtn.rand_uuid()
     norm = state.make_norm(mangle_append=True, layer_tags=(qtn.rand_uuid(), bra_tag))
     return _overlap_and_densities(norm, state, patches, optimize, bra_tag, normalize=True)
