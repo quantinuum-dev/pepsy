@@ -754,11 +754,12 @@ class _DmtFit:
         warmup_sweeps=0, global_weight=1.0, ftol=None, gtol=None, mapper=None, autodiff_backend=None,
         fit_init_strategy=None, fit_init_seed=0, reuse_rdm_environments=True, rdm_loss="auto", dtype="auto",
         fixed_bond_layout=False, dmt_seed_options=None, layout_cache_size=4, budget_path_trials=256,
-        budget_path_optlib=None,
+        budget_path_optlib=None, record_iteration_terms=False,
     ):
         if rdm_loss not in ("auto", "dense", "scalar"):
             raise ValueError("rdm_loss must be 'auto', 'dense', or 'scalar'.")
         self.rdm_loss = rdm_loss
+        self.record_iteration_terms = bool(record_iteration_terms)
         if dtype is not None and dtype != "auto":
             dtype = np.dtype(dtype).name
             if dtype not in ("complex64", "complex128"):
@@ -914,7 +915,8 @@ class _DmtFit:
         return self.dtype
 
     def _expectation_inputs(self):
-        observables = tuple(term for term in _observable_terms(self.observables) if term[1])
+        observables = tuple(term for term in _observable_terms(self.observables)
+                            if term[1] or self.record_iteration_terms)
         constraints = self.expectation_constraints
         operators = tuple(
             op.to_mpo() if isinstance(op, FirstDegreeMPO) else op
@@ -1247,6 +1249,15 @@ class _DmtFit:
         center_site = _validate_center_site(center_site, state.L)
         input_backend = ar.infer_backend(state.tensors[0].data)
         solver = self.solver
+        if self.record_iteration_terms:
+            solver_name, solver_method = _resolve_solver(solver)
+            method = next((self.solver_options[key] for key in ("algorithm", "optimizer", "method")
+                           if self.solver_options.get(key)), solver_method)
+            if (input_backend != "jax" or solver_name != "scipy"
+                    or str(method).lower().replace("_", "-") != "trust-krylov"
+                    or any((self.local_slack is not None, self.density_tolerance is not None,
+                            self.expectation_constraints, gate_window is not None))):
+                raise ValueError("Iteration loss terms require an unconstrained JAX trust-krylov fit.")
         dmrg = isinstance(solver, str) and solver.strip().lower() == "dmrg"
         shared_reference = reference_rdms or (gates is None and global_target is not None)
         patch_plan = getattr(self, "_patch_plan", None)
@@ -1302,7 +1313,8 @@ class _DmtFit:
             refine_patches = _patch_supports(state.L, self.refine_patch_size, self.refine_patches, self.lattice)
             if not refine_patches:
                 raise ValueError("The lattice has no connected refinement patches of the requested size.")
-        active_patches = patches if self.density_weight or self.density_tolerance is not None else ()
+        active_patches = patches if (self.density_weight or self.density_tolerance is not None
+                                     or self.record_iteration_terms) else ()
         if gate_window is not None:
             if (dmrg or self.warmup_sweeps or self.initial_guess == "fit" or self.local_slack is not None
                     or self.density_tolerance is not None or constraints or observables
@@ -1319,7 +1331,8 @@ class _DmtFit:
         # from the same state it uses for the global overlap.
         circuit_rdms = gates is not None and not reference_rdms
         explicit_local = supplied_rdms or circuit_rdms
-        global_enabled = bool(self.global_weight and (not explicit_local or steps or has_reference))
+        global_enabled = bool((self.global_weight or self.record_iteration_terms)
+                              and (not explicit_local or steps or has_reference))
         if self.refine_objective == "fidelity" and not global_enabled:
             raise ValueError("Fidelity refinement requires a global target for the fit.")
         implicit_expectations = None in expectation_references
@@ -2226,7 +2239,10 @@ class _DmtFit:
               and read_densities is _norm_and_densities):
             read_densities = _read_sweep_densities
         compiled_readout = backend == "jax" and bool(patches or operators or density_mpo or global_enabled)
-        compile_on_first_fit = self.n_steps > 0 and isinstance(solver, str) and solver.strip().lower() == "jax-lbfgs"
+        record_terms = self.record_iteration_terms
+        compile_on_first_fit = self.n_steps > 0 and (record_terms or (
+            isinstance(solver, str) and solver.strip().lower() == "jax-lbfgs"
+        ))
         if compiled_readout:
             import jax
 
@@ -2381,7 +2397,7 @@ class _DmtFit:
             # supports tracing the normalization even for a patch-free term.
             read_densities = _norm_and_densities
         layout = (target_layout, backend, local_first, refine_fidelity, density_constrained, individual_density_bounds,
-                  constraint_count, guess_layout, read_densities, approximate_curvature, overlap_path)
+                  constraint_count, guess_layout, read_densities, approximate_curvature, overlap_path, record_terms)
         density_dtypes = {}
         if density_mpo:
             density_dtypes["target_dtype"] = ar.get_dtype_name(target.tensors[0].data)
@@ -2396,6 +2412,7 @@ class _DmtFit:
                 individual_density_bounds=individual_density_bounds,
                 refine_fidelity=refine_fidelity,
                 overlap_path=path,
+                report_observable_errors=record_terms,
                 **density_dtypes,
             )
 
@@ -2475,6 +2492,18 @@ class _DmtFit:
         start = evaluate(initial)
         if not all(map(isfinite, start)) or start[3] <= 0:
             raise FloatingPointError("The DMT fit initial guess has invalid norm or loss.")
+        iteration_terms = []
+
+        def record(step, terms):
+            iteration_terms.append(dict(
+                iteration=step, E_global=terms[0] if global_enabled else None,
+                E_RDM=terms[1] if patches else None, E_mpo=tuple(terms[-len(weights):]) if weights else (),
+                weighted_global=global_weight * terms[0], weighted_RDM=density_weight * terms[1],
+                weighted_mpo=terms[2], loss=total(terms),
+            ))
+
+        if record_terms:
+            record(0, start)
         result, end, history = guess, start, []
         result_center = center_site
         solver_reason = None
@@ -2506,7 +2535,8 @@ class _DmtFit:
             elif trace_torch_loss:
                 objective = bind_trace(loss)
             else:
-                objective = _LossWithData(loss, data, jax_evaluators)
+                objective = _LossWithData(loss, data, jax_evaluators,
+                                          iteration_callback=record if record_terms else None)
             solve = GradientOptimizer(
                 solver=solver, options=_with_fit_tolerances(self.solver_options),
                 n_steps=self.n_steps,
@@ -2602,6 +2632,8 @@ class _DmtFit:
         }
         if center_site is not None:
             info["center_site"] = center_site
+        if record_terms:
+            info["iteration_terms"] = iteration_terms
         if reference_accuracy is not None:
             info["reference_accuracy"] = reference_accuracy
         if global_enabled:
