@@ -10,16 +10,19 @@ paths are reused when topology and dimensions match.
 ```python
 from pepsy.boundary import PatchContract
 
-runner = PatchContract(patches, boundary="exact", workers=2)
+runner = PatchContract(patches, boundary="exact", batch_size=16)
 value = runner.contract(tn, output_inds=logical_inds)
 batch = runner.contract_batch(networks, output_inds=logical_inds)
 ```
 
 Pass `output_inds=()` for a scalar. `contract_batch` shares one exact schedule
-across identical topologies and keeps a leading batch index in the kernels.
-Fixed exact sweeps also work under Torch `vmap` over tensor values.
-`workers` runs independent boundary marginals or BP regions concurrently.
-Each sweep step consumes the preceding boundary.
+across identical topologies and returns a tensor with a leading batch index.
+Torch and JAX run native `vmap` on the cached Cotengra tree for each step.
+JAX also keeps a `jit` wrapper per tree and mapping pattern, so calls with
+matching batch shapes and dtypes reuse compiled kernels as values change.
+Common operand arrays remain unbatched. `batch_size` limits the number of
+lanes per dispatch and defaults to 32. Each sweep step consumes the preceding
+boundary. `workers` runs independent marginals or scalar BP jobs concurrently.
 
 `boundary="cmi"` contracts overlapping marginal groups on a nonnegative real
 frontier. `boundary_groups={step: [(left, right), ...]}` supplies candidate
@@ -35,11 +38,72 @@ approximation whose accuracy depends on the chosen covers.
 `boundary="bp"` dispatches to `pepsy.bp.loop_cluster_expand` for a closed
 scalar network. Pass `messages` to reuse an available BP state, or configure
 the solve with `bp_options`. `PatchContract.from_connected_regions(tn, L)`
-prepares every connected tensor support up to size `L` for that expansion.
+prepares **every connected tensor support with 1 through `L` sites** for
+that expansion. Two tensors are adjacent when they share an index.
 The inclusion–exclusion geometry includes intersections of any order. Use
 `pepsy.bp.linked_cluster_expand` for the separate connected-polymer
-expansion of the log contraction. The patch size counts tensor sites. The
-CMI overlap budget counts cut indices.
+expansion of the log contraction.
+
+On Torch and JAX, the BP closure groups independent regions by ordered tensor
+connectivity, shape, dtype, and device. Groups share a cached tree even when
+their bond names differ. The weighted reduction follows the original region
+order. Set `batch_size=1` to use individual BP jobs. Sliced trees preserve
+their contraction workspace by executing one lane at a time.
+
+### Sliding windows
+
+```python
+runner = PatchContract.from_sliding_windows(
+    tn, window_shape=(3, 3, 3), stride=1, cover_region_size=3, workers=4,
+)
+value = runner.contract(tn)
+```
+
+`window_shape=(3, 3, 2)` spans three lattice sites along each of the first
+two axes and two along the third. With one tensor per site a full window
+contains 18 tensors. `stride=(1, 1, 1)` moves the origin one lattice site
+at a time. The factory infers coordinates from Quimb site tags, or accepts
+`coordinates={tid: (x, y, z), ...}`. The last window on each axis is
+anchored at the far edge. The default BP mode uses the translated windows
+and their nonzero-weight intersections. Exact and CMI sweeps process the
+windows in coordinate order and absorb each tensor once.
+
+`cover_region_size=L` checks that every connected support through size
+`L` fits in a window. Region enumeration is only used for this optional
+check. For example, a 3×3×2 sliding window can contain every connected pair
+on an open nearest-neighbor cube with stride one. A straight three-site
+region along the third axis requires a window at least three sites wide
+along that axis. On an open 4×4×4 cubic lattice, eight 3×3×3 windows cover all 736
+connected supports through three sites and give 27 nonzero-weight region
+contractions in the BP window product. The windows also contain larger
+supports, so their approximation can differ from a three-site expansion.
+`max_overlap_size` is the separate CMI budget on shared cut indices.
+
+### Contraction cost reports
+
+```python
+from pepsy.tensors import build_optimizer
+
+optimizer = build_optimizer(max_repeats=16, parallel=False)
+runner = PatchContract.from_sliding_windows(tn, (3, 3, 3), optimize=optimizer, batch_size=16)
+value, report = runner.contract(tn, return_report=True)
+print(report.input_patches, report.regions_contracted, report.contractions)
+print(report.batches, report.batch_sizes)
+print(report.flops_log10, report.peak_memory_log2)
+```
+
+`input_patches` counts the windows in the schedule. `regions_contracted`
+counts the sweep steps or nonzero-weight BP terms actually evaluated.
+`contractions` counts individual BP region jobs or scheduled sweep tree jobs,
+including CMI probes and support marginals. `batches` counts execution
+dispatches. `batch_sizes` gives the lane counts for batched calls, including
+single-lane dispatches. The report sums Cotengra's FLOP estimates across all
+lanes before taking the base-10 logarithm. A zero-FLOP run reports `0.0` in this
+field, matching Cotengra's convention. `peak_memory_log2` estimates the base-2
+logarithm of the largest dispatch's peak live tensor entries. Concurrent worker
+allocations, BP setup, and boundary bookkeeping have separate costs.
+`region_costs` gives the individual region estimates. `cache_info()` includes
+`mapped_kernels`, the number of cached native contraction functions.
 
 ## Boundary MPS sweeps
 

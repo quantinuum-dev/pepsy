@@ -23,6 +23,8 @@ _SYMBOL_MODULES = {
     "BoundaryFitDiagnostic": ".sweeps",
     "CompBdy": ".sweeps",
     "PatchContract": ".patches",
+    "PatchContractionReport": ".patches",
+    "PatchRegionCost": ".patches",
 }
 
 __all__ = [*_SYMBOL_MODULES, "metrics", "states", "sweeps"]

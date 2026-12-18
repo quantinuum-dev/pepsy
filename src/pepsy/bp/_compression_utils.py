@@ -69,9 +69,14 @@ class ContractionPlanCache:
             "misses": int(self.misses),
         }
 
-    def plan_for(self, network, *, output_inds, optimize):
-        """Return ``(tree, cost, cache_hit)`` for one network."""
-        key = self._topology_key(network, output_inds, optimize)
+    def plan_for(self, network, *, output_inds, optimize, signature=None):
+        """Return ``(tree, cost, cache_hit)`` for one network.
+
+        A caller with equivalent ordered operand topology can supply a
+        canonical signature to reuse the tree across different bond names.
+        """
+        key = (self._topology_key(network, output_inds, optimize) if signature is None
+               else ("canonical", signature, tuple(output_inds), repr(optimize)))
         if key in self.plans:
             self.hits += 1
             return self.plans[key], self.costs[key], True

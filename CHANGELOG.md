@@ -11,6 +11,11 @@ patch versions remain compatible.
 - **Patch contractions:** `pepsy.boundary.PatchContract` reuses ordered or
   connected region plans for exact, CMI and BP-closed contractions. It
   supports aligned exact batches and concurrent independent region jobs.
+  `from_sliding_windows` builds cached patch schedules from lattice coordinates
+  with configurable stride and optional connected-support coverage checks.
+  Per-run reports count region contraction jobs and expose their Cotengra FLOP and
+  peak-memory estimates. Torch and JAX batch exact sweeps and compatible BP
+  regions with `vmap`, reusing JAX `jit` kernels and reporting batch widths.
 
 - **DMT input normalization:** normalize owned MPS inputs to unit norm and
   density MPO inputs to unit trace before constructing evolution targets.

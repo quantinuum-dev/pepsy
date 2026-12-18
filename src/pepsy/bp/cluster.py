@@ -89,6 +89,7 @@ from .._internal.quimb import (
     quimb_bp_constructor_options as _quimb_bp_constructor_options,
     quimb_gloop_options as _quimb_gloop_options,
 )
+from ..tensors._batch import contraction_signature, stack_columns
 
 __all__ = [
     "BPCandidateScore",
@@ -653,6 +654,8 @@ def _expand_scalar_bp(
     gloop_opts: Mapping[str, Any] | None = None,
     workers: int = 1,
     contraction_cache=None,
+    _region_batch=None,
+    _record_region_batch=None,
     **contract_opts,
 ):
     """Evaluate a scalar BP loop-cluster expansion with a Bethe baseline."""
@@ -700,23 +703,68 @@ def _expand_scalar_bp(
                 for ix in cluster.outer_inds():
                     (tid,) = cluster.ind_map[ix]
                     cluster |= Tensor(bp.messages[ix, tid], inds=(ix,))
-            if contraction_cache is None:
-                path = (cluster.contraction_tree(output_inds=(), optimize=optimize)
-                        if workers > 1 else optimize)
-            else:
-                path, _, _ = contraction_cache.plan_for(cluster, output_inds=(), optimize=optimize)
+            yield region, cluster, count
+
+    def plan(cluster, *, signature=None):
+        if contraction_cache is not None:
+            if signature is None:
+                return contraction_cache.plan_for(cluster, output_inds=(), optimize=optimize)[0]
+            return contraction_cache.plan_for(cluster, output_inds=(), optimize=optimize, signature=signature)[0]
+        return cluster.contraction_tree(output_inds=(), optimize=optimize)
+
+    def planned_jobs():
+        for region, cluster, count in region_jobs():
+            path = plan(cluster) if contraction_cache is not None or workers > 1 or _record_region_batch else optimize
+            if _record_region_batch is not None:
+                _record_region_batch((region,), path, (1,))
             yield cluster, count, path
 
     def contract_region(job):
         cluster, count, path = job
         return cluster.contract(optimize=path, **{"backend": bp.backend, **contract_opts}), count
 
-    if workers == 1:
-        zvals = list(map(contract_region, region_jobs()))
+    if _region_batch is not None and bp.backend in {"torch", "jax"} and not contract_opts:
+        limit, mapper = _region_batch
+        jobs = region_jobs()
+        zvals = []
+        # Bound the region preparation window while giving separated but
+        # structurally identical patches a chance to share a batch.
+        while window := tuple(islice(jobs, 4 * limit)):
+            groups = defaultdict(list)
+            for i, (_, cluster, _) in enumerate(window):
+                signature = contraction_signature(cluster.tensors)
+                arrays = tuple(t.data for t in cluster.tensors)
+                # Stacks keep the original dtype and device of matching operands.
+                placement = tuple((x.dtype, getattr(x, "device", None)) for x in arrays)
+                lane = None if all(ar.infer_backend(x) == bp.backend for x in arrays) else i
+                groups[signature, placement, lane].append((i, arrays))
+            values = [None] * len(window)
+            for (signature, _, _), group in groups.items():
+                tree = plan(window[group[0][0]][1], signature=signature)
+                width = 1 if tree.sliced_inds else limit
+                for start in range(0, len(group), width):
+                    chunk = group[start:start + width]
+                    if len(chunk) == 1:
+                        (i, _), = chunk
+                        _, cluster, count = window[i]
+                        result, _ = contract_region((cluster, count, tree))
+                        results = (result,)
+                    else:
+                        args, axes = stack_columns(zip(*(row for _, row in chunk), strict=True))
+                        results = mapper.contract(tree, args, axes, bp.backend)
+                        results = tuple(value * 10**window[i][1].exponent
+                                        for value, (i, _) in zip(results, chunk, strict=True))
+                    for result, (i, _) in zip(results, chunk, strict=True):
+                        values[i] = result, window[i][2]
+                    if _record_region_batch is not None:
+                        _record_region_batch(tuple(window[i][0] for i, _ in chunk), tree, (len(chunk),))
+            zvals.extend(values)
+    elif workers == 1:
+        zvals = list(map(contract_region, planned_jobs()))
     else:
         # Prepare paths on the calling thread and bound the number of live
         # clusters, including when the region family is a large iterator.
-        jobs = iter(region_jobs())
+        jobs = planned_jobs()
         zvals = []
         with ThreadPoolExecutor(max_workers=workers) as pool:
             while batch := tuple(islice(jobs, workers)):
@@ -1194,6 +1242,8 @@ def loop_cluster_expand(
     contract_opts: dict[str, Any] | None = None,
     workers: int = 1,
     contraction_cache=None,
+    _region_batch=None,
+    _record_region_batch=None,
     **bp_opts,
 ) -> LoopClusterResult:
     """Estimate a tensor-network contraction with the loop cluster expansion.
@@ -1295,7 +1345,8 @@ def loop_cluster_expand(
     key, bp_cls = _cluster_bp_class(norm)
     if not isinstance(workers, (int, np.integer)) or workers < 1:
         raise ValueError("workers must be a positive integer")
-    if key != "1norm" and (workers != 1 or contraction_cache is not None):
+    if key != "1norm" and (workers != 1 or contraction_cache is not None
+                           or _region_batch is not None or _record_region_batch is not None):
         raise ValueError("workers and contraction_cache require norm='1norm'")
     bp_method = "d2bp" if key == "2norm" else "d1bp"
     if key == "2norm" and _uses_symmray(tn):
@@ -1468,6 +1519,8 @@ def loop_cluster_expand(
             gloop_opts=gloop_opts,
             workers=workers,
             contraction_cache=contraction_cache,
+            _region_batch=_region_batch,
+            _record_region_batch=_record_region_batch,
             **contract_opts,
         )
         region_counts = scalar_cache.regions_for(

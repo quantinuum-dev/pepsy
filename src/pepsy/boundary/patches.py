@@ -1,19 +1,24 @@
 """Ordered patch contractions and correlated boundaries for tensor networks."""
 
+from bisect import bisect_right
+from collections import defaultdict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from itertools import product
+from math import log2, log10
 from threading import RLock
 
 import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
-from .._internal.validation import normalize_integer
+from .._internal.validation import is_strict_integer, normalize_integer, normalize_integer_tuple
 from ..backends.config import _ensure_dense_backend_dispatch
 from ..bp._compression_utils import ContractionPlanCache
 from ..bp.cluster import ScalarClusterCache, loop_cluster_expand
+from ..tensors._batch import MappedContractions, stack_columns
 
 
 def _frontier_plan(tn, patches, output_inds):
@@ -53,6 +58,87 @@ def _frontier_plan(tn, patches, output_inds):
     return tuple(steps), last
 
 
+def _connected_regions(tn, max_region_size, max_regions=None):
+    size = normalize_integer(max_region_size, name="max_region_size")
+    if size < 1:
+        raise ValueError("max_region_size must be positive")
+    if max_regions is not None:
+        max_regions = normalize_integer(max_regions, name="max_regions")
+        if max_regions < 1:
+            raise ValueError("max_regions must be positive")
+    neighbors = tn.get_tid_neighbor_map()
+    order = {tid: i for i, tid in enumerate(tn.tensor_map)}
+    current = dict.fromkeys(frozenset((tid,)) for tid in order)
+    emitted = 0
+    size = min(size, len(order))
+    for level in range(size):
+        emitted += len(current)
+        if max_regions is not None and emitted > max_regions:
+            raise ValueError("Connected region count exceeds max_regions")
+        yield from current
+        if level + 1 == size or not current:
+            break
+        next_level = {}
+        for region in current:
+            adjacent = set().union(*(neighbors.get(tid, ()) for tid in region))
+            for tid in sorted(adjacent - region, key=order.__getitem__):
+                next_level[region | {tid}] = None
+                if max_regions is not None and emitted + len(next_level) > max_regions:
+                    raise ValueError("Connected region count exceeds max_regions")
+        current = next_level
+
+
+def _lattice_coordinates(tn, coordinates):
+    if coordinates is None:
+        sites, site_tag = getattr(tn, "gen_site_coos", None), getattr(tn, "site_tag", None)
+        if not callable(sites) or not callable(site_tag):
+            raise ValueError("Supply tensor-id coordinates for a network without lattice site tags")
+        coordinates = {}
+        for coordinate in sites():
+            for tid in tn.tag_map.get(site_tag(*coordinate), ()):
+                if tid in coordinates:
+                    raise ValueError("A tensor has multiple lattice site tags; supply coordinates explicitly")
+                coordinates[tid] = coordinate
+    if not isinstance(coordinates, Mapping) or set(coordinates) != set(tn.tensor_map) or not coordinates:
+        raise ValueError("coordinates must map every tensor id of a nonempty network to a lattice site")
+    coords = {tid: normalize_integer_tuple(site, name="coordinate", allow_scalar=False)
+              for tid, site in coordinates.items()}
+    dimensions = {len(site) for site in coords.values()}
+    if len(dimensions) != 1 or 0 in dimensions:
+        raise ValueError("coordinates must have a common positive dimension")
+    return coords
+
+
+def _window_axes(value, ndim, name):
+    sizes = ((int(value),) * ndim if is_strict_integer(value)
+             else normalize_integer_tuple(value, name=name, allow_scalar=False))
+    if len(sizes) != ndim or any(size < 1 for size in sizes):
+        raise ValueError(f"{name} must supply a positive size for each of the {ndim} axes")
+    return sizes
+
+
+def _sliding_patches(coords, window_shape, stride):
+    starts = []
+    for positions, width, step in zip(zip(*coords.values(), strict=True), window_shape, stride, strict=True):
+        lo, end = min(positions), max(positions) - width + 1
+        if end < lo:
+            raise ValueError("window_shape must fit within the lattice extent")
+        origins = list(range(lo, end + 1, step))
+        if origins[-1] != end:
+            origins.append(end)
+        starts.append(origins)
+
+    windows = defaultdict(set)
+    for tid, site in coords.items():
+        covering = [origins[bisect_right(origins, position - width):bisect_right(origins, position)]
+                    for origins, position, width in zip(starts, site, window_shape, strict=True)]
+        if any(not axis for axis in covering):
+            raise ValueError("Sliding windows leave tensors uncovered; reduce stride or increase window_shape")
+        for origin in product(*covering):
+            windows[origin].add(tid)
+    return tuple(dict.fromkeys(frozenset(windows[origin]) for origin in sorted(windows)))
+
+
 def _entropy(values):
     positive = values[values > 0]
     return float(-np.sum(positive * np.log(positive)))
@@ -75,6 +161,69 @@ def _divide(values, denominator, *, fallback=0):
                  values / ar.do("where", positive, denominator, 1), fallback)
 
 
+@dataclass(frozen=True)
+class PatchRegionCost:
+    """Contraction-tree work attributed to one patch or BP region."""
+
+    tensor_ids: frozenset
+    contractions: int
+    flops: int
+    peak_entries: int
+
+    @property
+    def flops_log10(self):
+        return log10(max(self.flops, 1))
+
+    @property
+    def peak_memory_log2(self):
+        return log2(self.peak_entries) if self.peak_entries else -np.inf
+
+
+@dataclass(frozen=True)
+class PatchContractionReport:
+    """Per-call estimates from the contraction trees used during a sweep.
+
+    FLOPs use Cotengra's cost convention. Peak memory is the largest estimated
+    live size in entries across dispatches, accounting for the lanes in each.
+    """
+
+    input_patches: int
+    region_costs: tuple[PatchRegionCost, ...]
+    batch_sizes: tuple[int, ...] = ()
+    batch_peak_entries: int = 0
+
+    @property
+    def regions_contracted(self):
+        return len(self.region_costs)
+
+    @property
+    def contractions(self):
+        return sum(region.contractions for region in self.region_costs)
+
+    @property
+    def batches(self):
+        return len(self.batch_sizes) if self.batch_sizes else self.contractions
+
+    @property
+    def flops_log10(self):
+        return log10(max(sum(region.flops for region in self.region_costs), 1))
+
+    @property
+    def peak_memory_log2(self):
+        peak = max((region.peak_entries for region in self.region_costs), default=0)
+        peak = max(peak, self.batch_peak_entries)
+        return log2(peak) if peak else -np.inf
+
+
+def _region_cost(region, paths):
+    return PatchRegionCost(
+        tensor_ids=frozenset(region),
+        contractions=len(paths),
+        flops=sum(int(path.total_flops()) for path in paths),
+        peak_entries=max((int(path.peak_size()) for path in paths), default=0),
+    )
+
+
 class PatchContract:
     """Reuse a patch schedule, connectivity and contraction paths.
 
@@ -90,12 +239,14 @@ class PatchContract:
     largest pairwise CMI across their unshared parts selects a cover.
 
     Each instance caches topology and paths, never tensor values. ``workers``
-    controls independent exact marginal or BP region contractions. Sweeps
-    advance sequentially because each step consumes the preceding boundary.
+    controls independent exact marginal or BP region contractions on the
+    scalar route. ``batch_size`` limits Torch and JAX vectorization of matching
+    BP regions or exact input networks. Sweeps still consume the preceding
+    boundary sequentially.
     """
 
     def __init__(self, patches, *, boundary="exact", max_overlap_size=2,
-                 optimize="greedy", workers=1, bp_options=None):
+                 optimize="greedy", workers=1, batch_size=32, bp_options=None):
         if boundary == "conditional":
             boundary = "cmi"
         if boundary not in {"exact", "cmi", "bp"}:
@@ -106,14 +257,16 @@ class PatchContract:
         self.boundary = boundary
         self.max_overlap_size = normalize_integer(max_overlap_size, name="max_overlap_size")
         self.workers = normalize_integer(workers, name="workers")
-        if self.max_overlap_size < 0 or self.workers < 1:
-            raise ValueError("max_overlap_size must be nonnegative and workers positive")
+        self.batch_size = normalize_integer(batch_size, name="batch_size")
+        if self.max_overlap_size < 0 or self.workers < 1 or self.batch_size < 1:
+            raise ValueError("max_overlap_size must be nonnegative and workers and batch_size positive")
         self.optimize = optimize
         self.bp_options = dict(bp_options or {})
         self._lock = RLock()
         self._stages = {}
         self._cluster_caches = {}
         self._paths = ContractionPlanCache()
+        self._mapped = MappedContractions()
 
     @property
     def patches(self):
@@ -122,38 +275,54 @@ class PatchContract:
 
     @classmethod
     def from_connected_regions(cls, tn, max_region_size, *, max_regions=None, **kwargs):
-        """Build a BP region expansion with all connected supports up to L."""
-        size = normalize_integer(max_region_size, name="max_region_size")
-        if size < 1:
-            raise ValueError("max_region_size must be positive")
-        if max_regions is not None:
-            max_regions = normalize_integer(max_regions, name="max_regions")
-            if max_regions < 1:
-                raise ValueError("max_regions must be positive")
-        neighbors = tn.get_tid_neighbor_map()
-        order = {tid: i for i, tid in enumerate(tn.tensor_map)}
-        current = dict.fromkeys(frozenset((tid,)) for tid in order)
-        regions = []
-        for level in range(min(size, len(order))):
-            if max_regions is not None and len(regions) + len(current) > max_regions:
-                raise ValueError("Connected region count exceeds max_regions")
-            regions.extend(current)
-            if level + 1 == size or not current:
-                break
-            next_level = {}
-            for region in current:
-                adjacent = set().union(*(set(neighbors.get(tid, ())) for tid in region))
-                for tid in sorted(adjacent - region, key=order.__getitem__):
-                    next_level[region | {tid}] = None
-                    if max_regions is not None and len(regions) + len(next_level) > max_regions:
-                        raise ValueError("Connected region count exceeds max_regions")
-            current = next_level
-        return cls(regions, boundary="bp", **kwargs)
+        """Build a BP expansion over every connected support of sizes 1 to L.
+
+        ``max_region_size=L`` counts tensor sites. Two sites are adjacent when
+        they share a TN index, regardless of their lattice coordinates.
+        """
+        return cls(_connected_regions(tn, max_region_size, max_regions), boundary="bp", **kwargs)
+
+    @classmethod
+    def from_sliding_windows(cls, tn, window_shape, *, stride=1, coordinates=None,
+                             cover_region_size=None, max_regions=None, boundary="bp", **kwargs):
+        """Build an ordered patch cover from translated open-boundary windows.
+
+        ``window_shape`` is the width in lattice sites along each axis and
+        ``stride`` is the spacing between window origins. A scalar repeats
+        the same value along each axis.
+        ``coordinates`` maps tensor ids to integer lattice coordinates and
+        defaults to the network's site tags. The last window on each axis is
+        anchored at the far edge, and identical tensor supports are stored
+        once. By default the windows seed the BP inclusion-exclusion product.
+
+        ``cover_region_size=L`` optionally verifies that every connected
+        support of 1 through L tensors is contained in a window. ``max_regions``
+        bounds the enumeration used for this check. The contraction uses the
+        windows, including when coverage is checked.
+        """
+        if max_regions is not None and cover_region_size is None:
+            raise ValueError("max_regions bounds the cover_region_size check; supply cover_region_size")
+        coords = _lattice_coordinates(tn, coordinates)
+        ndim = len(next(iter(coords.values())))
+        shape = _window_axes(window_shape, ndim, "window_shape")
+        stride = _window_axes(stride, ndim, "stride")
+        patches = _sliding_patches(coords, shape, stride)
+        if cover_region_size is not None:
+            by_tensor = defaultdict(set)
+            for i, patch in enumerate(patches):
+                for tid in patch:
+                    by_tensor[tid].add(i)
+            for region in _connected_regions(tn, cover_region_size, max_regions):
+                if not set.intersection(*(by_tensor[tid] for tid in region)):
+                    raise ValueError("Sliding windows leave a connected region uncovered; "
+                                     "reduce stride or increase window_shape")
+        return cls(patches, boundary=boundary, **kwargs)
 
     def cache_info(self):
-        """Return the number of compiled sweeps, region plans and tree hits."""
+        """Return sweep, region, contraction tree and mapped kernel cache counts."""
         with self._lock:
             return {**self._paths.snapshot(), "sweeps": len(self._stages),
+                    "mapped_kernels": len(self._mapped.kernels),
                     "region_plans": sum(len(cache.counted_regions)
                                         for cache in self._cluster_caches.values())}
 
@@ -161,12 +330,21 @@ class PatchContract:
     def _topology(tn):
         return tuple((tid, tuple(t.inds), tuple(t.shape)) for tid, t in tn.tensor_map.items())
 
-    def _marginals(self, work, outputs, executor):
+    def _sweep_steps(self, tn, topology, output_inds):
+        key = (topology, output_inds)
+        with self._lock:
+            if key not in self._stages:
+                self._stages[key] = _frontier_plan(tn, self.patches, output_inds)
+            return self._stages[key]
+
+    def _marginals(self, work, outputs, executor, paths=None):
         # Plan outside the worker pool. The same path can be used with new
         # values, but tree planning and cache counters belong to the caller.
         with self._lock:
             jobs = [(inds, self._paths.plan_for(work, output_inds=inds, optimize=self.optimize)[0])
                     for inds in dict.fromkeys(outputs)]
+        if paths is not None:
+            paths.extend(plan for _, plan in jobs)
 
         def evaluate(job):
             inds, path = job
@@ -196,18 +374,18 @@ class PatchContract:
                            tuple(ix for ix in frontier if ix in right - left)))
         return tuple(covers)
 
-    def _conditional(self, work, covers, support, executor):
+    def _conditional(self, work, covers, support, executor, paths=None):
         if len(covers) > 1:
             probes = [tuple((a, *common, b) for a, b in product(left, right))
                       for left, common, right in covers]
-            values = self._marginals(work, (probe for group in probes for probe in group), executor)
+            values = self._marginals(work, (probe for group in probes for probe in group), executor, paths)
             scores = {probe: _pair_cmi(value) for probe, value in values.items()}
             choice = min(range(len(covers)), key=lambda i: max((scores[p] for p in probes[i]), default=0))
         else:
             choice = 0
         left, common, right = covers[choice]
         first, second = left + common, common + right
-        values = self._marginals(work, (first, second), executor)
+        values = self._marginals(work, (first, second), executor, paths)
         joined = values[second]
         trailing = (1,) * len(right)
         mass = (ar.do("sum", joined, axis=tuple(range(len(common), len(second))))
@@ -223,7 +401,7 @@ class PatchContract:
             if set(support_network.outer_inds()) - frontier:
                 raise ValueError("Boundary support has open indices outside the frontier")
             factors = factors | support_network
-            current = self._marginals(factors, (common,), executor)[common]
+            current = self._marginals(factors, (common,), executor, paths)[common]
             removed = ar.do("to_numpy", (mass > 0) & (current <= 0))
             if np.any(removed):
                 raise ValueError("Boundary support removed a positive shared marginal")
@@ -231,16 +409,20 @@ class PatchContract:
         return factors
 
     def contract(self, tn, *, output_inds=(), boundary_groups=None, boundary_support=None,
-                 messages=None):
+                 messages=None, return_report=False):
         """Contract a network using the reusable patch schedule.
 
         Optional mappings ``boundary_groups`` and ``boundary_support`` are
         keyed by zero-based patch step. Support factors are nonnegative and
         act on frontier indices only; the selected shared marginal is kept.
         A mapping entry with no covers requests exact propagation at that cut.
+        With ``return_report=True``, return ``(value, PatchContractionReport)``.
+        The estimates cover planned region and marginal contractions, including
+        CMI probes. BP iteration and boundary bookkeeping have separate costs.
         """
         output_inds = tuple(output_inds)
         topology = self._topology(tn)
+        region_costs = [] if return_report else None
         _ensure_dense_backend_dispatch(tn.backend)
         if (boundary_groups is not None or boundary_support is not None) and self.boundary != "cmi":
             raise ValueError("Boundary groups and support are only used for CMI boundaries")
@@ -251,12 +433,28 @@ class PatchContract:
             if messages is not None:
                 options.setdefault("run_bp", False)
                 messages = dict(messages)
+            batch_sizes = []
+            batch_peak = 0
+            if return_report:
+                def record(regions, path, sizes):
+                    nonlocal batch_peak
+                    cost = _region_cost(regions[0], (path,))
+                    region_costs.extend(PatchRegionCost(tids, 1, cost.flops, cost.peak_entries) for tids in regions)
+                    batch_sizes.extend(sizes)
+                    batch_peak = max(batch_peak, cost.peak_entries * max(sizes))
+
+                options["_record_region_batch"] = record
+            region_batch = (self.batch_size, self._mapped) if self.batch_size > 1 else None
             with self._lock:
                 cache = self._cluster_caches.setdefault(topology, ScalarClusterCache())
-                return loop_cluster_expand(
+                value = loop_cluster_expand(
                     tn, self.patches, norm="1norm", messages=messages, cache=cache,
                     optimize=self.optimize, workers=self.workers, contraction_cache=self._paths,
-                    **options).estimate
+                    _region_batch=region_batch, **options).estimate
+            if return_report:
+                return value, PatchContractionReport(len(self.patches), tuple(region_costs),
+                                                     tuple(batch_sizes), batch_peak)
+            return value
         if messages is not None:
             raise ValueError("Explicit BP messages require boundary='bp'")
         if self.boundary == "cmi":
@@ -264,11 +462,7 @@ class PatchContract:
                 values = ar.do("to_numpy", tensor.data)
                 if np.iscomplexobj(values) or not np.all(np.isfinite(values) & (values >= 0)):
                     raise ValueError("CMI boundary contraction requires finite nonnegative real tensors")
-        key = (topology, output_inds)
-        with self._lock:
-            if key not in self._stages:
-                self._stages[key] = _frontier_plan(tn, self.patches, output_inds)
-            steps, last = self._stages[key]
+        steps, last = self._sweep_steps(tn, topology, output_inds)
         intermediate = {i for i, (added, _) in enumerate(steps[:last]) if added}
         for name, values in (("boundary_groups", boundary_groups), ("boundary_support", boundary_support)):
             if values is not None and (not isinstance(values, Mapping) or values.keys() - intermediate):
@@ -280,28 +474,80 @@ class PatchContract:
             for step, (added, frontier) in enumerate(steps):
                 if not added:
                     continue
+                paths = [] if return_report else None
                 work = carried | tn._select_tids(added, virtual=False)
                 if step == last:
-                    value = self._marginals(work, (frontier,), executor)[frontier] * 10**tn.exponent
-                    return qtn.Tensor(value, inds=frontier) if frontier else value
+                    value = self._marginals(work, (frontier,), executor, paths)[frontier] * 10**tn.exponent
+                    value = qtn.Tensor(value, inds=frontier) if frontier else value
+                    if return_report:
+                        region_costs.append(_region_cost(self.patches[step], paths))
+                        return value, PatchContractionReport(len(self.patches), tuple(region_costs))
+                    return value
                 covers = ()
                 if self.boundary == "cmi":
                     groups = None if boundary_groups is None else boundary_groups.get(step, ())
                     covers = self._covers(frontier, output_inds, groups)
                 if covers:
-                    carried = self._conditional(work, covers, tuple(support.get(step, ())), executor)
+                    carried = self._conditional(work, covers, tuple(support.get(step, ())), executor, paths)
                 else:
                     if step in support:
                         work |= qtn.TensorNetwork(tuple(support[step]))
-                    value = self._marginals(work, (frontier,), executor)[frontier]
+                    value = self._marginals(work, (frontier,), executor, paths)[frontier]
                     carried = qtn.TensorNetwork((qtn.Tensor(value, inds=frontier),))
+                if return_report:
+                    region_costs.append(_region_cost(self.patches[step], paths))
 
-    def contract_batch(self, networks, *, output_inds=(), batch_ind="_patch_batch"):
+    def _contract_native_batch(self, networks, topology, output_inds, batch_ind, return_report):
+        backend = networks[0].backend
+        _ensure_dense_backend_dispatch(backend)
+        steps, _ = self._sweep_steps(networks[0], topology, output_inds)
+        batch_sizes, results, region_costs = [], [], {}
+        for start in range(0, len(networks), self.batch_size):
+            chunk = networks[start:start + self.batch_size]
+            carried = None
+            previous = ()
+            for step, (added, frontier) in enumerate(steps):
+                if not added:
+                    continue
+                work = chunk[0]._select_tids(added, virtual=False)
+                columns = tuple(tuple(tn.tensor_map[tid].data for tn in chunk) for tid in work.tensor_map)
+                if carried is not None:
+                    incoming = qtn.Tensor(carried[0], inds=previous)
+                    work = qtn.TensorNetwork((incoming,)) | work
+                with self._lock:
+                    tree = self._paths.plan_for(work, output_inds=frontier, optimize=self.optimize)[0]
+                if tree.sliced_inds:
+                    if carried is not None:
+                        columns = (carried, *columns)
+                    carried = self._mapped.contract_sliced(tree, zip(*columns, strict=True), backend)
+                    sizes = (1,) * len(chunk)
+                else:
+                    args, axes = stack_columns(columns, mapped=carried is not None)
+                    if carried is not None:
+                        args, axes = (carried, *args), (0, *axes)
+                    carried = self._mapped.contract(tree, args, axes, backend)
+                    sizes = (len(chunk),)
+                previous = frontier
+                if return_report:
+                    count, flops, peak = region_costs.get(step, (0, 0, 0))
+                    region_costs[step] = (count + len(sizes), flops + len(chunk) * int(tree.total_flops()),
+                                          max(peak, max(sizes) * int(tree.peak_size())))
+                    batch_sizes.extend(sizes)
+            results.append(carried)
+        data = results[0] if len(results) == 1 else ar.do("concatenate", results, axis=0, like=results[0])
+        result = qtn.Tensor(data, inds=(batch_ind, *output_inds))
+        if not return_report:
+            return result, None
+        costs = tuple(PatchRegionCost(self.patches[step], *cost) for step, cost in region_costs.items())
+        return result, PatchContractionReport(len(self.patches), costs, tuple(batch_sizes))
+
+    def contract_batch(self, networks, *, output_inds=(), batch_ind="_patch_batch", return_report=False):
         """Vectorize an exact sweep over networks with identical topology.
 
-        A leading index is carried through the same contraction kernels, so
-        slices of the batch never interact. The return tensor's first index
-        is ``batch_ind``. Adaptive CMI and BP choose per-network boundaries.
+        Torch and JAX map each sweep step over chunks of at most ``batch_size``
+        networks, reusing JAX-jitted kernels. Other backends carry an explicit
+        batch index. The return tensor's first index is ``batch_ind``. Adaptive
+        CMI and BP choose per-network boundaries.
         """
         if self.boundary != "exact":
             raise ValueError("Vectorized contraction batches require boundary='exact'")
@@ -315,15 +561,23 @@ class PatchContract:
             raise ValueError("Vectorized contraction batches require identical topology")
         if batch_ind in first.ind_map:
             raise ValueError("batch_ind is already an index of the input networks")
-        batched = first.copy()
-        batched.exponent = 0.0
-        for tid, tensor in batched.tensor_map.items():
-            arrays = [tn.tensor_map[tid].data for tn in networks]
-            tensor.modify(data=ar.do("stack", arrays, axis=0, like=arrays[0]),
-                          inds=(batch_ind, *tensor.inds))
-        result = self.contract(batched, output_inds=(batch_ind, *output_inds))
+        backend = first.backend
+        if backend in {"torch", "jax"} and all(ar.infer_backend(t.data) == backend
+                                               for tn in networks for t in tn.tensors):
+            result, report = self._contract_native_batch(networks, topology, output_inds, batch_ind, return_report)
+        else:
+            batched = first.copy()
+            batched.exponent = 0.0
+            for tid, tensor in batched.tensor_map.items():
+                arrays = [tn.tensor_map[tid].data for tn in networks]
+                tensor.modify(data=ar.do("stack", arrays, axis=0, like=arrays[0]),
+                              inds=(batch_ind, *tensor.inds))
+            result = self.contract(batched, output_inds=(batch_ind, *output_inds), return_report=return_report)
+            if return_report:
+                result, report = result
+                report = replace(report, batch_sizes=(len(networks),) * report.contractions)
         if any(tn.exponent for tn in networks):
             scales = ar.do("array", [10**tn.exponent for tn in networks],
                            dtype=ar.get_dtype_name(result.data), like=result.data)
             result.modify(data=result.data * ar.do("reshape", scales, (-1,) + (1,) * len(output_inds)))
-        return result
+        return (result, report) if return_report else result
