@@ -66,6 +66,10 @@ patch versions remain compatible.
   tensor-network path with its log10 FLOPs and log2 peak live tensor bytes.
   Scalar patch estimates report both purities and the cross trace.
 
+- **DMT Trust-Krylov diagnostics:** opt in to global, RDM, and MPO loss
+  terms for each retained iteration. Whole-batch planning checks whether
+  one fit can replay the entire gate stream within the contraction budget.
+
 - **DMT scalar RDM defaults:** stateful DMT uses closed Cotengra trace
   contractions by default for full-chain tensor-network targets. Exact MPS
   and density-MPO gate batches build per-patch light cones for explicit

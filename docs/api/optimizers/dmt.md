@@ -80,6 +80,13 @@ supplies the local patches and automatic observable references. A separate
 `global_target` supplies global agreement. Explicit observable references
 retain their supplied values.
 
+Set `record_iteration_terms=True` for an unconstrained JAX fit with
+`solver="scipy-trust-krylov"`. Each fit's `iteration_terms` records the
+seed and the iterate retained at every outer solver callback. It contains
+the raw `E_global`, `E_RDM`, and a tuple `E_mpo` with one squared expectation
+error per observable. The weighted components sum to `loss`. Available
+terms are measured even at zero weight and included in fit-scope planning.
+
 | `patching` key | Meaning |
 | --- | --- |
 | `region_size` | Required connected support size ℓ; default 3 |

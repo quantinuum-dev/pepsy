@@ -628,7 +628,8 @@ def _rdm_kernel(candidate_skeleton, patches, optimize, read_densities):
 def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches, refine_patches, optimize,
                 local_first, density_constrained, constraint_count, density_mpo, read_densities,
                 unpack_replica_target=None, *, individual_density_bounds=False, refine_fidelity=False,
-                target_dtype=None, replica_dtype=None, operator_dtypes=(), overlap_path=None):
+                target_dtype=None, replica_dtype=None, operator_dtypes=(), overlap_path=None,
+                report_observable_errors=False):
     all_patches = patches + refine_patches
     n_local = len(patches)
     replica_plans = {}
@@ -755,6 +756,8 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             terms += (refinement_error,)
         elif refine_fidelity:
             terms += (global_refinement_error,)
+        if report_observable_errors:
+            terms += errors[:len(weights)]
         return terms
 
     def refine_score(terms, global_weight):
@@ -804,12 +807,14 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
             return data[5] * local_error(params, *data)
     else:
         def loss(params, target_params, operator_params, target_norm, patch_data, target_values,
-                 density_weight, weights, bounds, global_weight):
-            distance, density_error, observable_error, _ = parts(
+                 density_weight, weights, bounds, global_weight, *, return_terms=False):
+            terms = parts(
                 params, target_params, operator_params, target_norm, patch_data, target_values,
                 density_weight, weights, bounds, global_weight,
             )
-            return global_weight * distance + density_weight * density_error + observable_error
+            distance, density_error, observable_error = terms[:3]
+            value = global_weight * distance + density_weight * density_error + observable_error
+            return (value, terms) if return_terms else value
 
     if individual_density_bounds:
         density_constraints = tuple(patch_constraint(index) for index in range(n_local))

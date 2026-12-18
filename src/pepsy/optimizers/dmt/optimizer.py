@@ -322,7 +322,7 @@ class DmtOptimizer(_DmtFit):
             rdm_patches=[list(patch) for patch in patches], rdm_patch_count=len(patches),
             rdm_loss=self.rdm_loss, scalar_rdms=bool(patches) and self._use_scalar_rdms(scalar_target),
             fit_dtype=fit_dtype, state_dtype=state_dtype, working_dtype=self._gate_fit_dtype(self.p, operators),
-            uses_global_term=bool(self.global_weight),
+            uses_global_term=bool(self.global_weight or self.record_iteration_terms),
         )
 
     def plan_gate_batches(self, gates=None, *, gate_batch_size=None, gate_batch_max_log10_flops=None,
@@ -345,6 +345,7 @@ class DmtOptimizer(_DmtFit):
         ``gate_order="auto"`` compares commuting gate orders by total FLOPs.
         ``batch_search="exact"`` minimizes the number of batches, then total
         work and peak bytes, over contiguous partitions of each tested order.
+        ``batch_search="whole"`` requires one batch within the limits.
         The plan starts in DMT and leaves the state, queue, and fidelity carry
         intact. See ``run`` for the matching gate count and contraction limits.
         """
@@ -362,8 +363,8 @@ class DmtOptimizer(_DmtFit):
             raise ValueError("cost_scope must be 'gates' or 'fit'.")
         if order_search not in {"auto", "fast", "full"}:
             raise ValueError("order_search must be 'auto', 'fast', or 'full'.")
-        if batch_search not in {"fast", "exact"}:
-            raise ValueError("batch_search must be 'fast' or 'exact'.")
+        if batch_search not in {"fast", "exact", "whole"}:
+            raise ValueError("batch_search must be 'fast', 'exact', or 'whole'.")
         if gate_batch_size is not None:
             gate_batch_size = normalize_integer(gate_batch_size, name="gate_batch_size")
             if gate_batch_size < 1:
@@ -375,6 +376,8 @@ class DmtOptimizer(_DmtFit):
         if gate_batch_size is None and limits == (None, None) and batch_search == "fast":
             gate_batch_size = 8
         entries = self.gate_stream if gates is None else self._prepare_stream(gates)
+        if batch_search == "whole" and gate_batch_size is not None and len(entries) > gate_batch_size:
+            raise ValueError("Whole-batch planning requires a cap that allows all gates.")
         started = perf_counter()
         batches, indices, reused = (), (), False
         selected_order, order_estimates = gate_order, ()

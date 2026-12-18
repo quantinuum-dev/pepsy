@@ -96,7 +96,7 @@ def _fitting_patches(fitter, state):
     from ._fit import _patch_supports
 
     patches = ()
-    if fitter.density_weight or fitter.density_tolerance is not None:
+    if fitter.density_weight or fitter.density_tolerance is not None or fitter.record_iteration_terms:
         patches = _patch_supports(state.L, fitter.patch_size, fitter.patches, fitter.lattice)
     if fitter.refine_patch_size is not None or fitter.refine_patches is not None:
         patches += _patch_supports(state.L, fitter.refine_patch_size, fitter.refine_patches, fitter.lattice)
@@ -427,7 +427,7 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
     retry_overlap = _can_retry_overlap(optimize, max_path_trials)
     density_mpo = isinstance(state, qtn.MatrixProductOperator)
     dimensions = (2,) * state.L
-    weighted_global = cost_scope == "gates" or bool(fitter.global_weight)
+    weighted_global = cost_scope == "gates" or bool(fitter.global_weight or fitter.record_iteration_terms)
     scalar_target = fitter._supports_scalar_gate_targets(density_mpo)
     scalar_patches = bool(patches) and fitter._use_scalar_rdms(scalar_target)
     if include_contraction_terms and patches and not scalar_patches:
@@ -616,7 +616,13 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
             rdm_cost = plan_contractions(rdm_source, stop_when=stop_when)
             return dict(assemble(rdm_cost), rdm_cone_gate_counts=cone.cone_gate_counts)
 
-        if batch_search == "exact" and gates:
+        if batch_search == "whole" and gates:
+            cost = estimate(0, len(gates))
+            if not _within_budget(cost, limits):
+                raise _batch_budget_error(fitter.max_bond, limits, batch_search,
+                                          f"The full batch requires {_budget_summary(cost)}.")
+            schedule = ((0, len(gates), cost),)
+        elif batch_search == "exact" and gates:
             try:
                 schedule = _optimal_batch_schedule(estimate, len(gates), cap, limits)
             except _DmtContractionBudgetError as exc:

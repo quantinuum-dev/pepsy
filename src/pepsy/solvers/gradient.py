@@ -1149,12 +1149,13 @@ class _LossWithData:
     function: Callable
     data: tuple
     jax_evaluators: dict | None = None
+    iteration_callback: Callable[[int, tuple[float, ...]], None] | None = None
 
     def __call__(self, params):
         return self.function(params, *self.data)
 
 
-def _jax_host_evaluators(loss_fn, specs):
+def _jax_host_evaluators(loss_fn, specs, record_terms=False):
     jax, jnp = _require_jax()
 
     def unpack(vector):
@@ -1170,10 +1171,15 @@ def _jax_host_evaluators(loss_fn, specs):
         return params
 
     def loss_with_imag(vector, data):
-        loss = jnp.asarray(loss_fn(unpack(vector), *data))
+        params = unpack(vector)
+        if record_terms:
+            loss, terms = loss_fn(params, *data, return_terms=True)
+        else:
+            loss = loss_fn(params, *data)
+        loss = jnp.asarray(loss)
         if loss.ndim != 0:
             raise _LossContractError("loss_fn must return a scalar")
-        return loss.real, loss.imag
+        return loss.real, (loss.imag, terms) if record_terms else loss.imag
 
     def real_loss(vector, data):
         return loss_with_imag(vector, data)[0]
@@ -1229,8 +1235,10 @@ class _JaxHostProblem:
         self.x0 = np.concatenate(parts) if parts else np.empty(0, dtype=np.float64)
 
         self.data = loss_fn.data if isinstance(loss_fn, _LossWithData) else ()
+        self.record_terms = isinstance(loss_fn, _LossWithData) and loss_fn.iteration_callback is not None
+        self.iteration_terms = None
         if isinstance(loss_fn, _LossWithData):
-            key = loss_fn.function, tuple(self.specs)
+            key = loss_fn.function, tuple(self.specs), self.record_terms
             cache = loss_fn.jax_evaluators
             if cache is None:
                 evaluators = _cached_jax_host_evaluators(*key)
@@ -1247,13 +1255,18 @@ class _JaxHostProblem:
         return self.jax.device_put(np.asarray(vector), self.device)
 
     def value_and_grad(self, vector):
-        (loss, imag), grad = self.jax.device_get(self.evaluate(self._vector(vector), self.data))
+        (loss, aux), grad = self.jax.device_get(self.evaluate(self._vector(vector), self.data))
+        if self.record_terms:
+            imag, terms = aux
+            self.iteration_terms = tuple(map(float, terms))
+        else:
+            imag = aux
         _validate_loss_imaginary(imag)
         return float(loss), np.asarray(grad, dtype=np.float64)
 
     def value(self, vector):
-        loss, imag = self.jax.device_get(self.evaluate_value(self._vector(vector), self.data))
-        _validate_loss_imaginary(imag)
+        loss, aux = self.jax.device_get(self.evaluate_value(self._vector(vector), self.data))
+        _validate_loss_imaginary(aux[0] if self.record_terms else aux)
         return float(loss)
 
     def assign(self, vector):
@@ -1316,6 +1329,9 @@ def _run_scipy_lbfgs(
     algorithm_name = options.pop("algorithm", options.pop("optimizer", None))
     raw_name = algorithm_name or method_name or "L-BFGS-B"
     method = _normalize_scipy_method(raw_name, key="algorithm")
+    iteration_callback = loss_fn.iteration_callback if isinstance(loss_fn, _LossWithData) else None
+    if iteration_callback is not None and (method != "trust-krylov" or not isinstance(problem, _JaxHostProblem)):
+        raise ValueError("Iteration loss terms require JAX parameters and SciPy trust-krylov.")
     # Determine whether second-order information is needed for this method.
     _needs_hess = method in _SCIPY_HESS_METHODS    # full n×n Hessian (trust-exact)
     _needs_hessp = method in _SCIPY_HESSP_METHODS  # Hessian-vector product (trust-krylov, Newton-CG)
@@ -1426,9 +1442,11 @@ def _run_scipy_lbfgs(
     eval_counter = {"value": 0}
     accepted_x = x0
     accepted_loss = None
+    accepted_terms = None
+    trial_terms = None
 
     def objective(x):
-        nonlocal accepted_loss
+        nonlocal accepted_loss, accepted_terms, trial_terms
         eval_counter["value"] += 1
         loss_value = float("nan")
         try:
@@ -1447,6 +1465,10 @@ def _run_scipy_lbfgs(
         else:
             if trust_ftol and eval_counter["value"] == 1:
                 accepted_loss = loss_value
+            if iteration_callback is not None:
+                trial_terms = problem.iteration_terms
+                if eval_counter["value"] == 1:
+                    accepted_terms = trial_terms
             state["bad_consecutive"] = 0
             state["last_gnorm"] = float(np.linalg.norm(grad_value))
             if grad_clip_norm is not None:
@@ -1508,15 +1530,22 @@ def _run_scipy_lbfgs(
                 raise StopIteration
 
     def trust_callback(intermediate_result):
-        nonlocal accepted_x, accepted_loss
+        nonlocal accepted_x, accepted_loss, accepted_terms
         x, loss = intermediate_result.x, float(intermediate_result.fun)
+        changed = not np.array_equal(x, accepted_x)
+        if iteration_callback is not None:
+            # Trust-Krylov evaluates one proposed point and reports the retained
+            # iterate, which can still be the preceding point after rejection.
+            if changed:
+                accepted_terms = trial_terms
+            if accepted_terms is not None:
+                iteration_callback(step_counter["value"] + 1, accepted_terms)
         callback(x, intermediate_result)
-        # A rejected trust-region trial repeats the previous accepted iterate.
-        if np.array_equal(x, accepted_x):
+        if not changed:
             return
         previous = accepted_loss
         accepted_x, accepted_loss = x.copy(), loss
-        if previous is not None and step_counter["value"] >= controls["min_steps"]:
+        if trust_ftol and previous is not None and step_counter["value"] >= controls["min_steps"]:
             if 0 <= previous - loss <= ftol * max(1.0, abs(previous), abs(loss)):
                 state["convergence_reason"] = "ftol"
                 raise StopIteration
@@ -1549,7 +1578,7 @@ def _run_scipy_lbfgs(
             hess=hess_fn,
             hessp=hessp_fn,
             options=options,
-            callback=trust_callback if trust_ftol else callback,
+            callback=trust_callback if trust_ftol or iteration_callback is not None else callback,
         )
     except StopIteration:
         pass

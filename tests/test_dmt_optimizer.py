@@ -1,6 +1,7 @@
 """Stateful DMT replay on the shared unitary gate stream."""
 
 import json
+from contextlib import ExitStack
 from math import log10
 
 import numpy as np
@@ -15,6 +16,51 @@ from pepsy.tensors import OneDMap
 
 
 pytestmark = pytest.mark.mps
+
+
+def test_trust_krylov_iteration_terms_follow_the_retained_iterate(monkeypatch):
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from scipy.optimize import OptimizeResult
+
+    def minimize(objective, seed, *, callback, **_options):
+        seed_loss, grad = objective(seed)
+        trial = seed - 0.05 * grad
+        trial_loss, _ = objective(trial)
+        assert trial_loss != pytest.approx(seed_loss)
+        callback(OptimizeResult(x=seed, fun=seed_loss))
+        callback(OptimizeResult(x=trial, fun=trial_loss))
+        return OptimizeResult(x=trial, fun=trial_loss, message="iteration cap")
+
+    monkeypatch.setattr("scipy.optimize.minimize", minimize)
+    with ExitStack() as stack:
+        stack.callback(jax.config.update, "jax_enable_x64", jax.config.x64_enabled)
+        jax.config.update("jax_enable_x64", True)
+        state = qtn.MPS_computational_state("0000", dtype="complex128")
+        state.apply_to_arrays(jnp.asarray)
+        z = PauliMPO.from_terms(4, [(1., (0,), "Z")]).to_mpo()
+        opt = BudgetedDmtOptimizer(
+            state, [("rx", .8, 0), ("rzz", .3, 0, 3)], chi=2, patches=((0, 1),),
+            solver="scipy-trust-krylov", n_steps=2, dtype="complex128", rdm_loss="scalar",
+            contraction_opt="greedy", global_weight=0., density_weight=.7, observables=((z, 0.),),
+            initial_guess="previous", record_iteration_terms=True,
+        )
+        plan = opt.plan_gate_batches(cost_scope="fit", batch_search="whole", include_contraction_terms=True)
+        assert plan["batch_sizes"] == (2,)
+        terms_plan = plan["batches"][0]["contraction_cost"]["terms"]
+        assert any(term["term"] == "candidate_observable" for term in terms_plan)
+        _, info = opt.run_plan(plan, return_info=True)
+    batch = info["batches"][0]["fit"]
+    seed, rejected, accepted = batch["iteration_terms"]
+    assert [seed["iteration"], rejected["iteration"], accepted["iteration"]] == [0, 1, 2]
+    assert seed["E_global"] == pytest.approx(np.sin(.4)**2)
+    assert seed["E_mpo"] == pytest.approx(((1 - np.cos(.8))**2,))
+    assert rejected["E_mpo"] == pytest.approx(seed["E_mpo"])
+    for key in ("E_global", "E_RDM", "loss"):
+        assert rejected[key] == pytest.approx(seed[key])
+    assert seed["weighted_global"] == seed["weighted_mpo"] == 0.
+    assert [rejected["loss"], accepted["loss"]] == pytest.approx(batch["history"])
+    assert accepted["weighted_RDM"] == pytest.approx(.7 * accepted["E_RDM"])
 
 
 @pytest.mark.parametrize("contraction_opt", ["greedy", "auto-hq"])
