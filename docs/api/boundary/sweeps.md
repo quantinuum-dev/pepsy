@@ -8,8 +8,8 @@ based on the result you need.
 
 | Call | Input and result |
 | --- | --- |
-| `contract(tn, output_inds=...)` | Run one sweep with the chosen boundary. Return a scalar or a tensor with the requested open indices. |
-| `contract_batch(networks, output_inds=...)` | Run the same exact sweep on aligned networks. Return a tensor with a leading batch index. |
+| `contract(tn, output_inds=...)` | Execute the configured sweep or region contraction. Return a scalar or a tensor with the requested open indices. |
+| `contract_batch(networks, output_inds=...)` | Run the same exact or CMI sweep on aligned networks. Return a tensor with a leading batch index. |
 | `contract_bp(tn, norm="2norm", ...)` | Run a loop-cluster expansion over the patches. Return a `LoopClusterResult` with the estimate, messages, and convergence diagnostics. |
 
 An exact sweep absorbs each tensor at its first occurrence. Exact sweeps
@@ -24,12 +24,12 @@ value = runner.contract(tn, output_inds=logical_inds)
 batch = runner.contract_batch(networks, output_inds=logical_inds)
 ```
 
-Pass `output_inds=()` for a scalar. `contract_batch` shares one exact schedule
+Pass `output_inds=()` for a scalar. `contract_batch` shares one sweep schedule
 across identical topologies and returns a tensor with a leading batch index.
 Dense Torch and JAX arrays use `vmap` on the cached Cotengra tree for each step.
 JAX also keeps a `jit` wrapper per tree and mapping pattern, so calls with
 matching batch shapes and dtypes reuse compiled kernels as values change.
-Common operand arrays remain unbatched. `batch_size` limits the number of
+Exact sweeps keep identical operands unbatched. `batch_size` limits the number of
 lanes per dispatch and defaults to 32. Each sweep step consumes the preceding
 boundary. `workers` runs independent marginals or scalar BP jobs concurrently.
 
@@ -75,12 +75,34 @@ plan sets `bp_options={"run_bp": True}`.
 
 ### Approximate boundaries
 
+For a dense, closed, single-layer network, choose the messages used to close
+each patch and its intersections. The scalar region product combines the
+closed contractions by inclusion–exclusion.
+
+| Boundary | Incoming vector on each cut bond |
+| --- | --- |
+| `"uniform"` | All ones, so the virtual index is summed with equal weights. |
+| `"bp-one-step"` | One parallel D1BP update starting from all ones. Each incoming message uses the tensor at the other end of the cut bond. If the updated pair cannot be normalized, that bond keeps its uniform messages. |
+| `"bp"` | D1BP runs by default. Pass `messages` to reuse a previously computed boundary. |
+
+```python
+for boundary in ("uniform", "bp-one-step", "bp"):
+    plan = PatchContract.from_sliding_windows(flat_tn, (2, 2), boundary=boundary)
+    value, report = plan.contract(flat_tn, return_report=True)
+```
+
+The first two choices build fresh messages from the input geometry or tensor
+values on each call and reuse the cached region schedule and contraction
+paths. They use their fixed boundary directly, including on signed networks.
+Reports count region contractions. Use the explicit `contract_bp` call when
+you need a BP solve or its convergence diagnostics.
+
 `boundary="cmi"` contracts overlapping marginal groups on a nonnegative real
 dense frontier. `boundary_groups={step: [(left, right), ...]}` supplies candidate
 covers of that cut. All surviving output indices belong to both groups. The
-largest cross-group conditional mutual information selects the cover. Each
-score conditions on the shared indices, and the score uses pair marginals
-across the two exclusive groups. `max_overlap_size` sets the overlap for
+cover with the smallest maximum cross-group conditional mutual information
+is selected. Each score conditions on the shared indices and uses pair
+marginals across the two exclusive groups. `max_overlap_size` sets the overlap for
 automatically generated covers. An explicit empty candidate list keeps the
 joint boundary. Pass `boundary_support` to retain exact constraints on the
 frontier while preserving the selected shared marginal. The result is an
@@ -97,6 +119,41 @@ connectivity, shape, dtype, and device. Groups share a cached tree even when
 their bond names differ. The weighted reduction follows the original region
 order. Set `batch_size=1` to use individual BP jobs. Sliced trees preserve
 their contraction workspace by executing one lane at a time.
+
+### JAX batches of CMI sweeps
+
+Use aligned JAX networks with a fixed cover at each cut, including the default
+centered cover. The batch index keeps the marginals of each network
+independent. Each contraction maps over the lanes, and JAX reuses compiled
+contraction kernels. Arrays keep their device placement. The input check
+reduces validity on the device and reads back a scalar. When a cut has
+multiple candidate covers, eager batching selects the cover separately for
+each input.
+
+```python
+plan = PatchContract.from_sliding_windows(template, (template.Lx, 1), boundary="cmi")
+batch = plan.contract_batch(networks).data
+```
+
+To compile a whole fixed-cover sweep, trace a function of the tensor arrays.
+Use `validate_cmi=False` only when the caller ensures finite, nonnegative
+inputs and valid support factors.
+
+```python
+import jax
+
+def contract_arrays(*arrays):
+    tn = template.copy()
+    for tensor, array in zip(tn.tensors, arrays, strict=True):
+        tensor.modify(data=array)
+    return plan.contract(tn, validate_cmi=False)
+
+contract_many = jax.jit(jax.vmap(contract_arrays))
+values = contract_many(*arrays_by_tensor)
+```
+
+Each entry of `arrays_by_tensor` has a leading batch axis and the shape of
+one tensor on its remaining axes.
 
 ### Sliding windows
 

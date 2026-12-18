@@ -21,7 +21,11 @@ patch versions remain compatible.
   component closes to a scalar. `contract_bp` applies the same patch cover
   to 1-norm or 2-norm loop-cluster contractions and returns the estimate,
   reusable messages, and BP diagnostics. Both patch factories accept an
-  explicit sweep boundary.
+  explicit boundary. Dense scalar patches also accept `boundary="uniform"`
+  and `boundary="bp-one-step"` for all-ones messages and one parallel D1BP
+  update from all ones. Fixed-cover CMI sweeps accept aligned batches, use
+  native Torch and JAX mapped contraction kernels, and support tracing the
+  whole sweep with JAX on prevalidated inputs.
 
 - **Native fermionic PEPS and D2BP:** prepare definite Fock product states
   and preserve graded density-gate phases. Plain and relay D2BP handle

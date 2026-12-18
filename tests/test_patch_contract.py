@@ -324,14 +324,15 @@ def test_jitted_jax_exact_batches_reuse_kernels_and_preserve_gradients():
     assert reused["hits"] > cached["hits"]
 
 
-def test_sliced_optimizer_tree_dispatches_batch_members_separately():
+@pytest.mark.parametrize("boundary", ("exact", "cmi"))
+def test_sliced_optimizer_tree_dispatches_batch_members_separately(boundary):
     torch = pytest.importorskip("torch")
     template = qtn.TensorNetwork((qtn.Tensor(torch.ones(2, 3), inds=("x", "y")),
                                   qtn.Tensor(torch.ones(3, 4), inds=("y", "z")),
                                   qtn.Tensor(torch.ones(4, 2), inds=("z", "x"))))
     tree = template.contraction_tree(output_inds=(), optimize="greedy")
     tree = tree.remove_ind(next(iter(tree.size_dict)))
-    runner = PatchContract((tuple(template.tensor_map),), optimize=tree)
+    runner = PatchContract((tuple(template.tensor_map),), optimize=tree, boundary=boundary)
     changed = template.copy()
     changed.tensors[0].modify(data=2 * changed.tensors[0].data)
     values, report = runner.contract_batch((template, changed), return_report=True)
@@ -402,6 +403,108 @@ def test_cmi_support_preserves_shared_marginal_and_accepts_auxiliary_indices():
     assert [region.contractions for region in report.region_costs] == [3, 1]
 
 
+@pytest.mark.parametrize("backend", ("numpy", "torch", "jax"))
+def test_cmi_batch_preserves_open_outputs_support_and_lane_exponents(backend):
+    if backend == "torch":
+        array = pytest.importorskip("torch").as_tensor
+    elif backend == "jax":
+        array = pytest.importorskip("jax").numpy.asarray
+    else:
+        array = np.asarray
+    rng = np.random.default_rng(19)
+    shape = (2, 3, 2, 2)
+    rhs = qtn.Tensor(array(rng.uniform(.2, 1., shape[:3]).astype("float32")), inds=("a", "b", "c"))
+    networks = [qtn.TensorNetwork([
+        qtn.Tensor(array(rng.uniform(.2, 1., shape).astype("float32")), inds=("a", "b", "c", "u")),
+        rhs,
+    ]) for _ in range(5)]
+    networks[-1].exponent = 0.5
+    runner = PatchContract([(tid,) for tid in networks[0].tensor_map], boundary="cmi", batch_size=2)
+    groups = {0: [(("a", "b", "u"), ("b", "c", "u"))]}
+    support = {0: (qtn.Tensor(array(np.array([[1., .5], [.25, 1.]], dtype="float32")),
+                              inds=("a", "c")),)}
+    options = dict(output_inds=("u",), boundary_groups=groups, boundary_support=support)
+    actual, report = runner.contract_batch(networks, return_report=True, **options)
+    expected = [runner.contract(tn, **options).data for tn in networks]
+    assert actual.inds == ("_patch_batch", "u")
+    np.testing.assert_allclose(actual.data, expected, rtol=2e-6)
+    assert tuple(report.batch_sizes) == (2,) * 8 + (1,) * 4
+    if backend != "numpy":
+        assert runner.cache_info()["mapped_kernels"] == 4
+    invalid = networks[0].copy()
+    invalid.tensors[0].modify(data=-invalid.tensors[0].data)
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        runner.contract_batch((networks[0], invalid), **options)
+
+
+def test_fixed_cmi_jax_jit_vmap_and_gradients():
+    jax = pytest.importorskip("jax")
+    jnp = jax.numpy
+    rng = np.random.default_rng(70)
+    rhs = qtn.Tensor(jnp.asarray(rng.uniform(.3, 1., (2, 2, 2))), inds=("a", "b", "c"))
+    template = qtn.TensorNetwork([
+        qtn.Tensor(jnp.ones((2, 2, 2)), inds=rhs.inds), rhs,
+    ])
+    runner = PatchContract([(tid,) for tid in template.tensor_map], boundary="cmi", batch_size=2, workers=2)
+
+    def network(data):
+        tn = template.copy()
+        tn.tensors[0].modify(data=data)
+        return tn
+
+    def batch(values):
+        return runner.contract_batch(tuple(map(network, values)), validate_cmi=False).data
+
+    values = jnp.asarray(rng.uniform(.2, 1., (3, 2, 2, 2)), dtype=jnp.float32)
+    expected = jnp.stack([runner.contract(network(row)) for row in values])
+    compiled = jax.jit(batch)
+    np.testing.assert_allclose(compiled(values), expected, rtol=2e-6)
+    kernels = runner.cache_info()["mapped_kernels"]
+    assert kernels == 3
+    mapped = jax.jit(jax.vmap(lambda row: runner.contract(network(row), validate_cmi=False)))
+    changed = values.at[:, 0, 1, 0].multiply(0.5)
+    np.testing.assert_allclose(compiled(changed), mapped(changed), rtol=2e-6)
+    np.testing.assert_allclose(jax.grad(lambda a: compiled(a).sum())(values),
+                               jax.grad(lambda a: mapped(a).sum())(values), rtol=3e-6)
+    assert runner.cache_info()["mapped_kernels"] == kernels
+    with pytest.raises(ValueError, match="validate_cmi=False"):
+        jax.jit(lambda row: runner.contract(network(row)))(values[0])
+
+
+@pytest.mark.parametrize("backend", ("numpy", "jax"))
+def test_cmi_batch_keeps_separate_lanes_across_multiple_cuts(backend):
+    array = np.asarray if backend == "numpy" else pytest.importorskip("jax").numpy.asarray
+    rng = np.random.default_rng(36)
+    first = qtn.TN2D_from_fill_fn(lambda shape: array(rng.uniform(.2, 1., shape)), 3, 4, 2)
+    second = first.copy()
+    for tensor in second.tensors:
+        tensor.modify(data=array(rng.uniform(.3, 1., tensor.shape)))
+    plan = PatchContract.from_sliding_windows(first, (3, 1), boundary="cmi")
+    expected = [float(plan.contract(tn)) for tn in (first, second)]
+    actual, report = plan.contract_batch((first, second), return_report=True)
+    np.testing.assert_allclose(actual.data, expected, rtol=4e-6)
+    assert report.regions_contracted == 4
+    assert report.batch_sizes == (2,) * 7
+
+
+def test_adaptive_cmi_batch_selects_a_cover_per_input():
+    left = np.array([[.9, .2], [.1, .8]])
+    right = np.array([[.7, .3], [.15, .85]])
+    density = np.einsum("ac,c,cb->acb", left, [.4, .6], right)
+    weight = np.square(np.arange(1., 9.)).reshape(2, 2, 2)
+    networks = [qtn.TensorNetwork([
+        qtn.Tensor(data, inds=("a", "c", "b")), qtn.Tensor(weight, inds=("a", "c", "b")),
+    ]) for data in (density, density.swapaxes(0, 1))]
+    plan = PatchContract([(tid,) for tid in networks[0].tensor_map], boundary="cmi")
+    groups = {0: [(("a", "b"), ("a", "c")), (("a", "c"), ("c", "b"))]}
+    expected = (np.sum(density * weight), np.sum(density.swapaxes(0, 1) * weight))
+    values, report = plan.contract_batch(networks, boundary_groups=groups, return_report=True)
+    np.testing.assert_allclose(values.data, expected, rtol=1e-12)
+    assert all(size == 1 for size in report.batch_sizes)
+    for tn, correct, wrong in zip(networks, expected, (0, 1), strict=True):
+        assert plan.contract(tn, boundary_groups={0: [groups[0][wrong]]}) != pytest.approx(correct)
+
+
 def test_all_connected_regions_and_parallel_gray_product():
     ring = qtn.TensorNetwork([
         qtn.Tensor(np.array([[1.0, .3], [.4, .8]]), inds=(f"x{i}", f"x{(i+1)%4}"))
@@ -434,6 +537,59 @@ def test_all_connected_regions_and_parallel_gray_product():
         wrong_plan.contract_bp(ring, norm="1norm")
     with pytest.raises(ValueError, match="max_regions"):
         PatchContract.from_connected_regions(ring, 3, max_regions=3)
+
+
+@pytest.mark.parametrize("boundary", ("uniform", "bp-one-step"))
+def test_fixed_scalar_patch_boundaries_match_frozen_messages(boundary):
+    rng = np.random.default_rng(17)
+    tn = qtn.TN2D_from_fill_fn(lambda shape: .2 + rng.random(shape), 3, 4, 3)
+    plan = PatchContract.from_sliding_windows(tn, (2, 2), boundary=boundary)
+    baseline = PatchContract(plan.patches, boundary="bp")
+
+    for scale in (1.0, 2.5):
+        tensor = tn[tn.site_tag(1, 2)]
+        data = tensor.data.copy()
+        data[0, ...] *= scale
+        tensor.modify(data=data)
+        messages = {}
+        for ix, (a, b) in tn.ind_map.items():
+            for source, target in ((a, b), (b, a)):
+                sender = tn.tensor_map[source]
+                axes = tuple(i for i, ind in enumerate(sender.inds) if ind != ix)
+                messages[ix, target] = (np.ones(tn.ind_size(ix)) if boundary == "uniform"
+                                        else sender.data.sum(axis=axes))
+
+        expected, expected_report = baseline.contract(tn, messages=messages, return_report=True)
+        actual, report = plan.contract(tn, return_report=True)
+        assert actual == pytest.approx(expected, rel=5e-12)
+        assert report == expected_report
+        assert plan.contract(tn) == pytest.approx(expected, rel=5e-12)
+
+    assert plan.cache_info()["region_plans"] == 1
+    with pytest.raises(ValueError, match="Use boundary='bp' for explicit messages"):
+        plan.contract(tn, messages=messages)
+
+
+def test_one_step_boundary_keeps_uniform_messages_on_singular_bonds():
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.array([[1., -1.], [3., -3.]]), inds=("a", "b")),
+        qtn.Tensor(np.array([[1., 2.], [3., 5.]]), inds=("b", "c")),
+        qtn.Tensor(np.array([[2., 1.], [1., 4.]]), inds=("c", "d")),
+        qtn.Tensor(np.array([[2., 2.], [5., 5.]]), inds=("d", "a")),
+    ])
+    a, b, c, d = tn.tensor_map
+    patches = ((a, b), (b, c), (c, d), (d, a))
+    messages = {}
+    for ix, (source, target) in tn.ind_map.items():
+        for left, right in ((source, target), (target, source)):
+            sender = tn.tensor_map[left]
+            messages[ix, right] = (np.ones(2) if ix == "a"
+                                   else sender.data.sum(axis=1 - sender.inds.index(ix)))
+    expected = PatchContract(patches, boundary="bp").contract(tn, messages=messages)
+    assert expected != 0
+    plan = PatchContract(patches, boundary="bp-one-step")
+    with np.errstate(all="raise"):
+        assert plan.contract(tn) == pytest.approx(expected)
 
 
 def test_sliding_3d_windows_cover_connected_triples_with_fewer_terms():
