@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cache
-from itertools import chain, product
+from itertools import product
 from math import log2, log10, prod
 from threading import RLock
 
@@ -20,6 +20,15 @@ from ..bp._compression_utils import ContractionPlanCache
 from ..bp.cluster import LoopClusterResult, ScalarClusterCache, loop_cluster_expand
 from ..bp.gauges import _validate_d1_graph
 from ..tensors._batch import MappedContractions, stack_columns
+from ._complex_cmi import (
+    cast_complex_network,
+    close_complex_boundary,
+    complex_cmi_dtype,
+    complex_projector,
+    divide_positive as _divide,
+    orient_complex_cover,
+    rescale_projector_work,
+)
 from ._patch_geometry import _DEFAULT_PATCH_GEOMETRY_CACHE, _uses_graph_order
 
 
@@ -107,17 +116,6 @@ def _pair_cmi(data, batched):
     return ar.do("where", score > 0, score, 0)
 
 
-def _divide(values, denominator, *, fallback=0):
-    positive = denominator > 0
-    return ar.do("where", positive,
-                 values / ar.do("where", positive, denominator, 1), fallback)
-
-
-def _valid_cmi_values(*arrays):
-    checks = tuple(ar.do("all", ar.do("isfinite", x) & (x >= 0)) for x in arrays)
-    return ar.do("all", ar.do("stack", checks, like=checks[0]))
-
-
 def _is_jax_tracer(value):
     if ar.infer_backend(value) != "jax":
         return False
@@ -127,36 +125,49 @@ def _is_jax_tracer(value):
 
 
 @cache
-def _cmi_value_validator(backend):
+def _cmi_value_validator(backend, amplitudes):
+    def validate(*arrays):
+        checks = tuple(ar.do("all", ar.do("isfinite", x)) if amplitudes
+                       else ar.do("all", ar.do("isfinite", x) & (x >= 0)) for x in arrays)
+        return ar.do("all", ar.do("stack", checks, like=checks[0]))
+
     if backend == "jax":
         from jax import jit
 
-        return jit(_valid_cmi_values)
-    return _valid_cmi_values
+        return jit(validate)
+    return validate
 
 
-def _validate_cmi_tensors(tensors, check_values):
+def _validate_cmi_tensors(tensors, check_values, amplitudes=False):
+    valid_values = "finite complex amplitudes" if amplitudes else "finite nonnegative real tensors"
     by_backend = defaultdict(list)
     for tensor in tensors:
         data = tensor.data
         backend = ar.infer_backend(data)
         if backend == "symmray":
-            raise ValueError("CMI boundaries require dense nonnegative real tensors")
-        if ar.get_dtype_name(data).startswith("complex"):
-            raise ValueError("CMI boundary contraction requires finite nonnegative real tensors")
+            raise ValueError("CMI boundaries require dense tensors")
+        if not amplitudes and ar.get_dtype_name(data).startswith("complex"):
+            raise ValueError(f"CMI boundary contraction requires {valid_values}")
         if check_values:
             by_backend[backend].append(data)
     for backend, arrays in by_backend.items():
         if backend == "jax" and any(map(_is_jax_tracer, arrays)):
-            raise ValueError("Use validate_cmi=False with trusted nonnegative inputs under JAX tracing.")
+            raise ValueError("Use validate_cmi=False with trusted inputs under JAX tracing.")
         # Bound the arity of the JAX validation executable on large graphs.
         # Reduce every chunk to a device scalar before reading back a result.
         width = 64 if backend == "jax" else len(arrays)
-        validate = _cmi_value_validator(backend)
+        validate = _cmi_value_validator(backend, amplitudes)
         checks = tuple(validate(*arrays[i:i + width]) for i in range(0, len(arrays), width))
         valid = checks[0] if len(checks) == 1 else ar.do("all", ar.do("stack", checks, like=checks[0]))
         if not bool(ar.do("to_numpy", valid)):
-            raise ValueError("CMI boundary contraction requires finite nonnegative real tensors")
+            raise ValueError(f"CMI boundary contraction requires {valid_values}")
+
+
+def _cover_selections(scores, batched):
+    choices = np.argmin(scores, axis=0)
+    if not batched or np.all(choices == choices[0]):
+        return ((int(np.ravel(choices)[0]), None),)
+    return tuple((choice, np.flatnonzero(choices == choice)) for choice in np.unique(choices))
 
 
 @dataclass(frozen=True)
@@ -313,12 +324,14 @@ class PatchContract:
     :meth:`contract_bp` runs a BP expansion over the same patches and returns
     the estimate, messages and convergence information.
 
-    A CMI sweep uses nonnegative tensors and represents a frontier by two
-    overlapping marginals. ``boundary_groups`` can override the candidate
+    A CMI sweep represents a nonnegative real frontier by two overlapping
+    marginals. Complex frontiers use conditional Schmidt projections.
+    ``boundary_groups`` can override the candidate
     covers per patch step; each cover contains two ordered sets of indices
     whose union is that step's frontier. An explicit empty list keeps the
     joint boundary at that step. Where multiple covers are supplied, choose
-    the one with the smallest maximum pairwise CMI across its unshared parts.
+    the one with the smallest CMI score. The real route uses maximum pairwise
+    CMI and the complex route uses the conditional Schmidt entropy.
     ``max_frontier_entries`` optionally caps materialized sweep boundaries
     and CMI probes per input.
 
@@ -544,11 +557,22 @@ class PatchContract:
             raise ValueError("JAX tracing requires at most one CMI cover per step.")
         measures = ar.do("to_numpy", measures)
         scores = dict(zip(values, measures, strict=True))
-        choices = np.argmin([np.maximum.reduce([scores[p] for p in group]) if group
-                             else np.zeros(measures.shape[1:]) for group in probes], axis=0)
-        if not batched or np.all(choices == choices[0]):
-            return ((covers[int(np.ravel(choices)[0])], None),)
-        return tuple((covers[choice], np.flatnonzero(choices == choice)) for choice in np.unique(choices))
+        per_cover = [np.maximum.reduce([scores[p] for p in group]) if group
+                     else np.zeros(measures.shape[1:]) for group in probes]
+        return tuple((covers[choice], selection) for choice, selection in _cover_selections(per_cover, batched))
+
+    def _choose_complex_covers(self, work, covers, marginals, batch_ind):
+        adaptive = len(covers) > 1
+        scaled = rescale_projector_work(work, batch_ind)
+        projectors, scores = zip(*(complex_projector(scaled, cover, marginals, batch_ind, score=adaptive)
+                                   for cover in covers), strict=True)
+        if not adaptive:
+            return ((covers[0], None, projectors[0]),)
+        measures = ar.do("stack", scores)
+        if _is_jax_tracer(measures):
+            raise ValueError("JAX tracing requires at most one CMI cover per step.")
+        choices = _cover_selections(ar.do("to_numpy", measures), batch_ind is not None)
+        return tuple((covers[choice], selection, projectors[choice]) for choice, selection in choices)
 
     def _conditional(self, work, cover, support, marginals, validate_cmi):
         left, common, right = cover
@@ -645,8 +669,8 @@ class PatchContract:
         CMI accepts ``boundary_groups`` and ``boundary_support`` mappings keyed
         by zero-based intermediate patch step. Support factors are nonnegative
         and act on frontier indices. An empty list of covers keeps the joint
-        boundary at that cut. For trusted finite nonnegative inputs, set
-        ``validate_cmi=False`` to trace a fixed cover with JAX.
+        boundary at that cut. Set ``validate_cmi=False`` to trace a fixed cover
+        with trusted finite complex amplitudes or nonnegative real inputs.
 
         With ``boundary="bp"``, return the 1-norm BP estimate. Supplied messages
         close the regions directly unless ``bp_options["run_bp"]`` is enabled.
@@ -654,7 +678,8 @@ class PatchContract:
         from the input and use them to close the scalar regions.
         Use :meth:`contract_bp` for the full BP result or a squared norm.
         With ``return_report=True``, return ``(value, PatchContractionReport)``.
-        The report covers planned region contractions and CMI probes.
+        The report covers planned region contractions and CMI probes, including
+        complex Gram and projection contractions.
         """
         output_inds = tuple(output_inds)
         if (boundary_groups is not None or boundary_support is not None) and self.boundary != "cmi":
@@ -692,10 +717,14 @@ class PatchContract:
             raise ValueError("Explicit BP messages require boundary='bp' in contract(). "
                              "Use contract_bp() to run BP with any patch plan.")
         self._check_connected_topology(tn)
-        schedule = self._sweep_schedule(tn, output_inds, boundary_groups, boundary_support)
-        return self._contract_sweep(tn, output_inds, schedule, return_report, validate_cmi=validate_cmi)
+        complex_dtype = complex_cmi_dtype(tn.tensors) if self.boundary == "cmi" else None
+        schedule = self._sweep_schedule(tn, output_inds, boundary_groups, boundary_support,
+                                        complex_cmi=complex_dtype is not None)
+        return self._contract_sweep(tn, output_inds, schedule, return_report,
+                                    validate_cmi=validate_cmi, complex_dtype=complex_dtype)
 
-    def _sweep_schedule(self, tn, output_inds, boundary_groups, boundary_support, batch_ind=None):
+    def _sweep_schedule(self, tn, output_inds, boundary_groups, boundary_support, batch_ind=None, *,
+                        complex_cmi=False):
         steps, last = self._sweep_steps(tn, self._topology(tn), output_inds)
         intermediate = {i for i, (added, _) in enumerate(steps[:last]) if added}
         for name, values in (("boundary_groups", boundary_groups), ("boundary_support", boundary_support)):
@@ -710,6 +739,9 @@ class PatchContract:
             if self.boundary == "cmi" and step != last:
                 groups = None if boundary_groups is None else boundary_groups.get(step, ())
                 covers = self._covers(frontier, output_inds, groups)
+                if complex_cmi:
+                    covers = (() if any(tn.ind_size(ix) == 0 for ix in frontier) else
+                              tuple(orient_complex_cover(tn, cover) for cover in covers))
             if batch_ind is not None:
                 # The lane axis is shared by both groups on every cut.
                 frontier = (batch_ind, *frontier)
@@ -719,14 +751,18 @@ class PatchContract:
                     inds for left, common, right in covers for inds in (left + common, common + right)
                 ))
                 self._check_frontier_size(tn, step, outputs, batch_ind)
-            probes = tuple(_cmi_probes(cover, batch_ind) for cover in covers) if len(covers) > 1 else ()
+                if complex_cmi:
+                    grams = (common + basis + basis for basis, common, _ in covers)
+                    self._check_frontier_size(tn, step, grams, batch_ind)
+            probes = (tuple(_cmi_probes(cover, batch_ind) for cover in covers)
+                      if len(covers) > 1 and not complex_cmi else ())
             self._check_frontier_size(tn, step, (p for group in probes for p in group), batch_ind)
             step_support = _prepare_boundary_support(tn, frontier, tuple(support.get(step, ())), batch_ind)
             schedule.append((step, added, frontier, covers, probes, step_support))
         return schedule, last
 
     def _contract_sweep(self, tn, output_inds, sweep, return_report,
-                        *, validate_cmi=True, batch_ind=None, mapped=False):
+                        *, validate_cmi=True, batch_ind=None, mapped=False, complex_dtype=None):
         schedule, last = sweep
         region_costs = []
         batch_sizes = []
@@ -735,7 +771,10 @@ class PatchContract:
         if self.boundary == "cmi":
             support_tensors = (tensor for *_, support in schedule if support is not None
                                for tensor in support.tensors)
-            _validate_cmi_tensors(chain(tn.tensors, support_tensors), validate_cmi)
+            _validate_cmi_tensors(tn.tensors, validate_cmi, amplitudes=complex_dtype is not None)
+            _validate_cmi_tensors(support_tensors, validate_cmi)
+            if complex_dtype is not None:
+                tn = cast_complex_network(tn, complex_dtype)
         parallel = self.workers > 1 and not any(_is_jax_tracer(t.data) for t in tn.tensors)
         pool = ThreadPoolExecutor(max_workers=self.workers) if parallel else nullcontext()
         # A closed graded frontier is a plain scalar. Keep Symmray dispatch
@@ -748,6 +787,8 @@ class PatchContract:
         with pool as executor:
             for step, added, frontier, covers, probes, step_support in schedule:
                 costs = []
+                if complex_dtype is not None and step_support is not None:
+                    step_support = cast_complex_network(step_support, complex_dtype)
 
                 def marginals(work, outputs):
                     paths = [] if return_report else None
@@ -775,10 +816,21 @@ class PatchContract:
                     if step == last:
                         finished.append((members, marginals(work, (frontier,))[frontier]))
                     elif covers:
-                        for cover, selection in self._choose_cmi_covers(work, covers, probes, marginals, batch_ind):
+                        if complex_dtype is not None:
+                            selected = self._choose_complex_covers(work, covers, marginals, batch_ind)
+                        else:
+                            selected = ((cover, selection, None) for cover, selection in
+                                        self._choose_cmi_covers(work, covers, probes, marginals, batch_ind))
+                        for cover, selection, projector in selected:
                             selected_work = work if selection is None else _select_lanes(work, batch_ind, selection)
                             selected_members = members if selection is None else members[selection]
-                            boundary = self._conditional(selected_work, cover, step_support, marginals, validate_cmi)
+                            if projector is None:
+                                boundary = self._conditional(selected_work, cover, step_support, marginals, validate_cmi)
+                            else:
+                                if selection is not None:
+                                    projector = qtn.Tensor(projector.data[selection], inds=projector.inds)
+                                boundary = close_complex_boundary(selected_work, cover, projector, step_support,
+                                                                  marginals, validate_cmi)
                             following[cover].append((selected_members, boundary))
                     else:
                         if step_support:
@@ -862,16 +914,17 @@ class PatchContract:
         return (result, report) if return_report else result
 
     def _contract_stacked_batch(self, networks, output_inds, batch_ind, return_report, *,
-                                boundary_groups, boundary_support, validate_cmi, mapped):
+                                boundary_groups, boundary_support, validate_cmi, mapped, complex_dtype=None):
         batch_output = (batch_ind, *output_inds)
-        schedule = self._sweep_schedule(networks[0], output_inds, boundary_groups, boundary_support, batch_ind)
+        schedule = self._sweep_schedule(networks[0], output_inds, boundary_groups, boundary_support, batch_ind,
+                                        complex_cmi=complex_dtype is not None)
         arrays, reports = [], []
         for start in range(0, len(networks), self.batch_size):
             chunk = networks[start:start + self.batch_size]
             batched = _stack_aligned_networks(chunk, batch_ind)
             result = self._contract_sweep(
                 batched, batch_output, schedule, return_report,
-                validate_cmi=validate_cmi, batch_ind=batch_ind, mapped=mapped,
+                validate_cmi=validate_cmi, batch_ind=batch_ind, mapped=mapped, complex_dtype=complex_dtype,
             )
             if return_report:
                 result, report = result
@@ -891,7 +944,7 @@ class PatchContract:
 
         CMI maps fixed covers over the batch. Given multiple candidate covers,
         eager execution batches the probes and groups lanes by the cover they select. Set
-        ``validate_cmi=False`` to trace fixed covers on trusted nonnegative inputs.
+        ``validate_cmi=False`` to trace fixed covers on trusted inputs.
         """
         if self.boundary not in {"exact", "cmi"}:
             raise ValueError("Vectorized contraction batches require boundary='exact' or 'cmi'")
@@ -911,13 +964,14 @@ class PatchContract:
         backend = first.backend
         if backend == "symmray":
             if self.boundary == "cmi":
-                raise ValueError("CMI boundaries require dense nonnegative real tensors")
+                raise ValueError("CMI boundaries require dense tensors")
             if output_inds:
                 raise ValueError("Symmray contraction batches require scalar outputs. "
                                  "Use contract() for open outputs.")
             return self._contract_separate_batch(networks, batch_ind, output_inds, return_report)
         mapped = backend in {"torch", "jax"} and all(ar.infer_backend(t.data) == backend
                                                      for tn in networks for t in tn.tensors)
+        complex_dtype = None
         if self.boundary == "cmi":
             if boundary_support is not None:
                 if not isinstance(boundary_support, Mapping):
@@ -932,12 +986,23 @@ class PatchContract:
                     step: tuple((tuple(left), tuple(right)) for left, right in covers)
                     for step, covers in boundary_groups.items()
                 }
+            modes = tuple(complex_cmi_dtype(tn.tensors) for tn in networks)
+            if any(modes):
+                if not all(modes):
+                    # A real lane keeps its probability-based approximation
+                    # even when other lanes in this call contain amplitudes.
+                    return self._contract_separate_batch(
+                        networks, batch_ind, output_inds, return_report, boundary_groups=boundary_groups,
+                        boundary_support=boundary_support, validate_cmi=validate_cmi,
+                    )
+                complex_dtype = np.result_type(*modes).name
         if self.boundary == "exact" and mapped:
             result, report = self._contract_native_batch(networks, topology, output_inds, batch_ind, return_report)
         else:
             result, report = self._contract_stacked_batch(
                 networks, output_inds, batch_ind, return_report, boundary_groups=boundary_groups,
                 boundary_support=boundary_support, validate_cmi=validate_cmi, mapped=mapped,
+                complex_dtype=complex_dtype,
             )
         if any(tn.exponent for tn in networks):
             # Apply each scalar on the lane's device with the same dtype

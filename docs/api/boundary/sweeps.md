@@ -109,6 +109,34 @@ the joint boundary. Pass `boundary_support` to retain exact constraints on the
 frontier while preserving the selected shared marginal. The result is an
 approximation whose accuracy depends on the chosen covers.
 
+### Complex CMI boundaries
+
+`boundary="cmi"` also accepts dense complex amplitudes. For every assignment
+of the shared indices $s$, the frontier defines a matrix $A_s$ between the
+two exclusive groups. The complex closure keeps its dominant Schmidt
+component. It contracts a reduced Gram matrix on the smaller exclusive
+group and projects the original amplitudes onto the leading eigenvector,
+preserving phase in the reconstructed factors. The rank-one projection is
+exact when each $A_s$ has rank at most one.
+
+With multiple covers, the score is twice the conditional Schmidt entropy,
+averaged over shared assignments with weights proportional to
+$\lVert A_s\rVert_F^2$. The Gram matrix is normalized for eigensolution and
+the projection uses the original amplitude scale. Real tensors included in
+a complex network are converted to its common complex precision. Support
+factors are nonnegative real masks. After applying a mask the complex route
+preserves the retained squared norm per shared assignment.
+
+The same `contract` and `contract_batch` calls apply. The frontier limit also
+checks each complex Gram output, whose exclusive dimension is squared.
+Contraction reports account for the Gram and projection contractions.
+Eigendecomposition work is separate. Fixed-cover gradients use the backend's
+native eigendecomposition and depend on spectral separation. A tied leading
+eigenvalue can give a nonsmooth projection. A batch mixing real-only and
+complex networks evaluates each with its own closure.
+
+### Scalar BP region contractions
+
 For a closed scalar network with ungraded arrays, `boundary="bp"` dispatches
 to the 1-norm loop-cluster expansion. Its inclusion–exclusion geometry
 includes intersections of any order. Use
@@ -139,8 +167,8 @@ batch = plan.contract_batch(networks).data
 ```
 
 To compile a whole fixed-cover sweep, trace a function of the tensor arrays.
-Use `validate_cmi=False` only when the caller ensures finite, nonnegative
-inputs and valid support factors.
+Use `validate_cmi=False` when the caller ensures finite complex amplitudes or
+finite nonnegative real inputs, and valid support factors.
 
 ```python
 import jax

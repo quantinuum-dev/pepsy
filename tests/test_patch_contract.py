@@ -131,7 +131,7 @@ def test_exact_fermionic_open_outputs_and_scalar_batch(symmetry, flat):
     with pytest.raises(ValueError, match="require scalar outputs"):
         runner.contract_batch((peps,), output_inds=outputs)
     conditional = PatchContract.from_sliding_windows(peps, (3, 1), boundary="cmi")
-    with pytest.raises(ValueError, match="dense nonnegative real tensors"):
+    with pytest.raises(ValueError, match="CMI boundaries require dense tensors"):
         conditional.contract(peps, output_inds=outputs)
 
     norm = peps.make_norm()
@@ -562,6 +562,122 @@ def test_cmi_preserves_a_shared_hyperedge_when_absorbing_a_patch():
     np.testing.assert_allclose(actual, references, rtol=1e-12)
     batch = plan.contract_batch((tn, changed), boundary_groups=cover)
     np.testing.assert_allclose(batch.data, references, rtol=1e-12)
+
+
+@pytest.mark.parametrize("backend", ("numpy", "torch", "jax"))
+def test_complex_cmi_selects_phase_sensitive_covers_per_lane(backend):
+    if backend == "torch":
+        array = pytest.importorskip("torch").as_tensor
+    elif backend == "jax":
+        array = pytest.importorskip("jax").numpy.asarray
+    else:
+        array = np.asarray
+    left = np.array([[1, -2j], [-1, 2j]], dtype="complex64")
+    right = np.array([[1j, -1j], [1 + 2j, 1 - 2j]], dtype="complex64")
+    amplitude = left[:, :, None] * right[None, :, :]
+    weight = np.arange(1, 9, dtype="float32").reshape(2, 2, 2)
+    values = (amplitude, amplitude.swapaxes(0, 1))
+    networks = [qtn.TensorNetwork([
+        qtn.Tensor(array(data), inds=("a", "c", "b")),
+        qtn.Tensor(array(weight), inds=("a", "c", "b")),
+    ]) for data in values]
+    plan = PatchContract([(tid,) for tid in networks[0].tensor_map], boundary="cmi")
+    covers = [(('a', 'c'), ('c', 'b')), (('a', 'c'), ('a', 'b'))]
+    expected = [np.sum(data * weight) for data in values]
+    result, report = plan.contract_batch(networks, boundary_groups={0: covers}, return_report=True)
+    np.testing.assert_allclose(result.data, expected, rtol=2e-6, atol=2e-6)
+    assert report.batch_sizes == (2, 2, 1, 1, 1, 1)
+    for lane, network in enumerate(networks):
+        single = plan.contract(network, boundary_groups={0: covers})
+        wrong = plan.contract(network, boundary_groups={0: [covers[1 - lane]]})
+        np.testing.assert_allclose(single, expected[lane], rtol=2e-6, atol=2e-6)
+        assert abs(complex(wrong) - expected[lane]) > 1e-2
+
+
+def test_complex_cmi_matches_conditional_svd_and_caps_gram():
+    rng = np.random.default_rng(85)
+    amplitudes = rng.normal(size=(2, 3, 2)) + 1j * rng.normal(size=(2, 3, 2))
+    amplitudes[1] = 0
+    weights = rng.normal(size=(3, 2)) + 1j * rng.normal(size=(3, 2))
+    tn = qtn.TensorNetwork([qtn.Tensor(amplitudes, inds=("c", "a", "b")),
+                            qtn.Tensor(weights, inds=("a", "b"))])
+    patches = [(tid,) for tid in tn.tensor_map]
+    plan = PatchContract(patches, boundary="cmi")
+    u, s, vh = np.linalg.svd(amplitudes, full_matrices=False)
+    approximation = u[..., :, :1] * s[..., :1, None] * vh[..., :1, :]
+    expected = np.sum(approximation * weights, axis=(1, 2))
+    np.testing.assert_allclose(plan.contract(tn, output_inds=("c",)).data, expected, atol=1e-12)
+
+    scaled = tn.copy()
+    scaled.tensors[0].modify(data=amplitudes.astype("complex64") * np.float32(1e20))
+    scaled.tensors[1].modify(data=weights.astype("complex64") * np.float32(1e-20))
+    with np.errstate(over="raise", invalid="raise"):
+        np.testing.assert_allclose(plan.contract(scaled, output_inds=("c",)).data, expected,
+                                   rtol=2e-6, atol=2e-6)
+
+    real = tn.copy()
+    real.tensors[0].modify(data=np.abs(amplitudes))
+    real.tensors[1].modify(data=np.abs(weights))
+    mixed = plan.contract_batch((real, tn), output_inds=("c",))
+    np.testing.assert_allclose(mixed.data, [plan.contract(real, output_inds=("c",)).data, expected], atol=1e-12)
+
+    limited = PatchContract(patches, boundary="cmi", max_frontier_entries=6)
+    with pytest.raises(ValueError, match="8 frontier entries"):
+        limited.contract(tn, output_inds=("c",))
+    invalid = tn.copy()
+    invalid.tensors[0].modify(data=np.full_like(amplitudes, complex(0., np.inf)))
+    with pytest.raises(ValueError, match="finite complex amplitudes"):
+        plan.contract(invalid, output_inds=("c",))
+
+
+def test_complex_cmi_support_preserves_retained_squared_norm():
+    u, v = np.array([1, 2j]), np.array([1j, -1])
+    amplitude = np.outer(u, v)
+    weights = np.array([[1., 2.], [3., 4.]])
+    support = qtn.Tensor(np.eye(2), inds=("a", "b"))
+    tn = qtn.TensorNetwork([qtn.Tensor(amplitude, inds=("a", "b")),
+                            qtn.Tensor(weights, inds=("a", "b"))])
+    plan = PatchContract([(tid,) for tid in tn.tensor_map], boundary="cmi")
+    restricted = amplitude * support.data
+    expected = np.sum(restricted * weights) * np.linalg.norm(amplitude) / np.linalg.norm(restricted)
+    np.testing.assert_allclose(plan.contract(tn, boundary_support={0: [support]}), expected, atol=1e-12)
+    empty = qtn.Tensor(np.zeros((2, 2)), inds=("a", "b"))
+    with pytest.raises(ValueError, match="removed a positive shared squared norm"):
+        plan.contract(tn, boundary_support={0: [empty]})
+
+
+@pytest.mark.parametrize("backend", ("torch", "jax"))
+def test_fixed_complex_cmi_gradients(backend):
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        array = torch.as_tensor
+    else:
+        jax = pytest.importorskip("jax")
+        array = jax.numpy.asarray
+    base = np.array([[1 + .2j, .1 + 2j], [-.7j, 1 + .2j]], dtype="complex64")
+    direction = np.array([[.3j, -.11], [.7, -.4j]], dtype="complex64")
+    weights = np.array([[1., 2.], [.7, -.5]], dtype="float32")
+    tn = qtn.TensorNetwork([qtn.Tensor(array(base), inds=("a", "b")),
+                            qtn.Tensor(array(weights), inds=("a", "b"))])
+    plan = PatchContract([(tid,) for tid in tn.tensor_map], boundary="cmi")
+
+    def loss(theta):
+        changed = tn.copy()
+        changed.tensors[0].modify(data=array(base) + theta * array(direction))
+        return abs(plan.contract(changed, validate_cmi=False)) ** 2
+
+    def reference(theta):
+        u, s, vh = np.linalg.svd(base + theta * direction, full_matrices=False)
+        return abs(np.sum(np.outer(u[:, 0] * s[0], vh[0, :]) * weights)) ** 2
+
+    delta = 0.002
+    expected = (reference(delta) - reference(-delta)) / (2 * delta)
+    if backend == "torch":
+        theta = torch.tensor(0., requires_grad=True)
+        gradient, = torch.autograd.grad(loss(theta), theta)
+    else:
+        gradient = jax.jit(jax.grad(loss))(0.)
+    assert float(gradient) == pytest.approx(expected, rel=3e-3, abs=3e-3)
 
 
 def test_graph_sliding_windows_support_cmi_and_exact_batches(monkeypatch):

@@ -36,7 +36,9 @@ patch versions remain compatible.
   support values by default. Batch exponents follow individual contraction
   dtype promotion on the input device. Both patch factories share bounded
   geometry caching with positional remapping across equivalent networks and
-  incremental connected-region discovery across cutoffs.
+  incremental connected-region discovery across cutoffs. Complex CMI
+  contracts phase-sensitive conditional Schmidt projectors with the same
+  single-network and batched entry points, including fixed-cover JAX tracing.
 
 - **Native fermionic PEPS and D2BP:** prepare definite Fock product states
   and preserve graded density-gate phases. Plain and relay D2BP handle
