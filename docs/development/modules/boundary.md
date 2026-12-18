@@ -11,6 +11,9 @@ changes here should be made carefully because downstream packages such as
   infidelity helpers.
 - `states.py`: `BdyMPS`, the reusable boundary-MPS store.
 - `sweeps.py`: `CompBdy`, the FIT/DMRG-style boundary update engine.
+- `patches.py`: `PatchContract`, reusable region geometry, ordered sweeps,
+  batched contractions, and contraction cost reports. `contract_bp`
+  delegates the BP solve and loop-cluster estimate to `pepsy.bp`.
 
 `contract_flat(..., method="mps", mps_factorization="projector")` routes all
 direct-boundary canonicalization, reductions, and compression through the

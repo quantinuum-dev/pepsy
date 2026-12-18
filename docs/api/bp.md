@@ -15,6 +15,11 @@ Jump to [boundary measurements](#peps-boundary-measurements),
 [loop-cluster compression](#reduced-loop-cluster-compression), or
 [reduced density matrices](#local-reduced-density-matrices).
 
+For a reusable connected-region or sliding-window cover, call
+`PatchContract.contract_bp(state)` from the [patch API](boundary/sweeps.md#bp-loop-cluster-contractions).
+It runs the same loop-cluster expansion over the plan's patches and returns
+the `LoopClusterResult`. Pass a closed graph and `norm="1norm"` for D1BP.
+
 ## PEPS boundary measurements
 
 `compute_boundary_expectation` separates compression `method` from measurement

@@ -18,7 +18,10 @@ patch versions remain compatible.
   regions with `vmap`, reusing JAX `jit` kernels and reporting batch widths.
   Exact Symmray scalar batches preserve graded contractions and stack the
   resulting scalars. Exact sweeps keep graded dispatch after a disconnected
-  component closes to a scalar.
+  component closes to a scalar. `contract_bp` applies the same patch cover
+  to 1-norm or 2-norm loop-cluster contractions and returns the estimate,
+  reusable messages, and BP diagnostics. Both patch factories accept an
+  explicit sweep boundary.
 
 - **Native fermionic PEPS and D2BP:** prepare definite Fock product states
   and preserve graded density-gate phases. Plain and relay D2BP handle

@@ -17,7 +17,7 @@ import quimb.tensor as qtn
 from .._internal.validation import is_strict_integer, normalize_integer, normalize_integer_tuple
 from ..backends.config import _ensure_dense_backend_dispatch
 from ..bp._compression_utils import ContractionPlanCache
-from ..bp.cluster import ScalarClusterCache, loop_cluster_expand
+from ..bp.cluster import LoopClusterResult, ScalarClusterCache, loop_cluster_expand
 from ..tensors._batch import MappedContractions, stack_columns
 
 
@@ -230,6 +230,8 @@ class PatchContract:
     ``patches`` is an ordered iterable of sets of tensor ids. Exact and CMI
     sweeps absorb each tensor once in schedule order and retain ``output_inds``.
     ``boundary='bp'`` uses the scalar loop-cluster product with those regions.
+    :meth:`contract_bp` runs a BP expansion over the same patches and returns
+    the estimate, messages and convergence information.
 
     A CMI sweep uses nonnegative tensors and represents a frontier by two
     overlapping marginals. ``boundary_groups`` can override the candidate
@@ -254,6 +256,7 @@ class PatchContract:
         self._patches = tuple(frozenset(patch) for patch in patches)
         if not self.patches or any(not patch for patch in self.patches):
             raise ValueError("patches must contain nonempty tensor-id sets")
+        self._patch_tids = frozenset().union(*self.patches)
         self.boundary = boundary
         self.max_overlap_size = normalize_integer(max_overlap_size, name="max_overlap_size")
         self.workers = normalize_integer(workers, name="workers")
@@ -274,13 +277,15 @@ class PatchContract:
         return self._patches
 
     @classmethod
-    def from_connected_regions(cls, tn, max_region_size, *, max_regions=None, **kwargs):
-        """Build a BP expansion over every connected support of sizes 1 to L.
+    def from_connected_regions(cls, tn, max_region_size, *, max_regions=None,
+                               boundary="bp", **kwargs):
+        """Build a patch cover over every connected support of sizes 1 to L.
 
         ``max_region_size=L`` counts tensor sites. Two sites are adjacent when
         they share a TN index, regardless of their lattice coordinates.
+        The default boundary selects scalar BP for :meth:`contract`.
         """
-        return cls(_connected_regions(tn, max_region_size, max_regions), boundary="bp", **kwargs)
+        return cls(_connected_regions(tn, max_region_size, max_regions), boundary=boundary, **kwargs)
 
     @classmethod
     def from_sliding_windows(cls, tn, window_shape, *, stride=1, coordinates=None,
@@ -410,61 +415,107 @@ class PatchContract:
             factors |= qtn.Tensor(_divide(mass, current), inds=common)
         return factors
 
-    def contract(self, tn, *, output_inds=(), boundary_groups=None, boundary_support=None,
-                 messages=None, return_report=False):
-        """Contract a network using the reusable patch schedule.
+    def contract_bp(self, tn, *, norm: str = "2norm", messages=None, run_bp: bool | None = None,
+                    **bp_options) -> LoopClusterResult:
+        """Estimate a contraction with BP and this plan's patch cover.
 
-        Optional mappings ``boundary_groups`` and ``boundary_support`` are
-        keyed by zero-based patch step. Support factors are nonnegative and
-        act on frontier indices only; the selected shared marginal is kept.
-        A mapping entry with no covers requests exact propagation at that cut.
-        With ``return_report=True``, return ``(value, PatchContractionReport)``.
-        The estimates cover planned region and marginal contractions, including
-        CMI probes. BP iteration and boundary bookkeeping have separate costs.
+        Pass the original state for ``norm="2norm"`` to get its squared norm
+        estimate, or a closed scalar network for ``norm="1norm"``. The result
+        exposes ``estimate``, ``messages`` and BP convergence diagnostics.
+
+        BP runs by default, using supplied ``messages`` as a warm start. Set
+        ``run_bp=False`` to expand with those messages directly. Per-call
+        options, such as ``bp_runner`` or ``tol``, override ``bp_options`` from
+        construction and are forwarded to :func:`pepsy.bp.loop_cluster_expand`.
+        The plan's worker and batch settings apply to 1-norm regions.
         """
-        output_inds = tuple(output_inds)
-        topology = self._topology(tn)
-        region_costs = [] if return_report else None
+        options = {**self.bp_options, **bp_options}
+        if run_bp is not None:
+            options["run_bp"] = run_bp
+        return self._run_bp(tn, norm=norm, messages=messages, options=options)
+
+    def _run_bp(self, tn, *, norm, messages, options):
+        norm = str(norm).lower()
+        if norm == "1norm" and tn.outer_inds():
+            raise ValueError("BP patch contraction requires a closed scalar network. "
+                             "Use contract_bp(state) for a squared norm.")
+        if not self._patch_tids.issubset(tn.tensor_map):
+            raise ValueError("A patch contains unknown tensor ids")
         backend = tn.backend
         _ensure_dense_backend_dispatch(backend)
+        if messages is not None:
+            messages = dict(messages)
+        options.setdefault("optimize", self.optimize)
+        if norm != "1norm":
+            return loop_cluster_expand(tn, self.patches, norm=norm, messages=messages, **options)
+        if backend == "symmray" and any(t.isfermionic() for t in tn.tensors):
+            # D1BP densifies Symmray arrays and loses the graded phases.
+            raise ValueError("Use exact patch boundaries for native fermionic tensors. "
+                             "Use contract_bp(state, norm='2norm') for a fermionic squared norm.")
+
+        options.setdefault("workers", self.workers)
+        options.setdefault("contraction_cache", self._paths)
+        if self.batch_size > 1:
+            options.setdefault("_region_batch", (self.batch_size, self._mapped))
+        with self._lock:
+            if "cache" not in options:
+                topology = self._topology(tn)
+                options["cache"] = self._cluster_caches.setdefault(topology, ScalarClusterCache())
+            return loop_cluster_expand(tn, self.patches, norm=norm, messages=messages, **options)
+
+    def contract(self, tn, *, output_inds=(), boundary_groups=None, boundary_support=None,
+                 messages=None, return_report=False):
+        """Contract a network using the boundary selected at construction.
+
+        For exact and CMI sweeps, ``output_inds`` gives the retained index order.
+        CMI accepts ``boundary_groups`` and ``boundary_support`` mappings keyed
+        by zero-based intermediate patch step. Support factors are nonnegative
+        and act on frontier indices. An empty list of covers keeps the joint
+        boundary at that cut.
+
+        With ``boundary="bp"``, return the 1-norm BP estimate. Supplied messages
+        close the regions directly unless ``bp_options["run_bp"]`` is enabled.
+        Use :meth:`contract_bp` for the full BP result or a squared norm.
+        With ``return_report=True``, return ``(value, PatchContractionReport)``.
+        The report covers planned region contractions and CMI probes.
+        """
+        output_inds = tuple(output_inds)
         if (boundary_groups is not None or boundary_support is not None) and self.boundary != "cmi":
             raise ValueError("Boundary groups and support are only used for CMI boundaries")
         if self.boundary == "bp":
-            if output_inds or tn.outer_inds():
-                raise ValueError("BP patch contraction requires a closed scalar network")
-            if backend == "symmray" and any(getattr(t.data, "fermionic", False) for t in tn.tensors):
-                # The D1BP cluster path densifies Symmray arrays and would
-                # drop the phases required by a graded contraction.
-                raise ValueError("Use exact patch boundaries for native fermionic tensors. "
-                                 "Use loop_cluster_expand(..., norm='2norm') for a fermionic PEPS norm.")
+            if output_inds:
+                raise ValueError("BP patch contraction requires a closed scalar network. "
+                                 "Use boundary='exact' for open outputs.")
             options = dict(self.bp_options)
             if messages is not None:
                 options.setdefault("run_bp", False)
-                messages = dict(messages)
+            if not return_report:
+                return self._run_bp(tn, norm="1norm", messages=messages, options=options).estimate
+            region_costs = []
             batch_sizes = []
             batch_peak = 0
-            if return_report:
-                def record(regions, path, sizes):
-                    nonlocal batch_peak
-                    cost = _region_cost(regions[0], (path,))
-                    region_costs.extend(PatchRegionCost(tids, 1, cost.flops, cost.peak_entries) for tids in regions)
-                    batch_sizes.extend(sizes)
-                    batch_peak = max(batch_peak, cost.peak_entries * max(sizes))
 
-                options["_record_region_batch"] = record
-            region_batch = (self.batch_size, self._mapped) if self.batch_size > 1 else None
-            with self._lock:
-                cache = self._cluster_caches.setdefault(topology, ScalarClusterCache())
-                value = loop_cluster_expand(
-                    tn, self.patches, norm="1norm", messages=messages, cache=cache,
-                    optimize=self.optimize, workers=self.workers, contraction_cache=self._paths,
-                    _region_batch=region_batch, **options).estimate
-            if return_report:
-                return value, PatchContractionReport(len(self.patches), tuple(region_costs),
-                                                     tuple(batch_sizes), batch_peak)
-            return value
+            def record(regions, path, sizes):
+                nonlocal batch_peak
+                cost = _region_cost(regions[0], (path,))
+                region_costs.extend(PatchRegionCost(tids, 1, cost.flops, cost.peak_entries) for tids in regions)
+                batch_sizes.extend(sizes)
+                batch_peak = max(batch_peak, cost.peak_entries * max(sizes))
+
+            options["_record_region_batch"] = record
+            result = self._run_bp(tn, norm="1norm", messages=messages, options=options)
+            report = PatchContractionReport(len(self.patches), tuple(region_costs),
+                                            tuple(batch_sizes), batch_peak)
+            return result.estimate, report
         if messages is not None:
-            raise ValueError("Explicit BP messages require boundary='bp'")
+            raise ValueError("Explicit BP messages require boundary='bp' in contract(). "
+                             "Use contract_bp() to run BP with any patch plan.")
+        return self._contract_sweep(tn, output_inds, boundary_groups, boundary_support, return_report)
+
+    def _contract_sweep(self, tn, output_inds, boundary_groups, boundary_support, return_report):
+        region_costs = [] if return_report else None
+        backend = tn.backend
+        _ensure_dense_backend_dispatch(backend)
         if self.boundary == "cmi":
             if backend == "symmray":
                 raise ValueError("CMI boundaries require dense nonnegative real tensors")
@@ -472,7 +523,7 @@ class PatchContract:
                 values = ar.do("to_numpy", tensor.data)
                 if np.iscomplexobj(values) or not np.all(np.isfinite(values) & (values >= 0)):
                     raise ValueError("CMI boundary contraction requires finite nonnegative real tensors")
-        steps, last = self._sweep_steps(tn, topology, output_inds)
+        steps, last = self._sweep_steps(tn, self._topology(tn), output_inds)
         intermediate = {i for i, (added, _) in enumerate(steps[:last]) if added}
         for name, values in (("boundary_groups", boundary_groups), ("boundary_support", boundary_support)):
             if values is not None and (not isinstance(values, Mapping) or values.keys() - intermediate):

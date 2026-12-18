@@ -139,6 +139,8 @@ def test_exact_fermionic_open_outputs_and_scalar_batch(symmetry, flat):
     bp = PatchContract.from_sliding_windows(norm, (3, 1), boundary="bp")
     with pytest.raises(ValueError, match="exact patch boundaries for native fermionic"):
         bp.contract(norm)
+    with pytest.raises(ValueError, match="contract_bp.*2norm"):
+        bp.contract_bp(norm, norm="1norm")
     expected = norm.contract(output_inds=(), optimize="greedy")
     shifted = norm.copy()
     shifted.tensors[0].modify(data=shifted.tensors[0].data * 0.4)
@@ -179,10 +181,12 @@ def test_exact_fermionic_patch_keeps_graded_dispatch_after_scalar_frontier(symme
 def test_fermionic_d2bp_accepts_patch_schedule(symmetry, flat, bp_runner):
     networks = pytest.importorskip("symmray.networks")
     peps = networks.PEPS_fermionic_rand(symmetry, 2, 3, 2, flat=flat, dtype="complex128", seed=17)
-    cover = PatchContract.from_sliding_windows(peps, (2, 2))
-    result = loop_cluster_expand(peps, cover.patches, norm="2norm", bp_runner=bp_runner,
-                                 optimize="greedy", tol=1e-11,
-                                 relay_opts={"memory_first_leg": True, "seed": 37})
+    cover = PatchContract.from_sliding_windows(peps, (2, 2), boundary="exact")
+    result = cover.contract_bp(
+        peps, bp_runner=bp_runner, tol=1e-11,
+        relay_opts={"memory_first_leg": True, "seed": 37},
+    )
+    assert result.norm == "2norm"
     assert result.bp_converged
     assert all(message.fermionic for message in result.messages.values())
     if flat:
@@ -194,6 +198,9 @@ def test_fermionic_d2bp_accepts_patch_schedule(symmetry, flat, bp_runner):
     assert result.estimate == pytest.approx(weights[0] * weights[1] / weights[2], rel=3e-12)
     expected = peps.make_norm().contract(output_inds=(), optimize="greedy")
     assert result.expand((tuple(peps.tensor_map),), optimize="greedy") == pytest.approx(expected, rel=3e-12)
+    reused = cover.contract_bp(peps, messages=result.messages, run_bp=False)
+    assert reused.bp_iterations is None
+    assert reused.estimate == pytest.approx(result.estimate, rel=3e-12)
 
 
 @pytest.mark.parametrize("geometry", ("chain", "cyclic_graph"))
@@ -211,6 +218,10 @@ def test_fermionic_exact_patches_and_d2bp_on_pairwise_graphs(geometry, symmetry,
     cover = PatchContract.from_connected_regions(state, 3)
     exact = PatchContract(reversed(cover.patches))
     outputs = tuple(state.site_ind(site) for site in reversed(state.sites))
+    with pytest.raises(ValueError, match=r"Use contract_bp\(state\) for a squared norm"):
+        cover.contract(state)
+    with pytest.raises(ValueError, match="Use boundary='exact' for open outputs"):
+        cover.contract(state, output_inds=outputs)
     expected = state.contract(all, output_inds=outputs, optimize="greedy")
     actual = exact.contract(state, output_inds=outputs)
     assert actual.inds == outputs
@@ -218,8 +229,7 @@ def test_fermionic_exact_patches_and_d2bp_on_pairwise_graphs(geometry, symmetry,
     np.testing.assert_allclose(actual.data.to_dense(), expected.data.to_dense(), rtol=3e-12, atol=1e-13)
 
     expected_norm = state.make_norm().contract(all, output_inds=(), optimize="greedy")
-    result = loop_cluster_expand(state, cover.patches, norm="2norm", bp_runner=bp_runner,
-                                 optimize="greedy", tol=1e-11)
+    result = cover.contract_bp(state, norm="2norm", bp_runner=bp_runner, tol=1e-11)
     assert result.bp_converged
     assert all(message.fermionic for message in result.messages.values())
     full_norm = result.expand((tuple(state.tensor_map),), optimize="greedy")
@@ -397,13 +407,31 @@ def test_all_connected_regions_and_parallel_gray_product():
         qtn.Tensor(np.array([[1.0, .3], [.4, .8]]), inds=(f"x{i}", f"x{(i+1)%4}"))
         for i in range(4)
     ])
-    sweep = PatchContract.from_connected_regions(ring, 3, workers=2)
+    sweep = PatchContract.from_connected_regions(ring, 3, workers=2, bp_options={"tol": 1e-5})
     assert [len(set(r for r in sweep.patches if len(r) == n)) for n in (1, 2, 3)] == [4, 4, 4]
     expected = loop_cluster_expand(ring, sweep.patches, norm="1norm", optimize="greedy").estimate
     assert sweep.contract(ring) == pytest.approx(expected)
     assert sweep.contract(ring) == pytest.approx(expected)
+    result = sweep.contract_bp(ring, norm="1norm", tol=1e-11)
+    assert result.bp_converged and result.bp_max_mdiff <= 1e-11
+    assert result.estimate == pytest.approx(expected)
+    messages = dict(result.messages)
+    warm = sweep.contract_bp(ring, norm="1norm", messages=messages, tol=1e-11)
+    assert warm.bp_converged
+    assert warm.estimate == pytest.approx(result.estimate)
+    assert all(messages[key] is value for key, value in result.messages.items())
+    assert sweep.bp_options == {"tol": 1e-5}
+    value, report = sweep.contract(ring, messages=messages, return_report=True)
+    assert value == pytest.approx(result.estimate)
+    assert report.contractions > 0
     assert sweep.cache_info()["hits"] > 0
     assert sweep.cache_info()["region_plans"] == 1
+    exact = PatchContract.from_connected_regions(ring, 3, boundary="exact")
+    assert exact.patches == sweep.patches
+    assert exact.contract(ring) == pytest.approx(ring.contract(all, optimize="greedy"))
+    wrong_plan = PatchContract(((max(ring.tensor_map) + 1,),))
+    with pytest.raises(ValueError, match="unknown tensor ids"):
+        wrong_plan.contract_bp(ring, norm="1norm")
     with pytest.raises(ValueError, match="max_regions"):
         PatchContract.from_connected_regions(ring, 3, max_regions=3)
 

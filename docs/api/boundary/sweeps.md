@@ -1,11 +1,20 @@
-# `pepsy.boundary.sweeps`
+# Boundary sweeps and patch contractions
 
 ## Patch contractions
 
-`PatchContract` accepts ordered tensor-id patches on a Quimb network. An
-exact sweep absorbs each tensor at its first occurrence and keeps the
-requested output indices open. Connection, cut geometry, and Cotengra
-paths are reused when topology and dimensions match.
+`pepsy.boundary.PatchContract` builds a reusable plan from tensor IDs,
+connected regions, or sliding lattice windows. Choose the execution call
+based on the result you need.
+
+| Call | Input and result |
+| --- | --- |
+| `contract(tn, output_inds=...)` | Run one sweep with the chosen boundary. Return a scalar or a tensor with the requested open indices. |
+| `contract_batch(networks, output_inds=...)` | Run the same exact sweep on aligned networks. Return a tensor with a leading batch index. |
+| `contract_bp(tn, norm="2norm", ...)` | Run a loop-cluster expansion over the patches. Return a `LoopClusterResult` with the estimate, messages, and convergence diagnostics. |
+
+An exact sweep absorbs each tensor at its first occurrence. Exact sweeps
+and scalar BP contractions reuse their geometry and contraction trees
+across networks with the same topology and dimensions.
 
 ```python
 from pepsy.boundary import PatchContract
@@ -32,26 +41,37 @@ Use `contract(state, output_inds=...)` for open physical indices, or contract
 close to a scalar while subsequent patches continue with graded arrays.
 A scalar `contract_batch` runs one graded sweep per input and stacks the
 resulting scalars. Use individual sweeps for open Symmray outputs.
-For [native D2BP loop corrections](../bp.md), pass a patch cover and the
-original wavefunction to the 2-norm cluster expansion. This applies to
-PEPS, MPS, and wavefunctions on irregular pairwise graphs. Passing a PEPO
-estimates its squared Frobenius norm. Use explicit tensor-id patches or
-`from_connected_regions` when the input lacks lattice coordinates.
+### BP loop-cluster contractions
+
+Call `contract_bp(state)` with the original wavefunction to estimate its
+squared norm using [D2BP loop corrections](../bp.md). This applies to PEPS,
+MPS, and wavefunctions on irregular pairwise graphs. A PEPO input gives an
+estimate of its squared Frobenius norm. Use explicit tensor IDs or
+`from_connected_regions` for graphs without lattice coordinates.
 
 ```python
 from pepsy.boundary import PatchContract
-from pepsy.bp import loop_cluster_expand
 
-cover = PatchContract.from_connected_regions(state, 3)
-result = loop_cluster_expand(state, cover.patches, norm="2norm", bp_runner="relay")
+plan = PatchContract.from_connected_regions(
+    state, max_region_size=3, bp_options={"bp_runner": "relay", "tol": 1e-9},
+)
+result = plan.contract_bp(state)
 squared_norm = result.estimate
+next_result = plan.contract_bp(next_state, messages=result.messages)
 ```
 
 Both plain and relay D2BP handle changing sparse U(1) charge support and
 uniform flat Z₂ messages.
-Call `result.expand(other_cover.patches)` to reuse the converged messages,
-or pass `messages=result.messages` to warm-start the next solve on a
-compatible network.
+Pass `messages=result.messages` to warm-start on a compatible network.
+Use `run_bp=False` to expand with those messages directly, or
+`result.expand(other_plan.patches)` to apply a different cover to the
+same converged BP state. Per-call options override the plan's `bp_options`.
+
+For a closed scalar graph, use `contract_bp(tn, norm="1norm")` to get the
+D1BP estimate and diagnostics. The scalar shortcut `contract(tn)` with
+`boundary="bp"` returns the D1BP estimate and supports `return_report=True`.
+Through this shortcut, supplying messages uses them directly unless the
+plan sets `bp_options={"run_bp": True}`.
 
 ### Approximate boundaries
 
@@ -67,12 +87,8 @@ frontier while preserving the selected shared marginal. The result is an
 approximation whose accuracy depends on the chosen covers.
 
 For a closed scalar network with ungraded arrays, `boundary="bp"` dispatches
-to `pepsy.bp.loop_cluster_expand`. Pass `messages` to reuse an available BP
-state, or configure the solve with `bp_options`.
-`PatchContract.from_connected_regions(tn, L)`
-prepares **every connected tensor support with 1 through `L` sites** for
-that expansion. Two tensors are adjacent when they share an index.
-The inclusion–exclusion geometry includes intersections of any order. Use
+to the 1-norm loop-cluster expansion. Its inclusion–exclusion geometry
+includes intersections of any order. Use
 `pepsy.bp.linked_cluster_expand` for the separate connected-polymer
 expansion of the log contraction.
 
@@ -110,6 +126,14 @@ connected supports through three sites and give 27 nonzero-weight region
 contractions in the BP window product. The windows also contain larger
 supports, so their approximation can differ from a three-site expansion.
 `max_overlap_size` is the separate CMI budget on shared cut indices.
+
+### Connected regions
+
+`PatchContract.from_connected_regions(tn, max_region_size=L)` enumerates
+every connected support with one through `L` tensors. Two tensors are
+adjacent when they share an index. Pass `max_regions` to limit enumeration.
+Both plan factories default to `boundary="bp"` for the scalar shortcut and
+accept `boundary="exact"` or `boundary="cmi"` for sweeps.
 
 ### Contraction cost reports
 
