@@ -290,6 +290,17 @@ def test_vectorized_exact_batch_uses_native_torch_values():
     torch.testing.assert_close(inputs.grad, rhs.expand_as(inputs))
 
 
+def test_torch_batch_applies_fractional_exponents_to_integer_results():
+    torch = pytest.importorskip("torch")
+    tn = qtn.TensorNetwork([qtn.Tensor(torch.tensor(10), inds=())])
+    shifted = tn.copy()
+    shifted.exponent = .5
+    plan = PatchContract([tuple(tn.tensor_map)])
+    networks = (tn, shifted)
+    expected = torch.stack([plan.contract(network) for network in networks])
+    torch.testing.assert_close(plan.contract_batch(networks).data, expected)
+
+
 def test_jitted_jax_exact_batches_reuse_kernels_and_preserve_gradients():
     jax = pytest.importorskip("jax")
     jnp = jax.numpy
@@ -402,6 +413,22 @@ def test_cmi_support_preserves_shared_marginal_and_accepts_auxiliary_indices():
     assert result == pytest.approx(np.sum(density * test))
     assert [region.contractions for region in report.region_costs] == [3, 1]
 
+    weights, tail = np.array([.6, 1.2]), np.array([.9, 1.1])
+    colliding = qtn.TensorNetwork([
+        tn.tensors[0],
+        qtn.Tensor(test[..., None] * weights, inds=("a", "c", "b", "aux")),
+        qtn.Tensor(tail, inds=("aux",)),
+    ])
+    first, second, third = colliding.tensor_map
+    plan = PatchContract(((first,), (second, third)), boundary="cmi")
+    batched = plan.contract_batch((colliding, colliding),
+                                  boundary_groups={0: [(('a', 'c'), ('c', 'b'))]},
+                                  boundary_support={0: (prefix, suffix)})
+    np.testing.assert_allclose(batched.data, result * (weights @ tail), rtol=1e-12)
+    signed = qtn.Tensor(np.array([[2., -1.], [-1., 2.]]), inds=("a", "b"))
+    with pytest.raises(ValueError, match="finite nonnegative real tensors"):
+        plan.contract_batch((colliding,), boundary_support={0: (signed,)})
+
 
 @pytest.mark.parametrize("backend", ("numpy", "torch", "jax"))
 def test_cmi_batch_preserves_open_outputs_support_and_lane_exponents(backend):
@@ -487,22 +514,98 @@ def test_cmi_batch_keeps_separate_lanes_across_multiple_cuts(backend):
     assert report.batch_sizes == (2,) * 7
 
 
-def test_adaptive_cmi_batch_selects_a_cover_per_input():
+@pytest.mark.parametrize("backend", ("numpy", "torch", "jax"))
+def test_adaptive_cmi_batch_selects_a_cover_per_input(backend):
+    if backend == "torch":
+        array = pytest.importorskip("torch").as_tensor
+    elif backend == "jax":
+        array = pytest.importorskip("jax").numpy.asarray
+    else:
+        array = np.asarray
     left = np.array([[.9, .2], [.1, .8]])
     right = np.array([[.7, .3], [.15, .85]])
     density = np.einsum("ac,c,cb->acb", left, [.4, .6], right)
     weight = np.square(np.arange(1., 9.)).reshape(2, 2, 2)
+    extension, tail = np.array([.8, 1.3]), np.array([.6, .2])
+    densities = (density, density.swapaxes(0, 1)) * 2
     networks = [qtn.TensorNetwork([
-        qtn.Tensor(data, inds=("a", "c", "b")), qtn.Tensor(weight, inds=("a", "c", "b")),
-    ]) for data in (density, density.swapaxes(0, 1))]
+        qtn.Tensor(array(data), inds=("a", "c", "b")),
+        qtn.Tensor(array((lane + 1) * weight[..., None] * extension), inds=("a", "c", "b", "z")),
+        qtn.Tensor(array(tail), inds=("z",)),
+    ]) for lane, data in enumerate(densities)]
     plan = PatchContract([(tid,) for tid in networks[0].tensor_map], boundary="cmi")
     groups = {0: [(("a", "b"), ("a", "c")), (("a", "c"), ("c", "b"))]}
-    expected = (np.sum(density * weight), np.sum(density.swapaxes(0, 1) * weight))
+    expected = [(lane + 1) * np.sum(data * weight) * (extension @ tail) for lane, data in enumerate(densities)]
     values, report = plan.contract_batch(networks, boundary_groups=groups, return_report=True)
-    np.testing.assert_allclose(values.data, expected, rtol=1e-12)
-    assert all(size == 1 for size in report.batch_sizes)
-    for tn, correct, wrong in zip(networks, expected, (0, 1), strict=True):
+    np.testing.assert_allclose(values.data, expected, rtol=3e-6)
+    assert report.batch_sizes == (4, 4, 2, 2, 2, 2, 2, 2, 4)
+    for tn, correct, wrong in zip(networks, expected, (0, 1) * 2, strict=True):
         assert plan.contract(tn, boundary_groups={0: [groups[0][wrong]]}) != pytest.approx(correct)
+
+
+def test_cmi_preserves_a_shared_hyperedge_when_absorbing_a_patch():
+    rng = np.random.default_rng(17)
+    density = (rng.random((2, 2))[:, :, None] * rng.random((2, 2))[:, None, :])
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(density, inds=("x", "a", "b")),
+        qtn.Tensor(rng.uniform(.6, 1.4, (2, 2, 2)), inds=("a", "x", "u")),
+        qtn.Tensor(rng.uniform(.6, 1.4, (2, 2, 2)), inds=("b", "x", "v")),
+        qtn.Tensor(rng.uniform(.6, 1.4, (2, 2, 2)), inds=("x", "u", "v")),
+    ])
+    a, b, c, d = tn.tensor_map
+    plan = PatchContract(((a,), (b, c), (d,)), boundary="cmi")
+    changed = tn.copy()
+    changed.tensors[1].modify(data=tn.tensors[1].data * np.array([.8, 1.3]))
+    cover = {0: [(('a', 'x'), ('x', 'b'))]}
+    references = [network.contract(output_inds=(), optimize="greedy") for network in (tn, changed)]
+    actual = [plan.contract(network, boundary_groups=cover) for network in (tn, changed)]
+    np.testing.assert_allclose(actual, references, rtol=1e-12)
+    batch = plan.contract_batch((tn, changed), boundary_groups=cover)
+    np.testing.assert_allclose(batch.data, references, rtol=1e-12)
+
+
+def test_graph_sliding_windows_support_cmi_and_exact_batches(monkeypatch):
+    edges = ((0, 1), (1, 2), (1, 3), (2, 3), (3, 4), (4, 5), (4, 6),
+             (5, 6), (6, 7), (7, 8), (8, 9), (7, 9))
+    rng = np.random.default_rng(14)
+    site_inds = [tuple(f"e{i}" for i, edge in enumerate(edges) if site in edge)
+                 for site in rng.permutation(10)]
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(rng.uniform(.8, 1.2, (2,) * len(inds)), inds=inds) for inds in site_inds
+    ])
+    plan = PatchContract.from_sliding_windows(tn, 4, boundary="cmi", batch_size=2,
+                                              max_frontier_entries=64)
+    assert len(plan.patches) == 7
+    assert all(len(region) == 4 for region in plan.patches)
+    assert all(len(first & second) == 3 for first, second in zip(plan.patches, plan.patches[1:]))
+    assert frozenset().union(*plan.patches) == tn.tensor_map.keys()
+    reversed_ids = tuple(reversed(tn.tensor_map))
+    supplied = PatchContract.from_sliding_windows(tn, 4, tensor_order=reversed_ids, stride=3)
+    assert supplied.patches[0] == frozenset(reversed_ids[:4])
+    assert supplied.patches[-1] == frozenset(reversed_ids[-4:])
+
+    changed = tn.copy()
+    changed.tensors[0].modify(data=tn.tensors[0].data * np.array([.7, 1.2]))
+    networks = (tn, changed, tn)
+    expected = [plan.contract(network) for network in networks]
+    values, report = plan.contract_batch(networks, return_report=True)
+    np.testing.assert_allclose(values.data, expected, rtol=1e-12)
+    assert report.regions_contracted == len(plan.patches)
+    assert set(report.batch_sizes) == {1, 2}
+
+    exact = PatchContract.from_sliding_windows(tn, 4, boundary="exact", batch_size=2)
+    references = [network.contract(output_inds=(), optimize="greedy") for network in networks]
+    np.testing.assert_allclose(exact.contract_batch(networks).data, references, rtol=1e-12)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The frontier limit must be checked before contracting any patch")
+
+    monkeypatch.setattr(PatchContract, "_marginals", forbidden)
+    limited = PatchContract.from_sliding_windows(tn, 4, boundary="cmi", max_frontier_entries=1)
+    with pytest.raises(ValueError, match="max_frontier_entries=1"):
+        limited.contract(tn)
+    with pytest.raises(ValueError, match="max_frontier_entries=1"):
+        limited.contract_batch(networks)
 
 
 def test_all_connected_regions_and_parallel_gray_product():
@@ -537,6 +640,71 @@ def test_all_connected_regions_and_parallel_gray_product():
         wrong_plan.contract_bp(ring, norm="1norm")
     with pytest.raises(ValueError, match="max_regions"):
         PatchContract.from_connected_regions(ring, 3, max_regions=3)
+
+
+def test_connected_region_plan_checks_shared_index_incidence():
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.array([[1., .3], [.4, .8]]), inds=inds)
+        for inds in (("a", "d"), ("a", "b"), ("b", "c"), ("c", "d"))
+    ])
+    plan = PatchContract.from_connected_regions(tn, 2, boundary="exact")
+    relabelled = tn.reindex({"a": "new_a"})
+    assert plan.contract(relabelled) == pytest.approx(plan.contract(tn))
+    rewired = tn.copy()
+    rewired.tensors[1].reindex_({"a": "c"})
+    rewired.tensors[3].reindex_({"c": "a"})
+    for contract in (plan.contract, plan.contract_bp):
+        with pytest.raises(ValueError, match="connectivity changed"):
+            contract(rewired)
+    with pytest.raises(ValueError, match="connectivity changed"):
+        plan.contract_batch((rewired,))
+    rebuilt = PatchContract.from_connected_regions(rewired, 2, boundary="exact")
+    assert rebuilt.patches != plan.patches
+    assert rebuilt.contract(rewired) == pytest.approx(rewired.contract(output_inds=()))
+    assert PatchContract(plan.patches).contract(rewired) == pytest.approx(rebuilt.contract(rewired))
+
+
+def test_irregular_scalar_regions_reuse_paths_and_refresh_boundary_reductions():
+    edges = ((0, 1), (0, 2), (1, 2), (1, 3), (2, 4), (3, 4), (4, 5),
+             (4, 6), (5, 6), (6, 7), (6, 8), (7, 8), (8, 9), (9, 10))
+    rng = np.random.default_rng(38)
+    indices = [tuple(f"e{n}" for n, edge in enumerate(edges) if site in edge) for site in range(11)]
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(rng.uniform(.8, 1.2, (2,) * len(inds)), inds=inds) for inds in indices
+    ])
+    messages = {(ix, tid): rng.uniform(.7, 1.3, 2) for ix, tids in tn.ind_map.items() for tid in tids}
+    plan = PatchContract.from_connected_regions(tn, 3, workers=2)
+
+    def reference(network, boundary):
+        return loop_cluster_expand(network, plan.patches, norm="1norm", messages=boundary,
+                                   run_bp=False, optimize="greedy").estimate
+
+    first, report = plan.contract(tn, messages=messages, return_report=True)
+    assert first == pytest.approx(reference(tn, messages), rel=1e-12)
+    cold = plan.cache_info()
+    assert cold["plans"] < report.contractions
+
+    changed = tn.copy()
+    changed.tensors[4].modify(data=changed.tensors[4].data * np.array([1.2, .9]))
+    key = next(iter(messages))
+    updated = {**messages, key: messages[key][::-1].copy()}
+    second = plan.contract(changed, messages=updated)
+    assert second == pytest.approx(reference(changed, updated), rel=1e-12)
+    assert second != pytest.approx(first, rel=1e-5)
+    warm = plan.cache_info()
+    assert warm["region_plans"] == cold["region_plans"] == 1
+    assert warm["misses"] == cold["misses"]
+    assert warm["hits"] - cold["hits"] == report.contractions
+
+    ix, _ = key
+    for tid in changed.ind_map[ix]:
+        tensor = changed.tensor_map[tid]
+        tensor.modify(data=np.repeat(tensor.data, 2, axis=tensor.inds.index(ix)))
+        updated[ix, tid] = np.repeat(updated[ix, tid], 2)
+    resized = plan.contract(changed, messages=updated)
+    assert resized == pytest.approx(reference(changed, updated), rel=1e-12)
+    assert plan.cache_info()["region_plans"] == 1
+    assert plan.cache_info()["misses"] > warm["misses"]
 
 
 @pytest.mark.parametrize("boundary", ("uniform", "bp-one-step"))
@@ -674,14 +842,27 @@ def test_sliding_windows_check_site_and_connected_region_coverage():
         PatchContract.from_sliding_windows(tn, (2, 2), stride=(1, 2), cover_region_size=2)
 
 
-def test_scalar_patch_counts_include_a_strict_three_way_intersection():
+def test_scalar_patch_counts_include_a_strict_three_way_intersection(monkeypatch):
     tn = qtn.TensorNetwork([
         qtn.Tensor(np.ones((2, 2)), inds=(f"x{i}", f"x{(i+1)%5}")) for i in range(5)
     ])
     a, b, c, d, e = tn.tensor_map
     patches = ((a, b, c, d), (a, b, c, e), (a, b, d, e))
-    counts = dict(ScalarClusterCache().regions_for(tn, patches))
+    cache = ScalarClusterCache()
+    counts = dict(cache.regions_for(tn, patches))
     np.testing.assert_array_equal([counts[frozenset(r)] for r in patches], [1, 1, 1])
     for site in (c, d, e):
         assert counts[frozenset((a, b, site))] == -1
     assert counts[frozenset((a, b))] == 1
+    assert dict(cache.regions_for(tn, patches, max_region_terms=12)) == counts
+    assert len(cache.counted_regions) == 1
+    with pytest.raises(ValueError, match="max_region_terms"):
+        cache.regions_for(tn, patches, max_region_terms=11)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The region budget must be checked before BP runs")
+
+    monkeypatch.setattr("pepsy.bp.cluster._run_plain_bp", forbidden)
+    plan = PatchContract(patches, boundary="bp", bp_options={"max_region_terms": 11})
+    with pytest.raises(ValueError, match="max_region_terms"):
+        plan.contract(tn)

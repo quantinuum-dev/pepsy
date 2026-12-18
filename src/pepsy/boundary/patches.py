@@ -5,10 +5,10 @@ from collections import defaultdict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache
-from itertools import product
-from math import log2, log10
+from itertools import chain, product
+from math import log2, log10, prod
 from threading import RLock
 
 import autoray as ar
@@ -98,11 +98,17 @@ def _connected_regions(tn, max_region_size, max_regions=None):
         max_regions = normalize_integer(max_regions, name="max_regions")
         if max_regions < 1:
             raise ValueError("max_regions must be positive")
-    neighbors = tn.get_tid_neighbor_map()
     order = {tid: i for i, tid in enumerate(tn.tensor_map)}
     current = dict.fromkeys(frozenset((tid,)) for tid in order)
     emitted = 0
     size = min(size, len(order))
+
+    @cache
+    def neighbors(tid):
+        # Expand incidence only as needed. A shared index on many tensors
+        # would otherwise materialize its entire clique before the cap runs.
+        return frozenset().union(*(tn.ind_map[ix] for ix in tn.tensor_map[tid].inds))
+
     for level in range(size):
         emitted += len(current)
         if max_regions is not None and emitted > max_regions:
@@ -112,7 +118,7 @@ def _connected_regions(tn, max_region_size, max_regions=None):
             break
         next_level = {}
         for region in current:
-            adjacent = set().union(*(neighbors.get(tid, ()) for tid in region))
+            adjacent = set().union(*(neighbors(tid) for tid in region))
             for tid in sorted(adjacent - region, key=order.__getitem__):
                 next_level[region | {tid}] = None
                 if max_regions is not None and emitted + len(next_level) > max_regions:
@@ -171,15 +177,53 @@ def _sliding_patches(coords, window_shape, stride):
     return tuple(dict.fromkeys(frozenset(windows[origin]) for origin in sorted(windows)))
 
 
-def _entropy(values):
-    return -ar.do("sum", values * ar.do("log", ar.do("where", values > 0, values, 1)))
+def _graph_sweep_order(tn):
+    """Greedily grow a connected prefix with a small weighted cut."""
+    positions = {tid: i for i, tid in enumerate(tn.tensor_map)}
+    incidents = {ix: tids for ix, tids in tn.ind_map.items() if len(tids) > 1}
+    remaining = {ix: len(tids) for ix, tids in incidents.items()}
+    weights = {ix: log2(max(1, tn.ind_size(ix))) for ix in incidents}
+    bonds = {tid: tuple(ix for ix in dict.fromkeys(t.inds) if ix in incidents)
+             for tid, t in tn.tensor_map.items()}
+    pending = set(positions)
+    frontier = set()
+
+    def priority(tid):
+        # A new cut increases the boundary volume, and the last incident
+        # tensor closes it. Hyperedges stay open until all sites are seen.
+        change = sum(-weights[ix] if remaining[ix] == 1 else weights[ix]
+                     for ix in bonds[tid] if remaining[ix] == 1 or ix not in frontier)
+        return change, positions[tid]
+
+    order = []
+    while pending:
+        adjacent = set().union(*(incidents[ix] for ix in frontier)) & pending
+        tid = min(adjacent or pending, key=priority)
+        pending.remove(tid)
+        order.append(tid)
+        for ix in bonds[tid]:
+            remaining[ix] -= 1
+            if remaining[ix]:
+                frontier.add(ix)
+            else:
+                frontier.remove(ix)
+    return tuple(order)
 
 
-def _pair_cmi(data):
-    """Conditional MI between the first and last axes given the middle axes."""
-    p = _divide(data, ar.do("sum", data))
-    score = (_entropy(ar.do("sum", p, axis=0)) + _entropy(ar.do("sum", p, axis=-1))
-             - _entropy(ar.do("sum", p, axis=(0, p.ndim - 1))) - _entropy(p))
+def _entropy(values, first_axis):
+    log_values = ar.do("log", ar.do("where", values > 0, values, 1))
+    entropy = -values * log_values
+    axes = tuple(range(first_axis, values.ndim))
+    return ar.do("sum", entropy, axis=axes) if axes else entropy
+
+
+def _pair_cmi(data, batched):
+    """Conditional MI per input, with the optional first axis kept independent."""
+    first = int(batched)
+    p = _divide(data, ar.do("sum", data, axis=tuple(range(first, data.ndim)), keepdims=True))
+    score = (_entropy(ar.do("sum", p, axis=first), first)
+             + _entropy(ar.do("sum", p, axis=-1), first)
+             - _entropy(ar.do("sum", p, axis=(first, p.ndim - 1)), first) - _entropy(p, first))
     return ar.do("where", score > 0, score, 0)
 
 
@@ -225,7 +269,13 @@ def _validate_cmi_tensors(tensors, check_values):
     for backend, arrays in by_backend.items():
         if backend == "jax" and any(map(_is_jax_tracer, arrays)):
             raise ValueError("Use validate_cmi=False with trusted nonnegative inputs under JAX tracing.")
-        if not bool(ar.do("to_numpy", _cmi_value_validator(backend)(*arrays))):
+        # Bound the arity of the JAX validation executable on large graphs.
+        # Reduce every chunk to a device scalar before reading back a result.
+        width = 64 if backend == "jax" else len(arrays)
+        validate = _cmi_value_validator(backend)
+        checks = tuple(validate(*arrays[i:i + width]) for i in range(0, len(arrays), width))
+        valid = checks[0] if len(checks) == 1 else ar.do("all", ar.do("stack", checks, like=checks[0]))
+        if not bool(ar.do("to_numpy", valid)):
             raise ValueError("CMI boundary contraction requires finite nonnegative real tensors")
 
 
@@ -318,6 +368,60 @@ def _stack_aligned_networks(networks, batch_ind):
     return batched
 
 
+def _select_lanes(tn, batch_ind, lanes):
+    picked = tn.copy()
+    indices = np.asarray(lanes, dtype=np.intp)
+    for tensor in picked.tensors:
+        if batch_ind in tensor.inds:
+            axis = tensor.inds.index(batch_ind)
+            tensor.modify(data=tensor.data[(slice(None),) * axis + (indices,)])
+    return picked
+
+
+def _merge_lanes(groups, batch_ind):
+    if len(groups) == 1:
+        return groups[0]
+    members, networks = zip(*groups, strict=True)
+    members = np.concatenate(members)
+    order = np.argsort(members)
+    merged = networks[0].copy()
+    for tensor, *sources in zip(merged.tensors, *(tn.tensors for tn in networks), strict=True):
+        if batch_ind in tensor.inds:
+            axis = tensor.inds.index(batch_ind)
+            arrays = tuple(source.data for source in sources)
+            data = ar.do("concatenate", arrays, axis=axis, like=arrays[0])
+            tensor.modify(data=data[(slice(None),) * axis + (order,)])
+    return members[order], merged
+
+
+def _cmi_probes(cover, batch_ind):
+    left, common, right = cover
+    prefix = () if batch_ind is None else (batch_ind,)
+    shared = common if batch_ind is None else tuple(ix for ix in common if ix != batch_ind)
+    return tuple((*prefix, a, *shared, b) for a, b in product(left, right))
+
+
+def _prepare_boundary_support(tn, frontier, tensors, batch_ind):
+    if not tensors:
+        return None
+    support = qtn.TensorNetwork(tensors)
+    allowed = set(frontier)
+    if set(support.outer_inds()) - allowed:
+        raise ValueError("Boundary support has open indices outside the frontier")
+    occupied = set(tn.ind_map) | support.ind_map.keys() | {batch_ind}
+    mapping = {}
+    for ix in support.ind_map:
+        if ix in tn.ind_map and ix not in allowed:
+            # Support auxiliaries are local to the cut, even if the caller
+            # reused the name of an original bond elsewhere in the network.
+            label = f"_patch_support_{len(mapping)}"
+            while label in occupied:
+                label += "_"
+            mapping[ix] = label
+            occupied.add(label)
+    return support.reindex_(mapping) if mapping else support
+
+
 class PatchContract:
     """Reuse a patch schedule, connectivity and contraction paths.
 
@@ -335,15 +439,17 @@ class PatchContract:
     whose union is that step's frontier. An explicit empty list keeps the
     joint boundary at that step. Where multiple covers are supplied, choose
     the one with the smallest maximum pairwise CMI across its unshared parts.
+    ``max_frontier_entries`` optionally caps materialized sweep boundaries
+    and CMI probes per input.
 
     Each instance caches topology and paths, never tensor values. ``workers``
     controls independent exact marginal or BP region contractions on the
-    scalar route. ``batch_size`` limits Torch and JAX vectorization of matching
-    BP regions or exact input networks. Sweeps still consume the preceding
-    boundary sequentially.
+    scalar route. ``batch_size`` caps aligned sweep inputs per chunk and
+    compatible Torch or JAX BP region jobs per dispatch. Sweeps consume the
+    preceding boundary sequentially.
     """
 
-    def __init__(self, patches, *, boundary="exact", max_overlap_size=2,
+    def __init__(self, patches, *, boundary="exact", max_overlap_size=2, max_frontier_entries=None,
                  optimize="greedy", workers=1, batch_size=32, bp_options=None):
         if boundary == "conditional":
             boundary = "cmi"
@@ -353,8 +459,13 @@ class PatchContract:
         if not self.patches or any(not patch for patch in self.patches):
             raise ValueError("patches must contain nonempty tensor-id sets")
         self._patch_tids = frozenset().union(*self.patches)
+        self._connected_incidence = None
         self.boundary = boundary
         self.max_overlap_size = normalize_integer(max_overlap_size, name="max_overlap_size")
+        self.max_frontier_entries = (None if max_frontier_entries is None else
+                                     normalize_integer(max_frontier_entries, name="max_frontier_entries"))
+        if self.max_frontier_entries is not None and self.max_frontier_entries < 1:
+            raise ValueError("max_frontier_entries must be positive")
         self.workers = normalize_integer(workers, name="workers")
         self.batch_size = normalize_integer(batch_size, name="batch_size")
         if self.max_overlap_size < 0 or self.workers < 1 or self.batch_size < 1:
@@ -379,13 +490,17 @@ class PatchContract:
 
         ``max_region_size=L`` counts tensor sites. Two sites are adjacent when
         they share a TN index, regardless of their lattice coordinates.
-        The default boundary selects scalar BP for :meth:`contract`.
+        The default boundary selects scalar BP for :meth:`contract`. Rebuild
+        the plan if the tensor IDs or shared-index incidence change.
         """
-        return cls(_connected_regions(tn, max_region_size, max_regions), boundary=boundary, **kwargs)
+        plan = cls(_connected_regions(tn, max_region_size, max_regions), boundary=boundary, **kwargs)
+        plan._connected_incidence = plan._shared_index_incidence(tn)
+        return plan
 
     @classmethod
     def from_sliding_windows(cls, tn, window_shape, *, stride=1, coordinates=None,
-                             cover_region_size=None, max_regions=None, boundary="bp", **kwargs):
+                             tensor_order=None, cover_region_size=None, max_regions=None,
+                             boundary="bp", **kwargs):
         """Build an ordered patch cover from translated open-boundary windows.
 
         ``window_shape`` is the width in lattice sites along each axis and
@@ -400,10 +515,26 @@ class PatchContract:
         support of 1 through L tensors is contained in a window. ``max_regions``
         bounds the enumeration used for this check. The contraction uses the
         windows, including when coverage is checked.
+
+        For a network without lattice coordinates, a scalar window size counts
+        tensors along a graph-based sweep order. Pass ``tensor_order`` to use a
+        specific permutation of the tensor IDs, including on a lattice.
         """
         if max_regions is not None and cover_region_size is None:
             raise ValueError("max_regions bounds the cover_region_size check; supply cover_region_size")
-        coords = _lattice_coordinates(tn, coordinates)
+        graph_order = tensor_order is not None or (
+            coordinates is None and not all(callable(getattr(tn, attr, None))
+                                            for attr in ("gen_site_coos", "site_tag"))
+        )
+        if graph_order:
+            if coordinates is not None:
+                raise ValueError("Supply either coordinates or tensor_order")
+            order = _graph_sweep_order(tn) if tensor_order is None else tuple(tensor_order)
+            if not order or len(order) != len(tn.tensor_map) or set(order) != tn.tensor_map.keys():
+                raise ValueError("tensor_order must be a permutation of the tensor IDs")
+            coords = {tid: (pos,) for pos, tid in enumerate(order)}
+        else:
+            coords = _lattice_coordinates(tn, coordinates)
         ndim = len(next(iter(coords.values())))
         shape = _window_axes(window_shape, ndim, "window_shape")
         stride = _window_axes(stride, ndim, "stride")
@@ -417,7 +548,10 @@ class PatchContract:
                 if not set.intersection(*(by_tensor[tid] for tid in region)):
                     raise ValueError("Sliding windows leave a connected region uncovered; "
                                      "reduce stride or increase window_shape")
-        return cls(patches, boundary=boundary, **kwargs)
+        plan = cls(patches, boundary=boundary, **kwargs)
+        if graph_order:
+            plan._connected_incidence = plan._shared_index_incidence(tn)
+        return plan
 
     def cache_info(self):
         """Return sweep, region, contraction tree and mapped kernel cache counts."""
@@ -430,6 +564,19 @@ class PatchContract:
     @staticmethod
     def _topology(tn):
         return tuple((tid, tuple(t.inds), tuple(t.shape)) for tid, t in tn.tensor_map.items())
+
+    @staticmethod
+    def _shared_index_incidence(tn):
+        # Connected supports depend on which tensors share an index, independently
+        # of bond labels, dimensions, parallel bonds and dangling indices.
+        return frozenset(frozenset(tids) for tids in tn.ind_map.values() if len(tids) > 1)
+
+    def _check_connected_topology(self, tn):
+        if self._connected_incidence is not None and (
+            self._patch_tids != tn.tensor_map.keys()
+            or self._connected_incidence != self._shared_index_incidence(tn)
+        ):
+            raise ValueError("Tensor-network connectivity changed; rebuild the patch plan")
 
     def _sweep_steps(self, tn, topology, output_inds):
         key = (topology, output_inds)
@@ -462,18 +609,25 @@ class PatchContract:
         tensors = work.tensors
         arrays = tuple(t.data for t in tensors)
         axes = tuple(t.inds.index(batch_ind) if batch_ind in t.inds else None for t in tensors)
+        preset = isinstance(self.optimize, str)
+        labels = {}
+
+        def label(ix):
+            return labels.setdefault(ix, f"ix{len(labels)}") if preset else ix
+
         # Contraction planning uses lane shapes only. A zero-stride host view
         # supplies that geometry without slicing an operand on the device.
+        # Equivalent preset plans also share JIT kernels across named cuts.
         template = qtn.TensorNetwork(tuple(
             qtn.Tensor(
                 np.broadcast_to(0.0, tuple(d for i, d in enumerate(t.shape) if i != axis)),
-                inds=tuple(ix for ix in t.inds if ix != batch_ind), tags=t.tags,
+                inds=tuple(label(ix) for ix in t.inds if ix != batch_ind), tags=None if preset else t.tags,
             )
             for t, axis in zip(tensors, axes, strict=True)
         ))
         with self._lock:
             jobs = [(inds, self._paths.plan_for(
-                template, output_inds=tuple(ix for ix in inds if ix != batch_ind),
+                template, output_inds=tuple(label(ix) for ix in inds if ix != batch_ind),
                 optimize=self.optimize,
             )[0]) for inds in dict.fromkeys(outputs)]
         if paths is not None:
@@ -516,21 +670,25 @@ class PatchContract:
                            tuple(ix for ix in frontier if ix in right - left)))
         return tuple(covers)
 
-    def _conditional(self, work, covers, support, marginals, validate_cmi):
-        if len(covers) > 1:
-            probes = [tuple((a, *common, b) for a, b in product(left, right))
-                      for left, common, right in covers]
-            values = marginals(work, (probe for group in probes for probe in group))
-            scores = {}
-            if values:
-                probe_scores = ar.do("stack", tuple(map(_pair_cmi, values.values())))
-                if _is_jax_tracer(probe_scores):
-                    raise ValueError("JAX tracing requires at most one CMI cover per step.")
-                scores = dict(zip(values, ar.do("to_numpy", probe_scores), strict=True))
-            choice = min(range(len(covers)), key=lambda i: max((scores[p] for p in probes[i]), default=0))
-        else:
-            choice = 0
-        left, common, right = covers[choice]
+    def _choose_cmi_covers(self, work, covers, probes, marginals, batch_ind):
+        """Group eager inputs by the cover chosen independently for each lane."""
+        if len(covers) == 1 or not any(probes):
+            return ((covers[0], None),)
+        values = marginals(work, (probe for group in probes for probe in group))
+        batched = batch_ind is not None
+        measures = ar.do("stack", tuple(_pair_cmi(value, batched) for value in values.values()))
+        if _is_jax_tracer(measures):
+            raise ValueError("JAX tracing requires at most one CMI cover per step.")
+        measures = ar.do("to_numpy", measures)
+        scores = dict(zip(values, measures, strict=True))
+        choices = np.argmin([np.maximum.reduce([scores[p] for p in group]) if group
+                             else np.zeros(measures.shape[1:]) for group in probes], axis=0)
+        if not batched or np.all(choices == choices[0]):
+            return ((covers[int(np.ravel(choices)[0])], None),)
+        return tuple((covers[choice], np.flatnonzero(choices == choice)) for choice in np.unique(choices))
+
+    def _conditional(self, work, cover, support, marginals, validate_cmi):
+        left, common, right = cover
         first, second = left + common, common + right
         values = marginals(work, (first, second))
         joined = values[second]
@@ -538,21 +696,27 @@ class PatchContract:
         mass = (ar.do("sum", joined, axis=tuple(range(len(common), len(second))))
                 if right else joined)
         shape = tuple(joined.shape[:len(common)]) + trailing
-        fallback = 1 / np.prod(joined.shape[len(common):], dtype=int)
+        fallback = 1 / prod(joined.shape[len(common):])
         conditional = _divide(joined, ar.do("reshape", mass, shape), fallback=fallback)
         factors = qtn.TensorNetwork((qtn.Tensor(values[first], inds=first),
                                      qtn.Tensor(conditional, inds=second)))
         if support:
-            frontier = set(first + second)
-            support_network = qtn.TensorNetwork(support)
-            if set(support_network.outer_inds()) - frontier:
-                raise ValueError("Boundary support has open indices outside the frontier")
-            factors = factors | support_network
+            factors = factors.combine(support, virtual=True, check_collisions=False)
             current = marginals(factors, (common,))[common]
             if validate_cmi and bool(ar.do("to_numpy", ar.do("any", (mass > 0) & (current <= 0)))):
                 raise ValueError("Boundary support removed a positive shared marginal")
             factors |= qtn.Tensor(_divide(mass, current), inds=common)
         return factors
+
+    def _check_frontier_size(self, tn, step, outputs, batch_ind=None):
+        limit = self.max_frontier_entries
+        if limit is None:
+            return
+        for inds in outputs:
+            entries = prod(tn.ind_size(ix) for ix in inds if batch_ind is None or ix != batch_ind)
+            if entries > limit:
+                raise ValueError(f"Patch step {step} needs {entries} frontier entries per input, "
+                                 f"exceeding max_frontier_entries={limit}")
 
     def contract_bp(self, tn, *, norm: str = "2norm", messages=None, run_bp: bool | None = None,
                     **bp_options) -> LoopClusterResult:
@@ -574,6 +738,7 @@ class PatchContract:
         return self._run_bp(tn, norm=norm, messages=messages, options=options)
 
     def _run_bp(self, tn, *, norm, messages, options, boundary="bp"):
+        self._check_connected_topology(tn)
         norm = str(norm).lower()
         if norm == "1norm" and tn.outer_inds():
             raise ValueError("BP patch contraction requires a closed scalar network. "
@@ -603,7 +768,9 @@ class PatchContract:
             options.setdefault("_region_batch", (self.batch_size, self._mapped))
         with self._lock:
             if "cache" not in options:
-                topology = self._topology(tn)
+                # Region counts only depend on bond incidence. The contraction
+                # tree cache accounts for dimensions separately.
+                topology = ScalarClusterCache._signature(tn)
                 options["cache"] = self._cluster_caches.setdefault(topology, ScalarClusterCache())
             return loop_cluster_expand(tn, self.patches, norm=norm, messages=messages, **options)
 
@@ -661,102 +828,124 @@ class PatchContract:
         if messages is not None:
             raise ValueError("Explicit BP messages require boundary='bp' in contract(). "
                              "Use contract_bp() to run BP with any patch plan.")
-        return self._contract_sweep(tn, output_inds, boundary_groups, boundary_support, return_report,
-                                    validate_cmi=validate_cmi)
+        self._check_connected_topology(tn)
+        schedule = self._sweep_schedule(tn, output_inds, boundary_groups, boundary_support)
+        return self._contract_sweep(tn, output_inds, schedule, return_report, validate_cmi=validate_cmi)
 
-    def _contract_sweep(self, tn, output_inds, boundary_groups, boundary_support, return_report,
-                        *, validate_cmi=True, batch_ind=None, mapped=False):
-        region_costs = [] if return_report else None
-        batch_sizes = []
-        backend = tn.backend
-        _ensure_dense_backend_dispatch(backend)
-        if self.boundary == "cmi":
-            _validate_cmi_tensors(tn.tensors, validate_cmi)
+    def _sweep_schedule(self, tn, output_inds, boundary_groups, boundary_support, batch_ind=None):
         steps, last = self._sweep_steps(tn, self._topology(tn), output_inds)
         intermediate = {i for i, (added, _) in enumerate(steps[:last]) if added}
         for name, values in (("boundary_groups", boundary_groups), ("boundary_support", boundary_support)):
             if values is not None and (not isinstance(values, Mapping) or values.keys() - intermediate):
                 raise ValueError(f"{name} must map intermediate absorption steps to their boundary data")
         support = boundary_support or {}
+        schedule = []
+        for step, (added, frontier) in enumerate(steps):
+            if not added:
+                continue
+            covers = ()
+            if self.boundary == "cmi" and step != last:
+                groups = None if boundary_groups is None else boundary_groups.get(step, ())
+                covers = self._covers(frontier, output_inds, groups)
+            if batch_ind is not None:
+                # The lane axis is shared by both groups on every cut.
+                frontier = (batch_ind, *frontier)
+                covers = tuple((left, (batch_ind, *common), right) for left, common, right in covers)
+            if self.max_frontier_entries is not None:
+                outputs = ((frontier,) if not covers else tuple(
+                    inds for left, common, right in covers for inds in (left + common, common + right)
+                ))
+                self._check_frontier_size(tn, step, outputs, batch_ind)
+            probes = tuple(_cmi_probes(cover, batch_ind) for cover in covers) if len(covers) > 1 else ()
+            self._check_frontier_size(tn, step, (p for group in probes for p in group), batch_ind)
+            step_support = _prepare_boundary_support(tn, frontier, tuple(support.get(step, ())), batch_ind)
+            schedule.append((step, added, frontier, covers, probes, step_support))
+        return schedule, last
+
+    def _contract_sweep(self, tn, output_inds, sweep, return_report,
+                        *, validate_cmi=True, batch_ind=None, mapped=False):
+        schedule, last = sweep
+        region_costs = []
+        batch_sizes = []
+        backend = tn.backend
+        _ensure_dense_backend_dispatch(backend)
+        if self.boundary == "cmi":
+            support_tensors = (tensor for *_, support in schedule if support is not None
+                               for tensor in support.tensors)
+            _validate_cmi_tensors(chain(tn.tensors, support_tensors), validate_cmi)
         parallel = self.workers > 1 and not any(_is_jax_tracer(t.data) for t in tn.tensors)
         pool = ThreadPoolExecutor(max_workers=self.workers) if parallel else nullcontext()
-        carried = qtn.TensorNetwork(())
         # A closed graded frontier is a plain scalar. Keep Symmray dispatch
         # for later steps even when this scalar is the first operand.
         sweep_backend = backend if backend == "symmray" else None
         lanes = tn.ind_size(batch_ind) if batch_ind is not None else 1
-
-        def record(step, paths):
-            if mapped:
-                sizes = tuple(1 if tree.sliced_inds else lanes for tree in paths)
-                cost = PatchRegionCost(
-                    self.patches[step],
-                    sum(lanes // size for size in sizes),
-                    lanes * sum(int(tree.total_flops()) for tree in paths),
-                    max(size * int(tree.peak_size()) for size, tree in zip(sizes, paths, strict=True)),
-                )
-                for size in sizes:
-                    batch_sizes.extend((size,) * (lanes // size))
-            else:
-                cost = _region_cost(self.patches[step], paths)
-                if batch_ind is not None:
-                    batch_sizes.extend((lanes,) * len(paths))
-            region_costs.append(cost)
+        current = [(np.arange(lanes), qtn.TensorNetwork(()))]
+        finished = []
 
         with pool as executor:
-            for step, (added, frontier) in enumerate(steps):
-                if not added:
-                    continue
-                paths = [] if return_report else None
+            for step, added, frontier, covers, probes, step_support in schedule:
+                costs = []
 
                 def marginals(work, outputs):
-                    return self._marginals(work, outputs, executor, paths, backend=sweep_backend,
-                                           batch_ind=batch_ind if mapped else None)
-
-                added_tn = tn._select_tids(added, virtual=False)
-                if batch_ind is None:
-                    work = carried | added_tn
-                else:
-                    # A CMI overlap and a patch can both contain multiple
-                    # occurrences of the lane index. It is one shared
-                    # hyperedge, even when Quimb sees it as inner on both.
-                    clashes = set(carried.inner_inds()).intersection(added_tn.inner_inds())
-                    if clashes - {batch_ind}:
-                        temporary = f"{batch_ind}_local"
-                        while temporary in carried.ind_map or temporary in added_tn.ind_map:
-                            temporary += "_"
-                        work = carried | added_tn.reindex({batch_ind: temporary})
-                        work.reindex_({temporary: batch_ind})
-                    else:
-                        work = carried.combine(added_tn, virtual=True, check_collisions=False)
-                if step == last:
-                    value = marginals(work, (frontier,))[frontier]
-                    value = value * 10**tn.exponent
-                    value = qtn.Tensor(value, inds=frontier) if frontier else value
+                    paths = [] if return_report else None
+                    values = self._marginals(work, outputs, executor, paths, backend=sweep_backend,
+                                             batch_ind=batch_ind if mapped else None)
                     if return_report:
-                        record(step, paths)
-                        return value, PatchContractionReport(len(self.patches), tuple(region_costs),
-                                                             tuple(batch_sizes))
-                    return value
-                covers = ()
-                if self.boundary == "cmi":
-                    groups = None if boundary_groups is None else boundary_groups.get(step, ())
-                    covers = self._covers(frontier, output_inds, groups)
-                if covers:
-                    carried = self._conditional(work, covers, tuple(support.get(step, ())),
-                                                marginals, validate_cmi)
-                else:
-                    if step in support:
-                        work |= qtn.TensorNetwork(tuple(support[step]))
-                    value = marginals(work, (frontier,))[frontier]
-                    carried = qtn.TensorNetwork((qtn.Tensor(value, inds=frontier),))
+                        width = work.ind_size(batch_ind) if batch_ind is not None else 1
+                        for tree in paths:
+                            size = 1 if mapped and tree.sliced_inds else width
+                            dispatches = width // size
+                            costs.append((dispatches, int(tree.total_flops()) * (width if mapped else 1),
+                                          int(tree.peak_size()) * (size if mapped else 1)))
+                            if batch_ind is not None:
+                                batch_sizes.extend((size,) * dispatches)
+                    return values
+
+                following = defaultdict(list)
+                added_tn = tn._select_tids(added, virtual=False)
+                for members, carried in current:
+                    added_group = (added_tn if len(members) == lanes else
+                                   _select_lanes(added_tn, batch_ind, members))
+                    # A shared original hyperedge, including the batch index,
+                    # can be inner on both sides and must keep its identity.
+                    work = carried.combine(added_group, virtual=True, check_collisions=False)
+                    if step == last:
+                        finished.append((members, marginals(work, (frontier,))[frontier]))
+                    elif covers:
+                        for cover, selection in self._choose_cmi_covers(work, covers, probes, marginals, batch_ind):
+                            selected_work = work if selection is None else _select_lanes(work, batch_ind, selection)
+                            selected_members = members if selection is None else members[selection]
+                            boundary = self._conditional(selected_work, cover, step_support, marginals, validate_cmi)
+                            following[cover].append((selected_members, boundary))
+                    else:
+                        if step_support:
+                            work = work.combine(step_support, virtual=True, check_collisions=False)
+                        value = marginals(work, (frontier,))[frontier]
+                        following[None].append((members, qtn.TensorNetwork((qtn.Tensor(value, inds=frontier),))))
+                current = [_merge_lanes(group, batch_ind) for group in following.values()]
                 if return_report:
-                    record(step, paths)
+                    counts, flops, peaks = zip(*costs, strict=True)
+                    region_costs.append(PatchRegionCost(self.patches[step], sum(counts), sum(flops), max(peaks)))
+
+        if len(finished) == 1:
+            value = finished[0][1]
+        else:
+            members, arrays = zip(*finished, strict=True)
+            value = ar.do("concatenate", arrays, axis=0, like=arrays[0])[np.argsort(np.concatenate(members))]
+        value = value * 10**tn.exponent
+        output = qtn.Tensor(value, inds=output_inds) if output_inds else value
+        if return_report:
+            return output, PatchContractionReport(len(self.patches), tuple(region_costs), tuple(batch_sizes))
+        return output
 
     def _contract_native_batch(self, networks, topology, output_inds, batch_ind, return_report):
         backend = networks[0].backend
         _ensure_dense_backend_dispatch(backend)
         steps, _ = self._sweep_steps(networks[0], topology, output_inds)
+        if self.max_frontier_entries is not None:
+            for step, (added, frontier) in enumerate(steps):
+                if added:
+                    self._check_frontier_size(networks[0], step, (frontier,))
         batch_sizes, results, region_costs = [], [], {}
         for start in range(0, len(networks), self.batch_size):
             chunk = networks[start:start + self.batch_size]
@@ -809,20 +998,16 @@ class PatchContract:
         result = qtn.Tensor(ar.do("stack", arrays, axis=0, like=arrays[0]), inds=(batch_ind, *output_inds))
         return (result, report) if return_report else result
 
-    def _contract_cmi_batch(self, networks, output_inds, batch_ind, return_report, *,
-                            boundary_groups, boundary_support, validate_cmi, mapped):
+    def _contract_stacked_batch(self, networks, output_inds, batch_ind, return_report, *,
+                                boundary_groups, boundary_support, validate_cmi, mapped):
         batch_output = (batch_ind, *output_inds)
-        if boundary_groups is not None:
-            boundary_groups = {
-                step: tuple(((batch_ind, *left), (batch_ind, *right)) for left, right in covers)
-                for step, covers in boundary_groups.items()
-            }
+        schedule = self._sweep_schedule(networks[0], output_inds, boundary_groups, boundary_support, batch_ind)
         arrays, reports = [], []
         for start in range(0, len(networks), self.batch_size):
             chunk = networks[start:start + self.batch_size]
             batched = _stack_aligned_networks(chunk, batch_ind)
             result = self._contract_sweep(
-                batched, batch_output, boundary_groups, boundary_support, return_report,
+                batched, batch_output, schedule, return_report,
                 validate_cmi=validate_cmi, batch_ind=batch_ind, mapped=mapped,
             )
             if return_report:
@@ -842,7 +1027,7 @@ class PatchContract:
         stack the results. The return tensor's first index is ``batch_ind``.
 
         CMI maps fixed covers over the batch. Given multiple candidate covers,
-        each lane selects its cover independently in eager mode. Set
+        eager execution batches the probes and groups lanes by the cover they select. Set
         ``validate_cmi=False`` to trace fixed covers on trusted nonnegative inputs.
         """
         if self.boundary not in {"exact", "cmi"}:
@@ -854,6 +1039,7 @@ class PatchContract:
         if not networks:
             raise ValueError("A contraction batch must contain a network")
         first = networks[0]
+        self._check_connected_topology(first)
         topology = self._topology(first)
         if any(self._topology(tn) != topology for tn in networks[1:]):
             raise ValueError("Vectorized contraction batches require identical topology")
@@ -883,26 +1069,16 @@ class PatchContract:
                     step: tuple((tuple(left), tuple(right)) for left, right in covers)
                     for step, covers in boundary_groups.items()
                 }
-                if any(len(covers) > 1 for covers in boundary_groups.values()):
-                    return self._contract_separate_batch(
-                        networks, batch_ind, output_inds, return_report,
-                        boundary_groups=boundary_groups, boundary_support=boundary_support,
-                        validate_cmi=validate_cmi,
-                    )
-            result, report = self._contract_cmi_batch(
+        if self.boundary == "exact" and mapped:
+            result, report = self._contract_native_batch(networks, topology, output_inds, batch_ind, return_report)
+        else:
+            result, report = self._contract_stacked_batch(
                 networks, output_inds, batch_ind, return_report, boundary_groups=boundary_groups,
                 boundary_support=boundary_support, validate_cmi=validate_cmi, mapped=mapped,
             )
-        elif mapped:
-            result, report = self._contract_native_batch(networks, topology, output_inds, batch_ind, return_report)
-        else:
-            batched = _stack_aligned_networks(networks, batch_ind)
-            result = self.contract(batched, output_inds=(batch_ind, *output_inds), return_report=return_report)
-            if return_report:
-                result, report = result
-                report = replace(report, batch_sizes=(len(networks),) * report.contractions)
         if any(tn.exponent for tn in networks):
-            scales = ar.do("array", [10**tn.exponent for tn in networks],
-                           dtype=result.data.dtype, like=result.data)
-            result.modify(data=result.data * ar.do("reshape", scales, (-1,) + (1,) * len(output_inds)))
+            # Apply each scalar on the lane's device with the same dtype
+            # promotion as an individual contraction.
+            values = tuple(data * 10**tn.exponent for data, tn in zip(result.data, networks, strict=True))
+            result.modify(data=ar.do("stack", values, axis=0, like=result.data))
         return (result, report) if return_report else result

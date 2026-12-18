@@ -25,7 +25,16 @@ patch versions remain compatible.
   and `boundary="bp-one-step"` for all-ones messages and one parallel D1BP
   update from all ones. Fixed-cover CMI sweeps accept aligned batches, use
   native Torch and JAX mapped contraction kernels, and support tracing the
-  whole sweep with JAX on prevalidated inputs.
+  whole sweep with JAX on prevalidated inputs. Connected-region plans check
+  shared-index incidence before reuse. Scalar BP can cap the region family
+  before solving messages and shares preset contraction paths across matching
+  regions. NumPy contractions reuse site boundary reductions within each run.
+  Sliding windows also accept irregular graphs and explicit tensor orders.
+  Exact and CMI sweeps can cap materialized frontiers. Adaptive CMI batches
+  score covers together and group lanes by their chosen cover. CMI preserves
+  shared hyperedges across cuts, isolates local support auxiliaries and checks
+  support values by default. Batch exponents follow individual contraction
+  dtype promotion on the input device.
 
 - **Native fermionic PEPS and D2BP:** prepare definite Fock product states
   and preserve graded density-gate phases. Plain and relay D2BP handle

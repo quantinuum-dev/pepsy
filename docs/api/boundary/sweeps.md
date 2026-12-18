@@ -104,7 +104,8 @@ cover with the smallest maximum cross-group conditional mutual information
 is selected. Each score conditions on the shared indices and uses pair
 marginals across the two exclusive groups. `max_overlap_size` sets the overlap for
 automatically generated covers. An explicit empty candidate list keeps the
-joint boundary. Pass `boundary_support` to retain exact constraints on the
+joint boundary. When a cover mapping is supplied, unlisted cuts also keep
+the joint boundary. Pass `boundary_support` to retain exact constraints on the
 frontier while preserving the selected shared marginal. The result is an
 approximation whose accuracy depends on the chosen covers.
 
@@ -127,8 +128,10 @@ centered cover. The batch index keeps the marginals of each network
 independent. Each contraction maps over the lanes, and JAX reuses compiled
 contraction kernels. Arrays keep their device placement. The input check
 reduces validity on the device and reads back a scalar. When a cut has
-multiple candidate covers, eager batching selects the cover separately for
-each input.
+multiple candidate covers, eager batching contracts the CMI probes together,
+chooses a cover for each lane, and runs lanes with the same cover together.
+Lanes can regroup at subsequent cuts. The output retains the input order.
+JAX tracing uses one fixed cover per cut.
 
 ```python
 plan = PatchContract.from_sliding_windows(template, (template.Lx, 1), boundary="cmi")
@@ -184,13 +187,62 @@ contractions in the BP window product. The windows also contain larger
 supports, so their approximation can differ from a three-site expansion.
 `max_overlap_size` is the separate CMI budget on shared cut indices.
 
+### Sliding windows on irregular graphs
+
+On a tensor network without lattice coordinates, a scalar `window_shape`
+counts tensors along a graph-based order. The order grows a connected prefix
+by preferring the next tensor that keeps the weighted cut small. Give
+`tensor_order` a permutation of tensor IDs to use a known order.
+
+```python
+plan = PatchContract.from_sliding_windows(
+    tn, 4, boundary="cmi", batch_size=16, max_frontier_entries=65_536,
+)
+values, report = plan.contract_batch(networks, return_report=True)
+```
+
+With stride one, the first window absorbs four tensors and each later window
+absorbs one. For exact and CMI sweeps, `max_frontier_entries` caps each
+materialized boundary marginal and CMI probe per input before any sweep
+contraction. Its scope is frontier outputs and probes. The contraction trees
+can require larger intermediates. The four-tensor window controls absorption
+size, while frontier size depends on the bonds that cross the cut.
+Use `boundary="bp"` to evaluate the same windows as an overlapping scalar
+cover on a closed pairwise graph. Pass `cover_region_size` to verify coverage
+of all connected supports through a specified size.
+
 ### Connected regions
 
 `PatchContract.from_connected_regions(tn, max_region_size=L)` enumerates
 every connected support with one through `L` tensors. Two tensors are
-adjacent when they share an index. Pass `max_regions` to limit enumeration.
+adjacent when they share an index. It works directly on irregular graphs
+without site tags or coordinates. Reuse the plan when tensor values change.
+Rebuild it if the tensor IDs or shared-index incidence change. Renaming a
+bond preserves the region cover.
+
+```python
+plan = PatchContract.from_connected_regions(
+    tn, max_region_size=4, max_regions=50_000,
+    bp_options={"max_region_terms": 75_000},
+)
+value, report = plan.contract(tn, return_report=True)
+```
+
+`max_regions` caps discovered supports. For a closed pairwise network,
+`max_region_terms` also caps the scalar BP region family, including singletons
+and intersections, before the BP solve. Both limits raise when exceeded.
+High-degree graphs can reach these limits at small `L`. For repeated scalar
+calls, the plan caches inclusion–exclusion weights even when bond dimensions
+change. It shares preset contraction trees across matching ordered region
+shapes and connectivity.
+NumPy region evaluations also reuse identical site boundary reductions
+within a call, using that call's values and messages.
+
 Both plan factories default to `boundary="bp"` for the scalar shortcut and
-accept `boundary="exact"` or `boundary="cmi"` for sweeps.
+accept `boundary="exact"` or `boundary="cmi"` for sweeps. Connected-region
+discovery emits singletons first. For CMI, graph windows or an explicit patch
+order give control over the cuts. Increasing `L` on the connected-region
+factory adds supports for the BP cover and leaves the sweep order unchanged.
 
 ### Contraction cost reports
 

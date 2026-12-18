@@ -68,6 +68,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import chain, combinations, islice
 from math import factorial
 from typing import Any, ClassVar
@@ -90,6 +91,7 @@ from .._internal.quimb import (
     quimb_bp_constructor_options as _quimb_bp_constructor_options,
     quimb_gloop_options as _quimb_gloop_options,
 )
+from .._internal.validation import normalize_integer
 from ..tensors._batch import contraction_signature, stack_columns
 
 __all__ = [
@@ -189,7 +191,7 @@ def _filter_gauge_init_only_bp_opts(bp_opts: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _intersection_closure(regions):
+def _intersection_closure(regions, max_region_terms=None):
     """Close a region family under arbitrary nonempty intersections."""
     closed = {}
     by_site = defaultdict(set)
@@ -200,6 +202,8 @@ def _intersection_closure(regions):
         # Before insertion the earlier regions are already intersection-closed.
         for candidate in chain((region,), (region & other for other in overlaps)):
             if candidate not in closed:
+                if max_region_terms is not None and len(closed) >= max_region_terms:
+                    raise ValueError("Scalar region family exceeds max_region_terms")
                 closed[candidate] = None
                 for site in candidate:
                     by_site[site].add(candidate)
@@ -223,6 +227,9 @@ class ScalarClusterCache:
     counted_regions: dict[
         tuple[frozenset[frozenset], bool], tuple[tuple[frozenset, int], ...]
     ] = field(default_factory=dict)
+    _family_sizes: dict[tuple[frozenset[frozenset], bool], int] = field(
+        default_factory=dict, init=False, repr=False,
+    )
     _topology_signature: Any = field(default=None, init=False, repr=False)
 
     @staticmethod
@@ -252,12 +259,19 @@ class ScalarClusterCache:
         *,
         autocomplete: bool = True,
         gloop_opts: Mapping[str, Any] | None = None,
+        max_region_terms: int | None = None,
     ) -> tuple[tuple[frozenset, int], ...]:
         """Return singleton-baseline regions plus loop intersections."""
         from quimb.tensor.belief_propagation.regions import gen_region_counts
 
         self._check_topology(tn)
         gloop_opts = _quimb_gloop_options(gloop_opts or {})
+        if max_region_terms is not None:
+            max_region_terms = normalize_integer(max_region_terms, name="max_region_terms")
+            if max_region_terms < 1:
+                raise ValueError("max_region_terms must be positive")
+            if len(tn.tensor_map) > max_region_terms:
+                raise ValueError("Scalar region family exceeds max_region_terms")
 
         if gloops is None:
             loops = tuple(
@@ -291,19 +305,24 @@ class ScalarClusterCache:
                 )
             loops = tuple(frozenset(region) for region in gloops)
 
-        loop_key = (frozenset(loops), bool(autocomplete))
+        loop_set = frozenset(loops)
+        if max_region_terms is not None and len(loop_set) > max_region_terms:
+            raise ValueError("Scalar region family exceeds max_region_terms")
+        loop_key = (loop_set, bool(autocomplete))
         try:
-            return self.counted_regions[loop_key]
+            regions = self.counted_regions[loop_key]
+            if max_region_terms is not None and self._family_sizes[loop_key] > max_region_terms:
+                raise ValueError("Scalar region family exceeds max_region_terms")
+            return regions
         except KeyError:
-            singleton_regions = tuple((tid,) for tid in tn.tensor_map)
-            region_family = _intersection_closure(loops) if autocomplete else loops
-            regions = tuple(
-                gen_region_counts(
-                    chain(region_family, singleton_regions),
-                    autocomplete=False,
-                )
-            )
+            singletons = tuple(frozenset((tid,)) for tid in tn.tensor_map)
+            region_family = _intersection_closure(loops, max_region_terms) if autocomplete else loops
+            family = dict.fromkeys(chain(region_family, singletons))
+            if max_region_terms is not None and len(family) > max_region_terms:
+                raise ValueError("Scalar region family exceeds max_region_terms")
+            regions = tuple(gen_region_counts(family, autocomplete=False))
             self.counted_regions[loop_key] = regions
+            self._family_sizes[loop_key] = len(family)
             return regions
 
 
@@ -643,16 +662,13 @@ def _remove_dangling(region, neighbors):
 
 def _expand_scalar_bp(
     bp,
-    gloops,
+    region_counts,
     combine,
     optimize,
     strip_exponent,
-    cache: ScalarClusterCache,
     *,
-    autocomplete: bool = True,
     autoreduce: bool = False,
     progbar: bool = False,
-    gloop_opts: Mapping[str, Any] | None = None,
     workers: int = 1,
     contraction_cache=None,
     _region_batch=None,
@@ -660,7 +676,7 @@ def _expand_scalar_bp(
     **contract_opts,
 ):
     """Evaluate a scalar BP loop-cluster expansion with a Bethe baseline."""
-    from quimb.tensor import Tensor
+    from quimb.tensor import Tensor, TensorNetwork
     from quimb.tensor.belief_propagation import combine_local_contractions
 
     if combine not in {"prod", "sum"}:
@@ -672,12 +688,6 @@ def _expand_scalar_bp(
     if combine == "sum" or autoreduce:
         bp.normalize_tensors()
 
-    region_counts = cache.regions_for(
-        bp.tn,
-        gloops,
-        autocomplete=autocomplete,
-        gloop_opts=gloop_opts,
-    )
     if progbar:
         from quimb.utils import progbar as Progbar
 
@@ -685,6 +695,17 @@ def _expand_scalar_bp(
 
     neighbors = bp.tn.get_tid_neighbor_map() if autoreduce else None
     positions = {tid: i for i, tid in enumerate(bp.tn.tensor_map)}
+    reuse_reductions = contraction_cache is not None and bp.backend == "numpy" and not contract_opts
+    share_paths = contraction_cache is not None and isinstance(optimize, str) and not contract_opts
+
+    @lru_cache(maxsize=len(positions))
+    def close_site(tid, cut):
+        # Overlapping regions often close the same legs of a site. Keep these
+        # reductions only for this expansion, tied to its tensors and messages.
+        tensor = bp.tn.tensor_map[tid].copy()
+        for ix in cut:
+            tensor.vector_reduce_(ix, bp.messages[ix, tid])
+        return tensor
 
     def region_jobs():
         for region, count in region_counts:
@@ -694,7 +715,16 @@ def _expand_scalar_bp(
                     continue
             ordered = tuple(sorted(region, key=positions.__getitem__))
             try:
-                cluster = bp.get_cluster(ordered)
+                if reuse_reductions:
+                    tensors = []
+                    for tid in ordered:
+                        tensor = bp.tn.tensor_map[tid]
+                        cut = tuple(ix for ix in dict.fromkeys(tensor.inds)
+                                    if not region.issuperset(bp.tn.ind_map[ix]))
+                        tensors.append(close_site(tid, cut))
+                    cluster = TensorNetwork(tensors, virtual=True)
+                else:
+                    cluster = bp.get_cluster(ordered)
             except AttributeError as error:
                 if error.name != "get_function":
                     raise
@@ -715,7 +745,9 @@ def _expand_scalar_bp(
 
     def planned_jobs():
         for region, cluster, count in region_jobs():
-            path = plan(cluster) if contraction_cache is not None or workers > 1 or _record_region_batch else optimize
+            signature = contraction_signature(cluster.tensors) if share_paths else None
+            path = (plan(cluster, signature=signature)
+                    if contraction_cache is not None or workers > 1 or _record_region_batch else optimize)
             if _record_region_batch is not None:
                 _record_region_batch((region,), path, (1,))
             yield cluster, count, path
@@ -857,6 +889,7 @@ class LoopClusterResult:
         autocomplete: bool = True,
         autoreduce: bool = False,
         gloop_opts: Mapping[str, Any] | None = None,
+        max_region_terms: int | None = None,
         optimize: str = "auto-hq",
         strip_exponent: bool = False,
         progbar: bool = False,
@@ -875,19 +908,21 @@ class LoopClusterResult:
                 "(combine='prod'); use norm='1norm' for the sum formula."
             )
         if self.norm == "1norm":
+            cache = self._scalar_cache or ScalarClusterCache()
+            counts = cache.regions_for(self.bp.tn, gloops, autocomplete=autocomplete,
+                                       gloop_opts=gloop_opts, max_region_terms=max_region_terms)
             return _expand_scalar_bp(
                 self.bp,
-                gloops,
+                counts,
                 combine,
                 optimize,
                 strip_exponent,
-                self._scalar_cache or ScalarClusterCache(),
-                autocomplete=autocomplete,
                 autoreduce=autoreduce,
                 progbar=progbar,
-                gloop_opts=gloop_opts,
                 **contract_opts,
             )
+        if max_region_terms is not None:
+            raise ValueError("max_region_terms requires norm='1norm'")
         return _expand(
             self.bp, self.norm, gloops, combine, optimize, strip_exponent, progbar
         )
@@ -1238,6 +1273,7 @@ def loop_cluster_expand(
     cache: ScalarClusterCache | None = None,
     autocomplete: bool = True,
     autoreduce: bool = False,
+    max_region_terms: int | None = None,
     gloop_opts: Mapping[str, Any] | None = None,
     optimize: str = "auto-hq",
     strip_exponent: bool = False,
@@ -1324,6 +1360,9 @@ def loop_cluster_expand(
         Scalar-region graph controls. ``autoreduce`` removes dangling tree
         branches after local BP/SU normalization; it assumes fixed-point quality
         messages, just like quimb's gauge-based norm expansion.
+    max_region_terms : int, optional
+        Cap the scalar region family, including singleton terms and intersections,
+        before the BP solve and contractions. Counts regions before pruning zero weights.
     optimize : str or PathOptimizer, optional
         Contraction path optimizer for the cluster contractions.
     strip_exponent : bool, optional
@@ -1351,6 +1390,8 @@ def loop_cluster_expand(
     if key != "1norm" and (workers != 1 or contraction_cache is not None
                            or _region_batch is not None or _record_region_batch is not None):
         raise ValueError("workers and contraction_cache require norm='1norm'")
+    if key != "1norm" and max_region_terms is not None:
+        raise ValueError("max_region_terms requires norm='1norm'")
     bp_method = "d2bp" if key == "2norm" else "d1bp"
     if key == "2norm" and _uses_symmray(tn):
         tn = _restore_fermionic_dummy_modes(tn)
@@ -1365,10 +1406,13 @@ def loop_cluster_expand(
         not isinstance(max_iterations, (int, np.integer)) or max_iterations < 1
     ):
         raise ValueError("max_iterations must be a positive integer when run_bp=True")
+    region_counts = None
+    scalar_cache = None
     if key == "1norm":
         from .gauges import _validate_d1_graph
 
         _validate_d1_graph(tn)
+        scalar_cache = cache or ScalarClusterCache()
     if key == "2norm" and combine != "prod":
         raise ValueError(
             "norm='2norm' (D2BP) implements only the product formula "
@@ -1380,6 +1424,9 @@ def loop_cluster_expand(
         raise ValueError("pass either messages or gauges, not both")
     if bp_runner not in {"plain", "relay"}:
         raise ValueError("bp_runner must be either 'plain' or 'relay'")
+    if scalar_cache is not None and max_region_terms is not None:
+        region_counts = scalar_cache.regions_for(tn, gloops, autocomplete=autocomplete,
+                                                 gloop_opts=gloop_opts, max_region_terms=max_region_terms)
     info: dict[str, Any] = {}
     if key == "1norm" and gauges is not None:
         from .gauges import d1bp_from_simple_update_gauges
@@ -1483,8 +1530,6 @@ def loop_cluster_expand(
                 progbar=progbar,
             )
 
-    region_counts = None
-    scalar_cache = None
     if key == "2norm" and gloop_opts:
         if gloops is not None and not isinstance(gloops, int):
             raise ValueError(
@@ -1501,7 +1546,7 @@ def loop_cluster_expand(
         gloops = tuple(
             frozenset(region) for region in bp.tn.gen_gloops(**generated_opts)
         )
-    if key == "1norm":
+    if scalar_cache is not None:
         if require_fixed_point and run_bp and not info.get("converged", False):
             raise RuntimeError(
                 "1-norm loop-cluster expansion requires converged BP messages "
@@ -1509,29 +1554,22 @@ def loop_cluster_expand(
                 "require_fixed_point=False to use an unconverged boundary "
                 "approximation explicitly."
             )
-        scalar_cache = cache or ScalarClusterCache()
+        if region_counts is None:
+            region_counts = scalar_cache.regions_for(bp.tn, gloops, autocomplete=autocomplete,
+                                                     gloop_opts=gloop_opts)
         estimate = _expand_scalar_bp(
             bp,
-            gloops,
+            region_counts,
             combine,
             optimize,
             strip_exponent,
-            scalar_cache,
-            autocomplete=autocomplete,
             autoreduce=autoreduce,
             progbar=progbar,
-            gloop_opts=gloop_opts,
             workers=workers,
             contraction_cache=contraction_cache,
             _region_batch=_region_batch,
             _record_region_batch=_record_region_batch,
             **contract_opts,
-        )
-        region_counts = scalar_cache.regions_for(
-            bp.tn,
-            gloops,
-            autocomplete=autocomplete,
-            gloop_opts=gloop_opts,
         )
     else:
         _align_symmray_d2bp_messages(bp)
