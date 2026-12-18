@@ -504,6 +504,8 @@ def symm_operator_from_dense(
     sites=None,
     index_maps=None,
     label=None,
+    _known_charge=False,
+    _diagonal=False,
 ):
     """Convert a dense local operator to a Symmray block-sparse array.
 
@@ -580,6 +582,28 @@ def symm_operator_from_dense(
         kwargs["symmetry"] = symmetry
     if label is not None:
         kwargs["label"] = label
+    if _known_charge and (
+        ar.infer_backend(arr) == "jax" or getattr(arr, "requires_grad", False)
+    ):
+        import symmray as sr
+
+        groups = []
+        for index_map in index_maps:
+            group = {}
+            for position in range(phys_dim):
+                group.setdefault(index_map[position], []).append(position)
+            groups.append(group)
+        indices = tuple(
+            sr.BlockIndex({c: len(rows) for c, rows in group.items()}, dual=dual)
+            for group, dual in zip(groups, duals, strict=True)
+        )
+        result = array_cls(indices=indices, charge=charge, **kwargs)
+        for sector in result.gen_valid_sectors():
+            if _diagonal and sector[:sites] != sector[sites:]:
+                continue
+            selector = np.ix_(*(group[c] for group, c in zip(groups, sector, strict=True)))
+            result.set_block(sector, arr[selector])
+        return result
     return array_cls.from_dense(
         arr,
         index_maps=index_maps,
@@ -2052,8 +2076,13 @@ def _node_parameter(value, site):
 
 def _coupling_is_active(value):
     """Whether a scalar, site map, or edge map contributes to a model."""
-    if callable(value) or isinstance(value, Mapping):
+    if callable(value) or isinstance(value, Mapping) or getattr(value, "requires_grad", False):
         return True
+    if hasattr(value, "shape") and ar.infer_backend(value) == "jax":
+        from jax.core import Tracer
+
+        if isinstance(value, Tracer):
+            return True
     return value != 0
 
 

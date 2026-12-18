@@ -12,6 +12,25 @@ import quimb.tensor as qtn
 import autoray as ar
 
 
+def copy_native_fit_state(state):
+    """Own the snapshot's blocks while preserving Torch autograd history."""
+    if not any(
+        getattr(block, "requires_grad", False)
+        for tensor in state.tensors
+        for block in getattr(tensor.data, "blocks", {}).values()
+    ):
+        return state.copy(deep=True)
+    copied = state.copy()
+    for tensor in copied.tensors:
+        data = tensor.data
+        blocks = {
+            sector: block.clone() if ar.infer_backend(block) == "torch" else ar.do("copy", block)
+            for sector, block in data.blocks.items()
+        }
+        tensor.modify(data=data.copy_with(blocks=blocks), left_inds=tensor.left_inds)
+    return copied
+
+
 def _sector_budgets(index, chi, anchor):
     """Allocate a total rank budget, retaining a connected charge path."""
     capacities = index.chargemap
@@ -71,7 +90,7 @@ def native_src_guess(target, *, span, chi, seed, optimize="auto"):
         raise ValueError("Native SRC requires a positive bond budget.")
     if target.cyclic:
         raise NotImplementedError("Native SRC currently requires virtual OBC.")
-    result = target.copy(deep=True)
+    result = copy_native_fit_state(target)
     if start == stop:
         return result
     tensors = [target[i] for i in range(start, stop + 1)]
@@ -81,7 +100,7 @@ def native_src_guess(target, *, span, chi, seed, optimize="auto"):
         bond: _sector_budgets(tensors[i].data.indices[tensors[i].inds.index(bond)], chi, path[i])
         for i, bond in enumerate(bonds)
     }
-    sketch = [tensor.copy(deep=True) for tensor in tensors]
+    sketch = [tensor.copy() for tensor in tensors]
     rng = np.random.default_rng(seed)
     sample = next(iter(tensors[0].data.blocks.values()))
     torch_generator = None

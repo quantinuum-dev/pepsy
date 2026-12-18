@@ -89,6 +89,21 @@ def _fermion_backend_anchor(*values):
     return np.asarray(0.0j)
 
 
+def _fermion_live_value(value):
+    """Identify arrays that must stay outside persistent operator caches."""
+    if isinstance(value, (tuple, list)):
+        return any(_fermion_live_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return any(_fermion_live_value(item) for item in value.values())
+    if getattr(value, "requires_grad", False):
+        return True
+    if hasattr(value, "shape") and ar.infer_backend(value) == "jax":
+        from jax.core import Tracer
+
+        return isinstance(value, Tracer)
+    return False
+
+
 def _fermion_scalar_anchor(value, dtype):
     """Represent a plain scalar in the requested native fermion dtype."""
     if hasattr(value, "shape") and not isinstance(value, (str, bytes)):
@@ -145,14 +160,24 @@ def _fermion_diagonal_gate_param_gen(
         # the selected backend when the diagonal contains only zero entries.
         values = values + 0.0 * one
         dense = ar.do("diag", values)
-    return symm_operator_from_dense(
+    gate = symm_operator_from_dense(
         dense,
         sectors,
         symmetry=symmetry,
         charge=_zero_like_charge(next(iter(sectors))),
         fermionic=True,
         sites=sites,
+        _known_charge=True,
+        _diagonal=True,
     )
+    if sites == 2:
+        # The grouped row/column tensor interchanges the two local bra/ket
+        # legs of a sitewise diagonal operator. Two odd legs supply a minus.
+        parity = gate.symmetry.parity
+        for sector in gate.sectors:
+            if parity(sector[0]) and parity(sector[1]):
+                gate.phase_sector(sector, inplace=True)
+    return gate
 
 
 def fermion_interaction_param_gen(params, *, symmetry="U1U1", imaginary=False):
@@ -239,6 +264,7 @@ def _fermion_terms_exponential_gate(
         charge=_zero_like_charge(next(iter(sectors))),
         fermionic=True,
         sites=rank,
+        _known_charge=True,
     )
     return _gate_from_term(operator, dt, imaginary=imaginary)
 
@@ -257,13 +283,20 @@ def _fermion_terms_dense(terms, bases, *, like=None, dt=None):
         _fermion_backend_anchor(dt, like, *coefficients)
     )
     backend = ar.infer_backend(like)
-    if backend == "jax":
-        # Symmray's dense helper uses in-place indexed updates, while JAX
-        # arrays are immutable. Build the same raw tensor with ``.at`` so
-        # parameter gradients remain traceable.
+    if backend == "jax" or (
+        backend == "torch" and _fermion_live_value(coefficients)
+    ):
+        # Resolve the fermionic signs with unit coefficients. Symmray's
+        # element builder branches on zero coefficients, so multiply by the
+        # live scalars only after the static index structure is known.
         raw = ar.do("zeros", tuple(len(basis) for basis in bases) * 2, like=like)
-        for index, value in flo.build_local_fermionic_elements(terms, bases).items():
-            raw = raw.at[index].add(value)
+        for coefficient, operators in terms:
+            entries = flo.build_local_fermionic_elements(((1., operators),), bases)
+            for index, sign in entries.items():
+                if backend == "jax":
+                    raw = raw.at[index].add(coefficient * sign)
+                else:
+                    raw[index] = raw[index] + coefficient * sign
     else:
         raw = flo.build_local_fermionic_dense(terms, bases, like=like)
     return raw
@@ -561,6 +594,8 @@ class Fermion:
         target_particles = sum(
             n_up + n_down for n_up, n_down in spin_occupations.values()
         )
+        charges = {site: self.local_fock_state(occupation, site=site)[0]
+                   for site, occupation in occupations.items()}
         return FermionLatticeSetup(
             Lx=Lx,
             Ly=Ly,
@@ -570,9 +605,9 @@ class Fermion:
             edges=edges,
             occupations=occupations,
             spin_occupations=spin_occupations,
-            target_charge=self.total_charge(occupations.values()),
+            target_charge=self.total_charge(charges.values()),
             target_particles=target_particles,
-            site_charge=site_charge_from_occupations(occupations),
+            site_charge=site_charge_from_occupations(charges),
         )
 
     def half_filled_occupations(self, L):
@@ -592,6 +627,8 @@ class Fermion:
         The physical basis is ``|0>, |up>, |down>, |up down>`` for spinful
         fermions (and ``|0>, |1>`` for spinless fermions).  A spin-resolved
         ``(n_up, n_down)`` occupation always chooses that basis state exactly.
+        For ``U1U1`` and ``Z2Z2``, native Symmray charge tuples store the down
+        component first, so ``|up>`` maps to native charge ``(0, 1)``.
         For spinful ``U1`` and ``Z2`` models, a scalar charge label ``1`` does
         not resolve the two one-particle states; it therefore denotes the
         deterministic checkerboard representative: ``|up>`` at even sites and
@@ -628,21 +665,16 @@ class Fermion:
                 else:
                     n_up, n_down = 1, 0
 
-            charge = (
-                n_up + n_down
-                if self.symmetry in {"U1", "Z2"}
-                else (n_up, n_down)
-            )
-            charge = _normalize_group_charge(charge, self.symmetry)
             if self.symmetry in {"U1", "Z2"}:
                 fock_charges = (0, 1, 1, 2)
             else:
-                fock_charges = ((0, 0), (1, 0), (0, 1), (1, 1))
+                fock_charges = ((0, 0), (0, 1), (1, 0), (1, 1))
             fock_charges = tuple(
                 _normalize_group_charge(candidate, self.symmetry)
                 for candidate in fock_charges
             )
             fock_index = n_up + 2 * n_down
+            charge = fock_charges[fock_index]
             return charge, sum(
                 candidate == charge for candidate in fock_charges[:fock_index]
             )
@@ -654,9 +686,23 @@ class Fermion:
             raise ValueError("a spinless local occupation must be 0 or 1.")
         return _normalize_group_charge(number, self.symmetry), 0
 
-    def total_charge(self, occupations):
-        """Return the charge sum for an occupation/charge sequence."""
+    def _local_fock_state_from_charge(self, charge, *, site):
+        if self.spinful and self.symmetry in {"U1U1", "Z2Z2"} and isinstance(
+            charge, (tuple, list, np.ndarray)
+        ):
+            charge = tuple(reversed(charge))
+        return self.local_fock_state(charge, site=site)
+
+    def total_charge(self, occupations, *, spin_occupations=False):
+        """Sum native charges, or convert physical Fock occupations first.
+
+        Pass ``spin_occupations=True`` for physical ``(n_up, n_down)`` pairs.
+        By default tuple inputs are native Symmray charges ``(n_down, n_up)``.
+        """
         occupations = tuple(occupations)
+        if spin_occupations:
+            occupations = tuple(self.local_fock_state(value, site=site)[0]
+                                for site, value in enumerate(occupations))
         if not occupations:
             return self.zero_charge
         if self.symmetry in {"U1", "Z2"}:
@@ -669,8 +715,10 @@ class Fermion:
         return _normalize_group_charge(total, self.symmetry)
 
     def half_filled_site_charge(self, L):
-        """Return the site-charge callable for ``half_filled_occupations(L)``."""
-        return site_charge_from_occupations(self.half_filled_occupations(L))
+        """Return native site charges for ``half_filled_occupations(L)``."""
+        charges = tuple(self.local_fock_state(value, site=site)[0] for site, value in
+                        enumerate(self.half_filled_occupations(L)))
+        return site_charge_from_occupations(charges)
 
     def _local_ops(self):
         if not self._dense_ops:
@@ -1614,18 +1662,23 @@ class Fermion:
                     fermionic=True,
                     sites=1,
                 )
-            self._observable_cache[name] = _apply_to_array_blocks(operator, self.to_backend)
+            operator = _apply_to_array_blocks(operator, self.to_backend)
+            if not _fermion_live_value(getattr(operator, "blocks", ())):
+                self._observable_cache[name] = operator
+            return operator
         return self._observable_cache[name]
 
     def _cached_gate(self, key, build):
         # A cached Symmray object may retain an autodiff graph. Do not reuse
         # such a gate across optimizer evaluations or repeated backward calls.
-        dynamic = any(getattr(value, "requires_grad", False) for value in key)
-        if dynamic:
+        if _fermion_live_value(key):
             return build()
         key = tuple(repr(value) for value in key)
         if key not in self._gate_cache:
-            self._gate_cache[key] = build()
+            gate = build()
+            if not _fermion_live_value(getattr(gate, "blocks", ())):
+                self._gate_cache[key] = gate
+            return gate
         return self._gate_cache[key]
 
     def operator_gate(self, operator, theta, *, imaginary=False):
@@ -2353,8 +2406,13 @@ class Fermion:
         field_z=0.0,
         pairing=0.0,
         pairing_phase=0.0,
+        include_hamiltonian=True,
     ):
-        """Return an edge-coloured second-order stream with explicit couplings."""
+        """Return an edge-coloured second-order stream with explicit couplings.
+
+        Set ``include_hamiltonian=False`` to build only the replay gates,
+        including when the model couplings are live JAX parameters.
+        """
         if t is None:
             raise TypeError("strang_gate_stream requires explicit t=... .")
         if self.spinful and U is None:
@@ -2557,7 +2615,7 @@ class Fermion:
                 field_z=field_z,
                 pairing=pairing,
                 pairing_phase=pairing_phase,
-            ),
+            ) if include_hamiltonian else None,
             dt=dt,
             imaginary=imaginary,
             order=2,

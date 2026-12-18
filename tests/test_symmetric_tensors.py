@@ -372,10 +372,10 @@ def test_ps_to_mps_accepts_fermion_and_builds_native_charge_sector():
         for site in range(4)
     )
     assert [mps[site].data.charge for site in range(4)] == [
-        (1, 0),
         (0, 1),
         (1, 0),
         (0, 1),
+        (1, 0),
     ]
     with pytest.raises(TypeError, match="unexpected keyword argument 'chi'"):
         pepsy.ps_to_mps(4, fermion=fermion, chi=2)
@@ -449,7 +449,7 @@ def test_ps_to_peps_accepts_fermion_coordinate_occupations():
     assert [
         peps[x, y].data.charge
         for x, y in ((0, 0), (0, 1), (1, 0))
-    ] == [(1, 0), (0, 1), (0, 1)]
+    ] == [(0, 1), (1, 0), (1, 0)]
     with pytest.raises(TypeError, match="unexpected keyword argument 'chi'"):
         pepsy.ps_to_peps((2, 3), fermion=fermion, chi=2)
 
@@ -581,7 +581,7 @@ def test_lattice_half_filling_prepares_explicit_peps_metadata(
     assert setup.target_charge == expected_charge
     assert setup.target_particles == 6
     assert setup.occupations[(0, 0)] == expected_occupation
-    assert setup.site_charge((0, 0)) == expected_occupation
+    assert setup.site_charge((0, 0)) == ((0, 1) if symmetry == "U1U1" else expected_occupation)
     assert setup.spin_occupations[(0, 0)] == (1, 0)
     assert setup.spin_occupations[(0, 1)] == (0, 1)
 
@@ -888,7 +888,7 @@ def test_z2z2_lattice_half_filling_keeps_flavor_occupations():
         for occupation in setup.occupations.values()
     )
     assert setup.target_charge == (0, 0)
-    assert setup.site_charge((0, 0)) == (1, 0)
+    assert setup.site_charge((0, 0)) == (0, 1)
 
 
 def test_unified_spinful_fermion_hamiltonian_keeps_explicit_mu_parameter():
@@ -1893,7 +1893,11 @@ def test_native_hopping_gate_has_correct_long_range_parity_sign(
         normalize_final=False,
     )
     amplitudes = _native_mps_dense_amplitudes(out)
-    ratio = amplitudes[tuple(moved)] / amplitudes[tuple(initial)]
+    initial_charges = tuple(fermion.local_fock_state(value, site=site)[0]
+                            for site, value in enumerate(initial))
+    moved_charges = tuple(fermion.local_fock_state(value, site=site)[0]
+                          for site, value in enumerate(moved))
+    ratio = amplitudes[moved_charges] / amplitudes[initial_charges]
     intermediate_parity = sum(
         sum(charge) if isinstance(charge, tuple) else charge
         for charge in initial[1:-1]

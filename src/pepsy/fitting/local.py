@@ -21,6 +21,7 @@ import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
+from .._internal.quimb import native_jax_split_options
 from ..tensors.observables import tn_fidelity
 
 logger = logging.getLogger(__name__)
@@ -2843,6 +2844,7 @@ class FIT:  # pylint: disable=too-many-instance-attributes
                 rtags=right_tensor.tags,
                 get="tensors",
                 info=split_info,
+                **native_jax_split_options(theta.data, cutoff),
             )
             self._observe_split_error(bond, split_info, max_bond)
             split_finished = (
@@ -3087,6 +3089,7 @@ class FIT:  # pylint: disable=too-many-instance-attributes
                 if collect_split_diagnostics or self._adaptive_bond_growth
                 else None
             )
+            native_split = native_jax_split_options(theta.data, cutoff)
             if direction == "R":
                 new_left, middle_right = theta.split(
                     left_inds=left_inds,
@@ -3101,6 +3104,7 @@ class FIT:  # pylint: disable=too-many-instance-attributes
                     rtags=middle_tensor.tags | right_tensor.tags,
                     get="tensors",
                     info=split_info_left,
+                    **native_split,
                 )
                 self._observe_split_error(left_bond, split_info_left, max_bond)
                 middle_left_inds = tuple(
@@ -3121,6 +3125,7 @@ class FIT:  # pylint: disable=too-many-instance-attributes
                     rtags=right_tensor.tags,
                     get="tensors",
                     info=split_info_right,
+                    **native_split,
                 )
                 self._observe_split_error(right_bond, split_info_right, max_bond)
             else:
@@ -3137,6 +3142,7 @@ class FIT:  # pylint: disable=too-many-instance-attributes
                     rtags=right_tensor.tags,
                     get="tensors",
                     info=split_info_right,
+                    **native_split,
                 )
                 self._observe_split_error(right_bond, split_info_right, max_bond)
                 middle_right_inds = tuple(
@@ -3157,6 +3163,7 @@ class FIT:  # pylint: disable=too-many-instance-attributes
                     rtags=middle_tensor.tags,
                     get="tensors",
                     info=split_info_left,
+                    **native_split,
                 )
                 self._observe_split_error(left_bond, split_info_left, max_bond)
             split_finished = (

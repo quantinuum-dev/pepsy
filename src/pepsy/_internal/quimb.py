@@ -23,6 +23,24 @@ import quimb.tensor as qtn
 _QUIMB_SEED_LOCK = threading.RLock()
 
 
+@lru_cache
+def _supports_static_sector_budgets(array_type):
+    svd = getattr(array_type, "svd_truncated", None)
+    return svd is not None and "max_bond_mode" in inspect.signature(svd).parameters
+
+
+def native_jax_split_options(data, cutoff):
+    """Use shape-based sector budgets for zero-cutoff native JAX splits."""
+    if (
+        cutoff == 0.0
+        and getattr(data, "backend", None) == "jax"
+        and hasattr(data, "blocks")
+        and _supports_static_sector_budgets(type(data))
+    ):
+        return {"max_bond_mode": "eager"}
+    return {}
+
+
 @lru_cache(maxsize=2)
 def _numpy_eig_split_supported(dtype):
     """Probe the public split API for the old single-precision Numba bug."""

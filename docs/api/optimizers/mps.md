@@ -894,6 +894,28 @@ are `1,1,1,1,1,1,1,1`, `2,2,1,1,1,1,1,1`, and `3,3,2,1,1,1,1,1`.
 on one-site `dmrg`. Tolerance comparisons reset whenever the block size changes.
 Three-site updates shorten to two-site updates for an adjacent two-site window.
 
+### Native fermionic replay derivatives
+
+Native Torch `dmrg2` unrolls its FIT sweeps through the gate stream and
+keeps the autograd connections when copying its guesses and rollback states.
+For complex circuits, use the stabilized `TorchLinalgConfig` during the
+forward and backward calls. The differentiation follows the rank allocations
+selected during the forward sweep.
+
+Native Symmray `direct` and `dmrg2` with JAX support `jit` at
+`cutoff=0` and `target_cutoff=0` on Symmray versions with shape-based block
+SVD budgets. These splits allocate the total `chi` across charge sectors
+using their block dimensions. With a binding `chi`, this can retain a
+different set of singular directions from global spectral truncation.
+Native JAX `dmrg2` uses a direct guess by default at zero cutoff.
+An automatic fit tolerance runs the fixed `n_iter` schedule.
+
+To differentiate a replay, construct its optimizer inside the transformed
+callback and return a JAX scalar, such as the real part of `measure_obs`.
+Use `include_hamiltonian=False` on `Fermion.strang_gate_stream` when
+constructing gates with live model couplings in that callback. Native
+`exact-batch` uses graded exact replay and supports the same gate parameters.
+
 ### Implicit Torch FIT derivatives
 
 For Torch-backed dense MPS replay, set `fit_differentiation="implicit"` on

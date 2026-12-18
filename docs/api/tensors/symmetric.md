@@ -29,7 +29,7 @@ Physical sectors are charge maps: ``{charge: sector_size}``. For example,
 ``{0: 1, 1: 1}`` is a two-state U(1) or Z2 local space, while
 ``{0: 1, 1: 2, 2: 1}`` is the spinful Fermi-Hubbard local space with total
 particle-number U(1). For spin-resolved particle-number sectors use
-``model="fermi_hubbard_u1u1"``, whose local charges are ``(n_up, n_down)``.
+``model="fermi_hubbard_u1u1"``, whose native Symmray charges are ``(n_down, n_up)``.
 
 ```python
 import pepsy as py
@@ -49,7 +49,7 @@ psi = py.SymMPS.random(
 
 The local ``site_charge`` pattern fixes the global sector represented by the
 state. For U(1), ``psi.overall_charge()`` is the sum of local charges. For
-``U1U1``, it is a pair such as ``(N_up, N_down)``. For Z2,
+``U1U1``, it is a native Symmray pair ``(N_down, N_up)``. For Z2,
 ``psi.overall_parity()`` is the charge sum modulo two.
 
 ```python
@@ -113,6 +113,13 @@ psi = py.hrs_to_mps(
     seed=7,
 )
 ```
+
+Explicit spinful ``occupations`` use physical ``(n_up, n_down)`` order.
+Advanced ``site_charge`` overrides use native Symmray ``(n_down, n_up)``
+order for ``U1U1`` and ``Z2Z2``. ``fermion.local_fock_state((1, 0))`` returns
+the native charge and sector coordinate for a physical up particle. Pass
+``spin_occupations=True`` to ``fermion.total_charge`` to sum physical occupation
+pairs. By default it sums native charge labels.
 
 The random-unitary growth fills only symmetry-compatible sectors and keeps the
 same global charge. The historical alias ``hrps_to_mps`` points to the same
@@ -422,6 +429,11 @@ gates = fermions.strang_gate_stream(
 )
 ```
 
+For differentiable replay with live model couplings, pass
+`include_hamiltonian=False` to `strang_gate_stream`. This builds the gate
+payloads without constructing a separate Hamiltonian bundle.
+[Native replay derivatives](../optimizers/mps.md#native-fermionic-replay-derivatives)
+
 ``py.SymmFermions`` is the companion namespace for future symmetric-fermion
 helpers. ``py.SymmFermions.spinful(...)`` returns the same ``SpinfulFermion``
 object when a workflow prefers a model-family entry point.
@@ -468,8 +480,10 @@ bonds. An OBC MPS or PEPS can still represent a PBC Hamiltonian by using
 ``cyclic=True`` for the physical edge list and ``cyclic=False`` for the state;
 nonlocal wrap-around gates are then routed through the open state network.
 
-For ``U1U1``, ``setup.occupations`` contains ``(n_up, n_down)`` pairs. For
-spinful ``U1`` and ``Z2``, it contains scalar total occupations while
+For ``U1U1`` and ``Z2Z2``, ``setup.occupations`` contains physical
+``(n_up, n_down)`` pairs. ``setup.site_charge`` and ``setup.target_charge``
+use the native ``(n_down, n_up)`` order. For spinful ``U1`` and ``Z2``,
+``setup.occupations`` contains scalar total occupations while
 ``setup.spin_occupations`` retains the up/down checkerboard pattern for
 initial walker configurations.
 
@@ -601,7 +615,7 @@ still raises ``NotImplementedError``; use ``model="fermi_hubbard_u1u1"`` when
 an MPO is required for spinful Fermi-Hubbard.
 
 For spinful ``U1U1`` Fermi-Hubbard, the local physical space has four spinful
-Hubbard states with charges ``(n_up, n_down)``. Onsite terms use
+Hubbard states with native Symmray charges ``(n_down, n_up)``. Onsite terms use
 ``U * n_up * n_down - mu_up * n_up - mu_down * n_down``. ``mu`` may be a scalar
 or ``(mu_up, mu_down)``. Hopping terms use
 ``-t_sigma c^dagger_i_sigma c_j_sigma`` plus the reverse direction, and ``t``

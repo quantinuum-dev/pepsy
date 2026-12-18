@@ -386,7 +386,7 @@ def ps_to_peps(
 
     If only ``Lx`` is supplied, a square ``Lx x Lx`` lattice is built. For a
     Fermion-aware state, ``occupations`` can be a mapping keyed by PEPS
-    coordinates or a row-major sequence of ``Lx * Ly`` local charge labels.
+    coordinates or a row-major sequence of ``Lx * Ly`` local Fock occupations.
     The returned object is the underlying quimb PEPS, matching
     :func:`ps_to_mps`; its physical tensors are native Symmray arrays.
 
@@ -407,11 +407,11 @@ def ps_to_peps(
         If supplied, construct a native fermionic Symmray PEPS using the
         model's physical sectors and symmetry.
     occupations : mapping or sequence, optional
-        Local charge labels selecting the product-state sector. Mappings use
+        Local Fock occupations selecting the product-state sector. Mappings use
         ``(x, y)`` keys; sequences are interpreted in row-major coordinate
         order. If omitted, the Fermion half-filled pattern is used.
     site_charge : callable or mapping, optional
-        Advanced override for the per-site charge pattern. By default this is
+        Advanced override in native Symmray charge order. By default this is
         derived from ``occupations``.
     seed : int, optional
         Random seed for the Fermion-aware and ordinary constructors.
@@ -439,10 +439,7 @@ def ps_to_peps(
         raise ValueError("PEPS dimensions must be positive integers.")
 
     if fermion is not None:
-        from .symmetric import (  # pylint: disable=import-outside-toplevel
-            Fermion,
-            site_charge_from_occupations,
-        )
+        from .symmetric import Fermion  # pylint: disable=import-outside-toplevel
         from .symmetric_states import SymPEPS
 
         if not isinstance(fermion, Fermion):
@@ -466,7 +463,7 @@ def ps_to_peps(
                 )
             occupations = dict(zip(coordinates, occupations))
         if site_charge is None:
-            site_charge = site_charge_from_occupations(occupations)
+            site_charge = _fermionic_site_charge_from_fock(fermion, occupations)
 
         state = SymPEPS.random(
             Lx,
@@ -589,6 +586,14 @@ def _fermionic_site_charge_values(site_charge, n):
         ) from exc
 
 
+def _fermionic_site_charge_from_fock(fermion, occupations):
+    from .symmetric import site_charge_from_occupations
+
+    entries = occupations.items() if isinstance(occupations, Mapping) else enumerate(occupations)
+    return site_charge_from_occupations({site: fermion.local_fock_state(value, site=site)[0]
+                                         for site, value in entries})
+
+
 def _fermionic_product_fock_specs(fermion, n, occupations, site_charge):
     """Resolve charge labels to definite local Fermion Fock basis states."""
     requested_charges = (
@@ -596,24 +601,22 @@ def _fermionic_product_fock_specs(fermion, n, occupations, site_charge):
         if site_charge is None
         else _fermionic_site_charge_values(site_charge, n)
     )
-    if occupations is None:
-        if requested_charges is None:
-            occupations = tuple(fermion.half_filled_occupations(n))
-        else:
-            occupations = tuple(requested_charges[site] for site in range(n))
+    if requested_charges is not None:
+        requested_specs = {site: fermion._local_fock_state_from_charge(charge, site=site)
+                           for site, charge in requested_charges.items()}
     else:
-        occupations = tuple(occupations)
+        requested_specs = None
+    if occupations is None and requested_specs is not None:
+        specs = requested_specs
+    else:
+        occupations = tuple(fermion.half_filled_occupations(n) if occupations is None else occupations)
         if len(occupations) != n:
             raise ValueError("occupations must contain exactly one label per site.")
-
-    specs = {
-        site: fermion.local_fock_state(occupation, site=site)
-        for site, occupation in enumerate(occupations)
-    }
-    if requested_charges is not None:
-        for site, requested in requested_charges.items():
-            requested_charge, _ = fermion.local_fock_state(requested, site=site)
-            if requested_charge != specs[site][0]:
+        specs = {site: fermion.local_fock_state(occupation, site=site)
+                 for site, occupation in enumerate(occupations)}
+    if requested_specs is not None:
+        for site, (charge, _) in requested_specs.items():
+            if charge != specs[site][0]:
                 raise ValueError(
                     f"site_charge at site {site} is incompatible with its "
                     "requested Fock occupation."
@@ -787,8 +790,9 @@ def ps_to_mps(
         ``fermion.half_filled_occupations(L)`` is used. A scalar spinful
         charge-one value selects the deterministic checkerboard spin pattern.
     site_charge : callable or mapping, optional
-        Advanced override for the per-site charge pattern. By default this is
-        derived from ``occupations``.
+        Advanced override in native Symmray charge order. For spin-resolved
+        symmetries that order is ``(n_down, n_up)``. The default is derived
+        from the physical ``occupations``.
     seed : int, optional
         Seed for the Fermion-aware construction. Ordinary product states are
         deterministic and do not seed or consume a random generator.
@@ -1175,7 +1179,6 @@ def hrs_to_ttn(
         from .symmetric import (  # pylint: disable=import-outside-toplevel
             Fermion,
             _apply_to_tensor_network_arrays,
-            site_charge_from_occupations,
         )
 
         if not isinstance(fermion, Fermion):
@@ -1196,7 +1199,7 @@ def hrs_to_ttn(
         if len(occupations) != n:
             raise ValueError("occupations must contain exactly n charge labels.")
         if site_charge is None:
-            site_charge = site_charge_from_occupations(occupations)
+            site_charge = _fermionic_site_charge_from_fock(fermion, occupations)
         if callable(site_charge):
             leaf_charges = {q: site_charge(q) for q in range(n)}
         else:
@@ -1586,10 +1589,7 @@ def hrs_to_peps(
         raise TypeError("normalize must be a bool.")
 
     if fermion is not None:
-        from .symmetric import (  # pylint: disable=import-outside-toplevel
-            Fermion,
-            site_charge_from_occupations,
-        )
+        from .symmetric import Fermion  # pylint: disable=import-outside-toplevel
         from .symmetric_states import SymPEPS
 
         if not isinstance(fermion, Fermion):
@@ -1626,7 +1626,7 @@ def hrs_to_peps(
                 )
             occupations = dict(zip(coordinates, occupations))
         if site_charge is None:
-            site_charge = site_charge_from_occupations(occupations)
+            site_charge = _fermionic_site_charge_from_fock(fermion, occupations)
 
         state = SymPEPS.random(
             Lx,
@@ -1802,10 +1802,7 @@ def hrs_to_mps(
         raise ValueError("method='direct' requires fermion=... .")
 
     if fermion is not None:
-        from .symmetric import (  # pylint: disable=import-outside-toplevel
-            Fermion,
-            site_charge_from_occupations,
-        )
+        from .symmetric import Fermion  # pylint: disable=import-outside-toplevel
         from .symmetric_states import SymMPS
 
         if not isinstance(fermion, Fermion):
@@ -1829,7 +1826,7 @@ def hrs_to_mps(
         if len(occupations) != int(L):
             raise ValueError("occupations must contain exactly L charge labels.")
         if site_charge is None:
-            site_charge = site_charge_from_occupations(occupations)
+            site_charge = _fermionic_site_charge_from_fock(fermion, occupations)
 
         chi = int(chi)
         if chi < 1:

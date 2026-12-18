@@ -10,6 +10,7 @@ import autoray as ar
 import numpy as np
 
 from ..backends import get_torch_linalg_config, to_float
+from ..backends.convert import _check_backend_condition
 from .contractions import build_optimizer, tn_norm
 
 __all__ = ["measure_obs", "mps_entanglement_entropy", "tn_fidelity"]
@@ -425,8 +426,9 @@ def measure_obs(
         return numer
 
     norm_ = tn_norm(tn, contraction_opt=contraction_opt)
-    if norm_ == 0.0:
-        raise ValueError("Cannot compute normalized observable for a zero-norm state.")
+    _check_backend_condition(
+        norm_ != 0.0, "Cannot compute normalized observable for a zero-norm state."
+    )
     return numer / norm_
 
 

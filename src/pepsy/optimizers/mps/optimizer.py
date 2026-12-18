@@ -106,7 +106,7 @@ from .._stream_events import (  # noqa: F401
     normalize_submpo_where,
     submpo_event_parts,
 )
-from ..._internal.quimb import quimb_compression_options
+from ..._internal.quimb import native_jax_split_options, quimb_compression_options
 from ...backends import (
     backend_infer,
     backend_signatures_compatible,
@@ -117,7 +117,7 @@ from ...backends.convert import _high_precision_matmul
 from ...fitting.local import FIT
 from ..._internal.cutoff import dtype_auto_cutoff, resolve_fit_rtol
 from ..._internal.random import fit_random_array
-from .native_src import native_src_guess
+from .native_src import copy_native_fit_state, native_src_guess
 from ..._internal.quimb import (
     quimb_1d_compression_function,
     quimb_1d_compression_method_available as _quimb_compression_method_available,  # noqa: F401
@@ -1531,14 +1531,17 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         seed=None,
     ):
         """Apply a Symmray two-site gate through quimb's block-aware swaps."""
-        cutoff, cutoff_mode = self._symmray_structural_zero_cutoff(
-            p,
-            cutoff,
-            cutoff_mode,
-        )
+        split_options = native_jax_split_options(p[where[0]].data, cutoff)
+        if not split_options:
+            cutoff, cutoff_mode = self._symmray_structural_zero_cutoff(
+                p,
+                cutoff,
+                cutoff_mode,
+            )
         compress_opts = {
             "cutoff": cutoff,
             "cutoff_mode": cutoff_mode,
+            **split_options,
         }
         if max_bond is not None:
             compress_opts["max_bond"] = max_bond
@@ -3699,6 +3702,11 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         if mode is not None:
             self.set_mode(mode)
         cutoff = self._resolve_cutoff(cutoff)
+        native_jax_fit = self.mode == "dmrg" and bool(
+            native_jax_split_options(self.p[0].data, cutoff)
+        )
+        if native_jax_fit and fit_rtol == "auto" and mix_fit_rtol is _DEPRECATED_OPTION:
+            fit_rtol = None
         quality_check_every = self._resolve_quality_check_every(
             quality_check_every
         )
@@ -3710,7 +3718,9 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         # Named DMRG schedules resolve their block sizes below.
         if fit_block_size is None:
             fit_block_size = 1
-        if fit_init_strategy is None:
+        if native_jax_fit and fit_init_strategy in (None, "auto"):
+            fit_init_strategy = "direct"
+        elif fit_init_strategy is None:
             fit_init_strategy = (
                 "guess_direct"
                 if self.mode == "mix"
@@ -4564,9 +4574,15 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             # the contraction promotes the result while preserving charge and
             # fermionic metadata. Requiring an exact dtype here rejected
             # ordinary imaginary-time streams whose gates are real-valued.
+            source_device, source_backend = source_signature[2:]
+            target_device, target_backend = target_signature[2:]
+            same_placement = source_device == target_device or (
+                source_backend == target_backend == "jax"
+                and (source_device is None or target_device is None)
+            )
             return (
-                source_signature[0] == target_signature[0]
-                and source_signature[2:] == target_signature[2:]
+                source_backend == target_backend
+                and same_placement
                 and np.can_cast(
                     np.dtype(source_signature[1]),
                     np.dtype(target_signature[1]),
@@ -5075,6 +5091,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         """
         supported = self._fit_window_copy_policy(p)
         if not supported:
+            if self._replay_has_symmray_data(p):
+                return self._inherit_replay_array_kind(copy_native_fit_state(p), p)
             return self._inherit_replay_array_kind(p.copy(deep=True), p)
         start, stop = min(where), max(where)
         copied = p.copy()
@@ -5200,7 +5218,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         cutoff_mode,
     ):
         """Build a chi-capped native direct guess without densification."""
-        guess_mps = p.copy(deep=True)
+        guess_mps = copy_native_fit_state(p)
         guess_info = {}
         for gate, where in zip(gates, wheres):
             where = tuple(int(site) for site in where)
@@ -7283,7 +7301,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             native_fit_guess_source = (
                 fit_state_snapshot
                 if fit_state_snapshot is not None
-                else p.copy(deep=True)
+                else self._copy_fit_window_state(p, (xmin, xmax))
             )
 
         if is_submpo:
@@ -7674,7 +7692,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             native_fit_guess_source = (
                 fit_state_snapshot
                 if fit_state_snapshot is not None
-                else p.copy(deep=True)
+                else self._copy_fit_window_state(p, (xmin, xmax))
             )
         p_g = self._timed_call(
             "dmrg.target",

@@ -193,13 +193,17 @@ def _check_deferred_norm_errors(self):
     if ar.infer_backend(pending) == "jax":
         import jax
         if isinstance(pending, jax.core.Tracer):
-            def fail(_):
-                def raise_zero_norm():
+            def raise_zero_norm(invalid):
+                # vmap can evaluate callbacks from both conditional branches.
+                if invalid:
                     raise FloatingPointError(
                         "Cannot stabilize a unitary FIT state with a zero or non-finite norm."
                     )
-                jax.debug.callback(raise_zero_norm)
-            jax.lax.cond(pending, fail, lambda _: None, operand=None)
+
+            def fail(invalid):
+                jax.debug.callback(raise_zero_norm, invalid)
+
+            jax.lax.cond(pending, fail, lambda _: None, operand=pending)
             self._pending_zero_norm = None
             return
     # This is an intentional host validation boundary in Torch (and thus a
