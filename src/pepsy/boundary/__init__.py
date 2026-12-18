@@ -23,6 +23,7 @@ _SYMBOL_MODULES = {
     "BoundaryFitDiagnostic": ".sweeps",
     "CompBdy": ".sweeps",
     "PatchContract": ".patches",
+    "PatchGeometryCache": "._patch_geometry",
     "PatchContractionReport": ".patches",
     "PatchRegionCost": ".patches",
 }

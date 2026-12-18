@@ -1,6 +1,5 @@
 """Ordered patch contractions and correlated boundaries for tensor networks."""
 
-from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -15,12 +14,13 @@ import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
-from .._internal.validation import is_strict_integer, normalize_integer, normalize_integer_tuple
+from .._internal.validation import normalize_integer
 from ..backends.config import _ensure_dense_backend_dispatch
 from ..bp._compression_utils import ContractionPlanCache
 from ..bp.cluster import LoopClusterResult, ScalarClusterCache, loop_cluster_expand
 from ..bp.gauges import _validate_d1_graph
 from ..tensors._batch import MappedContractions, stack_columns
+from ._patch_geometry import _DEFAULT_PATCH_GEOMETRY_CACHE, _uses_graph_order
 
 
 _SCALAR_REGION_BOUNDARIES = {"bp", "uniform", "bp-one-step"}
@@ -88,126 +88,6 @@ def _frontier_plan(tn, patches, output_inds):
     last = max(i for i, (added, _) in enumerate(steps) if added)
     steps[last] = (steps[last][0], output_inds)
     return tuple(steps), last
-
-
-def _connected_regions(tn, max_region_size, max_regions=None):
-    size = normalize_integer(max_region_size, name="max_region_size")
-    if size < 1:
-        raise ValueError("max_region_size must be positive")
-    if max_regions is not None:
-        max_regions = normalize_integer(max_regions, name="max_regions")
-        if max_regions < 1:
-            raise ValueError("max_regions must be positive")
-    order = {tid: i for i, tid in enumerate(tn.tensor_map)}
-    current = dict.fromkeys(frozenset((tid,)) for tid in order)
-    emitted = 0
-    size = min(size, len(order))
-
-    @cache
-    def neighbors(tid):
-        # Expand incidence only as needed. A shared index on many tensors
-        # would otherwise materialize its entire clique before the cap runs.
-        return frozenset().union(*(tn.ind_map[ix] for ix in tn.tensor_map[tid].inds))
-
-    for level in range(size):
-        emitted += len(current)
-        if max_regions is not None and emitted > max_regions:
-            raise ValueError("Connected region count exceeds max_regions")
-        yield from current
-        if level + 1 == size or not current:
-            break
-        next_level = {}
-        for region in current:
-            adjacent = set().union(*(neighbors(tid) for tid in region))
-            for tid in sorted(adjacent - region, key=order.__getitem__):
-                next_level[region | {tid}] = None
-                if max_regions is not None and emitted + len(next_level) > max_regions:
-                    raise ValueError("Connected region count exceeds max_regions")
-        current = next_level
-
-
-def _lattice_coordinates(tn, coordinates):
-    if coordinates is None:
-        sites, site_tag = getattr(tn, "gen_site_coos", None), getattr(tn, "site_tag", None)
-        if not callable(sites) or not callable(site_tag):
-            raise ValueError("Supply tensor-id coordinates for a network without lattice site tags")
-        coordinates = {}
-        for coordinate in sites():
-            for tid in tn.tag_map.get(site_tag(*coordinate), ()):
-                if tid in coordinates:
-                    raise ValueError("A tensor has multiple lattice site tags; supply coordinates explicitly")
-                coordinates[tid] = coordinate
-    if not isinstance(coordinates, Mapping) or set(coordinates) != set(tn.tensor_map) or not coordinates:
-        raise ValueError("coordinates must map every tensor id of a nonempty network to a lattice site")
-    coords = {tid: normalize_integer_tuple(site, name="coordinate", allow_scalar=False)
-              for tid, site in coordinates.items()}
-    dimensions = {len(site) for site in coords.values()}
-    if len(dimensions) != 1 or 0 in dimensions:
-        raise ValueError("coordinates must have a common positive dimension")
-    return coords
-
-
-def _window_axes(value, ndim, name):
-    sizes = ((int(value),) * ndim if is_strict_integer(value)
-             else normalize_integer_tuple(value, name=name, allow_scalar=False))
-    if len(sizes) != ndim or any(size < 1 for size in sizes):
-        raise ValueError(f"{name} must supply a positive size for each of the {ndim} axes")
-    return sizes
-
-
-def _sliding_patches(coords, window_shape, stride):
-    starts = []
-    for positions, width, step in zip(zip(*coords.values(), strict=True), window_shape, stride, strict=True):
-        lo, end = min(positions), max(positions) - width + 1
-        if end < lo:
-            raise ValueError("window_shape must fit within the lattice extent")
-        origins = list(range(lo, end + 1, step))
-        if origins[-1] != end:
-            origins.append(end)
-        starts.append(origins)
-
-    windows = defaultdict(set)
-    for tid, site in coords.items():
-        covering = [origins[bisect_right(origins, position - width):bisect_right(origins, position)]
-                    for origins, position, width in zip(starts, site, window_shape, strict=True)]
-        if any(not axis for axis in covering):
-            raise ValueError("Sliding windows leave tensors uncovered; reduce stride or increase window_shape")
-        for origin in product(*covering):
-            windows[origin].add(tid)
-    return tuple(dict.fromkeys(frozenset(windows[origin]) for origin in sorted(windows)))
-
-
-def _graph_sweep_order(tn):
-    """Greedily grow a connected prefix with a small weighted cut."""
-    positions = {tid: i for i, tid in enumerate(tn.tensor_map)}
-    incidents = {ix: tids for ix, tids in tn.ind_map.items() if len(tids) > 1}
-    remaining = {ix: len(tids) for ix, tids in incidents.items()}
-    weights = {ix: log2(max(1, tn.ind_size(ix))) for ix in incidents}
-    bonds = {tid: tuple(ix for ix in dict.fromkeys(t.inds) if ix in incidents)
-             for tid, t in tn.tensor_map.items()}
-    pending = set(positions)
-    frontier = set()
-
-    def priority(tid):
-        # A new cut increases the boundary volume, and the last incident
-        # tensor closes it. Hyperedges stay open until all sites are seen.
-        change = sum(-weights[ix] if remaining[ix] == 1 else weights[ix]
-                     for ix in bonds[tid] if remaining[ix] == 1 or ix not in frontier)
-        return change, positions[tid]
-
-    order = []
-    while pending:
-        adjacent = set().union(*(incidents[ix] for ix in frontier)) & pending
-        tid = min(adjacent or pending, key=priority)
-        pending.remove(tid)
-        order.append(tid)
-        for ix in bonds[tid]:
-            remaining[ix] -= 1
-            if remaining[ix]:
-                frontier.add(ix)
-            else:
-                frontier.remove(ix)
-    return tuple(order)
 
 
 def _entropy(values, first_axis):
@@ -485,22 +365,26 @@ class PatchContract:
 
     @classmethod
     def from_connected_regions(cls, tn, max_region_size, *, max_regions=None,
-                               boundary="bp", **kwargs):
+                               geometry_cache=None, boundary="bp", **kwargs):
         """Build a patch cover over every connected support of sizes 1 to L.
 
         ``max_region_size=L`` counts tensor sites. Two sites are adjacent when
         they share a TN index, regardless of their lattice coordinates.
         The default boundary selects scalar BP for :meth:`contract`. Rebuild
-        the plan if the tensor IDs or shared-index incidence change.
+        the plan if the tensor IDs or shared-index incidence change. The
+        default bounded cache reuses discovery across plan builds. Pass a
+        :class:`PatchGeometryCache` to control its lifetime and size.
         """
-        plan = cls(_connected_regions(tn, max_region_size, max_regions), boundary=boundary, **kwargs)
+        geometry = _DEFAULT_PATCH_GEOMETRY_CACHE if geometry_cache is None else geometry_cache
+        patches = geometry.connected_regions(tn, max_region_size, max_regions=max_regions)
+        plan = cls(patches, boundary=boundary, **kwargs)
         plan._connected_incidence = plan._shared_index_incidence(tn)
         return plan
 
     @classmethod
     def from_sliding_windows(cls, tn, window_shape, *, stride=1, coordinates=None,
                              tensor_order=None, cover_region_size=None, max_regions=None,
-                             boundary="bp", **kwargs):
+                             geometry_cache=None, boundary="bp", **kwargs):
         """Build an ordered patch cover from translated open-boundary windows.
 
         ``window_shape`` is the width in lattice sites along each axis and
@@ -518,38 +402,17 @@ class PatchContract:
 
         For a network without lattice coordinates, a scalar window size counts
         tensors along a graph-based sweep order. Pass ``tensor_order`` to use a
-        specific permutation of the tensor IDs, including on a lattice.
+        specific permutation of the tensor IDs, including on a lattice. The
+        default bounded cache reuses orders, windows and coverage checks. Pass
+        a :class:`PatchGeometryCache` to control its lifetime and size.
         """
-        if max_regions is not None and cover_region_size is None:
-            raise ValueError("max_regions bounds the cover_region_size check; supply cover_region_size")
-        graph_order = tensor_order is not None or (
-            coordinates is None and not all(callable(getattr(tn, attr, None))
-                                            for attr in ("gen_site_coos", "site_tag"))
+        geometry = _DEFAULT_PATCH_GEOMETRY_CACHE if geometry_cache is None else geometry_cache
+        patches = geometry.sliding_windows(
+            tn, window_shape, stride=stride, coordinates=coordinates, tensor_order=tensor_order,
+            cover_region_size=cover_region_size, max_regions=max_regions,
         )
-        if graph_order:
-            if coordinates is not None:
-                raise ValueError("Supply either coordinates or tensor_order")
-            order = _graph_sweep_order(tn) if tensor_order is None else tuple(tensor_order)
-            if not order or len(order) != len(tn.tensor_map) or set(order) != tn.tensor_map.keys():
-                raise ValueError("tensor_order must be a permutation of the tensor IDs")
-            coords = {tid: (pos,) for pos, tid in enumerate(order)}
-        else:
-            coords = _lattice_coordinates(tn, coordinates)
-        ndim = len(next(iter(coords.values())))
-        shape = _window_axes(window_shape, ndim, "window_shape")
-        stride = _window_axes(stride, ndim, "stride")
-        patches = _sliding_patches(coords, shape, stride)
-        if cover_region_size is not None:
-            by_tensor = defaultdict(set)
-            for i, patch in enumerate(patches):
-                for tid in patch:
-                    by_tensor[tid].add(i)
-            for region in _connected_regions(tn, cover_region_size, max_regions):
-                if not set.intersection(*(by_tensor[tid] for tid in region)):
-                    raise ValueError("Sliding windows leave a connected region uncovered; "
-                                     "reduce stride or increase window_shape")
         plan = cls(patches, boundary=boundary, **kwargs)
-        if graph_order:
+        if _uses_graph_order(tn, coordinates, tensor_order) or cover_region_size is not None:
             plan._connected_incidence = plan._shared_index_incidence(tn)
         return plan
 

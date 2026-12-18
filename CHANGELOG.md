@@ -34,7 +34,9 @@ patch versions remain compatible.
   score covers together and group lanes by their chosen cover. CMI preserves
   shared hyperedges across cuts, isolates local support auxiliaries and checks
   support values by default. Batch exponents follow individual contraction
-  dtype promotion on the input device.
+  dtype promotion on the input device. Both patch factories share bounded
+  geometry caching with positional remapping across equivalent networks and
+  incremental connected-region discovery across cutoffs.
 
 - **Native fermionic PEPS and D2BP:** prepare definite Fock product states
   and preserve graded density-gate phases. Plain and relay D2BP handle

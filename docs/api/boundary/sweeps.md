@@ -244,6 +244,34 @@ discovery emits singletons first. For CMI, graph windows or an explicit patch
 order give control over the cuts. Increasing `L` on the connected-region
 factory adds supports for the BP cover and leaves the sweep order unchanged.
 
+### Reusing patch geometry across plans
+
+Both factories share a bounded in-memory geometry cache by default. Connected
+supports are cached by size, so a larger `L` can extend an earlier enumeration.
+Sliding windows reuse the graph order, translated supports, and successful
+coverage checks. `max_regions` applies to cached requests as well as fresh
+discovery.
+
+Give the factories a `PatchGeometryCache` when you want to inspect the cache,
+adjust its capacity, or release it independently.
+
+```python
+from pepsy.boundary import PatchContract, PatchGeometryCache
+
+geometry = PatchGeometryCache(max_entries=16, max_cached_memberships=300_000)
+regions = PatchContract.from_connected_regions(tn, 4, geometry_cache=geometry)
+windows = PatchContract.from_sliding_windows(tn, 4, geometry_cache=geometry)
+print(geometry.cache_info())
+```
+
+Cache entries refer to tensor positions. Equivalent graphs in the same tensor
+order reuse connected supports across bond renaming and tensor-ID changes.
+Automatic graph orders additionally depend on shared bond dimensions. Lattice
+windows are keyed by coordinates, window shape, and stride. Each factory maps
+the geometry back to the input's tensor IDs. Retain a finished plan to reuse
+its contraction paths and BP region weights when values change. Numerical
+contractions are evaluated with the current tensors.
+
 ### Contraction cost reports
 
 ```python

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import quimb.tensor as qtn
 
-from pepsy.boundary import PatchContract
+from pepsy.boundary import PatchContract, PatchGeometryCache
 from pepsy.bp import ScalarClusterCache, loop_cluster_expand, one_norm_bp
 from pepsy.tensors import build_optimizer
 
@@ -662,6 +662,101 @@ def test_connected_region_plan_checks_shared_index_incidence():
     assert rebuilt.patches != plan.patches
     assert rebuilt.contract(rewired) == pytest.approx(rewired.contract(output_inds=()))
     assert PatchContract(plan.patches).contract(rewired) == pytest.approx(rebuilt.contract(rewired))
+
+
+def test_geometry_cache_extends_connected_levels_and_remaps_tensor_ids(monkeypatch):
+    from pepsy.boundary import _patch_geometry
+
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.full((2,) * len(inds), i + 1.), inds=inds)
+        for i, inds in enumerate((("h", "a"), ("h", "b"), ("h", "a"), ("b",), ()))
+    ])
+    remapped = qtn.TensorNetwork(())
+    for i, tensor in enumerate(tn.tensors):
+        tensor = tensor.reindex({ix: f"new-{ix}" for ix in tensor.inds})
+        if i == 0:
+            tensor.modify(data=tensor.data * 1.5)
+        remapped.add_tensor(tensor, tid=i + 20)
+
+    generated = []
+    original = _patch_geometry._connected_level
+
+    def record(count, neighbors, previous, remaining):
+        generated.append(1 + (len(previous[0]) if previous else 0))
+        return original(count, neighbors, previous, remaining)
+
+    monkeypatch.setattr(_patch_geometry, "_connected_level", record)
+    geometry = PatchGeometryCache()
+    short = PatchContract.from_connected_regions(tn, 2, geometry_cache=geometry)
+    long = PatchContract.from_connected_regions(tn, 4, geometry_cache=geometry, boundary="exact")
+    assert generated == [1, 2, 3, 4]
+    assert long.patches[:len(short.patches)] == short.patches
+
+    moved = PatchContract.from_connected_regions(remapped, 4, geometry_cache=geometry, boundary="exact")
+    translation = dict(zip(tn.tensor_map, remapped.tensor_map, strict=True))
+    assert moved.patches == tuple(frozenset(translation[tid] for tid in patch) for patch in long.patches)
+    assert moved.contract(remapped) == pytest.approx(remapped.contract(output_inds=()))
+    assert moved.contract(remapped) == pytest.approx(1.5 * long.contract(tn))
+    assert generated == [1, 2, 3, 4]
+    with pytest.raises(ValueError, match="max_regions"):
+        geometry.connected_regions(remapped, 4, max_regions=len(long.patches) - 1)
+    assert geometry.connected_regions(tn, 2, max_regions=len(short.patches)) == short.patches
+    assert generated == [1, 2, 3, 4]
+
+
+def test_geometry_cache_reuses_windows_and_checks_coverage_by_topology():
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.ones((2,) * len(inds)), inds=inds)
+        for inds in (("a",), ("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e",))
+    ])
+    geometry = PatchGeometryCache()
+    options = dict(geometry_cache=geometry, cover_region_size=2, max_regions=11)
+    first = PatchContract.from_sliding_windows(tn, 3, **options)
+    cold = geometry.cache_info()
+    renamed = tn.reindex({ix: f"new-{ix}" for ix in tn.ind_map})
+    assert PatchContract.from_sliding_windows(renamed, 3, **options).patches == first.patches
+    warm = geometry.cache_info()
+    assert warm["misses"] == cold["misses"]
+    assert warm["hits"] == cold["hits"] + 3
+    with pytest.raises(ValueError, match="max_regions"):
+        geometry.sliding_windows(tn, 3, cover_region_size=2, max_regions=10)
+
+    resized = tn.copy()
+    for tid in resized.ind_map["a"]:
+        tensor = resized.tensor_map[tid]
+        tensor.modify(data=np.repeat(tensor.data, 2, axis=tensor.inds.index("a")))
+    resized_windows = geometry.sliding_windows(resized, 3)
+    assert resized_windows == PatchGeometryCache(max_entries=0).sliding_windows(resized, 3)
+    assert resized_windows != first.patches
+
+    coords = {tid: (i,) for i, tid in enumerate(tn.tensor_map)}
+    lattice = PatchContract.from_sliding_windows(tn, 3, coordinates=coords, **options)
+    rewired = tn.copy()
+    for tensor in (rewired.tensors[0], rewired.tensors[-1]):
+        tensor.modify(data=tensor.data[..., None], inds=(*tensor.inds, "new-long-bond"))
+    with pytest.raises(ValueError, match="connectivity changed"):
+        lattice.contract(rewired)
+    with pytest.raises(ValueError, match="connected region uncovered"):
+        geometry.sliding_windows(rewired, 3, coordinates=coords, cover_region_size=2)
+
+
+def test_geometry_cache_bounds_retained_memberships():
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.ones((1,) * len(inds)), inds=inds)
+        for inds in (("a",), ("a", "b"), ("b", "c"), ("c",))
+    ])
+    geometry = PatchGeometryCache(max_entries=2, max_cached_memberships=20)
+    first = geometry.connected_regions(tn, 2)
+    assert len(geometry.connected_regions(tn, 4)) == 10
+    # The larger answer is usable even though it exceeds the cache budget.
+    assert geometry.cache_info()["cached_memberships"] == 16
+    assert geometry.connected_regions(tn, 2) == first
+    coords = {tid: (i,) for i, tid in enumerate(tn.tensor_map)}
+    assert len(geometry.sliding_windows(tn, 2, coordinates=coords)) == 3
+    assert geometry.cache_info()["cached_memberships"] == 10
+    assert geometry.cache_info()["entries"] == 1
+    geometry.clear()
+    assert geometry.cache_info() == {"entries": 0, "cached_memberships": 0, "hits": 0, "misses": 0}
 
 
 def test_irregular_scalar_regions_reuse_paths_and_refresh_boundary_reductions():
