@@ -31,9 +31,13 @@ from ...fitting._density_mpo import (
     _restore_mpo,
 )
 from ...fitting._density_objective import (
+    _DIAGONAL_COPY_TAG,
+    _DIAGONAL_GATE_TAGS,
+    _GATE_STRUCTURE_TAGS,
     _RDM_RESIDUAL_BLOCK_ELEMENTS,
     _ReplicaWindowGroups,
     _ReplicaWindows,
+    _closed_scalar_network,
     _contraction_layout,
     _expectations,
     _global_fidelity_kernel,
@@ -320,10 +324,33 @@ def _replay_gate_payloads(gates, source, convert):
         yield "submpo", submpo, sites
 
 
-def _layered_gate_target(source, gates, convert):
+def _two_site_diagonal_factors(gate):
+    eye = ar.do("eye", 2, dtype=ar.get_dtype_name(gate), like=gate)
+    diagonal = ar.do("diagonal", gate.reshape(4, 4)).reshape(2, 2)
+    return eye[:, :, None] * eye[:, None, :], diagonal[:, :, None] * eye[None, :, :]
+
+
+def _insert_two_site_diagonal_gate(target, factors, sites):
+    # Keep an ordinary site-tagged network for the FIT initializer and expose
+    # the exact two-spin phase table when closing a scalar contraction.
+    physical = tuple(target.site_ind(site) for site in sites)
+    left, right, bond = (qtn.rand_uuid() for _ in range(3))
+    inputs = left, right
+    copy = qtn.Tensor(factors[0],
+                      inds=(left, physical[0], bond), tags=(target.site_tag(sites[0]), _DIAGONAL_COPY_TAG))
+    phase = qtn.Tensor(factors[1],
+                       inds=(bond, right, physical[1]), tags=(target.site_tag(sites[1]), _DIAGONAL_GATE_TAGS[1, 2]))
+    target.gate_inds_with_tn_(physical, qtn.TensorNetwork((copy, phase)), inputs, physical)
+
+
+def _layered_gate_target(source, gates, convert, *, gate_factors=None):
     """Append exact gate factors with one chain-site tag per factor."""
+    from ...operators.circuit_lightcone import _is_diagonal_gate
+
     target = source.copy()
-    for payload in _replay_gate_payloads(gates, source, convert):
+    gates = tuple(gates)
+    gate_factors = {} if gate_factors is None else gate_factors
+    for (array, _), payload in zip(gates, _replay_gate_payloads(gates, source, convert), strict=True):
         if len(payload) == 3:
             _, gate, sites = payload
             target.gate_inds_with_tn_(
@@ -332,37 +359,78 @@ def _layered_gate_target(source, gates, convert):
             )
             continue
         gate, sites = payload
+        key = id(array)
+        if key not in gate_factors:
+            diagonal = _is_diagonal_gate(array)
+            factors = _two_site_diagonal_factors(gate) if diagonal and len(sites) == 2 else None
+            # Reuse fixed gate data across all cones in this batch. Each
+            # target still receives its own indices and site tags.
+            gate_factors[key] = diagonal, factors
+        diagonal, factors = gate_factors[key]
         if len(sites) == 2:
             # Spatial splitting preserves site tags for the FIT initializer
             # and leaves the full layered graph available to the planner.
-            target.gate_(gate, sites, contract="split-gate", propagate_tags="register",
-                         method="svd", absorb="both", cutoff=0.)
+            if diagonal:
+                _insert_two_site_diagonal_gate(target, factors, sites)
+            else:
+                target.gate_(gate, sites, contract="split-gate", propagate_tags="register",
+                             method="svd", absorb="both", cutoff=0.)
         else:
-            target.gate_(gate, sites, contract=False, propagate_tags="register")
+            tags = _DIAGONAL_GATE_TAGS[0, 1] if diagonal else None
+            target.gate_(gate, sites, contract=False, propagate_tags="register", tags=tags)
     return target
 
 
-def _gate_replica_targets(source, target, gates, patches, convert):
-    """Build one layered target per distinct exact local light cone."""
-    from ...operators.circuit_lightcone import _backward_gate_cones
+def _gate_replica_targets(source, target, gates, patches, convert, *, gate_factors=None):
+    """Build the local targets for cross traces and target purities."""
+    from ...operators.circuit_lightcone import _backward_support_cones, _is_diagonal_gate
 
-    cones = _backward_gate_cones(gates, patches)
-    groups = {}
-    for patch, selected in zip(patches, cones, strict=True):
-        groups.setdefault(selected, []).append(patch)
+    supports = tuple(sites for _, sites in gates)
+    gate_factors = {} if gate_factors is None else gate_factors
+    diagonal = tuple(gate_factors[id(gate)][0] if id(gate) in gate_factors else _is_diagonal_gate(gate)
+                     for gate, _ in gates)
+    cones = _backward_support_cones(supports, diagonal, patches)
+
+    def purity_cone(patch, cone):
+        sites = frozenset(patch)
+
+        def crosses(index):
+            support = supports[index]
+            return not sites.isdisjoint(support) and not sites.issuperset(support)
+
+        # A local suffix only conjugates the RDM. In the preceding diagonal
+        # block, commute local gates to that suffix and keep crossing gates.
+        stop = len(cone)
+        while stop and not crosses(cone[stop - 1]):
+            stop -= 1
+        start = stop
+        while start and diagonal[cone[start - 1]]:
+            start -= 1
+        return cone[:start] + tuple(i for i in cone[start:stop] if crosses(i))
+
+    purity_cones = tuple(purity_cone(patch, cone) for patch, cone in zip(patches, cones, strict=True))
+
     density_mpo = isinstance(source, qtn.MatrixProductOperator)
-    targets = []
-    for selected, supports in groups.items():
-        if len(selected) == len(gates):
-            local_target = target
-        else:
+    targets = {tuple(range(len(gates))): target}
+
+    def group_targets(active_cones):
+        groups = {}
+        for patch, selected in zip(patches, active_cones, strict=True):
+            groups.setdefault(selected, []).append(patch)
+        for selected in groups:
+            if selected in targets:
+                continue
             local_gates = tuple(gates[i] for i in selected)
             if density_mpo:
                 local_target, _, _, _ = _operator_vectors(source, None, (), (2,) * source.L, convert, gates=local_gates)
             else:
-                local_target = _layered_gate_target(source, local_gates, convert)
-        targets.append((tuple(supports), local_target))
-    return tuple(targets), tuple(map(len, cones))
+                local_target = _layered_gate_target(source, local_gates, convert, gate_factors=gate_factors)
+            targets[selected] = local_target
+        return tuple((tuple(patch_group), targets[selected]) for selected, patch_group in groups.items())
+
+    groups = group_targets(cones)
+    purity_groups = None if purity_cones == cones else group_targets(purity_cones)
+    return groups, tuple(map(len, cones)), purity_groups, tuple(map(len, purity_cones))
 
 
 def _cupy_autodiff(backend, dtype):
@@ -648,6 +716,7 @@ class _DmtFit:
     # Small-system benchmarks can substitute an exact readout while sharing
     # both objectives, normalization, solver dispatch, and layout caching.
     _read_mps_densities = staticmethod(_norm_and_densities)
+    _scalar_patch_targets = False
     _center_on_last_gate = True
     _center_density_mpo = False
     _normalize_input = False
@@ -859,6 +928,9 @@ class _DmtFit:
         arrays = (tensor.data for network in (state, *operators) for tensor in network)
         return _working_dtype(arrays, self._fit_dtype(), complex_required=True).name
 
+    def _supports_scalar_gate_targets(self, density_mpo):
+        return self._scalar_patch_targets or (density_mpo and self.rdm_loss == "scalar")
+
     def _use_scalar_rdms(self, tensor_target, *, supplied_rdms=False):
         # Warm-up sweeps and supplied RDMs use the dense matrix interface.
         eligible = not (self.warmup_sweeps or supplied_rdms)
@@ -971,6 +1043,7 @@ class _DmtFit:
             reference_rdms=None, reference_mode=None, reference_check_max_bond=None,
             gate_mode=None, gate_batching="auto", gate_batch_size=None, min_local_fidelity=None,
             gate_batch_max_log10_flops=None, gate_batch_max_peak_bytes=None, gate_batch_max_log2_peak_bytes=None,
+            gate_batch_cost_scope="fit",
             max_batch_infidelity=None, gate_order=None, center_site=None, mps_cumulative_fidelity=None,
             mps_min_local_fidelity=0.9999, mps_min_cumulative_fidelity=0.9995, overlap_contraction=None):
         """Fit a post-step state or externally computed RDMs.
@@ -993,6 +1066,8 @@ class _DmtFit:
         On a fixed-layout MPS, set ``gate_batch_max_log10_flops`` or
         ``gate_batch_max_log2_peak_bytes`` to size exact gate batches by the
         planned target contractions and one forward global evaluation.
+        Use ``gate_batch_cost_scope="gates"`` to budget only the layered
+        overlap and candidate norm while retaining the full fitting objective.
         An explicit ``gate_batch_size`` also caps the number of gates.
 
         Start optional fidelity-gated replay with ``mps_cumulative_fidelity=1.`` and
@@ -1066,6 +1141,8 @@ class _DmtFit:
         if overlap_contraction is not None and not (exact_gates and gate_batching == "whole" and gate_window is None):
             raise ValueError("overlap_contraction requires a full-chain gate-exact whole-batch fit.")
         batch_exact = exact_gates and gate_batching == "auto" and rdm_targets is None and gate_window is None
+        if gate_batch_cost_scope not in {"gates", "fit"}:
+            raise ValueError("gate_batch_cost_scope must be 'gates' or 'fit'.")
         limits = None
         if (gate_batch_max_log10_flops is not None or gate_batch_max_peak_bytes is not None
                 or gate_batch_max_log2_peak_bytes is not None):
@@ -1136,6 +1213,7 @@ class _DmtFit:
             return self._run_exact_gate_batches(
                 state, gates, gate_batch_size if limits is not None else gate_batch_size or 8,
                 adjoint=adjoint, center_site=center_site, return_info=return_info, limits=limits,
+                cost_scope=gate_batch_cost_scope,
                 cumulative=mps_cumulative_fidelity, local_floor=mps_min_local_fidelity,
                 cumulative_floor=mps_min_cumulative_fidelity,
             )
@@ -1172,13 +1250,12 @@ class _DmtFit:
         dmrg = isinstance(solver, str) and solver.strip().lower() == "dmrg"
         shared_reference = reference_rdms or (gates is None and global_target is not None)
         patch_plan = getattr(self, "_patch_plan", None)
-        scalar_target = mpo is not None or shared_reference or (
-            density_mpo and (gates is None or gate_window is None and self.rdm_loss == "scalar")
-        ) or (patch_plan is not None and gate_window is None)
+        scalar_circuit = (gates is not None and gate_window is None and not reference_rdms
+                          and self._supports_scalar_gate_targets(density_mpo))
+        scalar_state = gates is None and (density_mpo or self._scalar_patch_targets)
+        scalar_target = mpo is not None or shared_reference or scalar_circuit or scalar_state
         scalar_rdms = self._use_scalar_rdms(scalar_target, supplied_rdms=rdm_targets is not None)
-        scalar_circuit = gates is not None and scalar_rdms and not reference_rdms and (
-            density_mpo or patch_plan is not None
-        )
+        scalar_circuit = scalar_circuit and scalar_rdms
         dmrg_tolerances = None
         if dmrg:
             options = _with_fit_tolerances(self.solver_options)
@@ -1254,6 +1331,7 @@ class _DmtFit:
             raise ValueError("Refinement requires a global term, refinement patches, or weighted observables.")
         target_patches = active_patches + refine_patches
         local_gate_counts = None
+        purity_gate_counts = None
         if gates is not None:
             from ...operators.circuit_lightcone import CircuitLightCone, _prepare_qubit_gates
 
@@ -1365,6 +1443,7 @@ class _DmtFit:
             if fixed_target and (not try_mpo_replay or self._fixed_replay_layout):
                 target_source = source.copy()
                 target_source, _ = _set_fixed_bonds(target_source, max(self.max_bond, source.max_bond() or 1))
+            gate_factors = {}
             if density_mpo:
                 target, measured, bases, guess = _operator_vectors(
                     target_source, step, measured, dimensions, convert, previous=seed_previous,
@@ -1373,7 +1452,7 @@ class _DmtFit:
             else:
                 target = target_source if step is None else target_source.gate_with_op_lazy(step)
                 if layered_gates:
-                    target = _layered_gate_target(target_source, gates, convert)
+                    target = _layered_gate_target(target_source, gates, convert, gate_factors=gate_factors)
                 guess = source.copy() if seed_previous else None
                 bases = ()
             if try_mpo_replay:
@@ -1409,15 +1488,21 @@ class _DmtFit:
                         mode=reference_mode, return_info=False,
                     )
             seed_target = target if protected_seed and (step is not None or layered_gates) else None
-            # Direct patched MPS compression uses the input state itself as
-            # the fixed replica target, even without a gate or evolution MPO.
+            # Direct compression uses the input state as the replica target.
             replica_target = target if scalar_rdms and target_patches and (
-                step is not None or density_mpo or scalar_circuit or patch_plan is not None
+                step is not None or scalar_state or scalar_circuit or density_mpo
             ) else None
             replica_groups = None
+            purity_replica_groups = None
+            replica_norm = None
             if replica_target is not None and scalar_circuit:
                 local_patches = tuple(dict.fromkeys(target_patches))
-                replica_groups, local_gate_counts = _gate_replica_targets(target_source, target, gates, local_patches, convert)
+                replica_groups, local_gate_counts, purity_replica_groups, purity_gate_counts = _gate_replica_targets(
+                    target_source, target, gates, local_patches, convert, gate_factors=gate_factors,
+                )
+                if not density_mpo:
+                    # All exact gate cones are unitary evolutions of this input MPS.
+                    replica_norm, _ = _norm_and_densities(target_source, (), self.contraction_opt)
             replica_target_name = "evolution MPO local target" if step is not None else "scalar patch target"
             if rdm_targets is not None:
                 rdm_targets = _prepare_rdm_targets(
@@ -1512,7 +1597,8 @@ class _DmtFit:
                                          rdm_targets=rdm_targets, global_enabled=global_enabled, to_solver=to_solver,
                                          dmrg_tolerances=dmrg_tolerances, reference_comparison=comparison,
                                          replica_target=replica_target, replica_target_name=replica_target_name,
-                                         replica_groups=replica_groups, overlap_contraction=overlap_contraction)
+                                         replica_groups=replica_groups, purity_replica_groups=purity_replica_groups,
+                                         replica_norm=replica_norm, overlap_contraction=overlap_contraction)
                 if protected_seed:
                     info["dmt_seed"] = seed_report
                 if restore_arrays is not None:
@@ -1537,6 +1623,8 @@ class _DmtFit:
                                           "evolution_mpo" if steps else "state") if global_enabled else None)
         if local_gate_counts is not None:
             info["rdm_cone_gate_counts"] = local_gate_counts
+        if purity_gate_counts is not None:
+            info["rdm_purity_cone_gate_counts"] = purity_gate_counts
         if reference_replay is not None:
             info["reference_replay"] = reference_replay
         if reference_check_max_bond is not None:
@@ -1735,7 +1823,7 @@ class _DmtFit:
         return result, offset, retained if offset == len(gates) else None, replay, replay_center
 
     def _run_exact_gate_batches(self, state, gates, batch_size, *, adjoint, center_site, return_info,
-                                cumulative, local_floor, cumulative_floor, limits=None):
+                                cumulative, local_floor, cumulative_floor, limits=None, cost_scope="fit"):
         gates = tuple(gates)
         indices = tuple(range(len(gates)))
         if adjoint:
@@ -1765,7 +1853,8 @@ class _DmtFit:
             result, _ = _set_fixed_bonds(result.copy(), self.max_bond)
             started = perf_counter()
             schedule, reused_plan = plan_exact_gate_batches(
-                self, result, prepared[offset:], batch_size, limits, backoff=getattr(self, "_gate_plan_backoff", False),
+                self, result, prepared[offset:], batch_size, limits, cost_scope=cost_scope,
+                backoff=getattr(self, "_gate_plan_backoff", False),
             )
             planning_seconds = perf_counter() - started
             windows = ((offset + first, offset + last, cost) for first, last, cost in schedule)
@@ -2117,7 +2206,7 @@ class _DmtFit:
              guess, density_mpo, center_site, rdm_targets=None, global_enabled=True, to_solver=None,
              dmrg_tolerances=None,
              reference_comparison=None, replica_target=None, replica_target_name="scalar patch target",
-             replica_groups=None, overlap_contraction=None):
+             replica_groups=None, purity_replica_groups=None, replica_norm=None, overlap_contraction=None):
         optimize = self.contraction_opt
         solver = self.solver
         read_densities = _trace_and_densities if density_mpo else self._read_mps_densities
@@ -2204,6 +2293,10 @@ class _DmtFit:
         guess, warmup_errors = self._initial_candidate(
             target, guess, density_mpo, normalization, patches, target_densities, read_densities, center_site,
         )
+        # The initializer may propagate factor tags to compressed MPS cores.
+        inherited_structure = _GATE_STRUCTURE_TAGS.intersection(guess.tag_map)
+        if inherited_structure:
+            guess.drop_tags(inherited_structure)
         if center_site is not None and dmrg_tolerances is None:
             # Joint gradient updates depend on the scale of the packed seed.
             # One-site DMRG normalizes its center when starting the first sweep.
@@ -2220,15 +2313,20 @@ class _DmtFit:
                 windows = _ReplicaWindows.from_state(replica_target, all_patches, optimize, density_mpo=density_mpo)
                 _validate_target_normalization(windows.norm, density_mpo, replica_target_name)
             else:
-                windows = _ReplicaWindowGroups(tuple(
-                    (supports, _ReplicaWindows.from_state(network, supports, optimize, density_mpo=density_mpo))
-                    for supports, network in replica_groups
-                ))
+                windows = _ReplicaWindowGroups.from_states(replica_groups, optimize, density_mpo=density_mpo,
+                                                           normalization=replica_norm)
                 for norm in windows.norm:
                     _validate_target_normalization(norm, density_mpo, replica_target_name)
             replica_arrays, unpack_replica_target = windows.pack()
             bounded = len(patches) if density_constrained or self.local_slack is not None else 0
-            purities = (None,) * bounded + _replica_purities(windows, all_patches[bounded:], optimize)
+            purity_windows = windows
+            if purity_replica_groups is not None and bounded < len(all_patches):
+                purity_windows = _ReplicaWindowGroups.from_states(
+                    purity_replica_groups, optimize, density_mpo=density_mpo, normalization=replica_norm,
+                )
+                for norm in purity_windows.norm:
+                    _validate_target_normalization(norm, density_mpo, replica_target_name)
+            purities = (None,) * bounded + _replica_purities(purity_windows, all_patches[bounded:], optimize)
             patch_data = (replica_arrays, windows.norm, purities)
             if dmrg_tolerances is not None:
                 replica_sweep_targets = tuple(windows.window(patch) for patch in patches)
@@ -2266,7 +2364,7 @@ class _DmtFit:
         guess_layout = _network_layout(guess)
         overlap_path = None
         if global_enabled and overlap_contraction is not None:
-            network = target.make_overlap(guess, layer_tags=None).squeeze()
+            network = _closed_scalar_network(target.make_overlap(guess, layer_tags=None))
             if _contraction_layout(network) == overlap_contraction["layout"]:
                 overlap_path = tuple(map(tuple, overlap_contraction["path"]))
         trace_torch_loss = (

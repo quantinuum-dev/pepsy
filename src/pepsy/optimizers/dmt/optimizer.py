@@ -3,6 +3,7 @@
 import json
 import math
 from collections.abc import Mapping
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -44,6 +45,10 @@ class DmtOptimizer(_DmtFit):
     canonical center independently of the solver. MPS fits default to a
     fixed bond profile. Density MPOs can opt in. Use
     ``compress_mpo_variational`` for a one-off constrained density MPO fit.
+    Full-chain fits with tensor-network RDM targets use closed scalar
+    contractions by default. For commuting diagonal gates such as RZZ, the
+    target purity drops patch-local gates from the final diagonal block.
+    Closed MPS contractions represent diagonal gates with shared spin indices.
 
     ``patching`` groups connected physical regions into larger local sliding
     patches for either representation. Supply a mapping with ``region_size``,
@@ -58,6 +63,7 @@ class DmtOptimizer(_DmtFit):
     _center_density_mpo = True
     _normalize_input = True
     _gate_plan_backoff = False
+    _scalar_patch_targets = True
 
     def __init__(self, p, gates=None, chi=None, mode="gate-compressed", contraction_opt=None, *,
                  to_backend=None, mps_cumulative_fidelity=1., solver="scipy", fixed_bond_layout=None,
@@ -302,7 +308,7 @@ class DmtOptimizer(_DmtFit):
         region_size = self.patch_size if self.patches is None else None
         if self._patch_plan is not None:
             region_size = self._patch_plan.region_size
-        scalar_target = self._patch_plan is not None or density_mpo and self.rdm_loss == "scalar"
+        scalar_target = self._supports_scalar_gate_targets(density_mpo)
         fit_dtype = self._fit_dtype()
         state_dtype = None
         if fit_dtype is None:
@@ -322,7 +328,7 @@ class DmtOptimizer(_DmtFit):
     def plan_gate_batches(self, gates=None, *, gate_batch_size=None, gate_batch_max_log10_flops=None,
                           gate_batch_max_peak_bytes=None, gate_batch_max_log2_peak_bytes=None,
                           gate_order="input", cost_scope="fit", order_search="auto", batch_search="fast",
-                          adjoint=False):
+                          adjoint=False, include_contraction_terms=False):
         """Estimate exact DMT batches at the fixed MPS or MPO bond profile.
 
         Each batch reports original gate indices in application order and
@@ -332,6 +338,10 @@ class DmtOptimizer(_DmtFit):
         ``log2_peak_memory_bytes``.
         ``cost_scope="gates"`` budgets the layered gate target and overlap;
         ``"fit"`` also counts the configured RDM and observable contractions.
+        Set ``include_contraction_terms=True`` to include the individual
+        closed tensor-network paths and their log10 FLOPs and log2 peak bytes
+        in each batch's ``contraction_cost["terms"]``. RDM terms use scalar
+        traces with the exterior tensors left in the network.
         ``gate_order="auto"`` compares commuting gate orders by total FLOPs.
         ``batch_search="exact"`` minimizes the number of batches, then total
         work and peak bytes, over contiguous partitions of each tested order.
@@ -374,12 +384,14 @@ class DmtOptimizer(_DmtFit):
             selected_order, order, schedule, reused, order_estimates = select_gate_batch_order(
                 self, fixed, prepared, gate_batch_size, limits, gate_order=gate_order,
                 cost_scope=cost_scope, backoff=self._gate_plan_backoff, order_search=order_search,
-                batch_search=batch_search,
+                batch_search=batch_search, include_contraction_terms=include_contraction_terms,
             )
             indices = tuple(len(entries) - 1 - i if adjoint else i for i in order)
             batch_reports = []
             for start, stop, cost in schedule:
                 cost = cost.copy()
+                if "terms" in cost:
+                    cost["terms"] = deepcopy(cost["terms"])
                 if adjoint and "rdm_cone_gate_indices" in cost:
                     cost["rdm_cone_gate_indices"] = tuple(
                         tuple(len(entries) - 1 - i for i in cone) for cone in cost["rdm_cone_gate_indices"]
@@ -475,6 +487,8 @@ class BudgetedDmtOptimizer(DmtOptimizer):
     """
 
     _gate_plan_backoff = True
+    DEFAULT_MAX_LOG10_FLOPS = 8.5
+    DEFAULT_MAX_LOG2_PEAK_BYTES = 25
 
     def __init__(self, p, gates=None, chi=None, *, center_site=None, mapper=None, ell=None, periodic=None,
                  patching=None, **options):
@@ -493,11 +507,11 @@ class BudgetedDmtOptimizer(DmtOptimizer):
                          patching=patching, **options)
 
     @classmethod
-    def plan_step(cls, state, chi, gates, *, max_log10_flops, gate_batch_size=None,
+    def plan_step(cls, state, chi, gates, *, max_log10_flops=DEFAULT_MAX_LOG10_FLOPS, gate_batch_size=None,
                   max_peak_bytes=None, max_log2_peak_bytes=None,
                   center_site=None, mapper=None, ell=None, periodic=None, patching=None,
                   gate_order="auto", cost_scope="gates", order_search="auto", batch_search="fast",
-                  contraction_opt=None, plan_path=None, **fit_options):
+                  contraction_opt=None, plan_path=None, include_contraction_terms=False, **fit_options):
         """Plan one supplied gate step for an MPS or density MPO at ``chi``.
 
         Each batch has estimated log10 FLOPs at or below ``max_log10_flops``.
@@ -516,16 +530,20 @@ class BudgetedDmtOptimizer(DmtOptimizer):
         ``batch_search="exact"`` to exhaustively optimize the contiguous
         partition of each tested gate order. Supply
         ``plan_path`` to write the estimates, ordered gate indices and
-        reusable overlap paths as JSON.
+        reusable overlap paths as JSON. ``include_contraction_terms=True``
+        adds the closed-network path and cost of each budgeted term.
         """
         if max_log10_flops is None:
             raise ValueError("plan_step requires max_log10_flops.")
+        if max_peak_bytes is None and max_log2_peak_bytes is None:
+            max_log2_peak_bytes = cls.DEFAULT_MAX_LOG2_PEAK_BYTES
         opt = cls(state, gates, chi=chi, center_site=center_site, mapper=mapper, ell=ell,
                   periodic=periodic, patching=patching, contraction_opt=contraction_opt, **fit_options)
         report = opt.plan_gate_batches(
             gate_batch_size=gate_batch_size, gate_batch_max_log10_flops=max_log10_flops,
             gate_batch_max_peak_bytes=max_peak_bytes, gate_batch_max_log2_peak_bytes=max_log2_peak_bytes,
             gate_order=gate_order, cost_scope=cost_scope, order_search=order_search, batch_search=batch_search,
+            include_contraction_terms=include_contraction_terms,
         )
         if plan_path is not None:
             path = Path(plan_path)
@@ -541,13 +559,23 @@ class BudgetedDmtOptimizer(DmtOptimizer):
                                        for batch in report["batches"])
         return report
 
-    def plan_gate_batches(self, gates=None, *, gate_batch_size=None, gate_order="auto", **options):
+    def plan_gate_batches(self, gates=None, *, gate_batch_size=None, gate_order="auto",
+                          include_contraction_terms=False, **options):
         """Prefer fewer batches within the FLOP and peak tensor budgets.
 
+        The default limits are log10 FLOPs 8.5 and log2 peak bytes 25.
+        Pass ``None`` for a logarithmic limit to disable it. An explicit
+        byte limit replaces the default logarithmic byte limit.
         The per-batch and maximum cost fields match
         :meth:`DmtOptimizer.plan_gate_batches`.
         """
-        return super().plan_gate_batches(gates, gate_batch_size=gate_batch_size, gate_order=gate_order, **options)
+        options.setdefault("gate_batch_max_log10_flops", self.DEFAULT_MAX_LOG10_FLOPS)
+        if options.get("gate_batch_max_peak_bytes") is None:
+            options.setdefault("gate_batch_max_log2_peak_bytes", self.DEFAULT_MAX_LOG2_PEAK_BYTES)
+        return super().plan_gate_batches(
+            gates, gate_batch_size=gate_batch_size, gate_order=gate_order,
+            include_contraction_terms=include_contraction_terms, **options,
+        )
 
     def run_plan(self, plan, *, return_info=False):
         """Replay a batch plan against this optimizer's queued gate stream.
@@ -594,8 +622,10 @@ class BudgetedDmtOptimizer(DmtOptimizer):
                 result, gates=gates, gate_mode="gate-exact", gate_batching="whole", adjoint=adjoint,
                 center_site=center, overlap_contraction=cost["overlap_contraction"], return_info=True,
             )
-            if tuple(cost.get("rdm_cone_gate_counts", ())) != fit.get("rdm_cone_gate_counts", ()):
-                raise RuntimeError("The fitted RDM light cones differ from the gate plan.")
+            for key in ("rdm_cone_gate_counts", "rdm_purity_cone_gate_counts"):
+                planned_counts = cost.get(key)
+                if planned_counts is not None and tuple(planned_counts) != fit.get(key, ()):
+                    raise RuntimeError("The fitted RDM light cones differ from the gate plan.")
             reports.append(dict(gate_indices=order, contraction_cost=cost, fit=fit))
         info = dict(batches=tuple(reports), gate_indices=indices, center_site=center, gate_order=plan["gate_order"],
                     gate_batch_plan_reused=True, patching=self.patching_info,

@@ -13,6 +13,7 @@ import quimb.tensor as qtn
 from ...fitting._density_mpo import _operator_vectors
 from ...fitting._density_objective import (
     _chain_norm_network,
+    _closed_scalar_network,
     _contraction_layout,
     _network_layout,
     _select_identity_coordinates,
@@ -103,7 +104,7 @@ def _fitting_patches(fitter, state):
 
 
 def select_gate_batch_order(fitter, state, gates, cap, limits, *, gate_order, cost_scope, backoff, order_search,
-                            batch_search="fast"):
+                            batch_search="fast", include_contraction_terms=False):
     """Compare commuting orders, validating screened plans with the configured planner."""
     mapper = fitter.mapper
     shape = tuple(getattr(mapper, "shape", ()))
@@ -140,7 +141,7 @@ def select_gate_batch_order(fitter, state, gates, cap, limits, *, gate_order, co
             schedule, reused = plan_exact_gate_batches(
                 fitter, state, ordered, cap, limits, backoff=backoff, cost_scope=cost_scope,
                 path_optimizer="greedy" if screening else None, preferred_widths=preferred_widths,
-                batch_search=batch_search,
+                batch_search=batch_search, include_contraction_terms=include_contraction_terms and not screening,
             )
         except _DmtContractionBudgetError as exc:
             estimates.append(dict(gate_order=name, stage=stage, feasible=False, diagnostic=str(exc)))
@@ -327,22 +328,35 @@ def _scalar_tree_cost(network, optimize):
     return _tree_cost(network, tree), tree
 
 
-def _scalar_cost(networks, optimize):
+def _contraction_term(metadata, cost, tree):
+    flops, peak = cost
+    return dict(
+        metadata, flops=flops, log10_flops=log10(flops) if flops else None,
+        peak_memory_bytes=peak, log2_peak_memory_bytes=log2(peak) if peak else None,
+        inputs=tuple(map(tuple, tree.inputs)), size_dict={ix: int(size) for ix, size in tree.size_dict.items()},
+        path=tree.get_path(), sliced_indices={ix: info.project for ix, info in tree.sliced_inds.items()},
+    )
+
+
+def _scalar_cost(networks, optimize, *, terms=None):
     flops, peak = 0, 0
-    for network in networks:
-        (work, memory), _ = _scalar_tree_cost(network, optimize)
+    for network, metadata in networks:
+        (work, memory), tree = _scalar_tree_cost(network, optimize)
         flops += work
         peak = max(peak, memory)
+        if terms is not None:
+            terms.append(_contraction_term(metadata, (work, memory), tree))
     return flops, peak
 
 
-def _observable_networks(state, operators, *, density_mpo=False):
-    for operator in operators:
+def _observable_networks(state, operators, *, term, density_mpo=False):
+    for index, operator in operators:
         if density_mpo:
-            yield operator.make_overlap(state, layer_tags=None)
+            network = operator.make_overlap(state, layer_tags=None)
         else:
             acted = state.gate_with_op_lazy(operator)
-            yield acted.make_overlap(state, layer_tags=None)
+            network = acted.make_overlap(state, layer_tags=None)
+        yield network, dict(term=term, observable_index=index)
 
 
 def _uncontracted_patch_replicas(state, patches, *, density_mpo=False):
@@ -361,9 +375,13 @@ def _uncontracted_patch_replicas(state, patches, *, density_mpo=False):
     return tuple((norm, tuple(state.site_ind(site) for site in patch), bra_tag) for patch in patches)
 
 
-def _scalar_patch_cost(first, second, optimize):
-    pairs = (_swap_replica_windows(a, b) for a, b in zip(first, second, strict=True))
-    return _scalar_cost(((left | right).squeeze() for left, right in pairs), optimize)
+def _scalar_patch_cost(first, second, patches, optimize, *, term, terms=None):
+    def networks():
+        for patch, a, b in zip(patches, first, second, strict=True):
+            left, right = _swap_replica_windows(a, b)
+            yield _closed_scalar_network(left | right), dict(term=term, patch=patch)
+
+    return _scalar_cost(networks(), optimize, terms=terms)
 
 
 def _contraction_cost(target, forward, rdm=(0, 0), *, overlap_flops=0, candidate_norm_flops=0,
@@ -382,7 +400,8 @@ def _contraction_cost(target, forward, rdm=(0, 0), *, overlap_flops=0, candidate
 
 
 def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False, cost_scope="fit",
-                            path_optimizer=None, preferred_widths=None, batch_search="fast"):
+                            path_optimizer=None, preferred_widths=None, batch_search="fast",
+                            include_contraction_terms=False):
     """Choose consecutive prefixes from the fixed MPS layout and gate topology."""
     from ._fit import (
         _align_site_tags,
@@ -409,8 +428,10 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
     density_mpo = isinstance(state, qtn.MatrixProductOperator)
     dimensions = (2,) * state.L
     weighted_global = cost_scope == "gates" or bool(fitter.global_weight)
-    scalar_target = getattr(fitter, "_patch_plan", None) is not None or density_mpo and fitter.rdm_loss == "scalar"
+    scalar_target = fitter._supports_scalar_gate_targets(density_mpo)
     scalar_patches = bool(patches) and fitter._use_scalar_rdms(scalar_target)
+    if include_contraction_terms and patches and not scalar_patches:
+        raise ValueError("Per-term RDM contraction trees require rdm_loss='scalar'.")
     layered = scalar_patches or weighted_global or any(readout) or fitter.initial_guess == "fit"
     sample = state.tensors[0].data
     fit_dtype = fitter._fit_dtype()
@@ -418,7 +439,7 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
     signature = (id(optimize), ar.infer_backend(sample), str(getattr(sample, "device", None)),
                  _network_layout(state), _gate_signature(gates), cap, limits, backoff, cost_scope, patches, readout,
                  tuple(map(_network_layout, operators)), weighted_global, layered, scalar_patches,
-                 fit_dtype, working_dtype, batch_search, max_path_trials, optlib,
+                 fit_dtype, working_dtype, batch_search, max_path_trials, optlib, include_contraction_terms,
                  None if preferred_widths is None else tuple(preferred_widths.items()))
     cache = fitter._gate_budget_plans
     if signature in cache:
@@ -429,7 +450,8 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
     context, convert = _working_arrays(state, (state, *fit_operators), dtype=working_dtype, preserve_numpy=True)
     with ExitStack() as stack:
         stack.enter_context(context)
-        source = fitter._prepare_state(state, convert)
+        # Term estimates depend on layout and dtype. They can skip the input norm sweep.
+        source = _prepare(state, convert) if include_contraction_terms else fitter._prepare_state(state, convert)
         rdm_source = state
         if patches and not scalar_patches and (fit_dtype is not None or fitter._normalize_input):
             rdm_context, to_rdm = _working_arrays(state, (state,), dtype=fit_dtype, preserve_numpy=True)
@@ -449,21 +471,27 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
             candidate_source = qtn.MatrixProductState(
                 cores, shape="lrp", site_tag_id=source.site_tag_id, site_ind_id=vector.site_ind_id,
             )
-        target_ops = tuple(op for op, use in zip(measured, readout, strict=True) if use)
+        target_ops = tuple((i, op) for i, (op, use) in enumerate(zip(measured, readout, strict=True)) if use)
         contractions = _LightConeContractions(optimize, cache_dir=None)
         # Candidate-only contractions have the same shape for every prefix.
         norm, norm_path = _chain_norm_network(candidate_source)
         if density_mpo:
             # The fitted Hermitian coefficients are real in this contraction.
             norm.apply_to_arrays(lambda array: array.real)
-        norm_cost, _ = _scalar_tree_cost(norm, norm_path)
-        observable_cost = _scalar_cost(_observable_networks(candidate_source, measured, density_mpo=density_mpo),
-                                       optimize)
+        norm_cost, norm_tree = _scalar_tree_cost(norm, norm_path)
+        candidate_terms = None
+        if include_contraction_terms:
+            candidate_terms = [_contraction_term(dict(term="candidate_norm"), norm_cost, norm_tree)]
+        candidate_observables = _observable_networks(
+            candidate_source, enumerate(measured), term="candidate_observable", density_mpo=density_mpo,
+        )
+        observable_cost = _scalar_cost(candidate_observables, optimize, terms=candidate_terms)
         candidate = norm_cost[0] + observable_cost[0], max(norm_cost[1], observable_cost[1])
         purity = (0, 0)
         if scalar_patches:
             candidate_windows = _uncontracted_patch_replicas(candidate_source, patches, density_mpo=density_mpo)
-            purity = _scalar_patch_cost(candidate_windows, candidate_windows, optimize)
+            purity = _scalar_patch_cost(candidate_windows, candidate_windows, patches, optimize,
+                                        term="candidate_purity", terms=candidate_terms)
             candidate = candidate[0] + purity[0], max(candidate[1], purity[1])
         floor = _contraction_cost((0, 0), candidate)
         if gates and not _within_budget(floor, limits):
@@ -476,23 +504,27 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
 
         def estimate(start, end):
             batch = gates[start:end]
+            terms = None if candidate_terms is None else candidate_terms.copy()
+            gate_factors = {}
             if density_mpo and layered:
                 target, _, _, _ = _operator_vectors(source, None, (), dimensions, convert, gates=batch)
                 target.site_ind_id = candidate_source.site_ind_id
             else:
-                target = _layered_gate_target(source, batch, convert) if layered else candidate_source
+                target = (_layered_gate_target(source, batch, convert, gate_factors=gate_factors)
+                          if layered else candidate_source)
             # The gate-layer target has the same norm as the input by unitarity.
             # The fit estimate also accounts for its layered readouts.
             if cost_scope == "gates":
                 target_cost = (0, 0)
             else:
-                target_norm = target.make_overlap(target, layer_tags=None)
-                observables = _observable_networks(target, target_ops, density_mpo=density_mpo)
-                target_cost = _scalar_cost(chain((target_norm,), observables), optimize)
+                target_norm = _closed_scalar_network(target.make_overlap(target, layer_tags=None))
+                observables = _observable_networks(target, target_ops, term="target_observable", density_mpo=density_mpo)
+                target_cost = _scalar_cost(chain(((target_norm, dict(term="target_norm")),), observables),
+                                           optimize, terms=terms)
             network, tree, overlap = None, None, (0, 0)
             path_kind = None
             if weighted_global:
-                network = target.make_overlap(candidate_source, layer_tags=None).squeeze()
+                network = _closed_scalar_network(target.make_overlap(candidate_source, layer_tags=None))
                 overlap, tree = _scalar_tree_cost(network, optimize)
                 path_kind = "greedy" if isinstance(optimize, str) and optimize == "greedy" else "configured"
 
@@ -527,31 +559,47 @@ def plan_exact_gate_batches(fitter, state, gates, cap, limits, *, backoff=False,
                 # The saved pairwise path does not encode slicing.
                 if selected is not None and not selected.sliced_inds:
                     path = dict(layout=_contraction_layout(network), path=selected.get_path())
-                return _contraction_cost(
+                cost = _contraction_cost(
                     target_cost, forward, rdm, overlap_flops=overlap_flops, candidate_norm_flops=norm_cost[0],
                     rdm_forward_flops=purity[0] + cross[0] if scalar_patches else None if patches else 0,
                     overlap_path=kind, overlap_contraction=path, overlap_path_search=searches,
                 )
+                if terms is not None:
+                    overlap_terms = () if selected is None else (
+                        _contraction_term(dict(term="global_overlap"), (overlap_flops, overlap_peak), selected),
+                    )
+                    cost["terms"] = (*terms, *overlap_terms)
+                return cost
 
             if not patches or not _within_budget(
                 assemble(include_overlap=not retry_overlap, details=False), limits,
             ):
                 return assemble()
             if scalar_patches:
-                groups, cone_counts = _gate_replica_targets(source, target, batch, patches, convert)
-                by_patch = {
-                    patch: window for supports, network in groups
-                    for patch, window in zip(
-                        supports, _uncontracted_patch_replicas(network, supports, density_mpo=density_mpo), strict=True,
-                    )
-                }
-                target_windows = tuple(by_patch[patch] for patch in patches)
-                rdm_cost = _scalar_patch_cost(target_windows, target_windows, optimize)
+                groups, cone_counts, purity_groups, purity_counts = _gate_replica_targets(
+                    source, target, batch, patches, convert, gate_factors=gate_factors,
+                )
+
+                def ordered_windows(grouped_targets):
+                    by_patch = {
+                        patch: window for supports, network in grouped_targets
+                        for patch, window in zip(
+                            supports, _uncontracted_patch_replicas(network, supports, density_mpo=density_mpo), strict=True,
+                        )
+                    }
+                    return tuple(by_patch[patch] for patch in patches)
+
+                target_windows = ordered_windows(groups)
+                purity_windows = target_windows if purity_groups is None else ordered_windows(purity_groups)
+                rdm_cost = _scalar_patch_cost(purity_windows, purity_windows, patches, optimize,
+                                              term="target_purity", terms=terms)
                 partial = assemble(rdm_cost, include_overlap=not retry_overlap, details=False)
                 if len(batch) > 1 and not _within_budget(partial, limits):
                     return assemble(rdm_cost)
-                cross = _scalar_patch_cost(candidate_windows, target_windows, optimize)
-                return dict(assemble(rdm_cost, cross), rdm_cone_gate_counts=cone_counts)
+                cross = _scalar_patch_cost(candidate_windows, target_windows, patches, optimize,
+                                           term="cross_trace", terms=terms)
+                return dict(assemble(rdm_cost, cross), rdm_cone_gate_counts=cone_counts,
+                            rdm_purity_cone_gate_counts=purity_counts)
 
             cone = CircuitLightCone._from_prepared_gates(source.L, batch, patches, optimize)
             cone._contractions = contractions

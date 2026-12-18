@@ -67,11 +67,13 @@ Use `global_weight` and `density_weight` for $\lambda_g$ and $\lambda_P$.
 For a pure MPS, $\widehat\rho=|x\rangle\langle x|/\langle x|x\rangle$
 and the global term is the existing normalized infidelity. Candidate
 normalization remains inside the loss. The default `rdm_loss="auto"` uses
-closed scalar contractions for the ordinary weighted fit, including exact MPS
-gate batches. It uses dense RDMs for supplied `rdm_targets`, gate windows, and
-warm-up sweeps. Explicit `rdm_loss="scalar"` requires full-chain tensor-network
-targets and zero warm-up sweeps. Hard-bound residual checks and optional
-reference-accuracy diagnostics can still read RDMs when needed.
+closed scalar contractions for full-chain tensor-network targets, including
+exact MPS and density-MPO gate batches. This applies to explicit `patches`,
+`ell`, and sliding `patching` covers. The auto mode supports dense matrices
+for supplied `rdm_targets`, gate windows, and warm-up sweeps. Explicit
+`rdm_loss="scalar"` requires full-chain tensor-network targets and zero
+warm-up sweeps. Hard-bound residual checks and optional reference-accuracy
+diagnostics can still read RDMs when needed.
 
 In a whole-block gate fit with `reference_rdms=False`, the evolved circuit
 supplies the local patches and automatic observable references. A separate
@@ -207,6 +209,8 @@ targets, and one forward global evaluation. For scalar patch losses it
 estimates target and candidate patch purities and their cross contractions
 using full replica networks before reuse of traced exteriors. Hard-bound
 residuals, solver iterations, and allocator memory have separate costs.
+Use `gate_batch_cost_scope="gates"` to budget the layered overlap and
+candidate norm while retaining the configured loss during replay.
 An explicit `gate_batch_size` caps the prefix length. If a single gate exceeds
 the budget, the run raises before applying that gate.
 
@@ -224,6 +228,8 @@ midpoint canonical center for an MPS or a density MPO. Supply `chi` and an
 optional `center_site` in chain coordinates. The state's sites already
 follow the supplied `OneDMap`. Matrix gate entries may use physical
 coordinates or resolved chain indices. Symbolic gates use chain indices.
+Its planning methods default to log₁₀ FLOPs 8.5 and log₂ peak tensor bytes 25
+(32 MiB) per batch. Explicit limits replace those defaults.
 
 ```python
 from pepsy.optimizers import BudgetedDmtOptimizer
@@ -258,15 +264,54 @@ left-to-right chain contraction. This scope uses the unitary invariance of
 the target norm. Layered contractions use the configured optimizer. By default,
 DMT uses Cotengra's CMA-ES search with 256 trials and an on-disk path cache.
 Set `contraction_opt="optuna"` to use Optuna with its own cache. Install
-`optuna` to select that backend. `contraction_opt="auto-hq"` uses
-Cotengra's in-memory high-quality optimizer. These options use trial
-counts to terminate search. Use
+`optuna` to select that backend. Both profiles keep the lowest `combo-64`
+score found in 256 trials per uncached layout, with no wall-clock limit.
+With `cost_scope="fit"` and scalar RDMs, this includes closed RDM trace
+networks and the layered MPS overlap. `contraction_opt="auto-hq"` uses
+Cotengra's in-memory high-quality optimizer. Use
 `cost_scope="fit"` to include the configured RDM target preparation,
 scalar RDM loss contractions, and observable contractions. The report
 separates `overlap_flops`, `candidate_norm_flops`, `rdm_target_flops`, and
 `rdm_forward_flops`. The last field is `None` for dense candidate RDM
 readout, which lies outside the current forward estimate.
 `plan_gate_batches` and `run` default to the fit estimate.
+
+Use `include_contraction_terms=True` on `DmtOptimizer.plan_gate_batches()`
+or `BudgetedDmtOptimizer.plan_step()` to inspect the trees behind the gate
+batch budgets. Set `cost_scope="fit"` to include the scalar RDM terms in
+`plan_step`. The planner still chooses batches using the FLOP and peak-memory
+limits.
+
+```python
+plan = optimizer.plan_gate_batches(cost_scope="fit", include_contraction_terms=True)
+for batch in plan["batches"]:
+    for term in batch["contraction_cost"]["terms"]:
+        print(term["term"], term.get("patch"), term["log10_flops"], term["log2_peak_memory_bytes"])
+```
+
+Each patch has a candidate purity, target purity, and cross trace on closed
+tensor networks. The target purity drops final patch-local unitaries. It also
+moves patch-local gates in the preceding commuting diagonal block, such as an
+RZZ layer, to the end so they cancel in the purity. The cross trace retains the
+full backward RDM cone. The plan records these counts separately in
+`rdm_purity_cone_gate_counts` and `rdm_cone_gate_counts`.
+Diagonal MPS gate factors use shared spin indices in closed scalar networks.
+The planner and fit identify equal spin indices from the fixed gate factors
+and cache the merges by topology. Changes to MPS entries and gate angles
+reuse the merges when the diagonal structure stays the same. Exact unitary
+gate targets share the input MPS norm and reuse each diagonal gate's factor
+arrays across the cones that contain it. Global overlap,
+normalization, and observable terms are reported when the selected scope
+budgets them. Each record contains the
+Cotengra `path` with its operand order in `inputs`, index dimensions in
+`size_dict`, and any sliced indices with their optional projected coordinate
+in `sliced_indices`. The output is scalar.
+Peak memory counts live tensor bytes along that path. A zero-FLOP term has
+`log10_flops=None`. The budget sums FLOPs across terms and takes their maximum
+peak. The candidate MPS norm uses the fixed chain path. Other path searches
+use the configured optimizer. Planning reads these estimates without evaluating
+the costs or forming dense RDMs. With `plan_path`, the same records are saved
+with the batch plan.
 
 For a CMA-ES preflight without a disk cache, pass this optimizer as
 `contraction_opt`. Cotengra's `directory=None` is the equivalent of
@@ -449,9 +494,7 @@ trace-one Hermitian MPO and reports squared Hilbert–Schmidt error as
 `info["hilbert_schmidt_error"]`. An accepted replay trial reports
 `info["hilbert_schmidt_fidelity"]`. For gate batches and explicit MPO steps,
 the scalar loss contracts patch inner products in the local Hermitian
-basis. For an exact gate batch, request `rdm_loss="scalar"` to use the
-full layered gate target for these contractions. The default exact-batch
-path uses patch light cones to build RDM targets.
+basis. Exact batches use layered patch light cones as the local targets.
 
 Use `opt.run(gate_window="touching")` to fit only the chain interval spanned
 by the gates and score patches that touch it. Use `gate_window="all"` to

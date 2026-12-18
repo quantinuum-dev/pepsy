@@ -11,14 +11,72 @@ import quimb.tensor as qtn
 
 
 _RDM_RESIDUAL_BLOCK_ELEMENTS = 4096
+_DIAGONAL_GATE_TAGS = {(i, j): f"__PEPSY_DMT_DIAGONAL_{i}{j}" for i, j in ((0, 1), (1, 2))}
+_DIAGONAL_COPY_TAG = "__PEPSY_DMT_DIAGONAL_COPY"
+_GATE_EQUAL_AXES = {tag: axes for axes, tag in _DIAGONAL_GATE_TAGS.items()}
+_GATE_EQUAL_AXES[_DIAGONAL_COPY_TAG] = (0, 1, 2)
+_GATE_STRUCTURE_TAGS = frozenset(_GATE_EQUAL_AXES)
 
 
-def _window_environments(network, patches, optimize):
+@lru_cache(maxsize=256)
+def _simplify_gate_indices(gates, index_count):
+    """Identify spin indices constrained to be equal by fixed gate factors."""
+    parents = list(range(index_count))
+
+    def root(index):
+        while parents[index] != index:
+            index = parents[index]
+        return index
+
+    for tag, inds in gates:
+        first, *rest = (inds[axis] for axis in _GATE_EQUAL_AXES[tag])
+        first = root(first)
+        for index in rest:
+            parents[root(index)] = first
+
+    return tuple((i, rep) for i, rep in enumerate(map(root, range(index_count))) if i != rep)
+
+
+def _closed_scalar_network(network):
+    """Apply cached diagonal gate reductions to a closed scalar network."""
+    marked = tuple((tag, tid) for tag in _GATE_EQUAL_AXES for tid in network.tag_map.get(tag, ()))
+    if not marked:
+        return network.squeeze()
+
+    # The cache describes the gate topology independently of Quimb's index
+    # names and the current MPS values, including during a JIT trace.
+    labels = {}
+    gates = tuple((tag, tuple(labels.setdefault(ix, len(labels)) for ix in network.tensor_map[tid].inds))
+                  for tag, tid in marked)
+    names = tuple(labels)
+    merges = _simplify_gate_indices(gates, len(names))
+    reduced = network.reindex({names[i]: names[j] for i, j in merges})
+    # After diagonal reduction the COPY factors are all-ones vectors along
+    # spin indices that are already carried by the state and phase tensors.
+    for tid in network.tag_map.get(_DIAGONAL_COPY_TAG, ()):
+        reduced.pop_tensor(tid)
+    for tensor in reduced:
+        tensor.collapse_repeated_()
+    return reduced.squeeze_()
+
+
+def _window_environments(network, patches, optimize, *, normalization=None):
     if not patches:
         # Product-state layers can leave hundreds of size-one ports. Remove
         # them before planning so harmless unit axes cannot hit backend ndim limits.
-        return {}, {}, network.squeeze().contract(all, optimize=optimize).real
-    left = network.compute_left_environments(optimize=optimize) if network.L > 1 else {}
+        if normalization is None:
+            normalization = _closed_scalar_network(network).contract(all, optimize=optimize, output_inds=()).real
+        return {}, {}, normalization
+    if normalization is None:
+        left = network.compute_left_environments(optimize=optimize) if network.L > 1 else {}
+    else:
+        # A shared norm removes the need to sweep past the last requested left boundary.
+        left = {}
+        for site in range(max(map(min, patches))):
+            window = network.select(site)
+            if site:
+                window |= left[site]
+            left[site + 1] = window.contract(all, optimize=optimize, drop_tags=True)
     # Quimb's right sweep does not forward the optimizer on every bond.
     # Stop once the right environment of the earliest patch end is ready.
     right = {}
@@ -27,10 +85,12 @@ def _window_environments(network, patches, optimize):
         if site in right:
             window |= right[site]
         right[site - 1] = window.contract(all, optimize=optimize, drop_tags=True)
-    last = network.select(network.site_tag(network.L - 1))
-    if network.L > 1:
-        last |= left[network.L - 1]
-    return left, right, last.contract(all, optimize=optimize).real
+    if normalization is None:
+        last = network.select(network.site_tag(network.L - 1))
+        if network.L > 1:
+            last |= left[network.L - 1]
+        normalization = last.contract(all, optimize=optimize).real
+    return left, right, normalization
 
 
 @lru_cache(maxsize=128)
@@ -113,7 +173,7 @@ class _ReplicaWindows:
         self.layer_tags = layer_tags
 
     @classmethod
-    def from_state(cls, state, patches, optimize, *, density_mpo=False):
+    def from_state(cls, state, patches, optimize, *, density_mpo=False, normalization=None):
         if density_mpo:
             layer_tags = None
             network = state
@@ -124,10 +184,14 @@ class _ReplicaWindows:
         else:
             layer_tags = (qtn.rand_uuid(), qtn.rand_uuid())
             network = state.make_norm(mangle_append=True, layer_tags=layer_tags)
-            left, right, norm = _window_environments(network, patches, optimize)
+            left, right, norm = _window_environments(network, patches, optimize, normalization=normalization)
         starts, stops = sorted(set(map(min, patches))), sorted(set(map(max, patches)))
-        return cls(network, {i: left[i] for i in starts if i},
-                   {i: right[i] for i in stops if i < state.L - 1}, norm, state.site_inds, layer_tags)
+        left = {i: left[i] for i in starts if i}
+        right = {i: right[i] for i in stops if i < state.L - 1}
+        # A contracted exterior no longer has the original gate axes.
+        for exterior in (*left.values(), *right.values()):
+            exterior.drop_tags(_GATE_STRUCTURE_TAGS)
+        return cls(network, left, right, norm, state.site_inds, layer_tags)
 
     def window(self, patch):
         start, stop = min(patch), max(patch)
@@ -189,6 +253,12 @@ class _ReplicaWindowGroups:
         self.by_patch = {patch: windows for patches, windows in groups for patch in patches}
         self.norm = tuple(windows.norm for _, windows in groups)
 
+    @classmethod
+    def from_states(cls, groups, optimize, *, density_mpo, normalization=None):
+        return cls(tuple((patches, _ReplicaWindows.from_state(state, patches, optimize, density_mpo=density_mpo,
+                                                              normalization=normalization))
+                         for patches, state in groups))
+
     def window(self, patch):
         return self.by_patch[patch].window(patch)
 
@@ -226,7 +296,7 @@ def _swap_replica_windows(first, second):
 def _replica_trace(first, second, optimize):
     """Trace the product of two patches by swapping their bra connections."""
     a, b = _swap_replica_windows(first, second)
-    return (a | b).squeeze().contract(all, optimize=optimize).real
+    return _closed_scalar_network(a | b).contract(all, optimize=optimize, output_inds=()).real
 
 
 def _replica_traces(pairs, optimize, plans):
@@ -245,11 +315,12 @@ def _replica_traces(pairs, optimize, plans):
         a, b = _swap_replica_windows(first, second)
         # Squeeze only the closed evaluation network. Open replica windows
         # also feed DMRG gradients, whose active-core axes must stay intact.
-        tensors = (a | b).squeeze().tensors
+        network = _closed_scalar_network(a | b)
+        tensors = network.tensors
         labels = {}
         inputs = tuple(tuple(labels.setdefault(ix, len(labels)) for ix in t.inds) for t in tensors)
         shapes = tuple(t.shape for t in tensors)
-        groups.setdefault((inputs, shapes), []).append((index, a, b, tuple(t.data for t in tensors)))
+        groups.setdefault((inputs, shapes), []).append((index, network, tuple(t.data for t in tensors)))
 
     values = [None] * len(pairs)
     for key, group in groups.items():
@@ -265,12 +336,12 @@ def _replica_traces(pairs, optimize, plans):
         for start in range(0, len(group), limit):
             chunk = group[start:start + limit]
             if len(chunk) == 1:
-                index, a, b, _ = chunk[0]
-                values[index] = (a | b).squeeze().contract(all, optimize=optimize).real
+                index, network, _ = chunk[0]
+                values[index] = network.contract(all, optimize=optimize, output_inds=()).real
                 continue
-            arrays = tuple(row[3] for row in chunk)
+            arrays = tuple(row[2] for row in chunk)
             results = _map_replica_expression(tree, arrays, backend)
-            for slot, (index, _, _, _) in enumerate(chunk):
+            for slot, (index, _, _) in enumerate(chunk):
                 values[index] = results[slot].real
     return tuple(values)
 
@@ -421,14 +492,14 @@ def _network_layout(network):
     """Identify tensor axes and topology independently of virtual bond names."""
     outer = tuple(sorted(network.outer_inds()))
     indices = {ix: i for i, ix in enumerate(outer)}
-    site_tags = set(network.site_tags)
+    layout_tags = set(network.site_tags) | _GATE_STRUCTURE_TAGS
     physical_formats = tuple(getattr(network, name, None) for name in (
         "site_ind_id", "upper_ind_id", "lower_ind_id",
     ))
     return (outer, network.site_tags, physical_formats), tuple(
         (tid, tensor.shape, str(tensor.data.dtype),
          tuple(indices.setdefault(ix, len(indices)) for ix in tensor.inds),
-         tuple(tag for tag in tensor.tags if tag in site_tags))
+         tuple(tag for tag in tensor.tags if tag in layout_tags))
         for tid, tensor in network.tensor_map.items()
     )
 
@@ -644,7 +715,8 @@ def _loss_parts(candidate_skeleton, target_skeleton, operator_skeletons, patches
                 error = 1 - _square_norm(amplitude)
                 return distance, ar.do("clip", error, 0., None, like=error)
             return distance, distance
-        overlap = target.make_overlap(candidate, layer_tags=None).squeeze().contract(all, optimize=overlap_optimize)
+        network = _closed_scalar_network(target.make_overlap(candidate, layer_tags=None))
+        overlap = network.contract(all, optimize=overlap_optimize, output_inds=())
         # Take the ratio before squaring. Both norms and the overlap can be
         # finite even when the squared overlap or product of norms overflows.
         amplitude = overlap / (ar.do("sqrt", norm) * ar.do("sqrt", target_norm))

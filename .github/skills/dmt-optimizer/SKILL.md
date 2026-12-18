@@ -35,10 +35,9 @@ Use [mpo-dmt](../mpo-dmt/SKILL.md) for protected MPO truncation by SVD.
   or enumerating patches. Preserve the declared order within every gate
   support and RDM key. Callers supply the ordering of existing MPS and
   MPO tensors.
-- The integrated gate route uses the generic light cone. Supply panels
-  from a reused `IsingLightCone` for its commuting ZZ contraction. For
-  the symmetric step, sign both angles according to the Hamiltonian used.
-  Validate against that same discrete step.
+- Exact gate replay builds layered tensor-network targets from backward
+  light cones. For the symmetric step, sign both angles according to the
+  Hamiltonian used. Validate against that same discrete step.
 - Check the candidate's bond cap, state normalization, and reported loss
   independently. A density MPO uses trace normalization and Hermitian
   coordinates. Fixed-rank compression can produce negative eigenvalues.
@@ -119,9 +118,11 @@ Use [mpo-dmt](../mpo-dmt/SKILL.md) for protected MPO truncation by SVD.
 
 ## Scalar patch losses and gate batching
 
-- The default `rdm_loss="auto"` selects scalar contractions for pure MPS
-  gradient and DMRG fits with an evolution MPO or shared MPS reference and
-  `warmup_sweeps=0`. Set `rdm_loss="dense"` to benchmark matrix readouts.
+- Pass `rdm_loss="scalar"` explicitly in every `DmtOptimizer` and
+  `BudgetedDmtOptimizer` call that fits RDMs. Supply tensor-network targets
+  and use `warmup_sweeps=0`. Exact gate replay builds layered light cones
+  for explicit `patches`, connected supports from `ell`, and `patching`
+  covers.
 - `mode="gate-compressed"` adapts batch boundaries to the local and
   cumulative capped replay fidelity floors, both 0.999995 by default.
   `mode="gate-exact"` uses consecutive batches capped at eight gates by
@@ -143,10 +144,11 @@ Use [mpo-dmt](../mpo-dmt/SKILL.md) for protected MPO truncation by SVD.
   [Fidelity-gated replay](../../../docs/api/fitting/local.md#fidelity-gated-mps-replay)
 - Keep $W|\psi\rangle$ layered. Evaluate the Frobenius loss from the two
   purities and cross trace. Trace within each copy outside the patch and
-  exchange bra connections inside it. Each network is closed and uses the
-  fit's Cotengra planner. Reuse fixed target purities and traced exteriors
-  within the fit. In DMRG, use the directional boundaries and open only the
-  active bra core when computing a gradient. Keep external MPO expectations
+  exchange bra connections inside it. Use `contract(all, optimize=...)`
+  with the fitter's Cotengra optimizer for each closed scalar contraction.
+  Reuse fixed target purities and traced exteriors within the fit. In DMRG,
+  use directional boundaries and open only the active bra core for a
+  gradient. Keep external MPO expectations
   as a single five-layer contraction and retain separate global, patch, and
   observable weights.
 - For `density_tolerance` and the short-patch `local_slack` bound, subtract

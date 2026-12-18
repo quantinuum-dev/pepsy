@@ -17,6 +17,23 @@ patch versions remain compatible.
   peak-memory estimates. Torch and JAX batch exact sweeps and compatible BP
   regions with `vmap`, reusing JAX `jit` kernels and reporting batch widths.
 
+- **DMT RDM preparation:** share diagonal gate factor arrays and the exact
+  input MPS norm across unitary patch cones. Trace only the requested exterior
+  environments for those targets.
+
+- **DMT diagonal gate contractions:** cancel patch-local gates from the final
+  commuting diagonal block in RDM target purities. Closed MPS overlaps and
+  replica traces use shared spin indices for diagonal gate factors.
+
+- **DMT contraction term reports:** gate budget plans can include each closed
+  tensor-network path with its log10 FLOPs and log2 peak live tensor bytes.
+  Scalar patch estimates report both purities and the cross trace.
+
+- **DMT scalar RDM defaults:** stateful DMT uses closed Cotengra trace
+  contractions by default for full-chain tensor-network targets. Exact MPS
+  and density-MPO gate batches build per-patch light cones for explicit
+  supports, connected regions, and sliding covers.
+
 - **DMT input normalization:** normalize owned MPS inputs to unit norm and
   density MPO inputs to unit trace before constructing evolution targets.
   Scaled native chain contractions avoid extreme-amplitude overflow without
@@ -48,7 +65,10 @@ patch versions remain compatible.
   commuting two-site diagonal blocks by chain span, and backs off over-budget
   batches. `plan_step` returns the gate batches for one supplied step and
   a log10 FLOP budget. It accepts a log2 peak byte budget and reuses affordable
-  batch sizes to limit contraction searches. Its gate-contraction budget can
+  batch sizes to limit contraction searches. The budgeted class plans with
+  log10 FLOPs 8.5 and log2 peak bytes 25 by default. Exact replay accepts
+  `gate_batch_cost_scope="gates"` to budget gate contractions while fitting
+  the full loss. Its gate-contraction budget can
   compare commuting gate orders by FLOPs, with full RDM costing available
   through `cost_scope="fit"`.
   Auto ordering can group mapped gates by physical orientation and periodic

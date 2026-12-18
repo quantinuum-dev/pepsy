@@ -96,9 +96,157 @@ def test_budgeted_dmt_checks_candidate_only_cost_before_layering_gates(monkeypat
 def test_budgeted_dmt_grows_affordable_batches_past_the_initial_guess():
     state = qtn.MPS_computational_state("0010", dtype="complex128")
     gates = [("rzz", .17, i % 3, i % 3 + 1) for i in range(12)]
-    plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, max_log10_flops=12,
-                                          max_log2_peak_bytes=25, contraction_opt="greedy")
+    plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, contraction_opt="greedy")
     assert plan["batch_sizes"] == (12,)
+    assert plan["max_log10_flops_limit"] == 8.5
+    assert plan["max_log2_peak_bytes_limit"] == 25
+
+
+def test_gate_scope_budget_replays_with_rdm_targets():
+    state = qtn.MPS_rand_state(4, 2, seed=55, dtype="complex128")
+    gates = [(np.diag(np.exp(-.15j * np.array([1, -1, -1, 1]))), (0, 3))]
+    options = dict(patches=((0, 1), (2, 3)), rdm_loss="dense", n_steps=0,
+                   contraction_opt="greedy", mps_cumulative_fidelity=None)
+    fitter = BudgetedDmtOptimizer(state, gates, chi=2, **options)
+    plan = fitter.plan_gate_batches(cost_scope="gates")
+    assert plan["max_log10_flops_limit"] == 8.5
+    assert plan["max_log2_peak_bytes_limit"] == 25
+    _, planned = fitter.run_plan(plan, return_info=True)
+    replay = BudgetedDmtOptimizer(state, gates, chi=2, **options)
+    _, fitted = replay.run(gate_batch_max_log10_flops=8.5, gate_batch_cost_scope="gates", return_info=True)
+    planned_batch, fitted_batch = planned["batches"][0], fitted["batches"][0]
+    assert fitted_batch["contraction_cost"]["rdm_target_flops"] == 0
+    assert fitted_batch["fit"]["rdm_cone_gate_counts"] == planned_batch["fit"]["rdm_cone_gate_counts"]
+    np.testing.assert_allclose(replay.to_dense(), fitter.to_dense(), atol=1e-13)
+
+
+def test_exact_mps_gate_plan_and_fit_use_scalar_rdms_by_default(monkeypatch):
+    from pepsy.operators import CircuitLightCone
+
+    state = qtn.MPS_rand_state(4, 2, seed=31, dtype="complex128")
+    gates = [("rzz", .21, 0, 3), ("H", 1)]
+    options = dict(chi=2, patches=((3, 0), (1, 2)), initial_guess="previous",
+                   contraction_opt="greedy", solver="dmrg", n_steps=0)
+    dense = BudgetedDmtOptimizer(state, gates, rdm_loss="dense", **options)
+    _, dense_info = dense.run_plan(dense.plan_gate_batches(gate_order="input"), return_info=True)
+
+    def unexpected_dense_target(*args, **kwargs):
+        pytest.fail("The default exact fit should use closed replica networks.")
+
+    monkeypatch.setattr(CircuitLightCone, "_from_prepared_gates", unexpected_dense_target)
+    scalar = BudgetedDmtOptimizer(state, gates, **options)
+    plan = scalar.plan_gate_batches(gate_order="input")
+    assert plan["layout"]["scalar_rdms"]
+    assert plan["batch_sizes"] == (2,)
+    assert plan["batches"][0]["contraction_cost"]["rdm_forward_flops"] > 0
+    _, info = scalar.run_plan(plan, return_info=True)
+    fit = info["batches"][0]["fit"]
+    assert fit["local_target_source"] == "layered_circuit"
+    assert fit["density_error"] == pytest.approx(dense_info["batches"][0]["fit"]["density_error"], abs=2e-12)
+
+
+@pytest.mark.parametrize("local_suffix", [False, True])
+def test_commuting_diagonal_purity_uses_only_crossing_gates_and_matches_dense(local_suffix, monkeypatch):
+    from collections import Counter
+
+    from pepsy.fitting._density_objective import _simplify_gate_indices
+    from pepsy.optimizers.dmt import _fit
+
+    _simplify_gate_indices.cache_clear()
+
+    def unexpected_simplification(*args, **kwargs):
+        pytest.fail("The gate plan should merge known diagonal axes directly.")
+
+    state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=72)
+    phase = np.diag(np.exp(1j * np.array([0.24, 0.11, -0.32, 0.45])))
+    gates = [("rzz", .29, 2, 0), (phase, (1, 0)), ("rzz", -.31, 2, 3), ("rzz", .45, 1, 3)]
+    if local_suffix:
+        gates += [("rx", .27, 0), ("rx", -.13, 1)]
+    settings = dict(patches=((2, 0), (1, 3)), initial_guess="previous", n_steps=0, contraction_opt="greedy")
+    scalar = BudgetedDmtOptimizer(state, gates, chi=2, rdm_loss="scalar", **settings)
+    with monkeypatch.context() as planning:
+        planning.setattr(qtn.TensorNetwork, "full_simplify_", unexpected_simplification)
+        plan = scalar.plan_gate_batches(gate_order="input", include_contraction_terms=True)
+    cost = plan["batches"][0]["contraction_cost"]
+    assert cost["rdm_cone_gate_counts"] == ((4, 4) if local_suffix else (3, 3))
+    assert cost["rdm_purity_cone_gate_counts"] == (2, 2)
+    for term in cost["terms"]:
+        if term["term"] in ("target_purity", "cross_trace", "global_overlap"):
+            degrees = Counter(ix for tensor in term["inputs"] for ix in tensor)
+            assert max(degrees.values()) > 2
+    cold = _simplify_gate_indices.cache_info()
+    assert cold.misses > 0
+    other_state = qtn.MPS_rand_state(4, 2, dtype="complex128", seed=73)
+    warm = BudgetedDmtOptimizer(other_state, gates, chi=2, rdm_loss="scalar", **settings)
+    warm_plan = warm.plan_gate_batches(gate_order="input", include_contraction_terms=True)
+    assert warm_plan["batches"] == plan["batches"]
+    cached = _simplify_gate_indices.cache_info()
+    assert cached.misses == cold.misses and cached.hits > cold.hits
+
+    factored = []
+    factor_gate = _fit._two_site_diagonal_factors
+
+    def count_factors(gate):
+        factored.append(gate)
+        return factor_gate(gate)
+
+    with monkeypatch.context() as replay:
+        replay.setattr(_fit, "_two_site_diagonal_factors", count_factors)
+        _, replayed = scalar.run_plan(json.loads(json.dumps(plan)), return_info=True)
+    assert len(factored) == 4
+    fit = replayed["batches"][0]["fit"]
+    assert fit["rdm_purity_cone_gate_counts"] == (2, 2)
+    assert fit["reused_planned_overlap_path"]
+    dense = BudgetedDmtOptimizer(state, gates, chi=2, rdm_loss="dense", **settings)
+    _, reference = dense.fit_step(state, gates=dense.gate_stream, gate_mode="gate-exact",
+                                  gate_batching="whole", return_info=True)
+    assert fit["density_error"] == pytest.approx(reference["density_error"], abs=2e-12)
+    assert fit["fidelity"] == pytest.approx(reference["fidelity"], abs=2e-12)
+
+
+def test_budgeted_dmt_saves_each_scalar_tree_without_contracting(monkeypatch, tmp_path):
+    import cotengra as ctg
+
+    state = qtn.MPS_computational_state("0010", dtype="complex128")
+    gates = [("rzz", .21, 0, 3), ("H", 1)]
+    options = dict(patches=((3, 0), (1, 2)), rdm_loss="scalar", contraction_opt="greedy")
+    fitter = DmtOptimizer(state, gates, chi=2, **options)
+    single_gate_limit = fitter.plan_gate_batches(gate_batch_size=1)["max_log10_flops"]
+    assert fitter.plan_gate_batches(gate_batch_size=2)["max_log10_flops"] > single_gate_limit
+    limits = dict(gate_batch_size=2, gate_batch_max_log10_flops=single_gate_limit, gate_batch_max_log2_peak_bytes=25)
+    baseline = fitter.plan_gate_batches(**limits)
+
+    def unexpected_contraction(*args, **kwargs):
+        pytest.fail("Planning should inspect the tree without evaluating the network.")
+
+    monkeypatch.setattr(qtn.TensorNetwork, "contract", unexpected_contraction)
+    detailed = fitter.plan_gate_batches(**limits, include_contraction_terms=True)
+    repeated = fitter.plan_gate_batches(**limits, include_contraction_terms=True)
+    assert repeated["gate_batch_plan_reused"]
+    assert detailed["ordered_gate_indices"] == baseline["ordered_gate_indices"]
+    assert detailed["batch_sizes"] == baseline["batch_sizes"] == (1, 1)
+    for batch, ordinary in zip(detailed["batches"], baseline["batches"], strict=True):
+        cost = batch["contraction_cost"].copy()
+        terms = cost.pop("terms")
+        assert cost == ordinary["contraction_cost"]
+        assert len(terms) == 9
+        assert {term["patch"] for term in terms if "patch" in term} == {(3, 0), (1, 2)}
+        assert sum(term["flops"] for term in terms) == cost["flops"]
+        assert max(term["peak_memory_bytes"] for term in terms) == cost["peak_memory_bytes"]
+        for term in terms:
+            tree = ctg.ContractionTree.from_path(term["inputs"], (), term["size_dict"], path=term["path"])
+            assert term["log10_flops"] == pytest.approx(log10(tree.total_flops(dtype="complex")))
+            assert term["log2_peak_memory_bytes"] == pytest.approx(np.log2(tree.peak_size() * 16))
+
+    path = tmp_path / "dmt-plan.json"
+    BudgetedDmtOptimizer.plan_step(state, 2, gates, gate_batch_size=2, gate_order="input", cost_scope="fit",
+                                   max_log10_flops=single_gate_limit, include_contraction_terms=True,
+                                   plan_path=path, **options)
+    stored = json.loads(path.read_text())
+    assert len(stored["batches"][0]["contraction_cost"]["terms"]) == 9
+    assert stored["batches"][0]["contraction_cost"]["terms"] == json.loads(json.dumps(
+        detailed["batches"][0]["contraction_cost"]["terms"],
+    ))
 
 
 def test_budgeted_dmt_fills_the_gap_between_affordable_and_rejected_widths():
@@ -263,7 +411,7 @@ def test_saved_step_paths_and_jax_evaluators_are_reused_for_the_schedule(tmp_pat
     plan_path = tmp_path / "plan.json"
     plan = BudgetedDmtOptimizer.plan_step(
         state, 2, gates, gate_batch_size=1, max_log10_flops=8, max_log2_peak_bytes=25,
-        gate_order="input", plan_path=plan_path, **options,
+        gate_order="input", cost_scope="fit", plan_path=plan_path, **options,
     )
     stored = json.loads(plan_path.read_text())
     assert stored["batch_sizes"] == [1] * len(gates)
@@ -290,23 +438,52 @@ def test_saved_step_paths_and_jax_evaluators_are_reused_for_the_schedule(tmp_pat
     assert len(builds) == len(gates)
 
 
-def test_budgeted_dmt_persists_the_configured_cmaes_paths(tmp_path):
+@pytest.mark.parametrize("optlib", ["cmaes", "optuna"])
+def test_budgeted_dmt_persists_the_best_scalar_paths(optlib, tmp_path, monkeypatch):
     import cotengra as ctg
 
-    pytest.importorskip("cmaes")
-    optimizer_options = dict(directory=str(tmp_path / "contractions"), optlib="cmaes", parallel=False,
-                             max_repeats=4, hash_method="b", progbar=False)
+    pytest.importorskip(optlib)
+    trials = 16
+    optimizer_options = dict(directory=str(tmp_path / "contractions"), optlib=optlib, parallel=False,
+                             minimize="combo-64", max_time=None, max_repeats=trials, hash_method="b", progbar=False)
+    optimizer = ctg.ReusableHyperOptimizer(**optimizer_options)
+    search = optimizer.search
+    searched_paths = []
+
+    def check_search(inputs, output, size_dict):
+        previous = optimizer.last_opt
+        tree = search(inputs, output, size_dict)
+        if optimizer.last_opt is not previous:
+            scores = optimizer.last_opt.scores
+            assert len(scores) == trials
+            assert tree.get_score("combo-64") == pytest.approx(min(scores))
+            searched_paths.append(tree.get_path())
+        return tree
+
+    def unexpected_contraction(*args, **kwargs):
+        pytest.fail("The budget search should use closed-network trees without evaluating them.")
+
+    monkeypatch.setattr(optimizer, "search", check_search)
     state = qtn.MPS_rand_state(4, 2, seed=12, dtype="complex128")
     gates = [("rzz", .17, 0, 2), ("rzz", .2, 1, 3)]
-    options = dict(gate_order="input", max_log10_flops=8, max_log2_peak_bytes=25)
-    plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, **options,
-                                          contraction_opt=ctg.ReusableHyperOptimizer(**optimizer_options))
-    cached_plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, **options,
-                                                 contraction_opt=ctg.ReusableHyperOptimizer(
-                                                     cache_only=True, **optimizer_options))
+    options = dict(gate_order="input", max_log10_flops=8, max_log2_peak_bytes=25, cost_scope="fit",
+                   rdm_loss="scalar", patches=((2, 0),), include_contraction_terms=True)
+    with monkeypatch.context() as planning:
+        planning.setattr(qtn.TensorNetwork, "contract", unexpected_contraction)
+        plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, contraction_opt=optimizer, **options)
+        cached = ctg.ReusableHyperOptimizer(cache_only=True, **optimizer_options)
+        cached_plan = BudgetedDmtOptimizer.plan_step(state, 2, gates, contraction_opt=cached, **options)
+    assert plan["batch_sizes"] == cached_plan["batch_sizes"] == (2,)
     cost = plan["batches"][0]["contraction_cost"]
     assert cost["overlap_path"] == "configured"
     assert cost == cached_plan["batches"][0]["contraction_cost"]
+    terms = {term["term"]: term for term in cost["terms"]}
+    assert set(terms) == {"candidate_norm", "target_norm", "global_overlap", "candidate_purity",
+                          "target_purity", "cross_trace"}
+    for term in (terms["global_overlap"], terms["target_purity"], terms["cross_trace"]):
+        assert term["path"] in searched_paths
+        assert term["log10_flops"] > 0
+        assert term["log2_peak_memory_bytes"] > 0
 
     fitter = BudgetedDmtOptimizer(state, chi=2, n_steps=0, contraction_opt="greedy")
     _, info = fitter.fit_step(state, gates=plan["gate_batches"][0], gate_mode="gate-exact",
@@ -462,11 +639,12 @@ def test_overlap_budget_scores_feasible_trees_before_the_combo_score():
     assert better < feasible < min(over_memory, over_work)
 
 
-@pytest.mark.parametrize(("cost_scope", "optlib"), [("gates", "cmaes"), ("fit", "cmaes"), ("gates", "optuna")])
+@pytest.mark.parametrize("cost_scope", ["gates", "fit"])
+@pytest.mark.parametrize("optlib", ["cmaes", "optuna"])
 def test_budget_search_recovers_a_cached_overlap_and_replays_its_path(cost_scope, optlib):
     import cotengra as ctg
 
-    from pepsy.fitting._density_objective import _chain_norm_network
+    from pepsy.fitting._density_objective import _chain_norm_network, _closed_scalar_network
     from pepsy.optimizers.dmt._fit import _layered_gate_target, _set_fixed_bonds
     from pepsy.optimizers.dmt._gate_budget import _scalar_tree_cost, _tree_cost
 
@@ -483,24 +661,28 @@ def test_budget_search_recovers_a_cached_overlap_and_replays_its_path(cost_scope
     fixed, _ = _set_fixed_bonds(fitter.p.copy(), fitter.chi)
     prepared = fitter._prepare_gate_batch_stream(fixed, fitter.gate_stream, adjoint=False)
     target = _layered_gate_target(fixed, prepared, np.asarray)
-    overlap = target.make_overlap(fixed, layer_tags=None).squeeze()
+    overlap = _closed_scalar_network(target.make_overlap(fixed, layer_tags=None))
     bad_path = ((0, 1),) * (overlap.num_tensors - 1)
-    bad_tree = overlap.contraction_tree(optimize=bad_path)
+    bad_tree = overlap.contraction_tree(optimize=bad_path, output_inds=())
     optimizer.update_from_tree(bad_tree)
     bad_cost = _tree_cost(overlap, bad_tree)
     reference, _ = _scalar_tree_cost(overlap, "greedy")
     norm, norm_path = _chain_norm_network(fixed)
     base, _ = _scalar_tree_cost(norm, norm_path)
-    limits = dict(cost_scope=cost_scope, gate_order="input",
-                  gate_batch_max_log10_flops=log10(1.6 * (base[0] + reference[0])),
-                  gate_batch_max_peak_bytes=int(1.6 * max(base[1], reference[1])))
+    fixed_work, fixed_peak = base
     if cost_scope == "fit":
-        # The cached path fits before local target preparation is counted.
-        baseline = fitter.plan_gate_batches(gate_batch_size=3, gate_order="input", cost_scope="fit")
+        baseline = fitter.plan_gate_batches(gate_batch_size=3, gate_order="input", cost_scope="fit",
+                                            gate_batch_max_log10_flops=None, gate_batch_max_log2_peak_bytes=None,
+                                            include_contraction_terms=True)
         baseline = baseline["batches"][0]["contraction_cost"]
         assert baseline["rdm_target_flops"] > 0
-        limits["gate_batch_max_log10_flops"] = log10(baseline["flops"] - baseline["rdm_target_flops"] / 2)
-        limits["gate_batch_max_peak_bytes"] = baseline["peak_memory_bytes"]
+        fixed_work = baseline["flops"] - bad_cost[0]
+        fixed_peak = max(term["peak_memory_bytes"] for term in baseline["terms"] if term["term"] != "global_overlap")
+    assert bad_cost[0] > reference[0]
+    overlap_allowance = min(2 * reference[0], (bad_cost[0] + reference[0]) / 2)
+    limits = dict(cost_scope=cost_scope, gate_order="input", include_contraction_terms=True,
+                  gate_batch_max_log10_flops=log10(fixed_work + overlap_allowance),
+                  gate_batch_max_peak_bytes=max(fixed_peak, 2 * reference[1]))
     plan = fitter.plan_gate_batches(**limits)
     assert plan["batch_sizes"] == (3,)
     cost = plan["batches"][0]["contraction_cost"]
@@ -516,6 +698,10 @@ def test_budget_search_recovers_a_cached_overlap_and_replays_its_path(cost_scope
     replay_cost, _ = _scalar_tree_cost(overlap, cost["overlap_contraction"]["path"])
     assert replay_cost[0] == cost["overlap_flops"]
     assert replay_cost[1] <= cost["peak_memory_bytes"]
+    global_term, = (term for term in cost["terms"] if term["term"] == "global_overlap")
+    assert global_term["path"] == cost["overlap_contraction"]["path"]
+    assert global_term["log10_flops"] == pytest.approx(log10(replay_cost[0]))
+    assert global_term["log2_peak_memory_bytes"] == pytest.approx(np.log2(replay_cost[1]))
     assert _scalar_tree_cost(overlap, optimizer)[0] == bad_cost
 
     # Change the schedule cache key while keeping the same overlap and budgets.
@@ -1127,7 +1313,7 @@ def test_dmt_density_mpo_scalar_matches_dense_rdm_fit(solver):
     x = np.array([[0., 1.], [1., 0.]])
     u = np.cos(.38) * np.eye(4) + 1j * np.sin(.38) * np.kron(x, x)
     outputs = []
-    for readout in ("scalar", "dense"):
+    for readout in ("auto", "dense"):
         opt = DmtOptimizer(
             rho, [(u, (2, 0))], chi=1, mode="gate-exact", patches=((2, 0), (1,), (1, 0)),
             mps_cumulative_fidelity=None, initial_guess="previous", solver=solver, n_steps=2,
