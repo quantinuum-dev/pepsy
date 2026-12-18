@@ -407,12 +407,12 @@ def ps_to_peps(
         If supplied, construct a native fermionic Symmray PEPS using the
         model's physical sectors and symmetry.
     occupations : mapping or sequence, optional
-        Local Fock occupations selecting the product-state sector. Mappings use
+        Local Fock occupations selecting a definite product state. Mappings use
         ``(x, y)`` keys; sequences are interpreted in row-major coordinate
         order. If omitted, the Fermion half-filled pattern is used.
     site_charge : callable or mapping, optional
-        Advanced override in native Symmray charge order. By default this is
-        derived from ``occupations``.
+        Advanced override in native Symmray charge order. The default is
+        derived from the physical ``occupations``.
     seed : int, optional
         Random seed for the Fermion-aware and ordinary constructors.
     contraction_opt : object, optional
@@ -439,7 +439,11 @@ def ps_to_peps(
         raise ValueError("PEPS dimensions must be positive integers.")
 
     if fermion is not None:
-        from .symmetric import Fermion  # pylint: disable=import-outside-toplevel
+        from .symmetric import (  # pylint: disable=import-outside-toplevel
+            Fermion,
+            _apply_to_tensor_network_arrays,
+            site_charge_from_occupations,
+        )
         from .symmetric_states import SymPEPS
 
         if not isinstance(fermion, Fermion):
@@ -450,20 +454,33 @@ def ps_to_peps(
             for x in range(Lx)
             for y in range(Ly)
         )
-        if occupations is None:
-            occupation_values = fermion.half_filled_occupations(len(coordinates))
-            occupations = dict(zip(coordinates, occupation_values))
-        elif isinstance(occupations, Mapping):
-            occupations = dict(occupations)
+        requested_specs = None
+        if site_charge is not None:
+            charge_at = site_charge if callable(site_charge) else site_charge.__getitem__
+            requested_specs = {
+                site: fermion._local_fock_state_from_charge(charge_at(site), site=site)
+                for site in coordinates
+            }
+        if occupations is None and requested_specs is not None:
+            specs = requested_specs
         else:
-            occupations = tuple(occupations)
-            if len(occupations) != len(coordinates):
-                raise ValueError(
-                    "occupations must contain exactly Lx * Ly charge labels."
-                )
-            occupations = dict(zip(coordinates, occupations))
-        if site_charge is None:
-            site_charge = _fermionic_site_charge_from_fock(fermion, occupations)
+            if occupations is None:
+                occupations = fermion.half_filled_occupations(len(coordinates))
+            if isinstance(occupations, Mapping):
+                if occupations.keys() != set(coordinates):
+                    raise ValueError("occupations must supply every PEPS coordinate")
+                items = occupations.items()
+            else:
+                occupations = tuple(occupations)
+                if len(occupations) != len(coordinates):
+                    raise ValueError("occupations must contain exactly Lx * Ly values")
+                items = zip(coordinates, occupations, strict=True)
+            specs = {site: fermion.local_fock_state(value, site=site) for site, value in items}
+        charges = {site: spec[0] for site, spec in specs.items()}
+        if requested_specs is not None and any(
+            charges[site] != spec[0] for site, spec in requested_specs.items()
+        ):
+            raise ValueError("site_charge must agree with the requested Fock occupations")
 
         state = SymPEPS.random(
             Lx,
@@ -475,11 +492,16 @@ def ps_to_peps(
             seed=seed,
             dtype=dtype,
             fermionic=True,
-            site_charge=site_charge,
+            site_charge=site_charge_from_occupations(charges),
             contraction_opt=contraction_opt,
-            to_backend=to_backend,
         )
-        return state.peps
+        peps = state.peps
+        for site, (charge, basis_index) in specs.items():
+            _set_fermionic_product_site(
+                peps[site], peps.site_ind(*site), charge=charge, basis_index=basis_index
+            )
+        _apply_to_tensor_network_arrays(peps, to_backend)
+        return peps
 
     if occupations is not None or site_charge is not None:
         raise ValueError("occupations and site_charge require fermion=...")

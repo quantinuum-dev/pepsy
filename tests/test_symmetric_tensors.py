@@ -141,6 +141,10 @@ def test_unified_fermion_helper_supports_spinless_native_workflow(symmetry):
     density = fermions.gate("density", 0.1, V=2.0)
     assert type(density).__name__.endswith("FermionicArray")
     assert density.to_dense().shape == (2, 2, 2, 2)
+    for dt in (0.0, 0.1):
+        actual = fermions.density_gate(dt, V=2.0)
+        expected = fermions.operator_gate(fermions.density_operator(), 2.0 * dt)
+        np.testing.assert_allclose(actual.to_dense(), expected.to_dense(), atol=1e-13)
 
     stream = fermions.gate_stream(
         [(0, 1), (1, 2)],
@@ -450,6 +454,13 @@ def test_ps_to_peps_accepts_fermion_coordinate_occupations():
         peps[x, y].data.charge
         for x, y in ((0, 0), (0, 1), (1, 0))
     ] == [(0, 1), (1, 0), (1, 0)]
+    assert peps.make_norm().contract(all, optimize="greedy") == pytest.approx(1.0)
+    for site, occupation in occupations.items():
+        numbers = tuple(
+            peps.local_expectation_exact(fermion.observable(name), (site,), optimize="greedy")
+            for name in ("number_up", "number_down")
+        )
+        np.testing.assert_allclose(numbers, occupation, atol=1e-13)
     with pytest.raises(TypeError, match="unexpected keyword argument 'chi'"):
         pepsy.ps_to_peps((2, 3), fermion=fermion, chi=2)
 
@@ -474,6 +485,43 @@ def test_ps_to_peps_accepts_periodic_fermion_state():
         for x in range(3)
         for y in range(3)
     )
+
+
+@pytest.mark.parametrize(("bond_dim", "cutoff", "keeps_flat"),
+                         ((1, 0.0, False), (4, 1e-10, False), (4, 0.0, True)))
+def test_flat_fermionic_simple_update_respects_sector_layout(bond_dim, cutoff, keeps_flat):
+    networks = pytest.importorskip("symmray.networks")
+    fermion = Fermion(spinful=False, symmetry="Z2")
+    if bond_dim == 1:
+        peps = pepsy.ps_to_peps(1, 2, fermion=fermion, occupations=(1, 0))
+        for tensor in peps.tensors:
+            tensor.modify(data=tensor.data.to_flat())
+    else:
+        peps = networks.PEPS_fermionic_rand("Z2", 1, 2, 4, flat=True, dtype="complex128", seed=37)
+    edge = ((0, 0), (0, 1))
+    gate = fermion.hopping_gate(0.08, t=1.0).to_flat()
+    reference = peps.copy()
+    for tensor in reference.tensors:
+        tensor.modify(data=tensor.data.to_blocksparse())
+
+    gauges, reference_gauges = {}, {}
+    options = dict(max_bond=4, cutoff=cutoff, renorm=False, strip_exponent=True)
+    if keeps_flat:
+        result = gate_simple(peps, gate, edge, gauges=gauges, inplace=False, **options)
+    else:
+        with pytest.warns(UserWarning, match="sparse Symmray storage"):
+            result = gate_simple(peps, gate, edge, gauges=gauges, inplace=False, **options)
+    gate_simple(result, gate, edge, gauges=gauges, **options)
+    for _ in range(2):
+        gate_simple(reference, gate.to_blocksparse(), edge, gauges=reference_gauges, **options)
+    result.gauge_simple_insert(gauges)
+    reference.gauge_simple_insert(reference_gauges)
+    assert all(type(t.data).__name__.endswith("Flat") for t in peps.tensors)
+    assert all(type(t.data).__name__.endswith("Flat") == keeps_flat for t in result.tensors)
+    outputs = tuple(peps.site_ind(*site) for site in edge)
+    actual = result.contract(all, output_inds=outputs, optimize="greedy").data.to_dense()
+    expected = reference.contract(all, output_inds=outputs, optimize="greedy").data.to_dense()
+    np.testing.assert_allclose(actual, expected, atol=1e-11, rtol=1e-11)
 
 
 def test_hrs_to_mps_accepts_fermion_sector_and_grows_entanglement():

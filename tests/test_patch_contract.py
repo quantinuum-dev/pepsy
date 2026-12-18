@@ -1,12 +1,235 @@
 """Patch schedules, conditional boundaries and independent region execution."""
 
+from itertools import combinations
+
 import numpy as np
 import pytest
 import quimb.tensor as qtn
 
 from pepsy.boundary import PatchContract
-from pepsy.bp import ScalarClusterCache, loop_cluster_expand
+from pepsy.bp import ScalarClusterCache, loop_cluster_expand, one_norm_bp
 from pepsy.tensors import build_optimizer
+
+
+LATTICE_SHAPES = ((4, 5), (4, 3, 2), (3, 3, 3))
+
+
+@pytest.mark.parametrize("shape", LATTICE_SHAPES)
+@pytest.mark.parametrize("bond_dim", (2, 3))
+def test_positive_peps_norm_connected_regions_match_elementary_loops(shape, bond_dim):
+    rng = np.random.default_rng(17)
+    make_peps = qtn.PEPS if len(shape) == 2 else qtn.PEPS3D
+    psi = make_peps.rand(*shape, bond_dim=bond_dim, phys_dim=2, seed=17)
+    for tensor in psi.tensors:
+        data = np.exp(rng.normal(scale=0.7, size=tensor.shape))
+        scale = np.sqrt(2 * bond_dim ** (tensor.ndim - 1))
+        tensor.modify(data=data / (data.mean() * scale))
+
+    norm = psi.make_norm()
+    for site in psi.gen_site_coos():
+        norm.contract_tags_(psi.site_tag(*site))
+    norm.fuse_multibonds_()
+    tids = {site: next(iter(norm.tag_map[psi.site_tag(*site)])) for site in psi.gen_site_coos()}
+    plaquettes = []
+    for site, tid in tids.items():
+        for first, second in combinations(range(len(shape)), 2):
+            if site[first] + 1 == shape[first] or site[second] + 1 == shape[second]:
+                continue
+            shifted = [tuple(c + (i in axes) for i, c in enumerate(site))
+                       for axes in ((first,), (second,), (first, second))]
+            plaquettes.append((tid, *(tids[other] for other in shifted)))
+
+    bp = one_norm_bp(norm, method="d1bp", tol=1e-12, tol_abs=1e-12)
+    assert bp.converged
+    bp_value = float(bp.contract())
+    # Through three sites, every connected region is a tree on these lattices.
+    for cutoff in (1, 3):
+        runner = PatchContract.from_connected_regions(norm, cutoff)
+        assert runner.contract(norm, messages=bp.messages) == pytest.approx(bp_value, rel=2e-10)
+
+    # At four sites, the surviving loop corrections are the elementary squares.
+    runner = PatchContract.from_connected_regions(norm, 4)
+    corrected = runner.contract(norm, messages=bp.messages)
+    expected = loop_cluster_expand(norm, plaquettes, norm="1norm", messages=bp.messages,
+                                   run_bp=False, optimize="greedy").estimate
+    assert corrected == pytest.approx(expected, rel=2e-10)
+    if len(shape) == 2:
+        exact = psi.make_norm().contract(output_inds=(), optimize="greedy")
+        assert abs(corrected / exact - 1) < abs(bp_value / exact - 1)
+
+
+@pytest.mark.parametrize("backend", ("torch", "jax"))
+@pytest.mark.parametrize(("shape", "bond_dim"), tuple(zip(LATTICE_SHAPES, (3, 2, 3), strict=True)))
+def test_native_exact_lattice_batches_reuse_plans_with_fresh_inputs(backend, shape, bond_dim):
+    if backend == "torch":
+        array = pytest.importorskip("torch").as_tensor
+    else:
+        array = pytest.importorskip("jax").numpy.asarray
+    rng = np.random.default_rng(42)
+    make_grid = qtn.TN2D_from_fill_fn if len(shape) == 2 else qtn.TN3D_from_fill_fn
+
+    def positive(dims):
+        return ((0.5 + rng.random(dims)) * bond_dim ** (-len(dims) / 2)).astype(np.float32)
+
+    template = make_grid(positive, *shape, bond_dim)
+    active = template.tensors[0]
+    slab_axis = max(range(len(shape)), key=shape.__getitem__)
+    slabs = tuple(1 if axis == slab_axis else size for axis, size in enumerate(shape))
+    runner = PatchContract.from_sliding_windows(template, slabs, boundary="exact", batch_size=3)
+    native_template = template.copy()
+    for tensor in native_template.tensors:
+        tensor.modify(data=array(tensor.data))
+
+    for _ in range(2):
+        expected, inputs = [], []
+        for _ in range(5):
+            value = positive(active.shape)
+            reference = template.copy()
+            reference.tensors[0].modify(data=value)
+            expected.append(reference.contract(output_inds=(), optimize="greedy"))
+            network = native_template.copy()
+            network.tensors[0].modify(data=array(value))
+            inputs.append(network)
+        actual, report = runner.contract_batch(inputs, return_report=True)
+        np.testing.assert_allclose(np.asarray(actual.data), expected, rtol=2e-6, atol=0)
+        assert report.batch_sizes == (3,) * shape[slab_axis] + (2,) * shape[slab_axis]
+        assert runner.cache_info()["mapped_kernels"] == shape[slab_axis]
+
+
+@pytest.mark.parametrize("shape", LATTICE_SHAPES)
+@pytest.mark.parametrize("bond_dim", (2, 3))
+def test_exact_fermionic_peps_patch_amplitude_matches_native_contraction(shape, bond_dim):
+    networks = pytest.importorskip("symmray.networks")
+    constructor_name = "PEPS_fermionic_rand" if len(shape) == 2 else "PEPS3D_fermionic_rand"
+    constructor = getattr(networks, constructor_name, None)
+    if constructor is None:
+        pytest.skip(f"Symmray does not provide {constructor_name}")
+    peps = constructor("U1", *shape, bond_dim=bond_dim, flat=False, dtype="complex128", seed=17)
+    occupation = {peps.site_ind(*site): peps[site].data.charge
+                  for site in peps.gen_site_coos()}
+    assert set(occupation.values()) == {0, 1}
+    amplitude = peps.isel(occupation)
+    width = (1, *shape[1:])
+    expected = amplitude.contract(output_inds=(), optimize="greedy")
+    assert abs(expected) > 1e-12
+    runner = PatchContract.from_sliding_windows(amplitude, width, boundary="exact")
+    assert runner.contract(amplitude) == pytest.approx(expected, rel=3e-12)
+
+
+@pytest.mark.parametrize(("symmetry", "flat"), (("U1", False), ("Z2", True)))
+def test_exact_fermionic_open_outputs_and_scalar_batch(symmetry, flat):
+    networks = pytest.importorskip("symmray.networks")
+    peps = networks.PEPS_fermionic_rand(symmetry, 3, 3, 2, flat=flat, dtype="complex128", seed=17)
+    outputs = tuple(peps.site_ind(*site) for site in reversed(tuple(peps.gen_site_coos())))
+    runner = PatchContract.from_sliding_windows(peps, (3, 1), boundary="exact")
+    reference = peps.contract(output_inds=outputs, optimize="greedy")
+    actual = runner.contract(peps, output_inds=outputs)
+    assert actual.inds == outputs
+    assert type(actual.data) is type(reference.data)
+    assert actual.data.fermionic
+    np.testing.assert_allclose(actual.data.to_dense(), reference.data.to_dense(), rtol=5e-12, atol=1e-13)
+    with pytest.raises(ValueError, match="require scalar outputs"):
+        runner.contract_batch((peps,), output_inds=outputs)
+    conditional = PatchContract.from_sliding_windows(peps, (3, 1), boundary="cmi")
+    with pytest.raises(ValueError, match="dense nonnegative real tensors"):
+        conditional.contract(peps, output_inds=outputs)
+
+    norm = peps.make_norm()
+    runner = PatchContract.from_sliding_windows(norm, (3, 1), boundary="exact")
+    bp = PatchContract.from_sliding_windows(norm, (3, 1), boundary="bp")
+    with pytest.raises(ValueError, match="exact patch boundaries for native fermionic"):
+        bp.contract(norm)
+    expected = norm.contract(output_inds=(), optimize="greedy")
+    shifted = norm.copy()
+    shifted.tensors[0].modify(data=shifted.tensors[0].data * 0.4)
+    shifted.exponent = 1.0
+    actual, report = runner.contract_batch((norm, shifted), return_report=True)
+    assert actual.inds == ("_patch_batch",)
+    np.testing.assert_allclose(actual.data, (expected, 4 * expected), rtol=5e-12, atol=0)
+    assert report.batch_sizes == (1,) * 6
+    assert report.regions_contracted == 3
+    assert report.contractions == report.batches == 6
+
+
+@pytest.mark.parametrize(("symmetry", "flat"), (("U1", False), ("Z2", True)))
+def test_exact_fermionic_patch_keeps_graded_dispatch_after_scalar_frontier(symmetry, flat):
+    networks = pytest.importorskip("symmray.networks")
+    options = dict(bond_dim=2, flat=flat, dtype="complex128")
+    closed = networks.PEPS_fermionic_rand(symmetry, 2, 3, seed=17, **options).make_norm()
+    other = networks.PEPS_fermionic_rand(symmetry, 2, 3, seed=42, **options)
+    scale = closed.contract(all, output_inds=(), optimize="greedy")
+    for block in (other, other.make_norm()):
+        shifted = block.reindex({ix: f"other_{ix}" for ix in block.ind_map})
+        outputs = tuple(shifted.outer_inds())
+        expected = shifted.contract(all, output_inds=outputs, optimize="greedy") * scale
+        combined = closed | shifted
+        tids = tuple(combined.tensor_map)
+        runner = PatchContract((tids[:closed.num_tensors], tids[closed.num_tensors:]))
+        actual = runner.contract(combined, output_inds=outputs)
+        if outputs:
+            assert type(actual.data) is type(expected.data)
+            np.testing.assert_allclose(actual.data.to_dense(), expected.data.to_dense(), rtol=3e-12, atol=1e-12)
+        else:
+            assert actual == pytest.approx(expected, rel=3e-12)
+
+
+@pytest.mark.parametrize(("symmetry", "flat", "bp_runner"),
+                         (("U1", False, "plain"), ("U1", False, "relay"),
+                          ("Z2", True, "plain"), ("Z2", True, "relay")))
+def test_fermionic_d2bp_accepts_patch_schedule(symmetry, flat, bp_runner):
+    networks = pytest.importorskip("symmray.networks")
+    peps = networks.PEPS_fermionic_rand(symmetry, 2, 3, 2, flat=flat, dtype="complex128", seed=17)
+    cover = PatchContract.from_sliding_windows(peps, (2, 2))
+    result = loop_cluster_expand(peps, cover.patches, norm="2norm", bp_runner=bp_runner,
+                                 optimize="greedy", tol=1e-11,
+                                 relay_opts={"memory_first_leg": True, "seed": 37})
+    assert result.bp_converged
+    assert all(message.fermionic for message in result.messages.values())
+    if flat:
+        assert all(type(message) is type(peps.tensors[0].data)
+                   for message in result.messages.values())
+    left, right = cover.patches
+    weights = tuple(result.bp.get_cluster_norm(region).contract(optimize="greedy")
+                    for region in (left, right, left & right))
+    assert result.estimate == pytest.approx(weights[0] * weights[1] / weights[2], rel=3e-12)
+    expected = peps.make_norm().contract(output_inds=(), optimize="greedy")
+    assert result.expand((tuple(peps.tensor_map),), optimize="greedy") == pytest.approx(expected, rel=3e-12)
+
+
+@pytest.mark.parametrize("geometry", ("chain", "cyclic_graph"))
+@pytest.mark.parametrize(("symmetry", "flat", "bp_runner"),
+                         (("U1", False, "relay"), ("Z2", True, "plain")))
+def test_fermionic_exact_patches_and_d2bp_on_pairwise_graphs(geometry, symmetry, flat, bp_runner):
+    networks = pytest.importorskip("symmray.networks")
+    options = dict(bond_dim=2 if flat else 3, flat=flat, dtype="complex128", seed=17)
+    if geometry == "chain":
+        state = networks.MPS_fermionic_rand(symmetry, 7, **options)
+    else:
+        edges = ((0, 1), (1, 2), (0, 2), (2, 3), (2, 4), (3, 4), (4, 5))
+        state = networks.TN_fermionic_from_edges_rand(symmetry, edges, phys_dim=2, **options)
+
+    cover = PatchContract.from_connected_regions(state, 3)
+    exact = PatchContract(reversed(cover.patches))
+    outputs = tuple(state.site_ind(site) for site in reversed(state.sites))
+    expected = state.contract(all, output_inds=outputs, optimize="greedy")
+    actual = exact.contract(state, output_inds=outputs)
+    assert actual.inds == outputs
+    assert type(actual.data) is type(expected.data)
+    np.testing.assert_allclose(actual.data.to_dense(), expected.data.to_dense(), rtol=3e-12, atol=1e-13)
+
+    expected_norm = state.make_norm().contract(all, output_inds=(), optimize="greedy")
+    result = loop_cluster_expand(state, cover.patches, norm="2norm", bp_runner=bp_runner,
+                                 optimize="greedy", tol=1e-11)
+    assert result.bp_converged
+    assert all(message.fermionic for message in result.messages.values())
+    full_norm = result.expand((tuple(state.tensor_map),), optimize="greedy")
+    assert full_norm == pytest.approx(expected_norm, rel=3e-12)
+    if geometry == "chain":
+        assert result.estimate == pytest.approx(expected_norm, rel=3e-12)
+    else:
+        singletons = tuple((tid,) for tid in state.tensor_map)
+        bp_norm = result.expand(singletons, optimize="greedy")
+        assert abs(result.estimate - expected_norm) < abs(bp_norm - expected_norm)
 
 
 def test_overlapping_absorption_preserves_open_indices_and_batches_values():

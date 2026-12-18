@@ -81,9 +81,10 @@ FIT guess, while the exact target remains unchanged. FIT then performs the
 ordinary variational effective tensor and SVD from that guess. Native MPS
 `guess-src` uses charge-conserving random MPS sampling environments and graded
 QR projectors (SRCMPS); no SVD or cutoff fallback belongs to this initializer.
-Its total sketch rank across charge sectors is bounded by `chi`. It touches
-only the active window and skips the additional live-state auto-swap warm
-start. Other native policies retain their graded sector-growth route. Native
+Its total sketch rank across charge sectors is bounded by `chi`. At capped
+bonds, target charge-sector norms guide the allocation. It touches only
+the active window and skips the additional live-state auto-swap warm start.
+Other native policies retain their graded sector-growth route. Native
 FIT never receives dense random padding; see the owning
 [MPS optimizer contract](../../mps-optimizer/SKILL.md).
 

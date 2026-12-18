@@ -80,6 +80,7 @@ from ._symmray import (
     align_d2bp_messages as _align_symmray_d2bp_messages,
     dense_bp_tn as _dense_bp_tn,
     dense_message_tree as _dense_message_tree,
+    message_distance as _symmray_message_distance,
     restore_fermionic_dummy_modes as _restore_fermionic_dummy_modes,
     uses_symmray as _uses_symmray,
 )
@@ -794,8 +795,10 @@ def _expand(bp, norm, gloops, combine, optimize, strip_exponent, progbar):
         # D1BP exposes the product / sum formula toggle.
         kwargs["combine"] = combine
     else:
-        # D2BP only implements the product formula but takes a progbar.
         kwargs["progbar"] = progbar
+        # D2BP adds untagged boundary messages to each cluster. Quimb's
+        # structured MPS contraction selects site tags and leaves them out.
+        kwargs["tags"] = all
     return bp.contract_gloop_expand(**kwargs)
 
 
@@ -1351,6 +1354,7 @@ def loop_cluster_expand(
     bp_method = "d2bp" if key == "2norm" else "d1bp"
     if key == "2norm" and _uses_symmray(tn):
         tn = _restore_fermionic_dummy_modes(tn)
+        bp_opts.setdefault("distance", _symmray_message_distance)
     if key == "1norm" and _uses_symmray(tn):
         tn = _dense_bp_tn(tn)
         messages = _dense_message_tree(messages)

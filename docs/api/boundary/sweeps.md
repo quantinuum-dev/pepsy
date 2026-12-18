@@ -17,15 +17,46 @@ batch = runner.contract_batch(networks, output_inds=logical_inds)
 
 Pass `output_inds=()` for a scalar. `contract_batch` shares one exact schedule
 across identical topologies and returns a tensor with a leading batch index.
-Torch and JAX run native `vmap` on the cached Cotengra tree for each step.
+Dense Torch and JAX arrays use `vmap` on the cached Cotengra tree for each step.
 JAX also keeps a `jit` wrapper per tree and mapping pattern, so calls with
 matching batch shapes and dtypes reuse compiled kernels as values change.
 Common operand arrays remain unbatched. `batch_size` limits the number of
 lanes per dispatch and defaults to 32. Each sweep step consumes the preceding
 boundary. `workers` runs independent marginals or scalar BP jobs concurrently.
 
+### Native fermionic networks
+
+`boundary="exact"` preserves Symmray's graded arrays on open frontiers.
+Use `contract(state, output_inds=...)` for open physical indices, or contract
+`state.make_norm()` for a scalar squared norm. A disconnected component can
+close to a scalar while subsequent patches continue with graded arrays.
+A scalar `contract_batch` runs one graded sweep per input and stacks the
+resulting scalars. Use individual sweeps for open Symmray outputs.
+For [native D2BP loop corrections](../bp.md), pass a patch cover and the
+original wavefunction to the 2-norm cluster expansion. This applies to
+PEPS, MPS, and wavefunctions on irregular pairwise graphs. Passing a PEPO
+estimates its squared Frobenius norm. Use explicit tensor-id patches or
+`from_connected_regions` when the input lacks lattice coordinates.
+
+```python
+from pepsy.boundary import PatchContract
+from pepsy.bp import loop_cluster_expand
+
+cover = PatchContract.from_connected_regions(state, 3)
+result = loop_cluster_expand(state, cover.patches, norm="2norm", bp_runner="relay")
+squared_norm = result.estimate
+```
+
+Both plain and relay D2BP handle changing sparse U(1) charge support and
+uniform flat Z₂ messages.
+Call `result.expand(other_cover.patches)` to reuse the converged messages,
+or pass `messages=result.messages` to warm-start the next solve on a
+compatible network.
+
+### Approximate boundaries
+
 `boundary="cmi"` contracts overlapping marginal groups on a nonnegative real
-frontier. `boundary_groups={step: [(left, right), ...]}` supplies candidate
+dense frontier. `boundary_groups={step: [(left, right), ...]}` supplies candidate
 covers of that cut. All surviving output indices belong to both groups. The
 largest cross-group conditional mutual information selects the cover. Each
 score conditions on the shared indices, and the score uses pair marginals
@@ -35,9 +66,10 @@ joint boundary. Pass `boundary_support` to retain exact constraints on the
 frontier while preserving the selected shared marginal. The result is an
 approximation whose accuracy depends on the chosen covers.
 
-`boundary="bp"` dispatches to `pepsy.bp.loop_cluster_expand` for a closed
-scalar network. Pass `messages` to reuse an available BP state, or configure
-the solve with `bp_options`. `PatchContract.from_connected_regions(tn, L)`
+For a closed scalar network with ungraded arrays, `boundary="bp"` dispatches
+to `pepsy.bp.loop_cluster_expand`. Pass `messages` to reuse an available BP
+state, or configure the solve with `bp_options`.
+`PatchContract.from_connected_regions(tn, L)`
 prepares **every connected tensor support with 1 through `L` sites** for
 that expansion. Two tensors are adjacent when they share an index.
 The inclusion–exclusion geometry includes intersections of any order. Use

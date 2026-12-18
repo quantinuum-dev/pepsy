@@ -16,6 +16,43 @@ patch versions remain compatible.
   Per-run reports count region contraction jobs and expose their Cotengra FLOP and
   peak-memory estimates. Torch and JAX batch exact sweeps and compatible BP
   regions with `vmap`, reusing JAX `jit` kernels and reporting batch widths.
+  Exact Symmray scalar batches preserve graded contractions and stack the
+  resulting scalars. Exact sweeps keep graded dispatch after a disconnected
+  component closes to a scalar.
+
+- **Native fermionic PEPS and D2BP:** prepare definite Fock product states
+  and preserve graded density-gate phases. Plain and relay D2BP handle
+  sparse charge maps and uniform flat Z₂ messages. The 2-norm cluster
+  contraction includes the BP boundary messages, including on MPS clusters.
+  Simple update keeps compatible fixed-size flat gates and selects sparse
+  Symmray storage for reduced sectors or cutoff-based splitting.
+
+- **Native fermionic MPS:** physical occupations use `(n_up, n_down)`,
+  while native U(1)×U(1) and Z₂×Z₂ charge tuples use `(n_down, n_up)`.
+  The block-sparse `guess-src` initializer uses charge-preserving random
+  MPS sketches and graded QR on NumPy and Torch. Target-sector weights guide
+  capped sketch ranks. One-site `dmrg` refines within the chosen ranks.
+  `dmrg2` starts with two two-site sweeps by default and uses native SVD to
+  adjust ranks before one-site refinement. For native two-site gate streams,
+  `mode="src"`, `"srcmps"`, `"zipup"`, and `"dm"` use the same graded
+  swap-and-SVD replay as `"direct"`.
+
+- **Native fermionic derivatives:** Torch keeps the autograd graph through
+  DMRG2 guesses and rollback copies. At zero cutoff, JAX can trace and
+  differentiate supported native direct and DMRG2 replay. JAX DMRG2 uses
+  direct initialization on that path. See the
+  [native derivative settings](docs/api/optimizers/mps.md#native-fermionic-replay-derivatives).
+
+- **Native spinless fermions:** use shared graded monomial ordering for
+  pairing and Majorana Hamiltonian terms and their evolution gates.
+
+- **Fermionic compatibility:** validated with [Symmray 0.5.0](https://github.com/jcmgray/symmray/releases/tag/v0.5.0)
+  and [Quimb 1.16.0](https://github.com/jcmgray/quimb/releases/tag/v1.16.0).
+  A focused compatibility suite also passed with Quimb 1.15.0.
+  Flat Z₂ support here covers PEPS and exact patch contractions.
+  `MpsOptimizer` replay was validated with sparse Symmray arrays.
+  See the [compatibility and validation notes](docs/development/notes/symmray.md#2026-12-18-native-fermionic-compatibility)
+  for test coverage by version and the Quimb Jordan–Wigner ordering change.
 
 - **DMT RDM preparation:** share diagonal gate factor arrays and the exact
   input MPS norm across unitary patch cones. Trace only the requested exterior

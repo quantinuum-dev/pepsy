@@ -1243,26 +1243,15 @@ class Fermion:
         left_component=0,
         right_component=0,
         coefficient=1.0,
-        canonical=True,
     ):
         if left == right:
             raise ValueError("Majorana bilinears require distinct mode sites.")
         terms = []
         for left_coeff, left_ops in self._majorana_mode_terms(left, left_component):
             for right_coeff, right_ops in self._majorana_mode_terms(right, right_component):
-                coefficient_term = 1.0j * coefficient * left_coeff * right_coeff
-                # Symmray's graded local-element builder canonicalizes the
-                # all-annihilator monomial in site order. Compensate that
-                # reversal sign so ``i * gamma_left * gamma_right`` is
-                # Hermitian in the native fermionic representation.
-                if canonical and (
-                    left_ops[0][1] == "annihilate"
-                    and right_ops[0][1] == "annihilate"
-                ):
-                    coefficient_term = -coefficient_term
                 terms.append(
                     (
-                        coefficient_term,
+                        1.0j * coefficient * left_coeff * right_coeff,
                         (*left_ops, *right_ops),
                     )
                 )
@@ -1289,10 +1278,18 @@ class Fermion:
                 left_component=left_component,
                 right_component=right_component,
                 coefficient=coefficient,
-                canonical=True,
             ),
             sites=(left, right),
             charge=self.zero_charge,
+        )
+
+    @staticmethod
+    def _pairing_terms(left, right, coefficient, phase):
+        amplitude = coefficient * _fermion_complex_phase(phase, like=coefficient)
+        return (
+            (amplitude, ((left, "create"), (right, "create"))),
+            # Taking the adjoint reverses the order of the two odd factors.
+            (ar.do("conj", amplitude), ((right, "annihilate"), (left, "annihilate"))),
         )
 
     def pairing_operator(self, edge, *, coefficient=1.0, phase=0.0):
@@ -1302,15 +1299,8 @@ class Fermion:
             left, right = tuple(edge)
         except (TypeError, ValueError) as exc:
             raise ValueError("edge must contain exactly two mode sites.") from exc
-        amplitude = coefficient * _fermion_complex_phase(phase, like=coefficient)
         return self.operator_term(
-            (
-                (amplitude, ((left, "create"), (right, "create"))),
-                (
-                    ar.do("conj", amplitude),
-                    ((left, "annihilate"), (right, "annihilate")),
-                ),
-            ),
+            self._pairing_terms(left, right, coefficient, phase),
             sites=(left, right),
             charge=self.zero_charge,
         )
@@ -1335,7 +1325,6 @@ class Fermion:
                 left_component=left_component,
                 right_component=right_component,
                 coefficient=coefficient,
-                canonical=False,
             ),
             dt,
             sites=(left, right),
@@ -1346,15 +1335,8 @@ class Fermion:
         """Return ``exp(-i dt H_pair)`` for a parity-preserving pairing term."""
         self._require_majorana("Pairing gates")
         left, right = tuple(edge)
-        amplitude = coefficient * _fermion_complex_phase(phase, like=coefficient)
         return self.exponential(
-            (
-                (amplitude, ((left, "create"), (right, "create"))),
-                (
-                    -ar.do("conj", amplitude),
-                    ((left, "annihilate"), (right, "annihilate")),
-                ),
-            ),
+            self._pairing_terms(left, right, coefficient, phase),
             dt,
             sites=(left, right),
             imaginary=imaginary,

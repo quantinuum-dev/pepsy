@@ -120,6 +120,8 @@ order for ``U1U1`` and ``Z2Z2``. ``fermion.local_fock_state((1, 0))`` returns
 the native charge and sector coordinate for a physical up particle. Pass
 ``spin_occupations=True`` to ``fermion.total_charge`` to sum physical occupation
 pairs. By default it sums native charge labels.
+The fermion-aware ``ps_to_peps`` selects the requested Fock vector within
+each sector and prepares a unit-norm product state.
 
 The random-unitary growth fills only symmetry-compatible sectors and keeps the
 same global charge. The historical alias ``hrps_to_mps`` points to the same
@@ -400,6 +402,10 @@ therefore require spinful total-``U1`` or ``Z2`` symmetry; a longitudinal
 ``field_z`` also works with spin-resolved ``U1U1``/``Z2Z2``. The ``pairing``
 and ``pairing_phase`` options describe a parity-preserving spinless pairing
 term and require ``Fermion(spinful=False, symmetry="Z2")``.
+For an ordered edge `(i, j)`, the pairing term is
+\(\Delta c_i^\dagger c_j^\dagger + \overline{\Delta}\,c_j c_i\),
+where \(\Delta = \mathrm{pairing}\,e^{i\,\mathrm{pairing\_phase}}\).
+The native observable, Hamiltonian, and gate use this same order.
 
 ## Native spinful-fermion helper
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from heapq import heappop, heappush
@@ -1190,8 +1191,8 @@ def _symmray_sample_data_from_tn(tn):
 
 def _is_native_fermionic_array(value):
     """Return whether ``value`` is a native Symmray fermionic array."""
-    return _is_symmray_array(value) and type(value).__name__.endswith(
-        "FermionicArray"
+    return _is_symmray_array(value) and getattr(
+        value, "fermionic", type(value).__name__.endswith("FermionicArray")
     )
 
 
@@ -2111,6 +2112,13 @@ def gate_simple(
     inplace : bool, optional
         If False, work on a copy of ``tn``. Default True.
 
+    Notes
+    -----
+    Flat fermionic tensors with full charge axes support fixed-size splitting
+    at ``cutoff=0``. Reduced charge axes and cutoff-based splitting use native
+    sparse Symmray arrays. The working network and its gauges stay in that
+    layout as their sectors grow.
+
     Returns
     -------
     qtn.TensorNetwork
@@ -2141,12 +2149,13 @@ def gate_simple(
     entries = _normalize_gate_entries(
         G, where=where, allow_empty=True, allow_which=True
     )
+    which_default = _normalize_gate_which(which)
+    if entries:
+        entries = _prepare_fermionic_simple_update_layout(tn_work, gauges, entries, cutoff)
     if strip_exponent and entries:
         for index in tuple(gauges):
             if len(tn_work.ind_map.get(index, ())) == 2:
                 _renorm_gauge_index(tn_work, gauges, index, smudge=0.0)
-    which_default = _normalize_gate_which(which)
-
     gate_opts_base = {
         "cutoff": cutoff,
         "cutoff_mode": cutoff_mode,
@@ -2249,6 +2258,76 @@ def gate_simple(
                 )
 
     return tn_work
+
+
+def _flat_fermionic_gate(gate):
+    if not _is_native_fermionic_array(gate):
+        return gate
+    if callable(getattr(gate, "to_blocksparse", None)):
+        order = getattr(gate, "order", None)
+        if (order is not None
+                and all(getattr(index, "num_charges", None) == order for index in gate.indices)
+                and gate.num_blocks == order ** (gate.ndim - 1)):
+            return gate
+        gate = gate.to_blocksparse()
+    else:
+        gate = gate.copy()
+    # Diagonal gates omit off-diagonal zero blocks. Flat fusion expects the
+    # complete set of allowed blocks even when the gate is diagonal.
+    gate.fill_missing_blocks()
+    return gate.to_flat()
+
+
+def _prepare_fermionic_simple_update_layout(tn, gauges, entries, cutoff):
+    """Align native gates and choose sparse storage for dynamic splits."""
+    sample = _symmray_sample_data_from_tn(tn)
+    if not _is_native_fermionic_array(sample):
+        return entries
+
+    reduced_tensors = ()
+    if callable(getattr(sample, "to_blocksparse", None)):
+        if not all(hasattr(index, "num_charges") for index in sample.indices):
+            return entries
+        # Flat kernels assume full charge axes and fixed-size splits.
+        # Sparse arrays can grow a product bond and truncate sectors by value.
+        flat_tensors = tuple(
+            tensor for tensor in tn.tensors if hasattr(tensor.data, "order")
+            and callable(getattr(tensor.data, "to_blocksparse", None))
+        )
+        reduced_indices = any(
+            getattr(index, "num_charges", tensor.data.order) < tensor.data.order
+            for tensor in flat_tensors for index in tensor.data.indices
+        )
+        dynamic_split = cutoff and any(
+            len(getattr(gate, "shape", ())) > 2 for gate, _, _ in entries
+        )
+        if not (reduced_indices or dynamic_split):
+            return tuple((_flat_fermionic_gate(gate), where, which)
+                         for gate, where, which in entries)
+        reduced_tensors = flat_tensors
+
+    entries = tuple(
+        (gate.to_blocksparse() if callable(getattr(gate, "to_blocksparse", None)) else gate,
+         where, which)
+        for gate, where, which in entries
+    )
+    if not reduced_tensors:
+        return entries
+
+    tensors = [(tensor, tensor.data.to_blocksparse()) for tensor in reduced_tensors]
+    converted_gauges = {
+        index: gauge.to_blockvector()
+        for index, gauge in gauges.items()
+        if index in tn.ind_map and callable(getattr(gauge, "to_blockvector", None))
+    }
+    warnings.warn(
+        "Simple update is using sparse Symmray storage for reduced charge axes or cutoff-based splitting.",
+        stacklevel=3,
+    )
+    for tensor, data in tensors:
+        tensor.modify(data=data)
+    gauges.update(converted_gauges)
+    return entries
 
 
 def gate_loop_cluster(
@@ -2942,10 +3021,10 @@ def _renorm_gauge_index(tn, gauges, ix, smudge):
             tn.exponent = tn.exponent + ar.do('log10', scale)
         gauges[ix] = s / scale
         return
-    # SU singular values can be Symmray BlockVectors. Reduce their backend
-    # blocks directly: Symmray has no mean, and detaching its wrapper does not
-    # necessarily detach the Torch blocks it contains.
-    blocks = tuple(s.blocks.values()) if hasattr(s, "blocks") else (s,)
+    # Reduce sparse block dictionaries and flat stacks on their array backend.
+    # Detaching the Symmray wrapper does not necessarily detach its blocks.
+    blocks = s.blocks
+    blocks = tuple(blocks.values()) if isinstance(blocks, Mapping) else (blocks,)
     if not blocks:
         return
     magnitudes = tuple(ar.do("abs", _stop_gradient(block)) for block in blocks)

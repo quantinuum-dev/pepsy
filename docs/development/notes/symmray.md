@@ -14,6 +14,48 @@ Phys. Rev. Research 7, 023193 (2025).
 
 ## Upstream audit and current opportunities
 
+### 2026-12-18: native fermionic compatibility
+
+The primary validation stack used Symmray `0.5.0`, Quimb `1.16.0`,
+Autoray `0.11.0`, and Cotengra `0.8.4`. The
+[package metadata](../../../pyproject.toml) lists the declared dependency ranges.
+The staged-source regression selection passed 780 tests with 92 skips.
+All nine periodic 3×4 native Hubbard DMRG cases also passed.
+With Quimb `1.15.0` and the same Symmray, Autoray, and Cotengra versions,
+the focused graded patch, D2BP, PEPS simple-update, and NumPy SRCMPS suite
+passed 45 cases with 16 optional skips.
+On the primary stack, the CPU Torch `2.14.1` and JAX `0.11.2` selection
+passed 27 cases covering exact and BP patch batches, Torch SRCMPS, and
+the JAX fermionic model backend.
+
+| Workflow | Layout and execution |
+| --- | --- |
+| Native PEPS evolution | Sparse U(1), U(1)×U(1), and Z₂ gates preserve grading. Compatible fixed-size flat Z₂ simple updates use `cutoff=0`. Reduced or unequal sector sizes and cutoff-based two-site splits use sparse arrays. |
+| PatchContract | Exact sweeps retain grading on open outputs and across disconnected components. Native scalar batches run individual sweeps and stack their scalars. |
+| PEPS, MPS, and irregular-graph D2BP | The 2-norm expansion consumes the original state and a region cover. Plain and relay BP preserve native sparse charge maps and uniform flat Z₂ indices. |
+| Native MPS replay | `MpsOptimizer` uses sparse Symmray arrays. Native two-site gate streams use graded swap-and-SVD for `direct`, `src`, `srcmps`, `zipup`, and `dm`. On NumPy and Torch, `guess-src` builds a native random-MPS sketch and uses graded QR for FIT initialization. JAX traceable DMRG2 uses direct initialization at zero cutoff. |
+
+When comparing native fermions with a Jordan–Wigner reference, specify the
+site order explicitly. Quimb 1.16.0 defaults `fermi_hubbard_from_edges` to
+interleaved spin modes. `order="blocked"` selects the previous ordering.
+Pepsy accepts physical Fock occupations as `(n_up, n_down)`; its raw
+Symmray U(1)×U(1) and Z₂×Z₂ charges use `(n_down, n_up)`.
+[Quimb 1.16.0 release notes](https://quimb.readthedocs.io/en/latest/changelog.html#v1-16-0-2026-11-09).
+
+**Adopt:** explicit graded phases for two-site diagonal gates, uniform
+complete charge sectors for fixed-size flat SVD, native sparse conversion
+for reduced charge axes, and graded QR for native SRCMPS initialization.
+**Compatibility correction:** align only sparse BP charge maps and validate
+flat message indices using their native dimensions and duality.
+The [PEPS](../../../history/2026-12-18-peps-symmray-alignment.md),
+[PatchContract](../../../history/2026-12-18-patch-contract-review.md),
+and [MPS](../../../history/2026-12-18-native-src-fit-comparison.md)
+validation records include the reference models and measured accuracy.
+
+[Symmray block layouts](https://symmray.readthedocs.io/en/latest/block_layout.html) ·
+[Graded array conventions](https://symmray.readthedocs.io/en/latest/fermionic_arrays.html) ·
+[Symmray PEPS constructors](https://symmray.readthedocs.io/en/latest/tensor_networks.html)
+
 ### 2026-11-13: cross-domain development compatibility
 
 The installed Symmray and Quimb revisions match their GitHub `main` heads

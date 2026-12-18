@@ -828,17 +828,23 @@ method default. `None` remains a compatibility alias for `"auto"`.
 
 For dense MPS, `mode="quimb-src"` applies each gate with Quimb's Successive
 Randomized Compression, while `fit_init_strategy="guess-src"` uses SRC to
-build the disposable DMRG/FIT initial guess. For native Symmray/fermionic MPS,
-the default and explicit `guess-src` use **SRC with charge-conserving random
-MPS sketches** (the SRCMPS variant). Forward graded contractions form random
-sampling environments; a backward graded QR sweep forms the projectors.
-The native guess performs no SVD and has no randomized-SVD substitute or
-deterministic-SVD fallback.
+build the disposable DMRG/FIT initial guess.
 
-The rank control is `chi`, shared across charge sectors:
-`sum(D_q) <= chi`. A connected charge path is reserved, then remaining sketch
-dimensions are allocated in rounds over the target's available sectors,
-without singular values. NumPy and Torch sketches retain block dtype/device,
+For native sparse Symmray two-site gate streams, `direct`, `src`,
+`srcmps`, `zipup`, and `dm` all use the graded auto-swap/SVD path.
+On NumPy and Torch, the default and explicit `guess-src` use
+**SRC with charge-conserving random MPS sketches** (the SRCMPS variant).
+Forward graded contractions form random sampling environments, and a backward
+graded QR sweep forms the projectors.
+With `dmrg2`, the guess is followed by two two-site FIT sweeps by default.
+Those sweeps use native SVD to adjust sector ranks. The remaining sweep
+budget is spent in one-site refinement.
+
+The rank control `chi` is shared across charge sectors, with
+`sum(D_q) <= chi`. At capped bonds, graded norm environments measure the
+target's weight in each charge sector. These weights guide the reserved
+connected charge path and the order in which the remaining sketch dimensions
+are assigned. NumPy and Torch sketches retain block dtype/device,
 U1/U1U1 indices and fermionic dummy modes, with locally owned seeded RNGs.
 The guess changes only the active interval and keeps the exact target separate.
 `cutoff` and `cutoff_mode` do not select SRC rank; `rel`, `abs` and cumulative

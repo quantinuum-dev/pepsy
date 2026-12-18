@@ -89,6 +89,13 @@ The existing `inplace=False` contract remains: the tensor network is copied,
 but the supplied gauge dictionary is updated, so copy that dictionary too if
 you need to retain the original core-plus-gauge state.
 
+For native fermionic PEPS, `gate_simple` keeps compatible flat arrays on
+fixed-size updates with `cutoff=0`. A reduced charge axis, such as a bond-one
+product link, or a nonzero cutoff on a two-site gate selects sparse Symmray
+storage for the working tensors and gauges. Gates are converted to the
+working layout while preserving their graded phases. Both gauge layouts
+support `strip_exponent=True`. [Symmray block layouts](https://symmray.readthedocs.io/en/latest/block_layout.html)
+
 To measure the actual squared norm, absorb gauges once into a copy:
 
 ```python

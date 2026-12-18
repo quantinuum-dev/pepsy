@@ -337,7 +337,7 @@ class PatchContract:
                 self._stages[key] = _frontier_plan(tn, self.patches, output_inds)
             return self._stages[key]
 
-    def _marginals(self, work, outputs, executor, paths=None):
+    def _marginals(self, work, outputs, executor, paths=None, *, backend=None):
         # Plan outside the worker pool. The same path can be used with new
         # values, but tree planning and cache counters belong to the caller.
         with self._lock:
@@ -345,10 +345,12 @@ class PatchContract:
                     for inds in dict.fromkeys(outputs)]
         if paths is not None:
             paths.extend(plan for _, plan in jobs)
+        if backend is None:
+            backend = work.backend
 
         def evaluate(job):
             inds, path = job
-            value = work.contract(output_inds=inds, optimize=path, backend=work.backend)
+            value = work.contract(output_inds=inds, optimize=path, backend=backend)
             return inds, value.data if isinstance(value, qtn.Tensor) else value
 
         return dict(map(evaluate, jobs) if executor is None else executor.map(evaluate, jobs))
@@ -423,12 +425,18 @@ class PatchContract:
         output_inds = tuple(output_inds)
         topology = self._topology(tn)
         region_costs = [] if return_report else None
-        _ensure_dense_backend_dispatch(tn.backend)
+        backend = tn.backend
+        _ensure_dense_backend_dispatch(backend)
         if (boundary_groups is not None or boundary_support is not None) and self.boundary != "cmi":
             raise ValueError("Boundary groups and support are only used for CMI boundaries")
         if self.boundary == "bp":
             if output_inds or tn.outer_inds():
                 raise ValueError("BP patch contraction requires a closed scalar network")
+            if backend == "symmray" and any(getattr(t.data, "fermionic", False) for t in tn.tensors):
+                # The D1BP cluster path densifies Symmray arrays and would
+                # drop the phases required by a graded contraction.
+                raise ValueError("Use exact patch boundaries for native fermionic tensors. "
+                                 "Use loop_cluster_expand(..., norm='2norm') for a fermionic PEPS norm.")
             options = dict(self.bp_options)
             if messages is not None:
                 options.setdefault("run_bp", False)
@@ -458,6 +466,8 @@ class PatchContract:
         if messages is not None:
             raise ValueError("Explicit BP messages require boundary='bp'")
         if self.boundary == "cmi":
+            if backend == "symmray":
+                raise ValueError("CMI boundaries require dense nonnegative real tensors")
             for tensor in tn.tensors:
                 values = ar.do("to_numpy", tensor.data)
                 if np.iscomplexobj(values) or not np.all(np.isfinite(values) & (values >= 0)):
@@ -470,6 +480,9 @@ class PatchContract:
         support = boundary_support or {}
         pool = ThreadPoolExecutor(max_workers=self.workers) if self.workers > 1 else nullcontext()
         carried = qtn.TensorNetwork(())
+        # A closed graded frontier is a plain scalar. Keep Symmray dispatch
+        # for later steps even when this scalar is the first operand.
+        sweep_backend = backend if backend == "symmray" else None
         with pool as executor:
             for step, (added, frontier) in enumerate(steps):
                 if not added:
@@ -477,7 +490,8 @@ class PatchContract:
                 paths = [] if return_report else None
                 work = carried | tn._select_tids(added, virtual=False)
                 if step == last:
-                    value = self._marginals(work, (frontier,), executor, paths)[frontier] * 10**tn.exponent
+                    value = self._marginals(work, (frontier,), executor, paths, backend=sweep_backend)[frontier]
+                    value = value * 10**tn.exponent
                     value = qtn.Tensor(value, inds=frontier) if frontier else value
                     if return_report:
                         region_costs.append(_region_cost(self.patches[step], paths))
@@ -492,7 +506,7 @@ class PatchContract:
                 else:
                     if step in support:
                         work |= qtn.TensorNetwork(tuple(support[step]))
-                    value = self._marginals(work, (frontier,), executor, paths)[frontier]
+                    value = self._marginals(work, (frontier,), executor, paths, backend=sweep_backend)[frontier]
                     carried = qtn.TensorNetwork((qtn.Tensor(value, inds=frontier),))
                 if return_report:
                     region_costs.append(_region_cost(self.patches[step], paths))
@@ -541,13 +555,35 @@ class PatchContract:
         costs = tuple(PatchRegionCost(self.patches[step], *cost) for step, cost in region_costs.items())
         return result, PatchContractionReport(len(self.patches), costs, tuple(batch_sizes))
 
+    def _contract_symmray_scalar_batch(self, networks, batch_ind, return_report):
+        # Keep the graded arrays inside each exact sweep. The completed
+        # scalars can be stacked on their numerical backend.
+        evaluated = [self.contract(tn, return_report=return_report) for tn in networks]
+        if return_report:
+            values, reports = zip(*evaluated, strict=True)
+            costs = tuple(
+                PatchRegionCost(
+                    regions[0].tensor_ids,
+                    sum(region.contractions for region in regions),
+                    sum(region.flops for region in regions),
+                    max(region.peak_entries for region in regions),
+                )
+                for regions in zip(*(report.region_costs for report in reports), strict=True)
+            )
+            dispatches = sum(region.contractions for region in costs)
+            report = PatchContractionReport(len(self.patches), costs, (1,) * dispatches)
+        else:
+            values, report = evaluated, None
+        result = qtn.Tensor(ar.do("stack", values, axis=0, like=values[0]), inds=(batch_ind,))
+        return (result, report) if return_report else result
+
     def contract_batch(self, networks, *, output_inds=(), batch_ind="_patch_batch", return_report=False):
-        """Vectorize an exact sweep over networks with identical topology.
+        """Run an exact sweep over aligned networks with identical topology.
 
         Torch and JAX map each sweep step over chunks of at most ``batch_size``
-        networks, reusing JAX-jitted kernels. Other backends carry an explicit
-        batch index. The return tensor's first index is ``batch_ind``. Adaptive
-        CMI and BP choose per-network boundaries.
+        networks, reusing JAX-jitted kernels. Other dense backends carry an
+        explicit batch index. Symmray batches run individual scalar sweeps and
+        stack the results. The return tensor's first index is ``batch_ind``.
         """
         if self.boundary != "exact":
             raise ValueError("Vectorized contraction batches require boundary='exact'")
@@ -562,6 +598,11 @@ class PatchContract:
         if batch_ind in first.ind_map:
             raise ValueError("batch_ind is already an index of the input networks")
         backend = first.backend
+        if backend == "symmray":
+            if output_inds:
+                raise ValueError("Symmray contraction batches require scalar outputs. "
+                                 "Use contract() for open outputs.")
+            return self._contract_symmray_scalar_batch(networks, batch_ind, return_report)
         if backend in {"torch", "jax"} and all(ar.infer_backend(t.data) == backend
                                                for tn in networks for t in tn.tensors):
             result, report = self._contract_native_batch(networks, topology, output_inds, batch_ind, return_report)

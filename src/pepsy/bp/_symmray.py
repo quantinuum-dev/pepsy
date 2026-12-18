@@ -376,7 +376,10 @@ def align_message_pair(left, right):
         and is_symmray_array(right)
         and hasattr(left, "indices")
         and hasattr(right, "indices")
+        and all(hasattr(index, "chargemap") for index in (*left.indices, *right.indices))
     ):
+        # Flat arrays have uniform sector sizes. Symmray sorts their stacked
+        # sectors during arithmetic, so sparse index padding does not apply.
         return left, right
 
     left_indices = []
@@ -407,6 +410,7 @@ def align_message_to_bond(tn, index, message):
     if not (
         is_symmray_array(message)
         and hasattr(message, "indices")
+        and all(hasattr(ix, "chargemap") for ix in message.indices)
         and index in tn.ind_map
     ):
         return message

@@ -1904,7 +1904,9 @@ def test_fermion_majorana_convention_is_z2_and_parity_preserving():
     )
     pairing = majorana.pairing_operator((0, 1), phase=0.25)
     gates = (
-        majorana.majorana_gate(0.1, edge=(0, 1)),
+        majorana.majorana_gate(
+            0.1, edge=(0, 1), left_component="y", right_component="x",
+        ),
         majorana.pairing_gate(0.1, edge=(0, 1), phase=0.25),
     )
 
@@ -1920,12 +1922,13 @@ def test_fermion_majorana_convention_is_z2_and_parity_preserving():
         gamma_x_dense @ gamma_y_dense + gamma_y_dense @ gamma_x_dense,
         np.zeros((2, 2)),
     )
-    for operator in (bilinear, pairing):
-        dense = np.asarray(operator.to_dense())
-        matrix = dense.reshape((4, 4))
+    for operator, gate in zip((bilinear, pairing), gates, strict=True):
+        # Fuse the graded indices before reading a matrix for linear algebra.
+        matrix = np.asarray(operator.reshape((4, 4)).to_dense())
         np.testing.assert_allclose(matrix, matrix.conj().T)
-    for gate in gates:
-        dense = np.asarray(gate.to_dense()).reshape((4, 4))
+        expected = majorana.operator_gate(operator, 0.1)
+        np.testing.assert_allclose(gate.to_dense(), expected.to_dense(), atol=1.0e-12)
+        dense = np.asarray(gate.reshape((4, 4)).to_dense())
         np.testing.assert_allclose(dense.conj().T @ dense, np.eye(4), atol=1.0e-12)
     assert all("Z2FermionicArray" in type(value).__name__ for value in (
         gamma_x,

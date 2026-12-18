@@ -137,7 +137,7 @@ def _message_shape(message) -> tuple[int, ...]:
 
 
 def _symmray_message_compatible(template, snapshot) -> bool:
-    """Allow sparse charge support to differ while preserving bond topology."""
+    """Compare graded message layouts, allowing omitted sparse sectors."""
     if not (
         _is_symmray_array(template)
         and _is_symmray_array(snapshot)
@@ -145,15 +145,21 @@ def _symmray_message_compatible(template, snapshot) -> bool:
         and hasattr(snapshot, "indices")
     ):
         return False
-    if len(template.indices) != len(snapshot.indices):
+    if (type(template) is not type(snapshot) or template.symmetry != snapshot.symmetry
+            or len(template.indices) != len(snapshot.indices)):
         return False
     for template_index, snapshot_index in zip(
         template.indices, snapshot.indices
     ):
         if template_index.dual != snapshot_index.dual:
             return False
-        template_map = template_index.chargemap
-        snapshot_map = snapshot_index.chargemap
+        template_map = getattr(template_index, "chargemap", None)
+        snapshot_map = getattr(snapshot_index, "chargemap", None)
+        if template_map is None or snapshot_map is None:
+            if (type(template_index) is not type(snapshot_index)
+                    or not template_index.matches(snapshot_index.conj())):
+                return False
+            continue
         if not (
             set(template_map).issubset(snapshot_map)
             or set(snapshot_map).issubset(template_map)
@@ -188,9 +194,11 @@ def _validate_message_tree(template, snapshot, path="messages") -> None:
             _validate_message_tree(value, saved, f"{path}[{i}]")
         return
 
-    if _message_shape(template) != _message_shape(snapshot) and not (
-        _symmray_message_compatible(template, snapshot)
-    ):
+    if _is_symmray_array(template) or _is_symmray_array(snapshot):
+        if not _symmray_message_compatible(template, snapshot):
+            raise ValueError(f"{path} has incompatible Symmray layout, charge support or duality")
+        return
+    if _message_shape(template) != _message_shape(snapshot):
         raise ValueError(
             f"{path} has shape {_message_shape(snapshot)}, expected "
             f"{_message_shape(template)} for this tensor-network topology"
