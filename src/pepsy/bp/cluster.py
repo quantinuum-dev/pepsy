@@ -64,10 +64,11 @@ D1BP fixed point for their formal cancellations.
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from itertools import chain, combinations
+from itertools import chain, combinations, islice
 from math import factorial
 from typing import Any, ClassVar
 import warnings
@@ -186,6 +187,23 @@ def _filter_gauge_init_only_bp_opts(bp_opts: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _intersection_closure(regions):
+    """Close a region family under arbitrary nonempty intersections."""
+    closed = {}
+    by_site = defaultdict(set)
+    for region in regions:
+        if region in closed:
+            continue
+        overlaps = {other for site in region for other in by_site[site]}
+        # Before insertion the earlier regions are already intersection-closed.
+        for candidate in chain((region,), (region & other for other in overlaps)):
+            if candidate not in closed:
+                closed[candidate] = None
+                for site in candidate:
+                    by_site[site].add(candidate)
+    return tuple(closed)
+
+
 @dataclass
 class ScalarClusterCache:
     """Cache reusable scalar cluster *geometry* for a fixed TN topology.
@@ -276,10 +294,11 @@ class ScalarClusterCache:
             return self.counted_regions[loop_key]
         except KeyError:
             singleton_regions = tuple((tid,) for tid in tn.tensor_map)
+            region_family = _intersection_closure(loops) if autocomplete else loops
             regions = tuple(
                 gen_region_counts(
-                    chain(loops, singleton_regions),
-                    autocomplete=autocomplete,
+                    chain(region_family, singleton_regions),
+                    autocomplete=False,
                 )
             )
             self.counted_regions[loop_key] = regions
@@ -632,9 +651,12 @@ def _expand_scalar_bp(
     autoreduce: bool = False,
     progbar: bool = False,
     gloop_opts: Mapping[str, Any] | None = None,
+    workers: int = 1,
+    contraction_cache=None,
     **contract_opts,
 ):
     """Evaluate a scalar BP loop-cluster expansion with a Bethe baseline."""
+    from quimb.tensor import Tensor
     from quimb.tensor.belief_propagation import combine_local_contractions
 
     if combine not in {"prod", "sum"}:
@@ -658,18 +680,47 @@ def _expand_scalar_bp(
         region_counts = Progbar(region_counts)
 
     neighbors = bp.tn.get_tid_neighbor_map() if autoreduce else None
-    zvals = []
-    for region, count in region_counts:
-        if autoreduce:
-            region = _remove_dangling(region, neighbors)
-            if not region:
-                continue
+    positions = {tid: i for i, tid in enumerate(bp.tn.tensor_map)}
 
-        z_region = bp.get_cluster(region).contract(
-            optimize=optimize,
-            **contract_opts,
-        )
-        zvals.append((z_region, count))
+    def region_jobs():
+        for region, count in region_counts:
+            if autoreduce:
+                region = _remove_dangling(region, neighbors)
+                if not region:
+                    continue
+            ordered = tuple(sorted(region, key=positions.__getitem__))
+            try:
+                cluster = bp.get_cluster(ordered)
+            except AttributeError as error:
+                if error.name != "get_function":
+                    raise
+                # Legacy Cotengra may eagerly evaluate vector_reduce instead
+                # of tracing it. Explicit vectors leave the same contraction.
+                cluster = bp.tn._select_tids(ordered, virtual=False)
+                for ix in cluster.outer_inds():
+                    (tid,) = cluster.ind_map[ix]
+                    cluster |= Tensor(bp.messages[ix, tid], inds=(ix,))
+            if contraction_cache is None:
+                path = (cluster.contraction_tree(output_inds=(), optimize=optimize)
+                        if workers > 1 else optimize)
+            else:
+                path, _, _ = contraction_cache.plan_for(cluster, output_inds=(), optimize=optimize)
+            yield cluster, count, path
+
+    def contract_region(job):
+        cluster, count, path = job
+        return cluster.contract(optimize=path, **{"backend": bp.backend, **contract_opts}), count
+
+    if workers == 1:
+        zvals = list(map(contract_region, region_jobs()))
+    else:
+        # Prepare paths on the calling thread and bound the number of live
+        # clusters, including when the region family is a large iterator.
+        jobs = iter(region_jobs())
+        zvals = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while batch := tuple(islice(jobs, workers)):
+                zvals.extend(pool.map(contract_region, batch))
 
     if combine == "sum":
         mantissa = bp.sign * sum(z_region * count for z_region, count in zvals)
@@ -1141,6 +1192,8 @@ def loop_cluster_expand(
     strip_exponent: bool = False,
     progbar: bool = False,
     contract_opts: dict[str, Any] | None = None,
+    workers: int = 1,
+    contraction_cache=None,
     **bp_opts,
 ) -> LoopClusterResult:
     """Estimate a tensor-network contraction with the loop cluster expansion.
@@ -1226,6 +1279,10 @@ def loop_cluster_expand(
         Show a progress bar over the clusters (``norm="2norm"`` only).
     contract_opts : dict, optional
         Extra options for scalar cluster contractions.
+    workers : int, optional
+        Number of concurrent scalar region contractions. BP itself is unchanged.
+    contraction_cache : ContractionPlanCache, optional
+        Reuse scalar contraction paths across networks with identical region topology.
     bp_opts
         Extra keyword arguments forwarded to the BP class constructor
         (e.g. ``normalize``, ``distance``, ``local_convergence``,
@@ -1236,6 +1293,10 @@ def loop_cluster_expand(
     LoopClusterResult
     """
     key, bp_cls = _cluster_bp_class(norm)
+    if not isinstance(workers, (int, np.integer)) or workers < 1:
+        raise ValueError("workers must be a positive integer")
+    if key != "1norm" and (workers != 1 or contraction_cache is not None):
+        raise ValueError("workers and contraction_cache require norm='1norm'")
     bp_method = "d2bp" if key == "2norm" else "d1bp"
     if key == "2norm" and _uses_symmray(tn):
         tn = _restore_fermionic_dummy_modes(tn)
@@ -1405,6 +1466,8 @@ def loop_cluster_expand(
             autoreduce=autoreduce,
             progbar=progbar,
             gloop_opts=gloop_opts,
+            workers=workers,
+            contraction_cache=contraction_cache,
             **contract_opts,
         )
         region_counts = scalar_cache.regions_for(

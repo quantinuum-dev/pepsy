@@ -8,6 +8,10 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Patch contractions:** `pepsy.boundary.PatchContract` reuses ordered or
+  connected region plans for exact, CMI and BP-closed contractions. It
+  supports aligned exact batches and concurrent independent region jobs.
+
 - **DMT input normalization:** normalize owned MPS inputs to unit norm and
   density MPO inputs to unit trace before constructing evolution targets.
   Scaled native chain contractions avoid extreme-amplitude overflow without

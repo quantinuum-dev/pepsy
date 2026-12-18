@@ -1,5 +1,48 @@
 # `pepsy.boundary.sweeps`
 
+## Patch contractions
+
+`PatchContract` accepts ordered tensor-id patches on a Quimb network. An
+exact sweep absorbs each tensor at its first occurrence and keeps the
+requested output indices open. Connection, cut geometry, and Cotengra
+paths are reused when topology and dimensions match.
+
+```python
+from pepsy.boundary import PatchContract
+
+runner = PatchContract(patches, boundary="exact", workers=2)
+value = runner.contract(tn, output_inds=logical_inds)
+batch = runner.contract_batch(networks, output_inds=logical_inds)
+```
+
+Pass `output_inds=()` for a scalar. `contract_batch` shares one exact schedule
+across identical topologies and keeps a leading batch index in the kernels.
+Fixed exact sweeps also work under Torch `vmap` over tensor values.
+`workers` runs independent boundary marginals or BP regions concurrently.
+Each sweep step consumes the preceding boundary.
+
+`boundary="cmi"` contracts overlapping marginal groups on a nonnegative real
+frontier. `boundary_groups={step: [(left, right), ...]}` supplies candidate
+covers of that cut. All surviving output indices belong to both groups. The
+largest cross-group conditional mutual information selects the cover. Each
+score conditions on the shared indices, and the score uses pair marginals
+across the two exclusive groups. `max_overlap_size` sets the overlap for
+automatically generated covers. An explicit empty candidate list keeps the
+joint boundary. Pass `boundary_support` to retain exact constraints on the
+frontier while preserving the selected shared marginal. The result is an
+approximation whose accuracy depends on the chosen covers.
+
+`boundary="bp"` dispatches to `pepsy.bp.loop_cluster_expand` for a closed
+scalar network. Pass `messages` to reuse an available BP state, or configure
+the solve with `bp_options`. `PatchContract.from_connected_regions(tn, L)`
+prepares every connected tensor support up to size `L` for that expansion.
+The inclusion–exclusion geometry includes intersections of any order. Use
+`pepsy.bp.linked_cluster_expand` for the separate connected-polymer
+expansion of the log contraction. The patch size counts tensor sites. The
+CMI overlap budget counts cut indices.
+
+## Boundary MPS sweeps
+
 Direct Quimb boundary modes accept `fit_compression_opts` to separate
 intermediate oversampling from final truncation. The same policy passes
 through boundary metrics and PEPS optimizers; see

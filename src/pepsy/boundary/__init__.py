@@ -22,6 +22,7 @@ _SYMBOL_MODULES = {
     "make_numpy_array_caster": ".states",
     "BoundaryFitDiagnostic": ".sweeps",
     "CompBdy": ".sweeps",
+    "PatchContract": ".patches",
 }
 
 __all__ = [*_SYMBOL_MODULES, "metrics", "states", "sweeps"]
