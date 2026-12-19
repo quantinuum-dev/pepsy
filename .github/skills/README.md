@@ -48,6 +48,8 @@ the existing router instead of adding a duplicate writing skill.
   constraints, larger windows, fast verification, ordinary/Pauli replay and
   independent accuracy/performance validation.
 - [Belief propagation](belief-propagation/SKILL.md)
+- [Patch contraction](patch-contraction/SKILL.md) for sliding covers,
+  exact and CMI sweeps, and fixed-point BP overlap reduction.
 - [Direct PEPS sampling](peps-sampler/SKILL.md)
 - [PEPS TDVP](peps-tdvp/SKILL.md) for deterministic real-time evolution,
   frozen-boundary velocity solves, and exact quench comparisons.

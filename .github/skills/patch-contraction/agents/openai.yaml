@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pepsy Patch Contraction"
+  short_description: "Design and benchmark Pepsy patch contractions"
+  default_prompt: "Use $patch-contraction to validate a sliding cover and its BP overlap reductions."
