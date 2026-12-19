@@ -109,6 +109,16 @@ the joint boundary. Pass `boundary_support` to retain exact constraints on the
 frontier while preserving the selected shared marginal. The result is an
 approximation whose accuracy depends on the chosen covers.
 
+Set `max_peak_entries` on `PatchContract` to check the contraction tree's
+estimated live entries before each dispatch. The limit applies to CMI
+probes, marginals, and the scalar contraction, and also works for exact
+sweeps. Mapped batches count all lanes dispatched together, while sliced
+mapped trees count one lane at a time. An over-budget tree raises
+`pepsy.bp.CompressionBudgetError`. Set `batch_size` to control how many
+lanes share a dispatch. Use `max_frontier_entries` as a separate limit on
+materialized marginals and probes per input. The tree limit covers
+contractions and excludes concurrent allocations and eigensolver work.
+
 ### Complex CMI boundaries
 
 `boundary="cmi"` also accepts dense complex amplitudes. For every assignment
@@ -225,6 +235,7 @@ by preferring the next tensor that keeps the weighted cut small. Give
 ```python
 plan = PatchContract.from_sliding_windows(
     tn, 4, boundary="cmi", batch_size=16, max_frontier_entries=65_536,
+    max_peak_entries=8_388_608,
 )
 values, report = plan.contract_batch(networks, return_report=True)
 ```

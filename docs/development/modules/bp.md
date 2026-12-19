@@ -11,6 +11,7 @@ see the [BP API guide](../../api/bp.md).
 | `_series_geometry.py` | Observable support parsing, edge terms, graph/corridor discovery, enumeration limits |
 | `series.py` | Loop-series caches, route selection, projectors, contractions, diagnostics |
 | `pne.py` | Partitioned network expansion |
+| `_sliding_pne.py` | Product-mode projectors and bounded slab recurrence for `sliding_partitioned_expand` |
 | `compression.py` | Selected-bond and loop-series compression |
 | `reduced_update.py` | Reduced local environments, ALS, and local gate/compression updates |
 | `prepared_update.py` | Prepared six-site PEPO replay, contraction programs and optional disjoint patch batches |

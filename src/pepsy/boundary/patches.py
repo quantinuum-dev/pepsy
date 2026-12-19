@@ -16,7 +16,7 @@ import quimb.tensor as qtn
 
 from .._internal.validation import normalize_integer
 from ..backends.config import _ensure_dense_backend_dispatch
-from ..bp._compression_utils import ContractionPlanCache
+from ..bp._compression_utils import CompressionBudgetError, ContractionPlanCache
 from ..bp.cluster import LoopClusterResult, ScalarClusterCache, loop_cluster_expand
 from ..bp.gauges import _validate_d1_graph
 from ..tensors._batch import MappedContractions, stack_columns
@@ -333,7 +333,8 @@ class PatchContract:
     the one with the smallest CMI score. The real route uses maximum pairwise
     CMI and the complex route uses the conditional Schmidt entropy.
     ``max_frontier_entries`` optionally caps materialized sweep boundaries
-    and CMI probes per input.
+    and CMI probes per input. ``max_peak_entries`` caps the contraction
+    tree's estimated live entries per dispatch, including mapped lanes.
 
     Each instance caches topology and paths, never tensor values. ``workers``
     controls independent exact marginal or BP region contractions on the
@@ -343,7 +344,7 @@ class PatchContract:
     """
 
     def __init__(self, patches, *, boundary="exact", max_overlap_size=2, max_frontier_entries=None,
-                 optimize="greedy", workers=1, batch_size=32, bp_options=None):
+                 max_peak_entries=None, optimize="greedy", workers=1, batch_size=32, bp_options=None):
         if boundary == "conditional":
             boundary = "cmi"
         if boundary not in {"exact", "cmi"} | _SCALAR_REGION_BOUNDARIES:
@@ -359,6 +360,11 @@ class PatchContract:
                                      normalize_integer(max_frontier_entries, name="max_frontier_entries"))
         if self.max_frontier_entries is not None and self.max_frontier_entries < 1:
             raise ValueError("max_frontier_entries must be positive")
+        self.max_peak_entries = None
+        if max_peak_entries is not None:
+            self.max_peak_entries = normalize_integer(max_peak_entries, name="max_peak_entries")
+            if self.max_peak_entries < 1 or boundary not in {"exact", "cmi"}:
+                raise ValueError("max_peak_entries must be positive and requires an exact or CMI sweep")
         self.workers = normalize_integer(workers, name="workers")
         self.batch_size = normalize_integer(batch_size, name="batch_size")
         if self.max_overlap_size < 0 or self.workers < 1 or self.batch_size < 1:
@@ -461,6 +467,15 @@ class PatchContract:
                 self._stages[key] = _frontier_plan(tn, self.patches, output_inds)
             return self._stages[key]
 
+    def _check_peak_entries(self, tree, lanes=1):
+        if self.max_peak_entries is not None:
+            peak = int(tree.peak_size()) * (1 if tree.sliced_inds else lanes)
+            if peak > self.max_peak_entries:
+                raise CompressionBudgetError(
+                    f"Patch contraction needs {peak} estimated live entries per dispatch, "
+                    f"exceeding max_peak_entries={self.max_peak_entries}"
+                )
+
     def _marginals(self, work, outputs, executor, paths=None, *, backend=None, batch_ind=None):
         # Plan outside the worker pool. The same path can be used with new
         # values, but tree planning and cache counters belong to the caller.
@@ -469,6 +484,8 @@ class PatchContract:
         with self._lock:
             jobs = [(inds, self._paths.plan_for(work, output_inds=inds, optimize=self.optimize)[0])
                     for inds in dict.fromkeys(outputs)]
+        for _, tree in jobs:
+            self._check_peak_entries(tree)
         if paths is not None:
             paths.extend(plan for _, plan in jobs)
         if backend is None:
@@ -510,6 +527,8 @@ class PatchContract:
             paths.extend(tree for _, tree in jobs)
         backend = work.backend
         lanes = work.ind_size(batch_ind)
+        for _, tree in jobs:
+            self._check_peak_entries(tree, lanes)
 
         def evaluate(job):
             inds, tree = job
@@ -876,6 +895,7 @@ class PatchContract:
                     work = qtn.TensorNetwork((incoming,)) | work
                 with self._lock:
                     tree = self._paths.plan_for(work, output_inds=frontier, optimize=self.optimize)[0]
+                self._check_peak_entries(tree, len(chunk))
                 if tree.sliced_inds:
                     if carried is not None:
                         columns = (carried, *columns)

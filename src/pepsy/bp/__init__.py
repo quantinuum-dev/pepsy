@@ -96,6 +96,10 @@ _SYMBOL_MODULES = {
     'partitioned_expand': '.pne',
     'recursive_partitioned_expand': '.pne',
     'select_pne_partitions': '.pne',
+    'PNESeamProjector': '._sliding_pne',
+    'SlidingPNELevel': '._sliding_pne',
+    'SlidingPNEResult': '._sliding_pne',
+    'sliding_partitioned_expand': '._sliding_pne',
     'WeightPassingResult': '.weights',
     'weight_pass': '.weights',
     'GaugeResult': '.gauges',
@@ -247,6 +251,9 @@ __all__ = [
     "PNEPartitionScore",
     "PNEPartitionSelection",
     "RecursivePNEExpansionResult",
+    "PNESeamProjector",
+    "SlidingPNELevel",
+    "SlidingPNEResult",
     "WeightPassingResult",
     "pne_expand",
     "pne_projector_diagnostics",
@@ -254,6 +261,7 @@ __all__ = [
     "partitioned_expand",
     "recursive_partitioned_expand",
     "select_pne_partitions",
+    "sliding_partitioned_expand",
     "weight_pass",
     "one_norm_bp",
     "prepare_reduced_bond_pair",
@@ -338,6 +346,12 @@ if TYPE_CHECKING:
         partitioned_expand,
         recursive_partitioned_expand,
         select_pne_partitions,
+    )
+    from ._sliding_pne import (  # noqa: F401 -- public aliases
+        PNESeamProjector,
+        SlidingPNELevel,
+        SlidingPNEResult,
+        sliding_partitioned_expand,
     )
     from .weights import (  # noqa: F401 -- public aliases
         WeightPassingResult,

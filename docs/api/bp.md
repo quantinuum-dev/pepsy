@@ -20,6 +20,51 @@ For a reusable connected-region or sliding-window cover, call
 It runs the same loop-cluster expansion over the plan's patches and returns
 the `LoopClusterResult`. Pass a closed graph and `norm="1norm"` for D1BP.
 
+## Sliding partitioned expansion
+
+`sliding_partitioned_expand` contracts a closed, dense NumPy network by
+placing complementary projectors $P$ and $Q=I-P$ between ordered layers.
+Each tensor ID belongs to one nonempty layer. Bonds may lie within one
+layer or connect consecutive layers.
+
+```python
+from pepsy.bp import sliding_partitioned_expand
+
+result = sliding_partitioned_expand(
+    scalar_tn, layers, max_width=4, max_peak_entries=8_388_608,
+)
+for level in result.levels:
+    print(level.width, level.estimate, level.contractions, level.peak_entries)
+```
+
+At width $w$, the expansion retains all terms whose runs of $Q$ seams
+span at most $w$ layers. Runs are summed using local slab matrices. The
+number of slabs at fixed $w$ grows linearly in the number of layers, and
+the cost of a slab still depends on its dimensions and contraction path.
+The full-width endpoint evaluates the exact scalar. With a live-entry
+limit the result reports completed widths and `blocked_width` if the next
+width exceeds the budget. An undersized budget at width one raises
+`CompressionBudgetError`. Estimates may be signed or complex. Use
+`strip_exponent=True` for a mantissa and base-ten exponent.
+
+The default projector uses uniform product caps and needs no BP messages.
+For custom modes, pass `projectors={cut: PNESeamProjector(left, right)}`.
+Cut `1` follows the first layer. Each side maps every bond on that cut to
+an array of shape `(rank, bond_dimension)`. Each row of these factors
+defines one product mode across the seam. The implementation inverts the
+mode overlap to form the projector. The contraction is bilinear, so
+supply any complex conjugation in the caps. A rank-one vector is accepted
+for each bond. The [scaling example](../../examples/patch_window_scaling.py)
+constructs both rank-one oblique caps from a finite BP snapshot and
+BP-free rank-two caps for the ordered spin cases.
+
+Pass `sweep_orders` to offer local paths obtained by restricting known
+global tensor-ID orders to each slab. The result reports estimated tree
+FLOPs and live entries and the elapsed time for the completed series.
+These estimates cover the slab contraction trees. They exclude the cap
+absorption and small-matrix recurrence. For arbitrary PNE bond
+partitions, use `partitioned_expand` or `recursive_partitioned_expand`.
+
 ## PEPS boundary measurements
 
 `compute_boundary_expectation` separates compression `method` from measurement

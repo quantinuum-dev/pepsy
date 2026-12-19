@@ -7,7 +7,7 @@ import pytest
 import quimb.tensor as qtn
 
 from pepsy.boundary import PatchContract, PatchGeometryCache
-from pepsy.bp import ScalarClusterCache, loop_cluster_expand, one_norm_bp
+from pepsy.bp import CompressionBudgetError, ScalarClusterCache, loop_cluster_expand, one_norm_bp
 from pepsy.tensors import build_optimizer
 
 
@@ -395,6 +395,30 @@ def test_cmi_chooses_the_cover_conditioned_on_the_correlating_index():
     assert report.regions_contracted == 2
     assert [region.contractions for region in report.region_costs] == [4, 1]
     assert sweep.contract(tn, boundary_groups={0: candidates[0][:1]}) != pytest.approx(np.sum(density * weight))
+
+
+@pytest.mark.parametrize("backend", ("numpy", "torch", "jax"))
+def test_cmi_peak_budget_checks_dispatches_and_mapped_lanes(backend):
+    if backend == "torch":
+        convert = pytest.importorskip("torch").as_tensor
+    elif backend == "jax":
+        convert = pytest.importorskip("jax").numpy.asarray
+    else:
+        convert = np.asarray
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(convert(np.ones((2, 3, 4), dtype=np.float32)), inds=("a", "b", "c")),
+        qtn.Tensor(convert(np.arange(1, 25, dtype=np.float32).reshape(2, 3, 4)), inds=("a", "b", "c")),
+    ])
+    patches = [(tid,) for tid in tn.tensor_map]
+    baseline = PatchContract(patches, boundary="cmi")
+    value, report = baseline.contract(tn, return_report=True)
+    peak = max(region.peak_entries for region in report.region_costs)
+    limited = PatchContract(patches, boundary="cmi", max_peak_entries=peak)
+    assert float(limited.contract(tn)) == pytest.approx(float(value))
+    with pytest.raises(CompressionBudgetError, match="max_peak_entries"):
+        limited.contract_batch((tn, tn))
+    chunked = PatchContract(patches, boundary="cmi", batch_size=1, max_peak_entries=peak)
+    np.testing.assert_allclose(np.asarray(chunked.contract_batch((tn, tn)).data), [float(value)] * 2)
 
 
 def test_cmi_support_preserves_shared_marginal_and_accepts_auxiliary_indices():

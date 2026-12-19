@@ -39,6 +39,13 @@ patch versions remain compatible.
   incremental connected-region discovery across cutoffs. Complex CMI
   contracts phase-sensitive conditional Schmidt projectors with the same
   single-network and batched entry points, including fixed-cover JAX tracing.
+  Exact and CMI sweeps can also limit estimated live contraction entries per
+  dispatch using `max_peak_entries`, including mapped batch lanes.
+
+- **Sliding PNE:** `pepsy.bp.sliding_partitioned_expand` evaluates bounded
+  sliding slabs without a BP fixed point. It accepts explicit product-mode
+  seam projectors and reports completed widths, estimated work, and budget
+  stops. The full-width endpoint recovers the exact closed scalar contraction.
 
 - **Native fermionic PEPS and D2BP:** prepare definite Fock product states
   and preserve graded density-gate phases. Plain and relay D2BP handle
