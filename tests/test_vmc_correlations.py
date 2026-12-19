@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import runpy
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -83,3 +84,27 @@ def test_sparse_pump_probe_reproduces_two_by_two_reference():
     b = example["evolve"](zz, x, inserted / insertion_norm, -.90, [-.84])[0]
     actual = connected_two_time_correlation(a, b, probe, insertion_norm=insertion_norm)
     assert actual == pytest.approx(.016865774735033714 - .0058371843125883715j, abs=2e-12)
+
+
+def test_pump_probe_handoff_reloads_peps_insertion_norm_and_phase(tmp_path, monkeypatch):
+    pytest.importorskip("netket")
+    import quimb.tensor as qtn
+
+    examples = Path(__file__).parents[1] / "examples"
+    monkeypatch.syspath_prepend(str(examples))
+    functions = runpy.run_path(str(examples / "tfim_netket_pump_probe.py"))
+    states = [qtn.PEPS.rand(2, 2, bond_dim=2, dtype="complex128", seed=i) for i in (4, 5)]
+    states[1].multiply_(1j, spread_over=1)
+    states[1].exponent = -.25
+    for tensor in states[1]:
+        tensor.transpose_(*reversed(tensor.inds))
+    insertion = {"mean": .4, "insertion_norm": .31, "infidelity": .02, "background_overlap": [0., .01]}
+    path = tmp_path / "native_handoff.npz"
+    settings = {"size": 2, "bond": 2, "t_probe": -.9}
+    functions["save_native_handoff"](path, states, settings, insertion)
+    args = SimpleNamespace(handoff=path, peps_insertion=False, **settings)
+    loaded, restored_insertion = functions["prepared_branches"](args, None, None)
+    assert restored_insertion == insertion
+    for state, recovered in zip(states, loaded, strict=True):
+        assert [t.inds for t in recovered] == [t.inds for t in state]
+        np.testing.assert_allclose(recovered.to_dense(optimize="greedy"), state.to_dense(optimize="greedy"))

@@ -18,7 +18,8 @@ patch versions remain compatible.
   checks, with a sampled periodic TFIM pump–probe example. NetKet gains a
   centered sample-space TDVP solve, physical-slice derivatives and direct
   gauge projection for exact dense PEPS, and a Born-batch bridge for
-  amplitude-based phase and probe estimates.
+  amplitude-based phase and probe estimates. The connected transverse probe
+  can be prepared and fitted directly from a PEPS using a layered operator target.
 
 - **Patch contractions:** `pepsy.boundary.PatchContract` reuses ordered or
   connected region plans for exact, CMI and BP-closed contractions. It

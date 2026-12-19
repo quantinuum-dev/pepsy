@@ -18,7 +18,13 @@ from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import eigsh
 from scipy.special import logsumexp
 
-from pepsy.vmc import BornBridge, TDVPPhase, connected_two_time_correlation, square_lattice_edges
+from pepsy.vmc import (
+    BornBridge,
+    TDVPPhase,
+    connected_two_time_correlation,
+    prepare_transverse_peps_insertion,
+    square_lattice_edges,
+)
 
 
 def exchange(t):
@@ -153,26 +159,42 @@ def emit(event, **values):
 
 
 def prepared_branches(args, background, inserted):
-    """Fit or reload identical dense PEPS handoff tensors for both branches."""
+    """Load the saved handoff or fit the vectors needed for preparation."""
     from tfim_netket_tdvp import write_checkpoint
 
     settings = {"size": args.size, "bond": args.bond, "t_probe": args.t_probe}
-    targets = (background, inserted / np.linalg.norm(inserted))
+    names = ("background",) if args.peps_insertion else ("background", "inserted")
     if args.handoff is not None and args.handoff.exists():
         with np.load(args.handoff, allow_pickle=False) as saved:
             metadata = json.loads(str(saved["metadata"]))
             if metadata["settings"] != settings:
                 raise ValueError("The handoff was prepared with different lattice, bond or probe time.")
+            insertion = metadata.get("peps_insertion")
+            if insertion is not None:
+                names = ("background", "inserted")
+                if "layouts" not in metadata:
+                    raise ValueError("This native insertion handoff lacks tensor layouts. Regenerate it.")
             branches = []
-            for name in ("background", "inserted"):
-                arrays = [[saved[f"{name}_{i}_{j}"] for j in range(args.size)]
-                          for i in range(args.size)]
-                branches.append(qtn.PEPS(arrays))
-        emit("handoff_loaded", **metadata)
-        return branches
+            for name in names:
+                if insertion is None:
+                    if f"{name}_0_0" not in saved:
+                        raise ValueError("This handoff contains only the background. Use --peps-insertion.")
+                    arrays = [[saved[f"{name}_{i}_{j}"] for j in range(args.size)]
+                              for i in range(args.size)]
+                    peps = qtn.PEPS(arrays)
+                else:
+                    layout = metadata["layouts"][name]
+                    tensors = [qtn.Tensor(saved[t["array"]], inds=t["inds"], tags=t["tags"])
+                               for t in layout["tensors"]]
+                    peps = qtn.PEPS.from_TN(qtn.TensorNetwork(tensors), **layout["peps"])
+                peps.exponent = metadata.get("exponents", {}).get(name, 0.)
+                branches.append(peps)
+        emit("handoff_loaded", **{key: value for key, value in metadata.items() if key != "layouts"})
+        return branches, insertion
 
     branches, reports, arrays = [], {}, {}
-    for number, (name, target) in enumerate(zip(("background", "inserted"), targets, strict=True)):
+    targets = (background,) if args.peps_insertion else (background, inserted / np.linalg.norm(inserted))
+    for number, (name, target) in enumerate(zip(names, targets, strict=True)):
         start = time.perf_counter()
         peps, initial, final = fit_handoff(target, args.size, args.bond, args.fit_iters,
                                             args.fit_device, args.fit_seed + number)
@@ -187,7 +209,30 @@ def prepared_branches(args, background, inserted):
             "fit_options": {"iterations": args.fit_iters, "seed": args.fit_seed, "device": args.fit_device},
         }))
         write_checkpoint(args.handoff, arrays)
-    return branches
+    return branches, None
+
+
+def save_native_handoff(path, peps, settings, insertion):
+    """Store the phase-aligned branch and its insertion norm for reuse."""
+    from tfim_netket_tdvp import write_checkpoint
+
+    arrays, exponents, layouts = {}, {}, {}
+    for name, state in zip(("background", "inserted"), peps, strict=True):
+        tensors = []
+        for index, tensor in enumerate(state):
+            key = f"{name}_{index}"
+            arrays[key] = np.asarray(tensor.data)
+            tensors.append(dict(array=key, inds=list(tensor.inds), tags=list(tensor.tags)))
+        peps_layout = {key: getattr(state, key) for key in (
+            "Lx", "Ly", "site_tag_id", "x_tag_id", "y_tag_id", "site_ind_id",
+        )}
+        layouts[name] = dict(tensors=tensors, peps=peps_layout)
+        exponents[name] = float(state.exponent)
+    arrays["metadata"] = np.asarray(json.dumps({
+        "settings": settings, "peps_insertion": insertion, "exponents": exponents, "layouts": layouts,
+    }))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_checkpoint(path, arrays)
 
 
 def sample_indices(configurations, n_sites):
@@ -358,20 +403,29 @@ def final_readout(a, b, probe, norm, reference_samples, branch_samples, measured
     return sampled, values
 
 
-def compare_correlations(zz, x, probe, background, inserted, peps, args):
-    norm = np.linalg.norm(inserted)
+def compare_correlations(zz, x, probe, background, inserted, peps, args, *, insertion_norm=None):
+    exact_norm = np.linalg.norm(inserted)
+    norm = exact_norm if insertion_norm is None else insertion_norm
     times, reference_vectors, reference_samples, reference_bridge = sampled_branch(
         peps[0], zz, x, args, "background", args.seed)
     branch_times, branch_vectors, branch_samples, branch_bridge = sampled_branch(
         peps[1], zz, x, args, "inserted", args.seed + 1)
     np.testing.assert_allclose(times, branch_times, atol=1e-13, rtol=0.)
     exact_a = evolve(zz, x, background, args.t_probe, times)
-    exact_b = evolve(zz, x, inserted / norm, args.t_probe, times)
+    exact_b = evolve(zz, x, inserted / exact_norm, args.t_probe, times)
     fitted_a = evolve(zz, x, reference_vectors[0], args.t_probe, times)
     fitted_b = evolve(zz, x, branch_vectors[0], args.t_probe, times)
-    for a, b, ea, eb, fa, fb, t in zip(reference_vectors[1:], branch_vectors[1:], exact_a,
-                                       exact_b, fitted_a, fitted_b, times, strict=True):
-        physical = connected_two_time_correlation(ea, eb, probe, insertion_norm=norm)
+    if insertion_norm is None:
+        uncompressed_b = [None] * len(times)
+    else:
+        start = reference_vectors[0]
+        inserted_from_peps = probe @ start
+        inserted_from_peps -= np.vdot(start, inserted_from_peps) * start
+        norm_from_peps = np.linalg.norm(inserted_from_peps)
+        uncompressed_b = evolve(zz, x, inserted_from_peps / norm_from_peps, args.t_probe, times)
+    for a, b, ea, eb, fa, fb, ub, t in zip(reference_vectors[1:], branch_vectors[1:], exact_a,
+                                          exact_b, fitted_a, fitted_b, uncompressed_b, times, strict=True):
+        physical = connected_two_time_correlation(ea, eb, probe, insertion_norm=exact_norm)
         fitted = connected_two_time_correlation(fa, fb, probe, insertion_norm=norm)
         measured = connected_two_time_correlation(a, b, probe, insertion_norm=norm)
         values = dict(time=float(t), sparse_reference=encode(physical), sparse_from_fit=encode(fitted),
@@ -379,6 +433,11 @@ def compare_correlations(zz, x, probe, background, inserted, peps, args):
                       propagation_error=abs(measured - fitted), total_error=abs(measured - physical),
                       background_propagation_infidelity=1 - abs(np.vdot(fa, a))**2,
                       inserted_propagation_infidelity=1 - abs(np.vdot(fb, b))**2)
+        if ub is not None:
+            uncompressed = connected_two_time_correlation(fa, ub, probe, insertion_norm=norm_from_peps)
+            values.update(sparse_from_uncompressed_insertion=encode(uncompressed),
+                          insertion_compression_error=abs(fitted - uncompressed),
+                          background_preparation_error=abs(uncompressed - physical))
         if t == times[-1]:
             sampled, readout = final_readout(a, b, probe, norm, reference_samples, branch_samples, measured)
             values.update(readout, sampled_total_error=abs(sampled - physical))
@@ -399,6 +458,11 @@ def main():
     parser.add_argument("--fit-seed", type=int, default=43)
     parser.add_argument("--handoff", type=Path)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--peps-insertion", action="store_true",
+                        help="Fit the connected insertion directly from the background PEPS.")
+    parser.add_argument("--insertion-fit-steps", type=int, default=400)
+    parser.add_argument("--save-insertion", type=Path,
+                        help="Save both PEPS and the native insertion norm as a reusable handoff.")
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--dt", type=float, default=.02)
     parser.add_argument("--samples", type=int, default=256)
@@ -419,7 +483,7 @@ def main():
     parser.add_argument("--solve-tolerance", type=float, default=1e-6)
     parser.add_argument("--seed", type=int, default=45)
     args = parser.parse_args()
-    if (args.bond < 1 or args.fit_iters < 0 or not np.isfinite(args.t_probe)
+    if (args.bond < 1 or min(args.fit_iters, args.insertion_fit_steps) < 0 or not np.isfinite(args.t_probe)
             or not -25 < args.t_probe or not np.isfinite(args.dt) or args.dt <= 0 or args.steps < 1):
         parser.error("Use a positive bond, timestep and step count, nonnegative iterations and t-probe > -25.")
     if (min(args.samples, args.measure_samples, args.chains, args.chunk_size, args.chi) < 1
@@ -427,10 +491,30 @@ def main():
         parser.error("Use positive sample controls and sample counts that divide into chains.")
     if args.measure_sweep_size is not None and args.measure_sweep_size < 1:
         parser.error("measure-sweep-size must be positive.")
+    if args.save_insertion is not None and (not args.peps_insertion or args.save_insertion.exists()
+            or (args.handoff is not None and args.save_insertion.resolve() == args.handoff.resolve())):
+        parser.error("Use --save-insertion with --peps-insertion and a new, separate path.")
     zz, x, probe = sparse_model(args.size)
     background, inserted = sparse_handoff(zz, x, probe, args.size, args.t_probe)
     emit("reference_ready", t_probe=args.t_probe, insertion_norm=float(np.linalg.norm(inserted)))
-    peps = prepared_branches(args, background, inserted)
+    peps, insertion = prepared_branches(args, background, inserted)
+    if args.peps_insertion and insertion is None:
+        import jax
+        from pepsy.backends import backend_jax
+
+        jax.config.update("jax_enable_x64", True)
+        device = jax.devices("gpu" if args.fit_device == "cuda" else "cpu")[0]
+        peps[0].apply_to_arrays(backend_jax(device=device))
+        with jax.default_device(device):
+            fit = prepare_transverse_peps_insertion(peps[0], bond_dim=args.bond,
+                                                    fit_steps=args.insertion_fit_steps)
+        peps.append(fit.state)
+        insertion = dict(mean=fit.mean, insertion_norm=fit.insertion_norm,
+                         infidelity=fit.infidelity, background_overlap=encode(fit.background_overlap))
+        emit("peps_insertion", **insertion)
+    if args.save_insertion is not None:
+        settings = {"size": args.size, "bond": args.bond, "t_probe": args.t_probe}
+        save_native_handoff(args.save_insertion, peps, settings, insertion)
     if not args.prepare_only:
         emit("sampling_config", size=args.size, bond=args.bond, dt=args.dt, steps=args.steps,
              samples=args.samples, measure_samples=args.measure_samples, chains=args.chains,
@@ -440,7 +524,8 @@ def main():
              solver=args.solver, solver_space=args.solver_space, jacobian_storage=args.jacobian_storage,
              gauge_projection=args.gauge_projection, sampled_bridge=args.sampled_bridge,
              diag_shift=args.diag_shift, solve_tolerance=args.solve_tolerance)
-        compare_correlations(zz, x, probe, background, inserted, peps, args)
+        norm = None if insertion is None else insertion["insertion_norm"]
+        compare_correlations(zz, x, probe, background, inserted, peps, args, insertion_norm=norm)
 
 
 if __name__ == "__main__":

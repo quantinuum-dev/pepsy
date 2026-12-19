@@ -509,6 +509,21 @@ phase-restored branches, restores the insertion norm, and subtracts the
 disconnected contribution. The drive acts on the periodic physical graph while
 the fitted PEPS have an open virtual network.
 
+`prepare_transverse_peps_insertion(peps, bond_dim=D)` constructs the normalized
+connected transverse-probe branch directly from a spin-½ PEPS. It represents
+the onsite sum as a PEPO, computes the mean and the centered insertion norm
+by contracting scalar tensor networks, then fits a capped PEPS to the exact
+layered target. The fit aligns the complex overlap with that target, and the
+result reports its infidelity and residual overlap with the background.
+For a bosonic Z₂ `SymPEPS`, use `basis="x"`. The operator is diagonal in this
+basis and the fit preserves the charge blocks. Use
+`prepare_fermionic_peps_for_netket` to pack the fitted branch for NetKet.
+
+Use `--peps-insertion` to select this preparation in the benchmark. With
+`--save-insertion PATH`, the example saves both phase-aligned PEPS and the
+measured insertion norm. Reuse that file as `--handoff PATH` for subsequent
+trajectories. Set `--insertion-fit-steps` to control the global fit budget.
+
 `--sampled-bridge` compares phase transport and the transverse-probe readout
 from sampled amplitudes with the full-vector result. `BornBridge` estimates
 normalized overlaps and matrix elements from two independently drawn Born
