@@ -11,7 +11,7 @@ import symmray as sr
 import torch
 
 from pepsy.backends import TorchLinalgConfig
-from pepsy.vmc import SamplingConfig, TorchPEPSAmplitude, TorchTDVPDriver, TorchVMCDriver
+from pepsy.vmc import SamplingConfig, TorchPEPSAmplitude, TorchVMCDriver
 
 
 def main():
@@ -61,7 +61,7 @@ def main():
         terms = {i: -z for i in range(len(sites))}
         terms.update({edge: -torch.kron(pauli_x, pauli_x).reshape(2, 2, 2, 2) for edge in edges})
         vmc = TorchVMCDriver(model, edges, x, terms=terms, proposal='parity')
-        dynamics = TorchTDVPDriver(vmc, dt=args.dt, method='minsr',
+        dynamics = vmc.make_tdvp_driver(dt=args.dt, method='minsr',
             parameter_mode='real-imag', gauge_projection=False, derivative_backend='batched')
         sampling = SamplingConfig(n_samples=args.samples, n_chains=args.chains,
                                    n_discard_per_chain=8, sweep_size=2, seed=args.seed)

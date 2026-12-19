@@ -8,9 +8,11 @@ from importlib import import_module
 
 _SYMBOL_MODULES = {
     "BackendCapabilityWarning": ".api",
+    "BornBridge": ".correlations",
     "VMCBackendCapabilityError": ".api",
     "ContractionFallbackWarning": ".api",
     "ContractionConfig": ".api",
+    "connected_two_time_correlation": ".correlations",
     "CompiledOperatorSum": ".api",
     "FermionSiteEncoding": ".torch",
     "LocalMatrixTerm": ".api",
@@ -23,6 +25,7 @@ _SYMBOL_MODULES = {
     "SamplingConfig": ".api",
     "SamplingDiagnosticWarning": ".api",
     "SpinlessSiteEncoding": ".torch",
+    "TDVPPhase": ".correlations",
     "SymmetryFallbackWarning": ".api",
     "NetKetLocalConfigMap": ".netket",
     "NetKetChunkSettings": ".netket",

@@ -110,6 +110,8 @@ def test_netket_shaped_vmc_driver_builds_from_mcstate(monkeypatch):
 
     seen = {}
     native = object()
+    tdvp = object()
+    evolved_peps = object()
 
     class FakeSetup:
         @property
@@ -122,6 +124,14 @@ def test_netket_shaped_vmc_driver_builds_from_mcstate(monkeypatch):
                 n_samples_per_chain=2,
                 n_chains=2,
             )
+
+        def make_tdvp_driver(self, **kwargs):
+            seen["tdvp_kwargs"] = kwargs
+            return tdvp
+
+        def to_peps(self, **kwargs):
+            seen["peps_kwargs"] = kwargs
+            return evolved_peps
 
         def measure(self, observables=None, *, sampling=None, **kwargs):
             seen["measure_kwargs"] = kwargs
@@ -171,6 +181,10 @@ def test_netket_shaped_vmc_driver_builds_from_mcstate(monkeypatch):
     assert seen["measure_kwargs"]["samples"] is supplied
     assert driver.run(3).final_energy == -1.0
     assert seen["n_steps"] == 3
+    assert driver.make_tdvp_driver(dt=.01, method="minsr") is tdvp
+    assert seen["tdvp_kwargs"] == {"dt": .01, "method": "minsr"}
+    assert driver.to_peps(device="cpu") is evolved_peps
+    assert seen["peps_kwargs"] == {"device": "cpu"}
 
 
 def test_common_results_keep_chain_shape_and_shifted_energy():
@@ -1498,9 +1512,14 @@ def test_netket_declarative_observables_request_conserving_operators(monkeypatch
     monkeypatch.setattr(netket_vmc, "netket_fermion_operator", fake_fermion_operator)
     monkeypatch.setattr(netket_vmc, "compile_operator_sum_netket", fake_common_operator)
     common = OperatorSum()
+    problem = VMCProblem(
+        peps=object(),
+        hamiltonian=common,
+        observables={"hopping": [(1.0, ((0, 1, True), (1, 1, False)))], "common": common},
+    )
     resolved = netket_vmc._normalize_fermion_observables(
         "hilbert",
-        {"hopping": [(1.0, ((0, 1, True), (1, 1, False)))], "common": common},
+        problem.observables,
         site_order=((0, 0),),
     )
 

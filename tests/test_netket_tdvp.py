@@ -209,6 +209,36 @@ def test_native_netket_sampled_boundary_tdvp_advances_shared_state():
     assert np.isfinite(final).all()
 
 
+@pytest.mark.integration
+def test_netket_tdvp_factory_uses_a_drive_on_the_existing_state():
+    from pepsy.vmc import NetKetVMCSetup, VMCProblem
+
+    nk = require_netket()
+    native = make_setup(samples=64)
+    setup = NetKetVMCSetup(native, VMCProblem(native.to_peps(), native.hamiltonian))
+    initial = np.asarray(native.vstate.to_array())
+    stage_times = []
+
+    def driven_ising(t):
+        stage_times.append(float(t))
+        return nk.operator.Ising(native.hilbert, native.graph, h=.7, J=-1. + float(t))
+
+    dynamics = setup.make_tdvp_driver(dt=.002, t0=.02, hamiltonian=driven_ising,
+                                      linear_solver="cholesky", diag_shift=1e-6)
+    assert dynamics.time == pytest.approx(.02)
+    assert dynamics.step() == pytest.approx(.022)
+    assert dynamics.state is native.vstate
+    assert dynamics.time == pytest.approx(.022)
+    assert stage_times == pytest.approx([.02, .021])
+    assert native.hamiltonian is setup.problem.hamiltonian
+    assert np.linalg.norm(np.asarray(native.vstate.to_array()) - initial) > 1e-4
+    assert setup.to_peps().max_bond() == 2
+
+    incompatible = nk.operator.spin.sigmax(nk.hilbert.Spin(.5, N=1), 0)
+    with pytest.raises(ValueError, match="Hilbert space"):
+        setup.make_tdvp_driver(dt=.002, hamiltonian=incompatible)
+
+
 def _diagnostic_product_model(holomorphic):
     import flax.linen as nn
     import jax.numpy as jnp
@@ -238,6 +268,120 @@ def _product_tdvp_setup(holomorphic=False, sampled=False):
     operator = (-nk.operator.spin.sigmax(hilbert, 0) - nk.operator.spin.sigmax(hilbert, 1)
                 + .4 * nk.operator.spin.sigmaz(hilbert, 0) @ nk.operator.spin.sigmaz(hilbert, 1))
     return SimpleNamespace(model=model, vstate=state, hamiltonian=operator)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("holomorphic", [False, True])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_sample_space_tdvp_matches_direct_velocity_and_midpoint(holomorphic, sampled):
+    direct, sample = [_product_tdvp_setup(holomorphic, sampled) for _ in range(2)]
+    options = dict(dt=.002, holomorphic=holomorphic, diag_shift=.03,
+                   linear_solver="cholesky", solver_max_relative_residual=1e-9)
+    reference = make_netket_tdvp_driver(direct, **options)
+    minsr = make_netket_tdvp_driver(sample, solver_space="sample", **options)
+    np.testing.assert_allclose(minsr.native.ode()["coefficients"],
+                               reference.native.ode()["coefficients"], atol=2e-12, rtol=1e-10)
+    assert minsr.step() == pytest.approx(.002)
+    reference.step()
+    np.testing.assert_allclose(sample.vstate.parameters["coefficients"],
+                               direct.vstate.parameters["coefficients"], atol=2e-12, rtol=1e-10)
+    diagnostics = minsr.diagnostics()
+    rows = (128 if sampled else 4) * (1 if holomorphic else 2)
+    assert diagnostics["sample_metric_shape"] == (rows, rows)
+    assert diagnostics["regularized_relative_residual"] < 1e-9
+
+
+@pytest.mark.integration
+def test_sample_space_compressed_peps_uses_real_coordinates():
+    import jax
+
+    direct, sampled = [make_setup(contraction="boundary", samples=64) for _ in range(2)]
+    options = dict(dt=.001, diag_shift=.03, linear_solver="cholesky")
+    reference = direct.make_tdvp_driver(**options)
+    minsr = sampled.make_tdvp_driver(**options, solver_space="sample")
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, atol=2e-10, rtol=1e-8),
+                 reference.native.ode(), minsr.native.ode())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("holomorphic", [False, True])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_physical_slice_tdvp_matches_dense_sample_space(holomorphic, sampled, monkeypatch):
+    import jax
+
+    nk = require_netket()
+
+    def build():
+        setup = make_setup(parameter_mode="complex" if holomorphic else "real-imag", samples=64)
+        if not sampled:
+            setup = replace(setup, vstate=nk.vqs.FullSumState(
+                setup.hilbert, setup.model, variables=setup.vstate.variables))
+        return setup
+
+    dense_setup, slice_setup = build(), build()
+    options = dict(dt=.001, solver_space="sample", holomorphic=holomorphic,
+                   diag_shift=.03, linear_solver="cholesky", solver_max_relative_residual=1e-9)
+    dense = dense_setup.make_tdvp_driver(**options)
+    expected_velocity = dense.native.ode()
+    dense.step()
+    dense_info = dense.diagnostics()
+
+    def forbidden_jacobian(*args, **kwargs):
+        raise AssertionError("Physical-slice TDVP must avoid the full log Jacobian.")
+
+    monkeypatch.setattr(nk.jax, "jacobian", forbidden_jacobian)
+    chunk_sizes = []
+    vmap_chunked = nk.jax.vmap_chunked
+
+    def track_slice_chunking(function, *args, **kwargs):
+        if getattr(function, "__module__", None) == "pepsy.vmc._netket_tdvp":
+            chunk_sizes.append(kwargs["chunk_size"])
+        return vmap_chunked(function, *args, **kwargs)
+
+    monkeypatch.setattr(nk.jax, "vmap_chunked", track_slice_chunking)
+    sliced = slice_setup.make_tdvp_driver(**options, jacobian_storage="physical_slice")
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, atol=2e-11, rtol=1e-9),
+                 expected_velocity, sliced.native.ode())
+    sliced.step()
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, atol=2e-11, rtol=1e-9),
+                 dense.state.parameters, sliced.state.parameters)
+    if sampled:
+        sliced.state.chunk_size = 16
+    info = sliced.diagnostics(max_jacobian_bytes=dense_info["jacobian_bytes"] // 2)
+    assert chunk_sizes == ([32, 16] if sampled else [None])
+    assert info["jacobian_bytes"] * (2 if holomorphic else 4) == dense_info["jacobian_bytes"]
+    assert info["jacobian_storage"] == "physical_slice"
+    assert info["regularized_relative_residual"] < 1e-9
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("holomorphic,solver", [(True, "cholesky"), (False, "cg")])
+def test_dense_gauge_projection_removes_null_velocities(holomorphic, solver):
+    from jax.flatten_util import ravel_pytree
+
+    nk = require_netket()
+    setup = make_setup(parameter_mode="complex" if holomorphic else "real-imag")
+    setup = replace(setup, vstate=nk.vqs.FullSumState(
+        setup.hilbert, setup.model, variables=setup.vstate.variables))
+    initial = np.asarray(setup.vstate.to_array())
+    options = dict(dt=.001, holomorphic=holomorphic, diag_shift=.03,
+                   linear_solver=solver, solver_max_relative_residual=1e-8)
+    plain = setup.make_tdvp_driver(**options)
+    expected = ravel_pytree(plain.native.ode())[0]
+    projected = setup.make_tdvp_driver(**options, gauge_projection=True)
+    actual = ravel_pytree(projected.native.ode())[0]
+    metric = projected.native.qgt(setup.vstate)
+    basis = np.asarray(metric.basis)
+    assert np.count_nonzero(np.linalg.norm(basis, axis=0) > .5) > 1
+    np.testing.assert_allclose((metric.base.to_dense() - .03 * np.eye(actual.size)) @ basis,
+                               0., atol=1e-11)
+    np.testing.assert_allclose(basis.conj().T @ actual, 0., atol=1e-11)
+    np.testing.assert_allclose(actual, expected, atol=2e-9, rtol=1e-8)
+    projected.step()
+    assert np.linalg.norm(np.asarray(setup.vstate.to_array()) - initial) > 1e-4
+    info = projected.diagnostics()
+    assert info["gauge_projection"]
+    assert info["regularized_relative_residual"] < 1e-8
 
 
 @pytest.mark.integration
@@ -364,9 +508,64 @@ def test_tdvp_stage_guard_checks_later_runge_kutta_stages():
     driver = make_netket_tdvp_driver(setup, dt=.01, diag_shift=.03,
                                     linear_solver=inaccurate_later,
                                     solver_max_relative_residual=1e-8, holomorphic=True)
+    initial = setup.vstate.parameters["coefficients"]
     assert np.isfinite(np.asarray(driver.native.ode()["coefficients"])).all()
     with pytest.raises(RuntimeError, match="stage solver residual guard"):
         driver.advance(.01)
+    assert float(driver.t) == 0.
+    assert driver.native.step_count == 0
+    np.testing.assert_array_equal(driver.native.integrator.y["coefficients"], initial)
+    np.testing.assert_array_equal(setup.vstate.parameters["coefficients"], initial)
+
+    driver.native.linear_solver = nk.optimizer.solver.cholesky
+    driver.advance(.01)
+    assert float(driver.t) == pytest.approx(.01)
+    assert driver.native.step_count == 1
+    assert np.isfinite(np.asarray(setup.vstate.parameters["coefficients"])).all()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("solver_space", ["parameter", "sample"])
+def test_sampled_tdvp_failure_restores_last_yielded_stop_and_can_retry(solver_space):
+    import jax
+    import jax.numpy as jnp
+
+    setup = _product_tdvp_setup(sampled=True)
+    hamiltonian = setup.hamiltonian
+    fail = True
+
+    def generator(t):
+        if fail and float(t) > .02:
+            raise RuntimeError("injected generator failure")
+        return hamiltonian
+
+    setup.hamiltonian = generator
+    driver = make_netket_tdvp_driver(setup, dt=.01, diag_shift=.03, linear_solver="cholesky",
+                                    solver_space=solver_space)
+    trajectory = driver.iter(.03, tstops=[.01])
+    assert float(next(trajectory)) == pytest.approx(.01)
+    accepted_parameters = setup.vstate.parameters["coefficients"]
+    accepted_sampler = setup.vstate.sampler_state
+
+    with pytest.raises(RuntimeError, match="injected generator failure"):
+        next(trajectory)
+    assert float(driver.t) == pytest.approx(.01)
+    assert driver.native.step_count == 1
+    np.testing.assert_array_equal(setup.vstate.parameters["coefficients"], accepted_parameters)
+    assert jax.tree.all(jax.tree.map(jnp.array_equal, setup.vstate.sampler_state, accepted_sampler))
+
+    fail = False
+    driver.advance(.02)
+    control = _product_tdvp_setup(sampled=True)
+    uninterrupted = make_netket_tdvp_driver(control, dt=.01, diag_shift=.03,
+                                           linear_solver="cholesky", solver_space=solver_space)
+    list(uninterrupted.iter(.03, tstops=[.01]))
+    assert float(driver.t) == pytest.approx(.03)
+    assert driver.native.step_count == 3
+    np.testing.assert_array_equal(setup.vstate.parameters["coefficients"],
+                                  control.vstate.parameters["coefficients"])
+    assert jax.tree.all(jax.tree.map(jnp.array_equal, setup.vstate.sampler_state,
+                                    control.vstate.sampler_state))
 
 
 def _independent_diagnostic_reference(configurations, weights, energies, *, holomorphic,

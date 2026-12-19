@@ -280,6 +280,26 @@ class TorchVMCDriver:
         self._sr_previous_direction = None
         return self
 
+    def make_tdvp_driver(self, *, dt, sampling=None, hamiltonian=None, **kwargs):
+        """Create real-time TDVP sharing this model and its active sampler."""
+        from ..api import VMCBackendCapabilityError
+        from .tdvp import TorchTDVPDriver
+
+        if hamiltonian is not None:
+            raise VMCBackendCapabilityError(
+                "Torch TDVP uses the Hamiltonian configured on its VMC driver."
+            )
+        return TorchTDVPDriver(self, dt=dt, sampling=sampling, **kwargs)
+
+    def to_peps(self, **kwargs):
+        """Reconstruct the current variational parameters as a PEPS."""
+        from ..api import VMCBackendCapabilityError
+
+        reconstruct = getattr(self.model, "to_peps", None)
+        if not callable(reconstruct):
+            raise VMCBackendCapabilityError("The Torch amplitude model cannot reconstruct a PEPS.")
+        return reconstruct(**kwargs)
+
     def refresh_amplitudes(self):
         """Recompute current walker amplitudes from the current model."""
         clear_cache = getattr(self.model, "clear_boundary_cache", None)

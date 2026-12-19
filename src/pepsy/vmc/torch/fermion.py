@@ -646,6 +646,16 @@ class TorchFermionVMC(TorchVMCDriver):
     def Ly(self):
         return self.metadata.Ly
 
+    def make_tdvp_driver(self, *, dt, sampling=None, **kwargs):
+        """Initialize the model if needed, then create time evolution."""
+        self._ensure_initialized(sampling=sampling)
+        return super().make_tdvp_driver(dt=dt, sampling=sampling, **kwargs)
+
+    def to_peps(self, **kwargs):
+        """Reconstruct the current fermionic PEPS."""
+        self._ensure_initialized()
+        return super().to_peps(**kwargs)
+
     def measure_from_mps(
         self,
         proposal,
@@ -1261,6 +1271,17 @@ class TorchVMCSetup:
     def native(self):
         """Return the native stateful driver for backend-specific controls."""
         return self.driver
+
+    def make_tdvp_driver(self, *, dt, sampling=None, **kwargs):
+        """Use the setup's sampling settings unless a TDVP batch is specified."""
+        if sampling is None and self.sampling is not None:
+            # The builder already seeded the persistent walker stream.
+            sampling = replace(self.sampling, seed=None, sampler_seed=None)
+        return self.driver.make_tdvp_driver(dt=dt, sampling=sampling, **kwargs)
+
+    def to_peps(self, **kwargs):
+        """Reconstruct the current Torch parameters as a PEPS."""
+        return self.driver.to_peps(**kwargs)
 
     @property
     def n_sites(self):

@@ -78,8 +78,7 @@ def main():
               f"status={record['reason']}")
     if args.tvmc_steps:
         import torch
-        from pepsy.vmc import (SamplingConfig, TorchPEPSAmplitude, TorchTDVPDriver,
-                               TorchVMCDriver)
+        from pepsy.vmc import SamplingConfig, TorchPEPSAmplitude, TorchVMCDriver
 
         torch.set_num_threads(1)
         model = TorchPEPSAmplitude(fit.state, dtype=torch.complex128,
@@ -95,14 +94,14 @@ def main():
             torch.zeros((args.tvmc_chains, len(sites)), dtype=torch.long),
             connection_fn='transverse_ising', connection_kwargs={'J': -4., 'h': -2.},
             proposal='local')
-        dynamics = TorchTDVPDriver(vmc, dt=args.tvmc_dt, t0=args.steps * args.dt,
-                                  parameter_mode='real-imag')
         sampling = SamplingConfig(n_samples=args.tvmc_samples, n_chains=args.tvmc_chains,
                                   n_discard_per_chain=8, sweep_size=2)
+        dynamics = vmc.make_tdvp_driver(dt=args.tvmc_dt, t0=args.steps * args.dt,
+                                       parameter_mode='real-imag', sampling=sampling)
         for _ in range(args.tvmc_steps):
-            result = dynamics.step(sampling=sampling)
+            result = dynamics.step()
             stage = result.stages[-1]
-            print(f"t={result.time:.6f} PEPS_D={model.to_peps().max_bond()} "
+            print(f"t={result.time:.6f} PEPS_D={vmc.to_peps().max_bond()} "
                   f"E={stage.energy_mean.real.item():.6g} method={stage.method} "
                   f"TDVP_residual={stage.info['tdvp_relative_residual']:.3g}")
 

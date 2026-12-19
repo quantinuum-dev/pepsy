@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pepsy._internal.quimb import call_quimb_2d
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from numbers import Integral
@@ -1050,9 +1051,9 @@ class NetKetPEPSVMC:
         """
         return make_netket_vmc_driver(self, **kwargs)
 
-    def make_tdvp_driver(self, **kwargs):
-        """Create NetKet time evolution sharing this setup's current state."""
-        return make_netket_tdvp_driver(self, **kwargs)
+    def make_tdvp_driver(self, *, dt, hamiltonian=None, **kwargs):
+        """Evolve this state using the setup Hamiltonian or a supplied drive."""
+        return make_netket_tdvp_driver(self, dt=dt, hamiltonian=hamiltonian, **kwargs)
 
     def warmup(
         self,
@@ -1082,7 +1083,7 @@ class NetKetPEPSVMC:
 
         With no explicit ``variables``, this reconstructs the PEPS from the
         setup's current ``MCState`` parameters, including parameters updated by
-        a NetKet VMC driver.  Pass either the full Flax variables mapping or
+        a NetKet VMC or TDVP driver. Pass either the full Flax variables mapping or
         its ``"params"`` collection to inspect a checkpoint without mutating
         the VMC setup.  By default leaves are copied from JAX devices to NumPy,
         yielding a regular quimb/Symmray network suitable for Pepsy methods;
@@ -1569,6 +1570,14 @@ class NetKetVMCSetup:
     def native(self):
         """Return the native NetKet/Flax setup for advanced control."""
         return self.setup
+
+    def make_tdvp_driver(self, *, dt, hamiltonian=None, **kwargs):
+        """Create time evolution on the current NetKet variational state."""
+        return self.setup.make_tdvp_driver(dt=dt, hamiltonian=hamiltonian, **kwargs)
+
+    def to_peps(self, **kwargs):
+        """Reconstruct the current NetKet parameters as a PEPS."""
+        return self.setup.to_peps(**kwargs)
 
     @property
     def n_sites(self):
@@ -2812,7 +2821,7 @@ def _netket_tdvp_checked_solver(solver, tolerance):
         v, _ = ravel_pytree(velocity)
         # Compare the actual (regularized, possibly scaled) solver equation.
         # No dense metric or host callback is needed. NaN marks failure for the
-        # adapter's existing endpoint guard; this does not implement rollback.
+        # adapter's endpoint guard.
         valid = (jnp.all(jnp.isfinite(v)) & jnp.all(jnp.isfinite(r)) &
                  (jnp.linalg.norm(r) <= tolerance * jnp.linalg.norm(b)))
         velocity = jax.tree_util.tree_map(
@@ -2826,7 +2835,7 @@ class NetKetTDVPDriver:
     """NetKet TDVP with the shared PEPS state synchronized at accepted times.
 
     ``native`` exposes NetKet's driver and solver controls. Use this adapter's
-    ``advance``/``iter`` methods when reconstructing the PEPS from its setup.
+    ``step``, ``advance`` or ``iter`` methods to synchronize the setup.
     """
 
     def __init__(self, native, *, solver_max_relative_residual=None):
@@ -2840,6 +2849,11 @@ class NetKetTDVPDriver:
     @property
     def t(self):
         return self.native.t
+
+    @property
+    def time(self):
+        """Current accepted evolution time."""
+        return float(self.t)
 
     @property
     def dt(self):
@@ -2859,8 +2873,34 @@ class NetKetTDVPDriver:
         self.state.parameters = parameters
         self.state.reset()
 
+    @contextmanager
+    def _restore_stop_on_error(self):
+        native = self.native
+        integrator = native.integrator
+        # NetKet 3.22 replaces this immutable state on each step. Keep the
+        # time, solution, solver state and flags without copying device arrays.
+        integrator_state = integrator._state
+        driver_state = {name: getattr(native, name, None) for name in (
+            "_step_count", "_stop_count", "_dw", "_loss_stats", "_loss_forces", "_loss_grad",
+        )}
+        model_state = self.state.model_state
+        sampler_state = getattr(self.state, "sampler_state", None)
+        try:
+            yield
+        except Exception:
+            integrator._state = integrator_state
+            for name, value in driver_state.items():
+                setattr(native, name, value)
+            # Discard the failed-stage metric without retaining a second QGT
+            # through every step. The next first stage builds a fresh one.
+            native._last_qgt = None
+            self.state.model_state = model_state
+            if sampler_state is not None:
+                self.state.sampler_state = sampler_state
+            raise
+
     def iter(self, T, *, tstops=None):
-        """Yield requested stop times, including the final accepted endpoint."""
+        """Yield requested stops and restore the preceding stop on failure."""
         T = float(T)
         if not np.isfinite(T) or T < 0:
             raise ValueError("T must be non-negative and finite.")
@@ -2877,14 +2917,19 @@ class NetKetTDVPDriver:
         # Consume a start sentinel first so every real stop caps an actual step.
         native_stops = sorted(set([start, *stops]))
         tolerance = 8 * np.finfo(float).eps * max(1., abs(endpoint))
+        native_times = self.native.iter(T, tstops=native_stops)
         try:
             # A final tstop caps the last native step. Stop at roundoff-level
             # agreement too: the native strict t < t_end loop can otherwise
             # take an extra full step after an endpoint a few ulps below t_end.
-            for time_value in self.native.iter(T, tstops=native_stops):
-                if float(time_value) == start and start not in stops:
-                    continue
-                self._sync_state()
+            while True:
+                with self._restore_stop_on_error():
+                    time_value = next(native_times, None)
+                    if time_value is None:
+                        break
+                    if float(time_value) == start and start not in stops:
+                        continue
+                    self._sync_state()
                 yield time_value
                 if abs(float(time_value) - endpoint) <= tolerance:
                     break
@@ -2895,6 +2940,11 @@ class NetKetTDVPDriver:
         """Advance by ``T`` and leave the setup at the accepted final state."""
         for _ in self.iter(T):
             pass
+
+    def step(self):
+        """Advance by the configured time step and return the accepted time."""
+        self.advance(float(self.dt))
+        return self.time
 
     def estimate(self, observables):
         """Use NetKet to estimate observables at the accepted endpoint."""
@@ -2912,6 +2962,10 @@ class NetKetTDVPDriver:
         """
         if max_jacobian_bytes is not None:
             max_jacobian_bytes = _check_positive_int("max_jacobian_bytes", max_jacobian_bytes)
+        sample_diagnostics = getattr(self.native, "sample_diagnostics", None)
+        if sample_diagnostics is not None:
+            self._sync_state()
+            return sample_diagnostics(max_jacobian_bytes=max_jacobian_bytes)
         nk = _require_netket()
         jax, _ = _require_jax()
         import jax.numpy as jnp
@@ -2968,6 +3022,8 @@ class NetKetTDVPDriver:
         v, _ = ravel_pytree(velocity)
         b, _ = ravel_pytree(rhs)
         regularized, _ = ravel_pytree(qgt @ velocity)
+        project = getattr(qgt, "project_flat", None)
+        solve_rhs = b if project is None else project(b)
 
         if not full_sum:
             local_energies = state.local_estimators(operator)
@@ -3001,8 +3057,9 @@ class NetKetTDVPDriver:
         residual = unregularized - b
         tangent_norm = jnp.sqrt(jnp.sum(weights * jnp.abs(tangent_rhs) ** 2))
         tangent_residual_norm = jnp.sqrt(jnp.sum(weights * jnp.abs(tangent_residual) ** 2))
-        norms = np.asarray([jnp.linalg.norm(residual), jnp.linalg.norm(regularized - b),
-                            jnp.linalg.norm(b), tangent_residual_norm, tangent_norm])
+        norms = np.asarray([jnp.linalg.norm(residual), jnp.linalg.norm(regularized - solve_rhs),
+                            jnp.linalg.norm(b), tangent_residual_norm, tangent_norm,
+                            jnp.linalg.norm(solve_rhs)])
         if not np.isfinite(norms).all() or not bool(jnp.all(jnp.isfinite(v))):
             raise RuntimeError("Non-finite accepted-state TDVP solve or tangent diagnostic.")
 
@@ -3013,10 +3070,11 @@ class NetKetTDVPDriver:
         solve_relative = relative(norms[0], norms[2])
         return {"time": float(self.t), "parameter_mode": "holomorphic" if holomorphic else "real-imag",
                 "propagation_type": self.native.propagation_type,
+                "solver_space": "parameter", "gauge_projection": project is not None,
                 "n_coordinates": int(theta.size), "jacobian_bytes": int(jacobian_bytes),
                 "tdvp_relative_residual": solve_relative,
                 "tdvp_relative_residual_squared": solve_relative ** 2,
-                "regularized_relative_residual": relative(norms[1], norms[2]),
+                "regularized_relative_residual": relative(norms[1], norms[5]),
                 "tangent_relative_residual": relative(norms[3], norms[4]),
                 "tangent_residual_norm": float(norms[3]), "tangent_rhs_norm": float(norms[4]),
                 "energy_mean": {"real": float(np.real(stats.mean)), "imag": float(np.imag(stats.mean))},
@@ -3027,10 +3085,14 @@ def make_netket_tdvp_driver(
     setup,
     *,
     dt,
+    hamiltonian=None,
     integrator="midpoint",
     t0=0.0,
     propagation_type="real",
+    solver_space="parameter",
+    jacobian_storage="dense",
     qgt="jacobian_dense",
+    gauge_projection=False,
     diag_shift=1e-8,
     holomorphic=False,
     linear_solver=None,
@@ -3042,11 +3104,19 @@ def make_netket_tdvp_driver(
 ):
     """Connect an existing PEPS setup to NetKet's native TDVP driver.
 
-    The returned driver updates ``setup.vstate`` in place. Nonholomorphic
-    amplitudes require real parameters, e.g. ``build_ising_vmc`` with
+    The returned driver updates ``setup.vstate`` in place. ``hamiltonian``
+    optionally supplies a native NetKet operator or a callable ``H(t)``
+    returning an operator on the same Hilbert space at each stage. The
+    default uses ``setup.hamiltonian``. Nonholomorphic amplitudes require
+    real parameters, e.g. ``build_ising_vmc`` with
     ``parameter_mode='real-imag'``. Set ``holomorphic=True`` only for a
     verified holomorphic complex ansatz, such as exact PEPS contraction.
-    This uses NetKet's QGT solve, not the paper's gauge-projected/minSR solve.
+    ``solver_space='sample'`` uses centered minSR with the same regularization
+    and RK stages as the default parameter-space QGT route. For exactly
+    contracted dense spin PEPS, ``jacobian_storage='physical_slice'`` stores
+    only derivatives of the tensor slices selected by each configuration.
+    ``gauge_projection=True`` projects the dense parameter-space QGT onto
+    the complement of analytic bond and projective gauge directions.
     """
     dt, t0, diag_shift = float(dt), float(t0), float(diag_shift)
     if not np.isfinite(dt) or dt <= 0:
@@ -3066,6 +3136,16 @@ def make_netket_tdvp_driver(
         raise ValueError("integrator must be 'euler', 'midpoint', or 'rk4'.")
     if propagation_type not in ("real", "imag"):
         raise ValueError("propagation_type must be 'real' or 'imag'.")
+    if solver_space not in ("parameter", "sample"):
+        raise ValueError("solver_space must be 'parameter' or 'sample'.")
+    if solver_space == "sample" and qgt != "jacobian_dense":
+        raise ValueError("Sample-space TDVP supplies its own Jacobian metric; leave qgt at its default.")
+    if jacobian_storage not in ("dense", "physical_slice"):
+        raise ValueError("jacobian_storage must be 'dense' or 'physical_slice'.")
+    if jacobian_storage == "physical_slice" and solver_space != "sample":
+        raise ValueError("Physical-slice Jacobians require solver_space='sample'.")
+    if gauge_projection and (solver_space != "parameter" or qgt != "jacobian_dense"):
+        raise ValueError("Gauge projection requires the dense Jacobian parameter-space QGT.")
     if not callable(error_norm) and error_norm not in ("euclidean", "maximum", "qgt"):
         raise ValueError("error_norm must be 'euclidean', 'maximum', 'qgt', or a callable.")
     if isinstance(linear_solver, str):
@@ -3074,6 +3154,10 @@ def make_netket_tdvp_driver(
     elif linear_solver is not None and not callable(linear_solver):
         raise TypeError("linear_solver must be a supported solver name or a callable.")
     compressed = getattr(setup.model, "contraction_method", "exact") != "exact"
+    if compressed and gauge_projection:
+        raise ValueError("Gauge projection currently requires exact PEPS contraction.")
+    if compressed and jacobian_storage == "physical_slice":
+        raise ValueError("Physical-slice Jacobians currently require exact PEPS contraction.")
     if compressed and holomorphic:
         # Truncated complex SVD depends on conjugate parameters. Declaring
         # holomorphicity would discard part of the physical TDVP force.
@@ -3087,6 +3171,13 @@ def make_netket_tdvp_driver(
         )
     nk = _require_netket()
     jax, _ = _require_jax()
+    if hamiltonian is None:
+        hamiltonian = setup.hamiltonian
+    elif isinstance(hamiltonian, nk.operator.AbstractOperator):
+        if hamiltonian.hilbert != setup.vstate.hilbert:
+            raise ValueError("hamiltonian must use the variational state's Hilbert space.")
+    elif not callable(hamiltonian):
+        raise TypeError("hamiltonian must be a NetKet operator or a callable H(t).")
     leaves = jax.tree_util.tree_leaves(setup.vstate.parameters)
     complex_parameters = any(
         np.issubdtype(leaf.dtype, np.complexfloating)
@@ -3120,7 +3211,8 @@ def make_netket_tdvp_driver(
     coordinates = sum(leaf.size for leaf in leaves)
     metric_itemsize = np.result_type(*[leaf.dtype for leaf in leaves]).itemsize
     dense_metric_bytes = coordinates * coordinates * metric_itemsize
-    if dense_solver and max_dense_solver_bytes is not None and dense_metric_bytes > max_dense_solver_bytes:
+    if (solver_space == "parameter" and dense_solver and max_dense_solver_bytes is not None
+            and dense_metric_bytes > max_dense_solver_bytes):
         raise ValueError(
             f"The dense TDVP metric alone needs {dense_metric_bytes / 2**30:.2f} GiB "
             f"for {coordinates} coordinates, exceeding max_dense_solver_bytes. "
@@ -3133,6 +3225,19 @@ def make_netket_tdvp_driver(
         "rk4": nk.experimental.dynamics.RK4,
     }
     ode_solver = constructors[integrator](dt=dt)
+    if solver_space == "sample":
+        from ._netket_tdvp import NetKetMinSRTDVP, make_physical_slice_design
+
+        if not isinstance(setup.vstate, (nk.vqs.MCState, nk.vqs.FullSumState)):
+            raise TypeError("Sample-space TDVP requires a pure MCState or FullSumState.")
+        design_builder = (make_physical_slice_design(setup, holomorphic)
+                          if jacobian_storage == "physical_slice" else None)
+        return NetKetTDVPDriver(NetKetMinSRTDVP(
+            hamiltonian, setup.vstate, ode_solver, t0=t0, propagation_type=propagation_type,
+            error_norm=error_norm, linear_solver=linear_solver or nk.optimizer.solver.pinv_smooth,
+            holomorphic=holomorphic, diag_shift=diag_shift, solver_tolerance=solver_max_relative_residual,
+            max_dense_solver_bytes=max_dense_solver_bytes, design_builder=design_builder,
+        ), solver_max_relative_residual=solver_max_relative_residual)
     constructor = _resolve_netket_qgt(nk, qgt)
     if compressed and (constructor is None or constructor is nk.optimizer.qgt.QGTAuto):
         constructor = nk.optimizer.qgt.QGTJacobianDense
@@ -3153,17 +3258,22 @@ def make_netket_tdvp_driver(
     if solver_max_relative_residual is not None:
         linear_solver = _netket_tdvp_checked_solver(
             linear_solver or nk.optimizer.solver.pinv_smooth, solver_max_relative_residual)
+    qgt_factory = partial(constructor, diag_shift=diag_shift, holomorphic=holomorphic)
+    if gauge_projection:
+        from ._netket_tdvp import make_gauge_projected_qgt
+
+        qgt_factory = make_gauge_projected_qgt(setup, holomorphic, diag_shift)
     kwargs = {
         "t0": t0,
         "propagation_type": propagation_type,
-        "qgt": partial(constructor, diag_shift=diag_shift, holomorphic=holomorphic),
+        "qgt": qgt_factory,
         "linear_solver_restart": linear_solver_restart,
         "error_norm": error_norm,
     }
     if linear_solver is not None:
         kwargs["linear_solver"] = linear_solver
     return NetKetTDVPDriver(
-        nk.experimental.TDVP(setup.hamiltonian, setup.vstate, ode_solver, **kwargs),
+        nk.experimental.TDVP(hamiltonian, setup.vstate, ode_solver, **kwargs),
         solver_max_relative_residual=solver_max_relative_residual,
     )
 
@@ -5674,7 +5784,7 @@ def _normalize_fermion_observables(hilbert, observables, *, site_order=None):
     from .api import OperatorSum
     if observables is None:
         return None
-    if not isinstance(observables, dict):
+    if not isinstance(observables, Mapping):
         raise TypeError(
             "observables must be a {name: operator_or_terms} mapping."
         )

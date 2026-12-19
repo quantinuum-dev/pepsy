@@ -809,8 +809,9 @@ class VMC:
     """Portable NetKet-style VMC driver over a Pepsy ``MCState``.
 
     The class owns a Hamiltonian and a variational state recipe, then exposes
-    ``sample()``, ``expect()``, and ``run()``. Backend-specific state and
-    driver controls remain reachable through :attr:`native`.
+    ``sample()``, ``expect()``, ``run()``, and ``make_tdvp_driver()``.
+    Backend-specific state and driver controls remain reachable through
+    :attr:`native`.
     """
 
     def __init__(
@@ -860,7 +861,7 @@ class VMC:
 
     @property
     def state(self):
-        """Alias for :attr:`variational_state`."""
+        """Alias for the :attr:`variational_state` construction recipe."""
         return self.variational_state
 
     @property
@@ -872,6 +873,19 @@ class VMC:
     def setup(self):
         """Portable backend setup used by this driver."""
         return self._setup
+
+    def make_tdvp_driver(self, *, dt, **kwargs):
+        """Create a TDVP driver sharing the current native variational state.
+
+        Extra keywords configure the selected backend's integrator and solver.
+        The returned driver exposes ``step()`` and ``time``. Use :meth:`to_peps`
+        to reconstruct the shared parameters after evolution.
+        """
+        return self._setup.make_tdvp_driver(dt=dt, **kwargs)
+
+    def to_peps(self, **kwargs):
+        """Reconstruct the current native parameters as a PEPS."""
+        return self._setup.to_peps(**kwargs)
 
     def sample(self, sampling=None):
         """Collect samples through the selected backend."""

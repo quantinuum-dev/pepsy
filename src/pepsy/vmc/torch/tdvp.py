@@ -212,11 +212,14 @@ class TorchTDVPDriver:
     resamples from its own state; supplied proposal probabilities instead
     recompute importance weights at that stage. Fixed supplied weights must
     describe the current stage and are consequently supported only by Euler.
+    By default, direct TDVP projects analytic gauge directions only for dense
+    PEPS with exact contraction.
     """
 
     def __init__(self, vmc, *, dt, t0=0., integrator="midpoint", method="auto",
-                 diag_shift=1.e-8, pinv_rtol=None, gauge_projection=True,
-                 derivative_backend="auto", parameter_mode="holomorphic"):
+                 diag_shift=1.e-8, pinv_rtol=None, gauge_projection=None,
+                 derivative_backend="auto", parameter_mode="holomorphic", sampling=None):
+        from ..api import SamplingConfig
         from .driver import TorchVMCDriver
 
         if not isinstance(vmc, TorchVMCDriver):
@@ -231,22 +234,29 @@ class TorchTDVPDriver:
             raise ValueError("method must be 'auto', 'direct', or 'minsr'.")
         if parameter_mode not in {"holomorphic", "real-imag"}:
             raise ValueError("parameter_mode must be 'holomorphic' or 'real-imag'.")
+        if sampling is not None and not isinstance(sampling, SamplingConfig):
+            raise TypeError("sampling must be a SamplingConfig or None.")
         from .amplitude import TorchPEPSAmplitude
 
-        if (parameter_mode == "holomorphic" and isinstance(vmc.model, TorchPEPSAmplitude)
-                and vmc.model.contraction != "exact"):
+        model = vmc.model
+        is_peps = isinstance(model, TorchPEPSAmplitude)
+        if parameter_mode == "holomorphic" and is_peps and model.contraction != "exact":
             # Compression can depend on conjugate tensor entries even with
             # zero cutoff; a rank cap still truncates the complex SVD.
             raise ValueError("Compressed PEPS TDVP requires parameter_mode='real-imag'.")
         if any(not _require_torch().is_complex(p)
-               for p in _torch_model_parameters(vmc.model)):
+               for p in _torch_model_parameters(model)):
             raise ValueError("Real-time holomorphic TDVP requires complex parameters.")
+        if gauge_projection is None:
+            # Truncation can give exact bond-gauge directions a nonzero derivative.
+            gauge_projection = is_peps and model.contraction == "exact" and not model.symmray_tensor_ids
         self.vmc, self.dt, self.time = vmc, float(dt), float(t0)
         self.integrator, self.method = integrator, method
         self.diag_shift = _resolve_sr_diag_shift(diag_shift, step=0)
         self.pinv_rtol, self.gauge_projection = pinv_rtol, bool(gauge_projection)
         self.derivative_backend = derivative_backend
         self.parameter_mode = parameter_mode
+        self.sampling = sampling
 
     def _stage(self, *, sampling, samples, weights, proposal_log_probs):
         if samples is None:
@@ -291,6 +301,8 @@ class TorchTDVPDriver:
         """Advance one dt, restoring tensor values if a stage fails."""
         if samples is not None and sampling is not None:
             raise ValueError("Pass either sampling or samples.")
+        if samples is None and sampling is None:
+            sampling = self.sampling
         if samples is None and (weights is not None or proposal_log_probs is not None):
             raise ValueError("weights and proposal_log_probs require samples.")
         sample_weights = weights if weights is not None else getattr(samples, "weights", None)

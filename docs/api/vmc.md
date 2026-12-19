@@ -40,6 +40,14 @@ amplitude approximation, and `OptimizationConfig` for update settings through
 the backend-neutral `VMC` API. The backend-specific builders retain their
 documented keyword interfaces.
 
+Use `vmc.make_tdvp_driver(dt=..., **options)` to evolve the current variational
+state. The portable `VMC` class and the native Torch and NetKet setups share
+this entry point. Call `dynamics.step()` to take one step, read
+`dynamics.time` for the accepted time, and use `vmc.to_peps()` to reconstruct
+the current PEPS. The backend-specific sections below show the coordinate and
+solver options for real-time PEPS. The evolution driver shares the model and
+sampler with VMC, so a second driver on the same setup also shares that state.
+
 | Question | Inspect or configure |
 | --- | --- |
 | Which tensor/basis order is used? | Packed ansatz sites and the spin or fermion configuration adapter |
@@ -189,6 +197,13 @@ TDVP integrator. It returns `NetKetTDVPDriver`; `.native` exposes the upstream
 driver. Sampling, forces, QGT construction, linear solves and integration
 remain owned by NetKet.
 
+Pass `hamiltonian=H_at_time` to use a drive. `H_at_time(t)` returns a native
+NetKet operator on the setup's Hilbert space and is evaluated at the actual
+Runge–Kutta stage time. This override applies to the evolution driver.
+`setup.expect_energy()` still measures the Hamiltonian used to build the
+setup, and `dynamics.diagnostics()` uses the evolution generator at the
+accepted time.
+
 The basic equation uses centered log derivatives $C$, normalized Born weights
 $W$, centered local energies $e$, $S=C^\dagger WC$ and $F=C^\dagger We$:
 
@@ -235,7 +250,8 @@ dynamics = setup.make_tdvp_driver(
     dt=0.001, t0=0.02, integrator="midpoint", diag_shift=1e-6,
     solver_max_relative_residual=1e-5,
 )
-dynamics.advance(0.002)
+for _ in range(2):
+    dynamics.step()
 diagnostics = dynamics.diagnostics()  # optional fresh endpoint measurement
 evolved = setup.to_peps()
 ```
@@ -315,7 +331,38 @@ is limited to 1 GiB by `max_dense_solver_bytes`; set a larger explicit limit
 or `None` when sufficient memory is available. Factorizations need additional
 workspace. The limit cannot inspect arbitrary caller-supplied solvers.
 
-Use `advance(T)` or `iter(T, tstops=...)` on the Pepsy adapter. Iteration yields
+`solver_space="sample"` selects a centered minSR solve at every stage. For
+the weighted centered log-derivative map $C$ and weighted centered local
+energy target $r$, it computes
+
+$$
+v = C^\dagger({\color{blue}CC^\dagger} + \lambda I)^{-1}r.
+$$
+
+Here $r$ includes the propagation factor and $\lambda$ is `diag_shift`.
+Positive shifts give the same ridge velocity as the parameter-space system
+on the same batch. The sample metric has $N_s$ rows for holomorphic parameters
+or $2N_s$ rows for explicit real/imaginary coordinates. It is dense and has
+the same `max_dense_solver_bytes` guard. Each stage starts its sample-space
+solve independently.
+
+With `solver_space="sample", jacobian_storage="physical_slice"`, the
+exact dense spin PEPS differentiates one physical slice per tensor and
+configuration. It forms the Gram matrix by matching physical indices and
+applies the adjoint by scattering updates into those slices.
+`diagnostics()` reports `sample_metric_shape`, `jacobian_storage` and
+`jacobian_bytes`. The storage count covers the retained derivatives.
+The physical-slice derivatives use the variational state's current `chunk_size`.
+Compressed and block-sparse PEPS can still use the dense Jacobian route
+where their NetKet model supports gradients.
+
+`gauge_projection=True` selects analytic virtual-bond and projective gauge
+projection for `solver_space="parameter", qgt="jacobian_dense"` with exact
+dense PEPS. It supports both coordinate modes. The projector uses an SVD of
+the gauge generators at each stage. The default uses the native NetKet QGT.
+
+Use `step()` for one configured step, `advance(T)` for an interval, or
+`iter(T, tstops=...)` for requested stops on the Pepsy adapter. Iteration yields
 the requested stops and final endpoint; without `tstops`, it yields the endpoint.
 The final stop caps the last integration step, with a roundoff-level stopping
 check to prevent an extra step. At yielded stop
@@ -325,7 +372,9 @@ from being mistaken for the endpoint during measurement or reconstruction.
 Stops must be finite and within the requested interval. A start sentinel
 prevents released NetKet's proximity check from skipping very nearby stops.
 Non-finite accepted parameters raise `RuntimeError` before a successful
-handoff; this is a failure signal, not automatic rollback or recovery.
+handoff. On failure between requested stops, the adapter restores the last
+yielded stop, or the starting state if none was yielded. This restores the
+time, parameters and sampler state so the caller can retry.
 Calling `.native.advance(...)` bypasses this synchronization. `estimate(...)`
 delegates endpoint measurements to NetKet. Integrators are `euler`, `midpoint`
 or `rk4`; `linear_solver` accepts a native NetKet/JAX solver.
@@ -343,8 +392,9 @@ $$
 A zero right-hand side requires a zero residual. The check adds one metric
 application per solve and does not allocate a dense metric. An inaccurate or
 nonfinite velocity is marked nonfinite, causing the accepted-state guard to
-raise; this is a failure signal without rollback or automatic retry. It does
-not bound the unregularized residual, sampling error or tangent mismatch.
+raise and the adapter to restore the preceding stop. The tolerance applies
+only to the equation supplied to the solver. The unregularized residual,
+sampling error and tangent mismatch have separate diagnostics.
 The TFIM example enables this guard with a default tolerance of `1e-5` through
 `--solver-max-relative-residual`.
 
@@ -387,9 +437,7 @@ these are in-batch checks, not independent trajectory convergence certificates.
 
 [The bounded TFIM example](../../examples/tfim_netket_tdvp.py) performs dense
 PEPO startup followed by JAX/NetKet tVMC. `--reference` compares every endpoint
-with sparse-matrix exact evolution for at most 16 spins. This workflow does not
-implement the paper's optimized PEPS gauge projection or tensor-local small-o
-storage, and does not convert a dense startup to a native Z2 ansatz.
+with sparse-matrix exact evolution for at most 16 spins.
 Add `--tdvp-diagnostics` to emit fresh endpoint solve/tangent/sampling records
 under `tdvp_diagnostics` in each step's JSON output.
 
@@ -440,6 +488,46 @@ the TDVP amplitudes still use the requested fixed χ.
 The oracle strips harmless global tensor scale before exact contraction and
 reports its logarithmic squared norm; normalized vector comparisons remain
 valid even if the raw squared norm underflows.
+
+### Short driven pump–probe benchmark
+
+The [periodic TFIM example](../../examples/tfim_netket_pump_probe.py) fits two
+dense PEPS to a sparse-reference handoff and evolves them with the same
+time-dependent exchange. The second branch starts from the normalized
+connected probe insertion. A saved handoff keeps both fits fixed across
+timestep and sampling comparisons. Preparation uses Torch and propagation
+uses NetKet/JAX.
+
+```bash
+python examples/tfim_netket_pump_probe.py --fit-device cuda --handoff /tmp/tfim-drive-d3.npz \
+  --samples 1024 --measure-samples 32768
+```
+
+`TDVPPhase` takes successive branch overlaps and energies to restore the
+relative Schrödinger phase. `connected_two_time_correlation` combines the
+phase-restored branches, restores the insertion norm, and subtracts the
+disconnected contribution. The drive acts on the periodic physical graph while
+the fitted PEPS have an open virtual network.
+
+`--sampled-bridge` compares phase transport and the transverse-probe readout
+from sampled amplitudes with the full-vector result. `BornBridge` estimates
+normalized overlaps and matrix elements from two independently drawn Born
+batches. Each row supplies the two log amplitudes on one configuration.
+The bridge estimates the ratio of branch norms from shared Born support.
+If this support is disjoint, supply a known log norm ratio. The final probe
+uses contracted amplitudes for single-spin flips, and the phase integral
+uses sampled energies. The sparse handoff and full-vector comparisons in
+the example bound it to 16 spins. Use `--solver-space sample` with
+`--jacobian-storage physical_slice` to select the sliced TDVP solve.
+
+The JSON lines report stage sample counts, unique configurations and
+acceptance. They also report the final Born mass visited by each measurement
+batch and leave-one-chain-out standard errors for both correlation components.
+`--measure-sweep-size` changes the number of local proposals between endpoint
+measurements while preserving the integration-stage settings.
+Sparse evolution starts separately from the physical and fitted
+handoff states to quantify preparation and propagation errors. Comparison
+with the full-vector PEPS correlation isolates the additional readout error.
 
 ### Portable Torch / NetKet VMC façade
 
@@ -1071,16 +1159,22 @@ singular charts still require independent numerical validation.
 For an existing native Torch VMC driver `vmc`:
 
 ```python
-dynamics = pvmc.TorchTDVPDriver(
-    vmc, dt=0.01, t0=startup_time, integrator="midpoint",
+dynamics = vmc.make_tdvp_driver(
+    dt=0.01, t0=startup_time, integrator="midpoint",
     method="auto", diag_shift=1e-8, parameter_mode="real-imag",
+    sampling=pvmc.SamplingConfig(
+        n_samples=512, n_chains=16, n_discard_per_chain=8, sweep_size=2,
+    ),
 )
-step = dynamics.step(sampling=pvmc.SamplingConfig(
-    n_samples=512, n_chains=16, n_discard_per_chain=8, sweep_size=2,
-))
+step = dynamics.step()
 print(step.time, step.stages[-1].info["tdvp_relative_residual"])
-peps = vmc.model.to_peps()
+peps = vmc.to_peps()
 ```
+
+Through the portable `VMC` class, the Torch factory inherits the `MCState`
+sampling settings and continues its seeded walker stream. An explicit
+`sampling=` on the factory or on `step()` sets the batch size and chain
+settings for evolution.
 
 Every midpoint stage resamples at its own tensor values. Alternatively pass
 `samples=...` and `proposal_log_probs=...`; importance weights are recomputed
@@ -1089,10 +1183,13 @@ estimates refer to the stage's state, rather than the final updated state.
 Failures restore tensor values and leave the recorded time unchanged; walkers
 may advance, and their amplitudes are refreshed against the restored tensors.
 
-`method="direct"` projects out dense-PEPS bond-gauge and scaling vectors
-before solving the reduced covariance system. Dependent generators are
-removed by rank-revealing SVD, so this route is intended for small reference
-systems. `gauge_projection=False` retains the existing unprojected solver.
+With `method="direct"`, the default `gauge_projection=None` projects out
+bond-gauge and scaling vectors for exactly contracted dense PEPS. The
+rank-revealing SVD removes dependencies between generators and is intended for
+small reference systems. Truncation can change amplitudes along exact gauge
+directions, so projection with a compressed contraction requires an explicit
+`gauge_projection=True` on dense PEPS. Set `gauge_projection=False` to disable
+projection for exact contraction as well.
 For holomorphic coordinates, `method="minsr"` uses the uncentered formulation of
 [Wu and Nys, Eq. (17)](https://journals.aps.org/prxquantum/pdf/10.1103/tggc-8fjx).
 With $A=W^{1/2}O$, it solves
@@ -1145,8 +1242,8 @@ independent of PEPO-fit norm/overlap caps. Startup must provide useful tensor
 ranks and sampling support; filling virtual dimensions alone is insufficient.
 Check energy, sampling, time-step and amplitude-cap convergence. This driver
 does not implement the paper's small-o memory optimization or reproduce its
-large-system results. Native Symmray analytic gauge projection remains
-unsupported: use sample-space minSR or `gauge_projection=False` there.
+large-system results. Native Symmray PEPS use unprojected direct TDVP by
+default and also support sample-space minSR.
 
 For flat bosonic Z2 PEPS, TFIM must be expressed in the parity-preserving
 rotated basis $H=-J\sum XX-h\sum Z$. Binary `proposal="parity"` uses lazy

@@ -102,6 +102,27 @@ def test_analytic_peps_gauges_annihilate_centered_jacobian():
                               torch.zeros(17, dtype=o.dtype), atol=1e-13, rtol=0)
 
 
+@pytest.mark.parametrize("projection", [{}, {"gauge_projection": True}], ids=["default", "opt-in"])
+def test_direct_tdvp_gauge_projection_with_truncated_boundary(projection):
+    peps = qtn.PEPS.rand(3, 4, bond_dim=2, dtype="complex128", seed=12)
+    samples = torch.randint(2, (8, 12), generator=torch.Generator().manual_seed(42))
+    exact = TorchPEPSAmplitude(peps, dtype=torch.complex128)
+    boundary = TorchPEPSAmplitude(peps, dtype=torch.complex128,
+                                  contraction="boundary", chi=1, cutoff=0.)
+    exact_amplitudes = exact(samples)
+    assert (boundary(samples) - exact_amplitudes).norm() > 1e-3 * exact_amplitudes.norm()
+    vmc = TorchVMCDriver(boundary, [], samples, terms={0: torch.diag(torch.tensor([1., -1.]))},
+                         proposal="local")
+    driver = TorchTDVPDriver(vmc, dt=.001, integrator="euler", method="direct",
+                             parameter_mode="real-imag", diag_shift=1e-4, **projection)
+
+    step = driver.step(samples=samples)
+
+    assert step.time == pytest.approx(.001)
+    assert torch.isfinite(step.stages[0].velocity).all()
+    assert (step.stages[0].info["gauge_rank"] > 0) == bool(projection)
+
+
 def product_driver():
     class Amplitude(torch.nn.Module):
         def __init__(self):
@@ -136,6 +157,20 @@ def test_midpoint_real_time_direction_and_second_order_accuracy(parameter_mode):
         errors.append(float((a - b * overlap / overlap.abs()).norm()))
     assert errors[0] < 1e-4
     assert errors[1] < errors[0] / 3.5
+
+
+def test_torch_tdvp_factory_uses_default_sampling_on_each_stage():
+    from pepsy.vmc import SamplingConfig
+
+    _, _, vmc = product_driver()
+    dynamics = vmc.make_tdvp_driver(dt=.001,
+                                    sampling=SamplingConfig(n_samples=8, n_chains=2))
+
+    step = dynamics.step()
+
+    assert dynamics.vmc is vmc
+    assert dynamics.time == pytest.approx(.001)
+    assert [stage.info["n_samples"] for stage in step.stages] == [8, 8]
 
 
 def test_failed_midpoint_stage_restores_parameters_and_time(monkeypatch):
@@ -197,7 +232,7 @@ def test_pepo_startup_then_fixed_d_tdvp_matches_dense_evolution(method):
     edges = [(0, 1), (0, 2), (1, 3), (2, 3)]
     vmc = TorchVMCDriver(model, edges, configs(4), connection_fn="transverse_ising",
                          connection_kwargs={"J": -4., "h": -2.}, proposal="local")
-    driver = TorchTDVPDriver(vmc, dt=.002, t0=.1, method=method, diag_shift=1e-10)
+    driver = vmc.make_tdvp_driver(dt=.002, t0=.1, method=method, diag_shift=1e-10)
     h = np.zeros((16, 16))
     for i, row in enumerate(configs(4).numpy()):
         h[i, i] = -sum((1 - 2 * row[a]) * (1 - 2 * row[b]) for a, b in edges)
@@ -210,9 +245,11 @@ def test_pepo_startup_then_fixed_d_tdvp_matches_dense_evolution(method):
     fidelity = abs(np.vdot(exact, final))**2 / (np.linalg.norm(exact) * np.linalg.norm(final))**2
     assert fidelity > 1 - 1e-9
     assert result.time == pytest.approx(.106)
-    assert model.to_peps().max_bond() == 2
+    assert (result.stages[-1].info["gauge_rank"] > 0) == (method == "direct")
+    evolved = vmc.to_peps()
+    assert evolved.max_bond() == 2
     assert [tuple(p.shape) for p in model.parameters()] == shapes
-    assert [tuple(t.tags) for t in model.to_peps().tensors] == tags
+    assert [tuple(t.tags) for t in evolved.tensors] == tags
 
 
 def test_duplicate_configs_share_jacobian_rows_and_preserve_weights(monkeypatch):

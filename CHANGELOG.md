@@ -8,6 +8,18 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **PEPS real-time VMC:** Torch direct TDVP defaults to analytic gauge
+  projection only for exactly contracted dense PEPS. Projection with a
+  compressed dense contraction is an explicit option. NetKet TDVP restores
+  the last yielded stop and its sampler state after an integration failure.
+  VMC setups expose `make_tdvp_driver()` and `to_peps()` on both backends.
+  NetKet accepts a time-dependent Hamiltonian on an existing setup.
+  Add phase transport and connected two-time correlations for finite-state
+  checks, with a sampled periodic TFIM pump–probe example. NetKet gains a
+  centered sample-space TDVP solve, physical-slice derivatives and direct
+  gauge projection for exact dense PEPS, and a Born-batch bridge for
+  amplitude-based phase and probe estimates.
+
 - **Patch contractions:** `pepsy.boundary.PatchContract` reuses ordered or
   connected region plans for exact, CMI and BP-closed contractions. It
   supports aligned exact batches and concurrent independent region jobs.
