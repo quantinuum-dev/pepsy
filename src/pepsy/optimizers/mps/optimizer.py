@@ -173,6 +173,8 @@ from .diagnostics import (
     _summarize_fit_timing,
 )
 from ._exact_batch import iter_exact_batches, supports_batch
+from ._exact_packed import PackedExactState, native_sparse_array, native_sparse_state
+from ._modes import CHARGE_EXACT_MODES, EXACT_MODES as _EXACT_MODES
 from .layout import (
     MpsGateStreamLayoutFinder,
     _normalize_layout_support,
@@ -193,9 +195,6 @@ __all__ = [
     "submpo_event_parts",
     "svd_guess",
 ]
-
-
-_EXACT_MODES = frozenset({"exact", "exact-batch"})
 
 
 def _with_mps_precision(function):
@@ -302,8 +301,11 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         ``"exact"`` contracts the full state without truncation.
         ``"exact-batch"`` is an opt-in dense replay path that automatically
         fuses single-/two-qubit gates and broadcasts compact diagonal blocks.
-        ``"batch-exact"`` is an alias for the same mode. Neither exact mode
-        tracks MPS canonical metadata.
+        ``"batch-exact"`` is an alias for the same mode. ``"exact-charge"`` and
+        ``"exact-batch-charge"`` keep native Symmray states in fused charge
+        blocks during deterministic charge-preserving gate replay. The batched
+        charge mode shares physical-leg windows across successive gates.
+        Exact modes skip MPS canonical metadata.
     contraction_opt : object | None, default="auto-hq"
         Canonical contraction path optimizer keyword.
     exact_batch_bounded_cpu : bool, default=False
@@ -388,10 +390,9 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             "swap",
             "perm",
             "svd",
-            "exact",
-            "exact-batch",
             "batch-exact",
         }
+        | _EXACT_MODES
         | _MPO_COMPRESSION_METHODS
         | {f"mpo-{method}" for method in _MPO_COMPRESSION_METHODS}
         | {f"quimb-{method}" for method in _MPO_COMPRESSION_METHODS}
@@ -408,6 +409,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         "svd": "#d62728",
         "exact": "#9467bd",
         "exact-batch": "#9467bd",
+        "exact-charge": "#9467bd",
+        "exact-batch-charge": "#9467bd",
     }
 
     @classmethod
@@ -1052,18 +1055,20 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
 
         self.inplace = bool(inplace)
         self.exact_batch_bounded_cpu = bool(exact_batch_bounded_cpu)
+        mode_name = str(mode).strip().lower()
+        self.mode = self._normalize_mode(mode_name)
+        p = self._state_for_exact_charge_mode(p, self.mode)
         dense_bounded_input = self.exact_batch_bounded_cpu and p.num_tensors == 1
         self.p = self._install_represented_norm(
             p if self.inplace else p.copy(deep=dense_bounded_input)
         )
-        self._qubit_roles = _normalize_site_roles(
-            qubit_roles, range(int(getattr(self.p, "L", 0)))
-        )
+        initial_length = self._replay_state_length(self.p)
+        self._qubit_roles = _normalize_site_roles(qubit_roles, range(initial_length))
         # Dynamic cap streams shorten the live MPS during replay. Keep a
         # small structural ledger separate from norm/compression diagnostics so
         # callers can inspect the effective register length without inferring
         # it from tensor tags or a private event queue.
-        self._initial_mps_length = int(getattr(self.p, "L", 0))
+        self._initial_mps_length = initial_length
         self._mps_length_history = [self._initial_mps_length]
         self.cap_history = []
         # ``L_eff`` is an operation-active support ledger, not a dense-state
@@ -1095,12 +1100,10 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         self._validate_normalized_gate_queue(normalized_queue)
         self._install_stream_plan(plan, normalized_queue=normalized_queue)
         self.chi = int(chi)
-        mode_name = str(mode).strip().lower()
         self._dmrg_mode_alias = (
             mode_name if mode_name in self._DMRG_MODE_ALIASES else None
         )
         self._dmrg_mode_block_size = self._dmrg_alias_block_size(mode_name)
-        self.mode = self._normalize_mode(mode_name)
         fit_differentiation = str(fit_differentiation).strip().lower()
         if fit_differentiation not in {"unrolled", "implicit"}:
             raise ValueError("fit_differentiation must be 'unrolled' or 'implicit'.")
@@ -1118,7 +1121,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         # Keep the Quimb-compatible dynamic view and the shared readout/layout
         # view synchronized. ``perm`` changes both after each gate; a
         # persistent layout freezes the same position -> logical-site map.
-        self._set_site_order(range(int(getattr(self.p, "L", 0))))
+        self._set_site_order(range(initial_length))
         self._persistent_layout_plan = None
         self.layout_plan = None
         self.normalizations = []
@@ -2014,6 +2017,20 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                 "cyclic MPS data do not have an exact one-tensor canonical norm."
             )
 
+    def _state_for_exact_charge_mode(self, state, mode):
+        if mode in CHARGE_EXACT_MODES:
+            if self.exact_batch_bounded_cpu:
+                raise ValueError("Packed Symmray replay and bounded dense replay are separate options.")
+            return native_sparse_state(state)
+        if isinstance(state, PackedExactState):
+            raise ValueError("Use an exact charge mode or expand the packed state before assigning it.")
+        return state
+
+    def _replay_state_length(self, state):
+        if self.mode in CHARGE_EXACT_MODES and not hasattr(state, "L"):
+            return len(state.outer_inds())
+        return int(getattr(state, "L", 0))
+
     def _prepare_dmrg_state(self):
         """Prepare DMRG without globally padding every MPS bond.
 
@@ -2099,6 +2116,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         particular, a retained norm from the previous state must never become
         the unitary compression target for the replacement.
         """
+        p = self._state_for_exact_charge_mode(p, self.mode)
         # Reject an incompatible caller-owned object before ``inplace=True``
         # can install any optimizer-local methods or metadata on it.
         self._validate_canonical_boundary(p, self.mode)
@@ -2115,7 +2133,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         self._last_rdm_diagnostics = None
         self._invalidate_replay_metadata()
         self._initial_p = self.p.copy()
-        self._initial_mps_length = int(getattr(self.p, "L", 0))
+        self._initial_mps_length = self._replay_state_length(self.p)
         self._mps_length_history = [self._initial_mps_length]
         self.cap_history = []
         self._effective_active_positions = set()
@@ -2127,7 +2145,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         self._norm_summary_cache = None
         self._norm_log_survival = 0.0
         self._pending_zero_norm = None
-        self._set_site_order(range(int(getattr(self.p, "L", 0))))
+        self._set_site_order(range(self._initial_mps_length))
         self._persistent_layout_plan = None
         self.layout_plan = None
         self.last_layout_plan = None
@@ -2362,6 +2380,10 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                 "read out the logical state or create a new optimizer."
             )
         self._validate_canonical_boundary(self.p, new_mode)
+        charge_state = (
+            self._state_for_exact_charge_mode(self.p, new_mode)
+            if new_mode in CHARGE_EXACT_MODES else None
+        )
         self._invalidate_replay_metadata()
         old_perm_mode = old_mode == "perm"
         new_perm_mode = new_mode == "perm"
@@ -2369,6 +2391,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             # Other modes interpret integer ``where`` values as physical MPS
             # positions, so restore the logical ordering before switching.
             self._restore_permutation()
+            if charge_state is not None:
+                charge_state = self._state_for_exact_charge_mode(self.p, new_mode)
         elif not old_perm_mode and new_perm_mode:
             if self._persistent_layout_plan is not None:
                 raise ValueError(
@@ -2387,6 +2411,10 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             # the MPS-only cache so it cannot be mistaken for the contracted
             # TensorNetwork's state.
             self.info_c = {}
+            if charge_state is not None:
+                self.p = self._install_represented_norm(charge_state)
+            elif isinstance(self.p, PackedExactState):
+                self.p = self._install_represented_norm(self.p.to_tensor_network())
         self.mode = new_mode
         if old_mode != new_mode or old_dmrg_alias != new_dmrg_alias:
             self._last_dmrg_fit_diagnostics = None
@@ -3664,6 +3692,9 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             observable=observable,
             memory_budget=memory_budget,
         ):
+            requested_mode = self.mode if mode is None else self._normalize_mode(mode)
+            if requested_mode in CHARGE_EXACT_MODES or isinstance(self._initial_p, PackedExactState):
+                raise ValueError("Packed exact replay supports deterministic gate streams only.")
             if rdm_diagnostics:
                 raise ValueError("RDM diagnostics require a single-state replay.")
             self._last_rdm_diagnostics = None
@@ -3780,6 +3811,11 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         has_control = any(
             event_type in _CONTROL_EVENT_NAMES for event_type in event_seq
         )
+        if self.mode in CHARGE_EXACT_MODES:
+            if has_control:
+                raise ValueError("Packed exact replay supports deterministic gate streams only.")
+            if rdm_diagnostics:
+                raise ValueError("Packed replay diagnostics require explicit native state readout.")
         (
             G_seq,
             where_seq,
@@ -4459,6 +4495,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         p = self.p
         if isinstance(p, qtn.MatrixProductState):
             return p
+        if isinstance(p, PackedExactState):
+            p = p.to_tensor_network()
         outer = set(p.outer_inds())
         ordered = []
         site = 0
@@ -4619,12 +4657,14 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         like = self._state_backend_like_for(state)
         if like is None:
             return
+        packing = self.mode in CHARGE_EXACT_MODES
         target_signature = _array_backend_signature(like)
         mismatches = []
         for index, (payload, event_type) in enumerate(zip(gates, event_types)):
             path = f"{path_prefix}[{index}]"
             if event_type == "gate":
-                source_signature = _array_backend_signature(payload)
+                source = native_sparse_array(payload) if packing else payload
+                source_signature = _array_backend_signature(source)
                 if not self._backend_signatures_compatible(
                     source_signature, target_signature
                 ):
@@ -8937,6 +8977,39 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         finally:
             if pbar is not None:
                 pbar.close()
+
+    def _run_exact_packed(self, gates, locations, *, width, progbar):
+        """Run native exact gates without expanding every physical charge word."""
+        sites = tuple(self._format_ind(site) for site in self.logical_order)
+        sample = self._state_backend_like()
+        if ar.infer_backend(sample) != "symmray":
+            raise TypeError("Packed exact replay requires a native Symmray state.")
+        entries = []
+        for gate, where in zip(gates, locations):
+            if len(where) not in (1, 2):
+                raise ValueError("Packed exact replay supports one- and two-site gates.")
+            inds = tuple(self._format_ind(site) for site in where)
+            if not all(ind in sites for ind in inds):
+                raise ValueError(f"Unknown physical indices for packed exact gate: {where!r}.")
+            if gate.symmetry != sample.symmetry or gate.charge != sample.symmetry.combine():
+                raise ValueError("Packed exact gates must preserve the state's charge group and total charge.")
+            entries.append((native_sparse_array(gate), inds))
+        packed = PackedExactState.from_state(self.p, sites, self.contraction_opt)
+        pbar = (
+            _make_progress_bar(progbar, total=len(entries), desc=self.mode, **self.progress_style(self.mode))
+            if progbar else None
+        )
+        try:
+            for count in packed.apply_gates(entries, width=width):
+                if pbar is not None:
+                    pbar.update(count)
+        finally:
+            if pbar is not None:
+                pbar.close()
+        self.p = self._install_represented_norm(packed)
+        self.info_c = {}
+        for where in locations:
+            self._record_effective_event(where, event_type="gate")
 
     def _run_exact(  # pylint: disable=too-many-locals
         self,

@@ -29,6 +29,7 @@ from .._layout_visualization import (
     resolve_site_coords,
 )
 from ...tensors.maps import OneDMap
+from ._modes import EXACT_MODES
 
 __all__ = ["MpsGateStreamLayoutFinder", "MpsGateStreamSchedule"]
 
@@ -2866,10 +2867,10 @@ class MpsGateStreamLayoutFinder:
                 "installed; create a fresh optimizer copy."
             )
         mode = getattr(optimizer, "mode", None)
-        if mode in {"exact", "exact-batch", "perm"}:
+        if mode in EXACT_MODES or mode == "perm":
             raise ValueError(
                 "objective='replay' requires a fixed-layout MPS compression "
-                "mode, not mode='exact', mode='exact-batch', or mode='perm'."
+                "mode; exact replay and mode='perm' are unsupported."
             )
 
         stream = tuple(self._replay_stream)
@@ -2901,9 +2902,7 @@ class MpsGateStreamLayoutFinder:
         replay_mode = run_kwargs.get("mode", mode)
         if replay_mode is None:
             replay_mode = mode
-        if str(replay_mode).strip().lower() in {
-            "exact", "exact-batch", "batch-exact", "perm"
-        }:
+        if str(replay_mode).strip().lower() in EXACT_MODES | {"batch-exact", "perm"}:
             raise ValueError(
                 "objective='replay' requires a fixed-layout MPS compression "
                 "mode in replay_kwargs."

@@ -5,6 +5,7 @@ state ownership, timing, and subclass overrides remain on ``MpsOptimizer``.
 """
 
 from .._stream_events import _CONTROL_EVENT_NAMES
+from ._modes import CHARGE_EXACT_MODES
 
 
 DEFAULT_FIT_INIT_STRATEGY = "guess_src"
@@ -218,6 +219,17 @@ def execute_mode(  # pylint: disable=too-many-arguments,too-many-positional-argu
             normalize_eps=normalize_eps,
             non_unitary=non_unitary,
             stabilize_unitary=stabilize_unitary,
+        )
+        return self.p
+
+    if self.mode in CHARGE_EXACT_MODES:
+        self._timed_call(
+            f"{self.mode}.replay",
+            self._run_exact_packed,
+            G_seq,
+            where_seq,
+            width=4 if self.mode == "exact-batch-charge" else 2,
+            progbar=progbar,
         )
         return self.p
 

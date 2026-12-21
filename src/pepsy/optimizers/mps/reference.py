@@ -12,6 +12,7 @@ from ..._internal.validation import normalize_integer
 from ...backends.config import _ensure_dense_backend_dispatch
 from ...operators import FirstDegreeMPO
 from ...tensors.observables import tn_fidelity
+from ._modes import EXACT_MODES
 
 
 _ONE_SITE_DMRG_OPTIONS = {"fit_block_size": 1, "fit_init_strategy": "guess-src"}
@@ -123,7 +124,7 @@ def build_mps_reference(state, gates=None, *, mpo=None, max_bond, mode=None,
     # therefore cannot define this deterministic global reference.
     if optimizer.has_trajectory_events or any(kind not in {"gate", "submpo"} for kind in optimizer.event_types):
         raise ValueError("A global reference accepts deterministic gates and MPOs, not control events.")
-    if optimizer.mode in {"exact", "exact-batch"}:
+    if optimizer.mode in EXACT_MODES:
         raise ValueError("A compressed MPS reference requires an MPS replay mode.")
     options = dict(_ONE_SITE_DMRG_OPTIONS) if mode == "dmrg" else {}
     options.update(run_options or {})

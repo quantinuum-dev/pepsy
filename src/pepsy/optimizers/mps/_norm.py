@@ -11,6 +11,7 @@ import autoray as ar
 import numpy as np
 from ...backends import to_float as _backend_to_float
 from ...backends.convert import _array_namespace
+from ._modes import EXACT_MODES
 
 
 def _nonunitary_window(self, p, where):
@@ -98,7 +99,7 @@ def normalize(self, eps=1e-15, insert=None):
         ``self.p.norm()`` continues to report the represented norm while
         the raw data norm becomes one.
     """
-    track_canonical_center = self.mode not in {"exact", "exact-batch"}
+    track_canonical_center = self.mode not in EXACT_MODES
     if track_canonical_center:
         previous_span = self._current_orthog(self.p)
         if insert is None:

@@ -22,6 +22,7 @@ import numpy as np
 import quimb.tensor as qtn
 
 from .._stream_events import _control_event_contains_cap
+from ._modes import EXACT_MODES
 from .layout import _normalize_layout_support, _unique_ordered
 
 
@@ -76,10 +77,10 @@ def select_layout_for_compression(
     run_kwargs=None,
 ):
     """Implement the public ``MpsOptimizer.select_layout_for_compression`` operation."""
-    if self.mode in {"exact", "exact-batch"}:
+    if self.mode in EXACT_MODES:
         raise ValueError(
             "compression layout pilots require an MPS compression mode, "
-            "not mode='exact' or mode='exact-batch'."
+            "not an exact replay mode."
         )
     if self._persistent_layout_plan is not None:
         raise ValueError(
@@ -132,10 +133,10 @@ def select_layout_for_compression(
             "compression layout pilots require a fixed-layout compression "
             "mode; mode='perm' changes the order during replay."
         )
-    if self._normalize_mode(pilot_mode) in {"exact", "exact-batch"}:
+    if self._normalize_mode(pilot_mode) in EXACT_MODES:
         raise ValueError(
             "compression layout pilots require an MPS compression mode, "
-            "not mode='exact' or mode='exact-batch'."
+            "not an exact replay mode."
         )
 
     kwargs = dict(layout_kwargs or {})
@@ -478,7 +479,7 @@ def _resolve_run_layout(self, layout, layout_order, layout_kwargs):
     self.last_layout_plan = None
     if not self._layout_request_enabled(layout):
         return None, None
-    if self.mode in {"exact", "exact-batch"}:
+    if self.mode in EXACT_MODES:
         raise ValueError("layout-aware replay requires an MPS mode, not exact.")
 
     if isinstance(layout, Mapping):
@@ -627,7 +628,7 @@ def apply_layout(
     layout_report=True,
 ):
     """Implement the public ``MpsOptimizer.apply_layout`` operation."""
-    if self.mode in {"exact", "exact-batch"}:
+    if self.mode in EXACT_MODES:
         raise ValueError("persistent layouts require an MPS execution mode, not exact.")
     if self.mode == "perm":
         raise ValueError(

@@ -33,6 +33,7 @@ from ...tensors.constructors import bell_to_mps
 from ...tensors.contractions import build_optimizer
 from ..energy import MpsEnergyOptimizer
 from ..energy._local import normalize_groups
+from ._modes import EXACT_MODES
 from .optimizer import MpsOptimizer
 
 __all__ = ["GibbsMps"]
@@ -613,7 +614,7 @@ class GibbsMps:
         if mode is None:
             mode = "direct"
         mode_name = str(mode).strip().lower().replace("_", "-")
-        if mode_name in {"exact", "exact-batch", "batch-exact", "perm", "mix"}:
+        if mode_name in EXACT_MODES | {"batch-exact", "perm", "mix"}:
             raise ValueError(
                 "GibbsMps requires an ordinary open MPS replay mode; "
                 f"mode={mode!r} cannot preserve the physical/ancilla layout."

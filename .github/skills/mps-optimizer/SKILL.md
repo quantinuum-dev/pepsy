@@ -120,16 +120,24 @@ than hiding policy in a mode-specific helper.
   passes.
   It retains exact-mode restrictions and falls back to the reference kernel
   for unsupported arrays. See the [exact-batch audit](../../../docs/development/notes/mps_exact_batch.md).
+- `exact-charge` / `exact-batch-charge`: deterministic exact replay of native
+  Symmray U1, U1U1, or Z2 gates. `_exact_packed.py` fuses physical legs as it
+  contracts the input MPS and reopens only the active support. The batched
+  mode shares a window across ordered gates. Keep the state packed across
+  runs and use `p.to_tensor_network(inds)` for local measurements.
+  Test nonadjacent and reversed fermionic supports against ordinary native
+  exact replay. See the [packed replay API](../../../docs/api/optimizers/mps.md#packed-symmray-exact-replay).
 
 Simple-update evolution is not an `MpsOptimizer` mode. Use the dedicated
 `pepsy.gate_simple` or PEPS simple-update APIs when that gauge-based algorithm
 is required.
 
-Keep both exact modes separate from MPS code. When switching from either
-exact mode to an MPS mode, rebuild an MPS from the explicit physical indices
-on the same array backend and canonicalize it. Do not switch a
-persistent-layout optimizer into an exact mode because that would lose the
-physical/logical layout contract.
+Keep exact replay separate from MPS code and include the charge modes in
+shared exact-mode checks. Switching between the charge modes uses the same
+packed state. Switching to ordinary exact replay opens its physical indices.
+When switching to an MPS mode, rebuild from explicit physical indices on the
+same array backend and canonicalize. Keep persistent layouts in MPS replay
+modes so the physical/logical mapping remains valid.
 
 ## Persistent layouts
 
@@ -410,3 +418,7 @@ Also run `tests/test_public_api.py`, `tests/test_package_layout.py`, and
 for layout persistence, logical sample/dense remapping, entangled reorder
 errors, exact-mode transitions, no-rescan center reuse, exponent accounting,
 and control-event bookkeeping.
+
+For exact replay changes, run `tests/test_mps_exact_batch.py` and
+`tests/test_mps_exact_packed.py` with `-o addopts=''` to include native symmetry,
+mode transition, and differentiation checks.

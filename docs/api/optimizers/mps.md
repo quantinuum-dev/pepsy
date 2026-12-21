@@ -387,8 +387,8 @@ Quimb compression family these events are applied with `gate_with_submpo_` and
 compressed to `chi`. DMRG also accepts multi-site sub-MPO events: it
 canonicalizes the active region, aligns the MPO site tags, and keeps the
 operator as a layered FIT target while using the DMRG SRC warm-up guess.
-`svd`, `swap`, `perm`, `exact`, and `exact-batch` reject sub-MPO stream events; `mix`
-retains its existing gate-oriented unitary path.
+`svd`, `swap`, `perm`, and the exact modes reject sub-MPO stream events.
+`mix` retains its gate-oriented unitary path.
 
 Modes that use canonical MPS metadata require an open-boundary MPS. A cyclic
 MPS has a nontrivial loop environment, so no single tensor norm can equal its
@@ -452,9 +452,10 @@ other devices or dtypes, and is off by default. It changes floating-point
 operation order and can trade some speed for bounded peak memory; compare against ordinary
 `exact-batch` at a smaller matched size before a large run.
 
-Fusion is enabled for ordinary qubit arrays on NumPy, Torch, and CuPy, preserving
-backend, dtype rules, and device. Other backends, native Symmray/fermionic states,
-and qudits use the existing `exact` kernel without densifying or coercing them.
+Dense fusion is enabled for ordinary qubit arrays on NumPy, Torch, and CuPy,
+preserving backend, dtype rules, and device. Other backends, native Symmray
+states, and qudits default to the existing `exact` kernel. Native Symmray
+states can opt into [packed charge replay](#packed-symmray-exact-replay).
 Only tiny gate matrices are inspected on the host for exact structural zeros;
 small nonzero entries are never dropped. The structured CPU kernels use
 optional Numba; without it, NumPy uses the original fused blocks. CuPy uses
@@ -472,6 +473,49 @@ MPS rebuild boundary, which preserves backend and site indices in both exact mod
 Like `exact`, this mode does not track canonical metadata, accept persistent
 layouts, or provide automatic canonical normalization. The default mode and
 the original `exact` gate kernel are unchanged.
+
+### Packed Symmray exact replay
+
+Use `mode="exact-batch-charge"` for native Symmray states and deterministic,
+charge-preserving one- and two-site gates. Use `mode="exact-charge"` for
+the same packed representation with a gate-sized window. The implementation
+fuses each contiguous interval into a charge index before contracting intervals
+together. The resulting exact state stores amplitudes in its total-charge block.
+Replay splits only
+the groups covering a gate's support. `exact-batch-charge` can keep up to four
+sites exposed over successive gates while preserving the original order.
+
+This uses the array's native charge algebra. U1, U1U1, and Z2 work with
+charge degeneracies and nonadjacent supports, including physical periodic
+seam gates. Symmray applies the graded phases for fermionic arrays. `chi` is
+accepted as usual and does not truncate the exact state. Memory and work
+still grow with the represented charge-sector dimension. Control events,
+sampled trajectories, and replay-time RDM diagnostics use the regular exact
+paths. Flat and packed Symmray input storage is converted to native sparse
+charge blocks before fusion, with the original numerical backend and dtype.
+
+```python
+opt = MpsOptimizer(symmray_mps, native_gates, chi=1, mode="exact-batch-charge")
+packed = opt.run()
+print(packed.stored_amplitudes, packed.norm())
+
+# Keep spectator legs fused for a two-site seam measurement.
+last = packed.L - 1
+local = packed.to_tensor_network((packed.site_ind(last), packed.site_ind(0)))
+energy = pepsy.measure_obs(local, seam_term, (last, 0))
+```
+
+The `run()` result and `opt.p` retain the fused state for subsequent gates.
+`set_mode("exact-charge")` and `set_mode("exact-batch-charge")` share the
+same packed state. Switching to `exact` or `exact-batch` opens the physical
+legs. Switching to an MPS mode rebuilds the MPS and canonicalizes it.
+`opt.to_dense()` gives the standard exact-mode physical-order readout and
+`opt.p.to_tensor_network()` opens every site as a native Symmray tensor
+network. Fusion can retain structural zeros in its charge block, so unpacked
+arrays can have larger charge maps than a reference that omitted those
+zeros. Compare physical amplitudes with common `index_maps` when needed.
+Full readouts can allocate many charge blocks. For a local measurement,
+pass the relevant site indices as shown above.
 
 `MpsOptimizer.backend_info()` reports the backend, dtype, and device inferred
 from every live MPS tensor; the same values are also available as the
@@ -806,6 +850,9 @@ The practical shot-mode matrix is:
 | `mix` | unitary FIT plus an explicit MPO fallback for Kraus gates; no controls/leakage |
 | `exact`, `exact-batch` (`batch-exact` alias) | exact unitary, mixture, control, and state-dependent Kraus replay |
 | `perm` | fresh identity-order shots only; persistent layouts use the normal MPS modes |
+
+The charge modes `exact-charge` and `exact-batch-charge` use the single-state
+`run()` entry point for deterministic native Symmray gates.
 
 Bare Quimb method names and their `quimb-<method>` qualified forms are passed
 to Quimb's native 1D compression dispatcher. The legacy `mpo-<method>` names
@@ -1458,7 +1505,7 @@ use a compatibility overlap contraction instead.
 
 Normalization uses the same canonical-center contract as gate application. For a non-unitary run with `normalize_every` enabled, the optimizer reuses an authoritative one-site center inside the active span, normalizes that tensor, and stores the removed scale in `p.exponent`. Only a genuinely broad tracked center is collapsed to one site. Thus `p.norm()` restores the represented norm, while a copy with `exponent=0` exposes the normalized working data. For DMRG, a multi-gate batch is one replay step for this purpose. Non-unitary DMRG keeps the adaptive `fit_rtol="auto"` policy; the exact target norm need not be one because convergence is measured relatively.
 
-Use `get_normalizations()` for scale events, `get_quality_checks()` for optional finite/canonical health records, and `get_fit_diagnostics()` for the latest DMRG/FIT convergence record. Both exact modes deliberately skip canonical metadata; switching back to an MPS mode rebuilds and canonicalizes the contracted state. Exact replay preserves operator scale directly, while automatic normalization options remain unavailable in exact modes.
+Use `get_normalizations()` for scale events, `get_quality_checks()` for optional finite/canonical health records, and `get_fit_diagnostics()` for the latest DMRG/FIT convergence record. All exact modes skip canonical metadata. Switching back to an MPS mode rebuilds and canonicalizes the contracted state. Exact replay preserves operator scale directly. Automatic canonical normalization is available in the MPS modes.
 
 For a logical gate stream whose site order has not been chosen yet,
 `MpsOptimizer.LayoutFinder(gates, L=...)` or

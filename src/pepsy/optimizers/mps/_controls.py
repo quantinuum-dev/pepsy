@@ -16,6 +16,7 @@ from .._stream_events import (
     _resolve_conditional,
 )
 from ..._internal.quimb import run_seeded_quimb as _run_seeded_quimb
+from ._modes import EXACT_MODES
 from ._streams import _PAULI_1Q, _normalize_gate_queue
 from .compression import (
     _MPO_METHODS_NEED_INTERIOR_WORKAROUND,
@@ -519,7 +520,7 @@ def _scaled_norm_value(norm, exponent=0.0):
 
 def _control_state_norm(self, *, include_exponent=True):
     """Read the represented control-state norm from its tracked center."""
-    if self.mode in {"exact", "exact-batch"}:
+    if self.mode in EXACT_MODES:
         raw_state = self.p.copy()
         raw_state.exponent = 0.0
         norm = self._real_float(ar.do("abs", raw_state.norm()))

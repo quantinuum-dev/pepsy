@@ -30,6 +30,7 @@ from ..backends.convert import (
     _real_if_compatible,
 )
 from .._internal.quimb import quimb_callable_option_supported
+from .mps._modes import CHARGE_EXACT_MODES
 from .mps.optimizer import MpsOptimizer
 from ._stream_events import _resolve_conditional
 from . import _stim_compile
@@ -2952,6 +2953,8 @@ def _check_trajectory_optimizer(optimizer):
         raise TypeError(
             "optimizer_factory must return an optimizer with set_gates(...) and run(...)."
         )
+    if isinstance(optimizer, MpsOptimizer) and optimizer.mode in CHARGE_EXACT_MODES:
+        raise ValueError("Packed exact replay supports deterministic gate streams only.")
 
 
 def _seed_trajectory_optimizer(optimizer, seed):

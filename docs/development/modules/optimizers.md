@@ -49,6 +49,8 @@ important downstream time-compression consumer that depends on Pepsy behavior.
     trajectory grammar stays in the shared noise implementation.
   - `_exact_batch.py`, `_exact_structured.py`: bounded dense gate fusion and
     structured exact replay on supported arrays.
+  - `_exact_packed.py`: reversible native charge fusion, packed exact state,
+    and bounded physical-leg windows shared by both exact modes.
   - `layout.py`: gate-stream layout search and `MpsGateStreamSchedule`.
   - `_layout_execution.py`: optimizer layout installation, logical/physical
     mapping, replay-queue preparation, reordering, schedule installation, and
@@ -199,9 +201,9 @@ to sweep cleanup.
 ## MPS gate-stream optimizer
 
 `MpsOptimizer` defaults to `direct` compression. Other replay modes include
-`dmrg`, `swap`, `perm`, `svd`, `mix`, `exact`, and `exact-batch`; `batch-exact`
-normalizes to `exact-batch`, while `mpo` remains a compatibility alias for
-`direct`. For repeated evolution on a graph
+`dmrg`, `swap`, `perm`, `svd`, `mix`, `exact`, `exact-batch`, `exact-charge`,
+and `exact-batch-charge`. `batch-exact` normalizes to `exact-batch`, and
+`mpo` remains a compatibility alias for `direct`. For repeated evolution on a graph
 with a useful one-dimensional layout, call `opt.apply_layout("quality")` once.
 The MPS then stays in the selected physical order across `run()` calls and
 logical readout goes through `opt.logical_order`, `opt.remap_sample(...)`, or
@@ -231,6 +233,11 @@ fusion. It shares exact-mode restrictions, does not restore full-state
 storage order between gates, and
 falls back to the reference kernel for unsupported array/state types. See the
 [implementation and upstream audit](../notes/mps_exact_batch.md).
+
+The [native charge modes](../../api/optimizers/mps.md#packed-symmray-exact-replay)
+contracts MPS intervals while fusing their physical indices. The optimizer
+holds the fused state across gate segments. The state can expose a local
+support for measurement or restore the entire native physical order.
 
 ## Import style
 

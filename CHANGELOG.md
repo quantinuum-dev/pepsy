@@ -8,6 +8,11 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- **Packed exact MPS replay:** `MpsOptimizer` adds `exact-charge` and
+  `exact-batch-charge` modes. Native Symmray U(1), U(1)×U(1), and Z₂ states
+  keep amplitudes in fused charge blocks. Charge-preserving gate streams include
+  nonlocal and periodic-seam gates with native fermionic phases.
+
 - **PEPS real-time VMC:** Torch direct TDVP defaults to analytic gauge
   projection only for exactly contracted dense PEPS. Projection with a
   compressed dense contraction is an explicit option. NetKet TDVP restores
