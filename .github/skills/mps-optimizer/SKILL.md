@@ -123,7 +123,8 @@ than hiding policy in a mode-specific helper.
 - `exact-charge` / `exact-batch-charge`: deterministic exact replay of native
   Symmray U1, U1U1, or Z2 gates. `_exact_packed.py` fuses physical legs as it
   contracts the input MPS and reopens only the active support. The batched
-  mode shares a window across ordered gates. Keep the state packed across
+  mode reuses shared fusion paths across ordered gates and folds obsolete
+  branches before the next contraction. Keep the state packed across
   runs and use `p.to_tensor_network(inds)` for local measurements.
   Test nonadjacent and reversed fermionic supports against ordinary native
   exact replay. See the [packed replay API](../../../docs/api/optimizers/mps.md#packed-symmray-exact-replay).

@@ -228,7 +228,7 @@ def execute_mode(  # pylint: disable=too-many-arguments,too-many-positional-argu
             self._run_exact_packed,
             G_seq,
             where_seq,
-            width=4 if self.mode == "exact-batch-charge" else 2,
+            reuse_paths=self.mode == "exact-batch-charge",
             progbar=progbar,
         )
         return self.p

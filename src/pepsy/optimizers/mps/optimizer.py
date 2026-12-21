@@ -304,7 +304,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         ``"batch-exact"`` is an alias for the same mode. ``"exact-charge"`` and
         ``"exact-batch-charge"`` keep native Symmray states in fused charge
         blocks during deterministic charge-preserving gate replay. The batched
-        charge mode shares physical-leg windows across successive gates.
+        charge mode reuses fusion paths shared by successive gate supports.
         Exact modes skip MPS canonical metadata.
     contraction_opt : object | None, default="auto-hq"
         Canonical contraction path optimizer keyword.
@@ -8978,7 +8978,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             if pbar is not None:
                 pbar.close()
 
-    def _run_exact_packed(self, gates, locations, *, width, progbar):
+    def _run_exact_packed(self, gates, locations, *, reuse_paths, progbar):
         """Run native exact gates without expanding every physical charge word."""
         sites = tuple(self._format_ind(site) for site in self.logical_order)
         sample = self._state_backend_like()
@@ -9000,7 +9000,12 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             if progbar else None
         )
         try:
-            for count in packed.apply_gates(entries, width=width):
+            replay = (
+                packed.apply_gates_reusing_paths(entries)
+                if reuse_paths
+                else packed.apply_gates(entries, width=2)
+            )
+            for count in replay:
                 if pbar is not None:
                     pbar.update(count)
         finally:

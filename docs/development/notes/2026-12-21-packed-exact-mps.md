@@ -4,8 +4,9 @@ Pepsy fuses neighboring physical indices while contracting the initial native
 MPS. A balanced tree records the fused groups. Before a gate window, the
 optimizer opens its paths in the tree and leaves unrelated groups fused.
 Symmray owns the charge-block contractions and fermionic signs. The exact
-state is stored under one fused index between windows. `exact-batch-charge` can
-retain up to four open sites across ordered gates. See the
+state is stored under one fused index between replays. `exact-batch-charge`
+reuses the paths shared by successive gate supports and refolds obsolete
+branches before the next contraction. See the
 [public API](../../api/optimizers/mps.md#packed-symmray-exact-replay).
 
 The [upstream block layout guide](https://symmray.readthedocs.io/en/latest/abelian_arrays.html)
@@ -14,6 +15,9 @@ with Symmray 0.5.0 and uses native `fuse`, `unfuse`, and gate contractions.
 Flat and packed input layouts use Symmray's `to_blocksparse` conversion.
 
 ## CPU replay pilot
+
+The measurements below used the original four-site batched windows at
+`48d6f09f`.
 
 The input is a U1 spin-$1/2$ Néel state on a ring. Two even–odd rounds
 apply complex128 exchange gates, including the seam, using one

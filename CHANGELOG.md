@@ -12,6 +12,8 @@ patch versions remain compatible.
   `exact-batch-charge` modes. Native Symmray U(1), U(1)×U(1), and Z₂ states
   keep amplitudes in fused charge blocks. Charge-preserving gate streams include
   nonlocal and periodic-seam gates with native fermionic phases.
+  The batched charge path reuses shared fusion paths and folds unused branches
+  before each gate to limit the number of active charge blocks.
 
 - **PEPS real-time VMC:** Torch direct TDVP defaults to analytic gauge
   projection only for exactly contracted dense PEPS. Projection with a

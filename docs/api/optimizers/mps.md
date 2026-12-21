@@ -477,13 +477,15 @@ the original `exact` gate kernel are unchanged.
 ### Packed Symmray exact replay
 
 Use `mode="exact-batch-charge"` for native Symmray states and deterministic,
-charge-preserving one- and two-site gates. Use `mode="exact-charge"` for
-the same packed representation with a gate-sized window. The implementation
+charge-preserving one- and two-site gates. Both packed modes use the same
+total-charge representation. The implementation
 fuses each contiguous interval into a charge index before contracting intervals
 together. The resulting exact state stores amplitudes in its total-charge block.
-Replay splits only
-the groups covering a gate's support. `exact-batch-charge` can keep up to four
-sites exposed over successive gates while preserving the original order.
+`exact-charge` groups gates whose supports span up to two sites.
+`exact-batch-charge` reuses the fusion-tree paths shared by successive gate
+supports. It refolds unused branches before each contraction, opens paths
+needed by the current gate, and returns a fully packed state at the end of
+replay. Both modes preserve gate order.
 
 This uses the array's native charge algebra. U1, U1U1, and Z2 work with
 charge degeneracies and nonadjacent supports, including physical periodic

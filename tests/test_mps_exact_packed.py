@@ -7,6 +7,7 @@ import pytest
 import quimb.tensor as qtn
 
 import pepsy as py
+from pepsy.optimizers.mps import _exact_packed
 
 
 @pytest.mark.parametrize("symmetry", ["U1", "U1U1", "Z2"])
@@ -140,6 +141,47 @@ def test_packed_bosonic_cyclic_input_matches_dense_ring_and_stores_one_block():
     np.testing.assert_allclose(value, reference, atol=2e-12, rtol=0.0)
     assert output.stored_amplitudes == comb(sites, sites // 2)
     assert len(output.tensors[0].data.blocks) == 1
+
+
+def test_packed_batch_reuses_paths_and_folds_unused_groups(monkeypatch):
+    pytest.importorskip("symmray")
+    fermion = py.Fermion(spinful=True, symmetry="U1U1", dtype="complex128")
+    state = py.ps_to_mps(6, fermion=fermion, occupations=[(1, 0), (0, 1)] * 3)
+    hop = fermion.hopping_gate(0.21, t=0.8, peierls_angle=0.19)
+    onsite = fermion.onsite_gate(0.13, U=2.4)
+    gates = [(hop, where) for where in [(5, 0), (0, 5), (0, 1), (1, 2)]]
+    gates += [(onsite, (2,)), (hop, (3, 4)), (hop, (4, 5)), (hop, (5, 0))]
+    fusions = []
+    native_fuse = _exact_packed._fuse
+
+    def track_fuse(tensor, group):
+        fusions.append(group.index)
+        native_fuse(tensor, group)
+
+    monkeypatch.setattr(_exact_packed, "_fuse", track_fuse)
+    reference = py.MpsOptimizer(state, gates, chi=1, mode="exact-charge")
+    reference.run()
+    reference_fusions = len(fusions)
+    fusions.clear()
+
+    applied = []
+    native_gate = qtn.tensor_network_gate_inds
+
+    def track_gate(network, gate, inds, **kwargs):
+        expected = reference.p.to_tensor_network(inds).outer_inds()
+        assert set(network.outer_inds()) == set(expected)
+        applied.append(tuple(inds))
+        return native_gate(network, gate, inds, **kwargs)
+
+    monkeypatch.setattr(qtn, "tensor_network_gate_inds", track_gate)
+    packed = py.MpsOptimizer(state, gates, chi=1, mode="exact-batch-charge")
+    output = packed.run()
+    assert applied == [tuple(f"k{i}" for i in where) for _, where in gates]
+    assert len(fusions) < reference_fusions
+    assert len(output.outer_inds()) == 1
+    np.testing.assert_allclose(
+        packed.to_dense().to_dense(), reference.to_dense().to_dense(), atol=2e-12, rtol=0.0
+    )
 
 
 @pytest.mark.parametrize("mode", ["exact", "exact-batch"])

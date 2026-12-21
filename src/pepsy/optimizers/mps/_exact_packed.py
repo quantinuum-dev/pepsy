@@ -60,13 +60,24 @@ def _restore_groups(tensor, group):
     _fuse(tensor, group)
 
 
+def _close_unused_paths(tensor, group, requested):
+    if group.index in tensor.inds:
+        return
+    if requested.isdisjoint(group.sites):
+        _restore_groups(tensor, group)
+    else:
+        for child in group.children:
+            _close_unused_paths(tensor, child, requested)
+
+
 def _expose(tensor, group, requested):
     if not group.children or requested.isdisjoint(group.sites):
         return
-    axis = tensor.inds.index(group.index)
-    children = tuple(child.index for child in group.children)
-    inds = (*tensor.inds[:axis], *children, *tensor.inds[axis + 1 :])
-    tensor.modify(data=tensor.data.unfuse(axis), inds=inds)
+    if group.index in tensor.inds:
+        axis = tensor.inds.index(group.index)
+        children = tuple(child.index for child in group.children)
+        inds = (*tensor.inds[:axis], *children, *tensor.inds[axis + 1 :])
+        tensor.modify(data=tensor.data.unfuse(axis), inds=inds)
     for child in group.children:
         _expose(tensor, child, requested)
 
@@ -174,4 +185,17 @@ class PackedExactState(qtn.TensorNetwork):
         _expose(tensor, self._packed_root, sites)
         for gate, where in entries:
             qtn.tensor_network_gate_inds(self, gate, where, contract=True, inplace=True)
+        _restore_groups(self.tensors[0], self._packed_root)
+
+    def apply_gates_reusing_paths(self, entries):
+        """Reuse tree paths shared by successive gate supports."""
+        for gate, where in entries:
+            tensor = self.tensors[0]
+            sites = set(where)
+            # Fold obsolete branches first. A window with the union of several
+            # supports multiplies the charge blocks visited by each single gate.
+            _close_unused_paths(tensor, self._packed_root, sites)
+            _expose(tensor, self._packed_root, sites)
+            qtn.tensor_network_gate_inds(self, gate, where, contract=True, inplace=True)
+            yield 1
         _restore_groups(self.tensors[0], self._packed_root)
