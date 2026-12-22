@@ -18,6 +18,9 @@ The [examples directory](https://github.com/quantinuum-dev/pepsy/tree/develop/ex
 contains the MPS magnetization example:
 
 - [MPS magnetization notebook](https://github.com/quantinuum-dev/pepsy/blob/develop/examples/MpsMagnetization/mps_simulator.ipynb).
+- [Scalar patch-window series](../examples/patch_window_series.py) compares
+  compact and elongated sliding covers with exact contractions on networks
+  with directional domains, frustrated bonds, or a hole.
 - [1D/2D-region DMT benchmark](../examples/pauli_dmt_benchmark.py), with
   [workflow and profiling instructions](api/optimizers/pauli_dmt.md).
 - [Ordinary MPO DMT replay/compression benchmark](../examples/mpo_dmt_benchmark.py),

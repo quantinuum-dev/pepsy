@@ -140,3 +140,13 @@ error from 40.4% to 18.6% compared with 3×3×3 windows alone. Wynn helped
 on the anisotropic square, while one strong-cube extrapolation increased
 error from 30.0% to 435%. Keep the raw series as the baseline.
 [Benchmark and derivation](../../../history/2026-12-19-asymmetric-patch-window-series.md)
+
+On larger, inhomogeneous lattices, keep compact and complete ladders
+as separate estimates. Use bounding-box order $L$ for punctured
+lattices and form intersections from the sites actually present.
+The complete ladder improved the 10×8 domain and hole cases and
+the 6×5×4 frustrated median. On the strong uniform 6×5×4 control,
+the complete series overshot after level 2. Splitting a central
+virtual bond and preparing a BP boundary per sector gave a much
+smaller error at lower order. A small BP residual alone did not
+predict patch accuracy on the domain cases. [Larger lattice benchmarks](../../../history/2026-12-19-larger-patch-window-series.md)
