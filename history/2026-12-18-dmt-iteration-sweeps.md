@@ -1,7 +1,7 @@
 # 2026-12-18 — DMT iteration terms and sequential sweeps
 
-This change adds opt-in iteration diagnostics on unconstrained JAX
-Trust-Krylov fits to Pepsy `develop`. The solver returns the
+Pepsy `develop` at `75d4b83` has working-tree changes for opt-in iteration
+diagnostics on unconstrained JAX Trust-Krylov fits. The solver returns the
 components as auxiliary data from its objective evaluation. The trace uses
 the retained iterate after each outer step, including repeats after a trial
 is rejected. A configured term remains measured at zero weight.
@@ -24,7 +24,7 @@ dense readout at the seed and retained iterate in the first case. The second
 case measured the MPO error with zero MPO weight. The manifest and CSVs
 are under `/tmp/pepsy-dmt-sweep-smoke.wYz7Kr`.
 
-The initial DMT optimizer, JAX gradient solver, and density-fit target
-checks passed 306 CPU tests with three skips. The completed 4×4 sweep and
-the zero-global-weight BCH5 fit are shown in the sibling
-[comparison notebook](../../pepsy_examples/DMT/strang_trust_krylov_4x4.ipynb).
+The DMT optimizer, JAX gradient solver, and density-fit target selection
+passed 306 CPU tests with three skips. Ruff and Git whitespace checks
+passed in both checkouts. At this stage the production sweep was ready
+to launch. [Completed trajectories](2026-12-22-patch-and-dmt-sync.md)
