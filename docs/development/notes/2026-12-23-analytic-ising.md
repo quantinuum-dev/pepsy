@@ -4,6 +4,41 @@ The [backend](../../api/vmc.md#analytical-ising-peps-time-evolution)
 reproduces the archived CPU fit. The reduced-sample 98-spin trajectories
 show large energy drift. Use the long-time runs to diagnose sensitivity.
 
+## Implementation status and remaining work
+
+Commit `6047a223` adds `AnalyticIsingVMC` and `VMC(..., backend="analytic")`.
+The opt-in solver supports dense spin-½ PEPS on open grids with holes,
+unequal bond dimensions and site-dependent X, Z and ZZ terms. It includes
+mixed Metropolis and heat-bath sampling, a resampled midpoint step and
+shift selection on validation chains separate from the held-out test.
+The analytical derivatives omit the response of boundary compression
+when truncation occurs.
+
+**Use CPU/MPI for the measured 4,096-draw fit.** The RTX A5000 shortened
+the solve, but assembling the Gram matrix on the GPU increased total fit
+time from 32.96 to 44.19 seconds. Sampling and contractions run on CPU
+in both modes. Profile GPU Gram assembly and compare effective samples
+per second before choosing hardware for a larger run.
+
+**The main open question is convergence on 98 spins.** The six new runs
+used 128 training draws per stage. The earlier production run remains
+paused. On one fixed state, increasing the training set from 128 to 4,096
+draws reduced held-out error from 59.24% to 15.44% with shift selection.
+This leaves the sample count needed for a full trajectory unknown.
+
+### Proposed convergence checks
+
+1. Start from the archived D = 4 state at t = 0.10. Compare 512, 2,048
+   and 4,096 training draws per stage through t = 1 at Δt = 0.05, χ = 48,
+   shift 10⁻⁴ and zero previous-velocity weight. Track effective sample
+   counts, held-out error and energy drift against the early reference.
+2. Repeat across independent seeds. Vary one control at a time to test
+   validation-selected shifts and Δt = 0.025. Check whether observables
+   stabilize within the uncertainty across seeds.
+3. Extend the higher-sample runs through t = 6. Compare D = 2 and D = 4
+   with fresh readout chains and quantify the effect of their different
+   preparation steps before attributing differences to bond dimension.
+
 ## Fresh endpoints at t = 6
 
 All six 98-spin trajectories finished. Values are means ± sample standard
