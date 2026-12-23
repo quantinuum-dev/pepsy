@@ -14,12 +14,13 @@ NetKet setup/driver orchestration. Within its amplitude factories:
   Python integer conversions must not be moved into a traced path.
 - `_make_jax_scaled_contractor` handles Quimb contractions in both JIT factories.
   Each adapter retains its configuration mapping, phase and output format.
-- The dense spin factory also accepts
+- Compatible dense spin boundaries default to
   [`dm-jacobi`](../../api/vmc.md#configuration-dependent-density-matrix-compression).
   `_jacobi_boundary.py` maps Quimb indices to padded arrays, selects the
   physical configuration, compresses the two halves, and joins them into
   a mantissa and base-10 exponent. It owns the differentiated eigenspace
-  rule and imports JAX only when this option is requested.
+  rule. Cap-only spin calls select boundary contraction. Automatic selection
+  checks the layout and numerical capabilities before tracing the evaluator.
 
 The evaluator captures only the supplied ansatz and contraction settings;
 it does not own sampler state, observables, or optimizer updates. JAX/NetKet

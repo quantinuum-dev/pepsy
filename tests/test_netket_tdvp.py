@@ -292,7 +292,9 @@ def test_sample_space_tdvp_matches_direct_velocity_and_midpoint(holomorphic, sam
 
 
 @pytest.mark.integration
-def test_dm_jacobi_real_coordinate_midpoint():
+@pytest.mark.parametrize("contraction", [{}, {"contraction": "boundary",
+                                             "contraction_opts": {"method": "dm-jacobi"}}])
+def test_dm_jacobi_real_coordinate_midpoint(contraction):
     """Exercise both native NetKet stages with a genuinely truncated internal cut."""
     import jax
 
@@ -300,11 +302,11 @@ def test_dm_jacobi_real_coordinate_midpoint():
     with jax.enable_x64():
         peps = qtn.PEPS.rand(6, 6, bond_dim=2, dtype="complex128", seed=33)
         setup = build_ising_vmc(
-            peps, Lx=6, Ly=6, parameter_mode="real-imag", contraction="boundary",
-            chi=4, cutoff=0., contraction_opts={"method": "dm-jacobi"},
+            peps, Lx=6, Ly=6, parameter_mode="real-imag", chi=4, cutoff=0., **contraction,
             n_samples=4, n_chains=4, n_discard_per_chain=1, sampler_sweep_size=1,
             chunk_size=4, use_sr=False, seed=18, sampler_seed=19,
         )
+        assert setup.model.boundary_method == "dm-jacobi"
         options = dict(dt=.001, solver_space="sample", diag_shift=.03, linear_solver="cholesky")
         with pytest.raises(ValueError, match="holomorphic=True"):
             setup.make_tdvp_driver(**options, holomorphic=True)

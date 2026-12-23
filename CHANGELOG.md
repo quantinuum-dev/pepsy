@@ -25,10 +25,12 @@ patch versions remain compatible.
   their signed contributions in sums. Reduced bond updates keep Torch QR
   splits on the input device after NumPy use on older Autoray versions.
 
-- Dense NetKet spin PEPS can select
+- NetKet spin PEPS now use boundary MPS when given `chi` alone. Compatible
+  dense JIT boundaries default to
   [`dm-jacobi`](docs/api/vmc.md#configuration-dependent-density-matrix-compression)
-  for configuration-dependent boundary MPS compression and differentiated
-  subspaces in real-time tVMC. The existing default is unchanged.
+  with configuration-dependent compression and differentiated subspaces.
+  Uncapped calls still default to exact contraction. Use `contraction="exact"`
+  for an exact reference or `contraction_opts={"method": "mps"}` for Quimb.
 
 - **Packed exact MPS replay:** `MpsOptimizer` adds `exact-charge` and
   `exact-batch-charge` modes. Native Symmray U(1), U(1)×U(1), and Z₂ states

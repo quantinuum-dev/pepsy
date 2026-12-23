@@ -132,6 +132,20 @@ remain public for custom flows and profiling.
 
 ### JAX boundary compression
 
+The NetKet spin builders use **boundary MPS** when given `chi` alone.
+Omitting both `chi` and `contraction` keeps exact contraction. An explicit
+`contraction` or `ContractionConfig` takes precedence. The spin amplitude
+factory, Flax model, Ising and Heisenberg builders share these defaults.
+Torch and fermionic builders retain their existing defaults.
+
+Eligible JIT boundaries use the [configuration-dependent density matrix
+sweep](#configuration-dependent-density-matrix-compression). Other caps,
+layouts, precisions, eager evaluation and Quimb-specific options retain
+Quimb's MPS path. Both paths select the physical string before compression.
+Check `setup.model.boundary_method` or the returned amplitude function's
+`boundary_method` to record the choice. Explicit `method` and legacy `mode`
+settings override automatic selection.
+
 For boundary contraction, select Quimb compression through
 `contraction_opts={"method": "zipup"}` (legacy `mode` is accepted).
 The selection is honored by both spin and fermion amplitude builders.
@@ -191,20 +205,18 @@ for Pepsy `FIT`, checkpointing, literature and fixed-point requirements.
 
 #### Configuration-dependent density matrix compression
 
-For a dense open spin PEPS, `dm-jacobi` selects every physical leg before
-building a separate boundary MPS for each configuration. For example, with
-an existing 10×10 PEPS of maximum bond dimension four, enable JAX x64
-before creating the tensors and use
+For a supported dense open spin PEPS, the default `dm-jacobi` sweep builds
+a separate boundary MPS for each configuration. With an existing 10×10
+PEPS of maximum bond dimension four, enable JAX x64 before creating the
+tensors and pass the cap directly.
 
 ```python
-compression = pvmc.ContractionConfig(
-    method="boundary", chi=16, cutoff=0.0, options={"method": "dm-jacobi"}
-)
 setup = pvmc.build_ising_vmc(
-    peps, Lx=10, Ly=10, J=-1., h=-1., contraction=compression,
+    peps, Lx=10, Ly=10, J=-1., h=-1., chi=16,
     parameter_mode="real-imag", n_chains=64, n_samples=1024,
     chunk_size=32, sampler_chunk_size=32, use_sr=False,
 )
+assert setup.model.boundary_method == "dm-jacobi"
 driver = setup.make_tdvp_driver(
     dt=0.05, integrator="midpoint", solver_space="sample",
     holomorphic=False, diag_shift=1.e-4, linear_solver="cholesky",
@@ -320,7 +332,8 @@ development settings, not a convergence certificate.
 and `imag` parameter leaves and is rebuilt inside the contraction. This retains
 the original tensor values, topology and native storage. The real coordinate
 mode registers the existing truncation-safe JAX SVD pullback for approximate
-contraction. An explicit `param_dtype` in this mode must be real.
+Quimb contractions. The Jacobi sweep uses its own subspace derivative.
+An explicit `param_dtype` in this mode must be real.
 
 `build_ising_vmc(..., basis="x")` is the symmetry-adapted TFIM route. Supply a
 bosonic, flat-Z2 `SymPEPS` in the total charge-zero sector. Its physical basis

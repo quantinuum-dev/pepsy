@@ -1,6 +1,6 @@
 """Dense spin PEPS amplitudes with a configuration-dependent boundary MPS.
 
-Imported only by the opt-in JAX path. The first two rows and the two sites
+Imported only by the JAX boundary path. The first two rows and the two sites
 at either end of a boundary fit exactly when chi = D**2.
 """
 
@@ -123,21 +123,27 @@ def join_boundaries(upper, lower):
     return value, eu + ev
 
 
+class _UnsupportedLayout(ValueError):
+    """Only known layout limitations allow automatic dispatch back to Quimb."""
+
+
 def _layout(ansatz, chi):
     """Map packed tensor coordinates to physical, inward and horizontal axes."""
     if ansatz.uses_flat_symmray is not None:
-        raise ValueError("dm-jacobi requires dense spin PEPS tensors.")
+        raise _UnsupportedLayout("dm-jacobi requires dense spin PEPS tensors.")
     tn = qtn.unpack(ansatz.params, ansatz.skeleton)
+    if not hasattr(tn, "Lx") or not hasattr(tn, "Ly"):
+        raise _UnsupportedLayout("dm-jacobi requires a rectangular PEPS.")
     height, width = tn.Lx, tn.Ly
     sites = tuple(np.ndindex(height, width))
     site_index = {s: k for k, s in enumerate(ansatz.sites)}
     if (height < 4 or height % 2 or width < 4 or site_index.keys() != set(sites)
             or len(ansatz.orbital_sites) != len(sites)
             or set(ansatz.orbital_sites) != set(sites) or tn.num_tensors != len(sites)):
-        raise ValueError("dm-jacobi requires a full rectangle with even height and both sides >= 4.")
+        raise _UnsupportedLayout("dm-jacobi requires a full rectangle with even height and both sides >= 4.")
     d = tn.max_bond()
     if chi != d**2:
-        raise ValueError(f"dm-jacobi requires chi=D**2={d**2}, got {chi}.")
+        raise _UnsupportedLayout(f"dm-jacobi requires chi=D**2={d**2}, got {chi}.")
     positions = jax.tree.unflatten(ansatz.treedef, range(len(ansatz.leaves)))
     offsets = np.cumsum([0] + [leaf.size for leaf in ansatz.leaves])
     # The last entry is a constant zero for padded bonds, including the
@@ -161,26 +167,44 @@ def _layout(ansatz, chi):
             else:
                 shape.append(1)
         if set(axes) != set(tensor.inds) or tn.ind_size(axes[0]) != 2:
-            raise ValueError("dm-jacobi requires open nearest-neighbor bonds and binary spins.")
+            raise _UnsupportedLayout("dm-jacobi requires open nearest-neighbor bonds and binary spins.")
         coords = coords.transpose([tensor.inds.index(ix) for ix in axes]).reshape(shape)
         indices[(i, j, *(slice(n) for n in shape))] = coords
     order = np.array([site_index[s] for s in sites]).reshape(height, width)
     return indices, order
 
 
-def make_contractor(ansatz, chi, opts):
-    """Return a packed-parameter adapter and a per-configuration contraction."""
+def make_contractor(ansatz, chi, opts, *, automatic=False, param_dtype=None):
+    """Map packed parameters to a per-string contraction, or decline automatic selection."""
     sequence = opts.get("sequence", ("xmin", "xmax"))
     if (set(opts) - {"method", "sequence"} or not isinstance(sequence, (list, tuple))
             or tuple(sequence) != ("xmin", "xmax")):
+        if automatic:
+            return None
         raise ValueError("dm-jacobi supports only sequence=('xmin', 'xmax') and no other options.")
     if not jax.config.x64_enabled:
+        if automatic:
+            return None
         raise ValueError("dm-jacobi requires JAX_ENABLE_X64=true.")
     if jax.default_backend() == "gpu" and not hasattr(
         getattr(jax.lax.linalg, "EighImplementation", None), "JACOBI"
     ):
+        if automatic:
+            return None
         raise RuntimeError("dm-jacobi requires explicit Jacobi eigensolver support on GPU.")
-    indices, order = _layout(ansatz, chi)
+    if automatic:
+        if ansatz.uses_flat_symmray is not None:
+            return None
+        dtype = (np.dtype(param_dtype) if param_dtype is not None else
+                 np.result_type(*(x.dtype for x in ansatz.leaves)))
+        if dtype not in (np.float64, np.complex128):
+            return None
+    try:
+        indices, order = _layout(ansatz, chi)
+    except _UnsupportedLayout:
+        if automatic:
+            return None
+        raise
     height, width = order.shape
     rows = np.arange(height)[:, None]
     cols = np.arange(width)

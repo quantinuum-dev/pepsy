@@ -30,8 +30,10 @@ signs, amplitude contraction mode, and numerical scaling explicit.
 
 - For a configuration-first dense boundary contraction, check the
   [dm-jacobi limits](../../../docs/api/vmc.md#configuration-dependent-density-matrix-compression).
-  It projects physical indices before building each boundary. Select it
-  explicitly when the geometry, bond cap, dtype and backend support it.
+  In NetKet spin builders a cap alone selects boundary MPS. Eligible JIT
+  layouts default to `dm-jacobi`. Check `boundary_method` on the model or
+  amplitude function. Request the method explicitly to require its limits
+  and use `contraction="exact"` for exact references.
 - Keep compressed TDVP in real and imaginary coordinates. Test real and
   imaginary log derivatives against independent finite differences. Use
   `tests/test_netket_jacobi_boundary.py` and the native midpoint regression

@@ -2318,6 +2318,15 @@ def _resolve_netket_contraction(contraction, chi, cutoff, contraction_opts):
     )
 
 
+def _resolve_spin_contraction(contraction, chi, cutoff, contraction_opts):
+    # Supplying a cap requests compression. Uncapped calls and explicit exact
+    # references must never become truncated because of the PEPS geometry.
+    if contraction is None:
+        chi = _check_positive_int("chi", chi)
+        contraction = "exact" if chi is None else "boundary"
+    return _resolve_netket_contraction(contraction, chi, cutoff, contraction_opts)
+
+
 def _resolve_sampling_build_config(
     sampling,
     *,
@@ -3901,6 +3910,8 @@ def _make_peps_batched_amplitude_apply(
     cutoff=0.0,
     contraction_opts=None,
     output="log",
+    param_dtype=None,
+    register_stable_svd=False,
 ):
     contraction = _validate_contraction("contraction", contraction, chi)
     if output not in {"log", "amplitude", "mantissa_exponent"}:
@@ -3934,11 +3945,22 @@ def _make_peps_batched_amplitude_apply(
             phys = jnp.where(rows == value, phys_index, phys)
         return phys[:, site_to_config]
 
-    adaptive = contraction == "boundary" and method_opts["method"] == "dm-jacobi"
-    if adaptive:
-        from ._jacobi_boundary import make_contractor
+    adaptive = None
+    if contraction == "boundary":
+        # Quimb-specific options and explicit methods take precedence. Resolve
+        # before tracing so numerical failures never change the contraction.
+        automatic = {"method", "mode"}.isdisjoint(contraction_opts or ())
+        if automatic or method_opts["method"] == "dm-jacobi":
+            from ._jacobi_boundary import make_contractor
 
-        prepare_boundary, evaluate_boundary = make_contractor(ansatz, chi, method_opts)
+            adaptive = make_contractor(
+                ansatz, chi, method_opts, automatic=automatic, param_dtype=param_dtype,
+            )
+    if adaptive is not None:
+        prepare_boundary, evaluate_boundary = adaptive
+        method_opts["method"] = "dm-jacobi"
+    elif register_stable_svd:
+        _maybe_register_stable_jax_svd(contraction)
 
     def select_phys(tn, phys):
         if site_inds:
@@ -3970,12 +3992,12 @@ def _make_peps_batched_amplitude_apply(
         )
 
     def apply(config_rows, params):
-        tn = (prepare_boundary(params) if adaptive else
+        tn = (prepare_boundary(params) if adaptive is not None else
               _unpack_amplitude_peps(params, ansatz, contraction, method_opts))
         phys_rows = config_rows_to_phys_jax(config_rows)
 
         def evaluate_phys(phys):
-            if adaptive:
+            if adaptive is not None:
                 mantissa, exponent = evaluate_boundary(tn, phys)
             else:
                 mantissa, exponent = contract_mantissa_exponent(select_phys(tn, phys))
@@ -3987,6 +4009,7 @@ def _make_peps_batched_amplitude_apply(
 
         return jax.vmap(evaluate_phys)(phys_rows)
 
+    apply.boundary_method = method_opts["method"] if contraction == "boundary" else None
     return apply
 
 
@@ -4096,6 +4119,7 @@ def _make_peps_batched_amplitude_nojit(
             )
         return jnp.stack([jnp.asarray(x) for x in values])
 
+    apply.boundary_method = method_opts["method"] if contraction == "boundary" else None
     return apply
 
 
@@ -4103,7 +4127,7 @@ def make_peps_batched_amplitude_function(
     ansatz,
     config_map=None,
     *,
-    contraction="exact",
+    contraction=None,
     chi=None,
     cutoff=0.0,
     contraction_opts=None,
@@ -4130,12 +4154,14 @@ def make_peps_batched_amplitude_function(
     the shared physical-configuration evaluator. Install the JAX/NetKet extra
     for this optional workflow.
 
-    For dense open spin PEPS, boundary option ``method="dm-jacobi"``
-    selects the configuration-dependent density matrix sweep with a
-    differentiated subspace. It requires JIT, x64, ``chi=D**2``, zero cutoff,
-    an even row count and both dimensions at least four.
+    A cap alone selects boundary MPS. Without a cap the default is exact.
+    Eligible dense spin boundaries default to configuration-dependent
+    ``dm-jacobi`` with JIT, x64, ``chi=D**2``, zero cutoff, an open rectangle
+    with even height and both dimensions at least four. Other boundaries
+    retain Quimb's MPS compression. Inspect ``evaluate.boundary_method`` or
+    set ``contraction_opts={"method": ...}`` to require a specific method.
     """
-    contraction, chi, cutoff, contraction_opts = _resolve_netket_contraction(
+    contraction, chi, cutoff, contraction_opts = _resolve_spin_contraction(
         contraction,
         chi,
         cutoff,
@@ -4153,7 +4179,6 @@ def make_peps_batched_amplitude_function(
             contraction_opts=contraction_opts,
             output=output,
         )
-        apply = jax.jit(apply)
     else:
         apply = _make_peps_batched_amplitude_nojit(
             ansatz,
@@ -4165,11 +4190,16 @@ def make_peps_batched_amplitude_function(
             output=output,
         )
 
+    boundary_method = apply.boundary_method
+    if jit:
+        apply = jax.jit(apply)
+
     def evaluate(config_rows, params=None):
         if params is None:
             params = ansatz.params
         return apply(config_rows, params)
 
+    evaluate.boundary_method = boundary_method
     return evaluate
 
 
@@ -4177,21 +4207,21 @@ def make_peps_log_amplitude_model(
     ansatz,
     config_map=None,
     *,
-    contraction="exact",
+    contraction=None,
     chi=None,
     cutoff=0.0,
     contraction_opts=None,
     param_dtype=None,
     parameter_mode="complex",
 ):
-    """Build a Flax model returning batched ``log(psi(config_row))``."""
-    contraction, chi, cutoff, contraction_opts = _resolve_netket_contraction(
+    """Build a Flax log model with the spin amplitude factory's cap defaults."""
+    contraction, chi, cutoff, contraction_opts = _resolve_spin_contraction(
         contraction,
         chi,
         cutoff,
         contraction_opts,
     )
-    _validate_contraction("contraction", contraction, chi)
+    contraction = _validate_contraction("contraction", contraction, chi)
 
     config_map = _coerce_config_map(config_map)
     jax, jnp = _require_jax()
@@ -4203,9 +4233,6 @@ def make_peps_log_amplitude_model(
         if np.issubdtype(np.dtype(param_dtype), np.complexfloating):
             raise ValueError("real-imag coordinates require a real param_dtype.")
     if parameter_mode == "real-imag":
-        opts = _contraction_options(contraction_opts)
-        if opts.get("method", opts.get("mode")) != "dm-jacobi":
-            _maybe_register_stable_jax_svd(contraction)
         init_values = tuple({"real": value.real, "imag": value.imag}
                             for value in init_values)
     batched_log_amplitude = _make_peps_batched_amplitude_apply(
@@ -4216,12 +4243,15 @@ def make_peps_log_amplitude_model(
         cutoff=cutoff,
         contraction_opts=contraction_opts,
         output="log",
+        param_dtype=param_dtype,
+        register_stable_svd=parameter_mode == "real-imag",
     )
 
     class PEPSLogAmplitude(nn.Module):
         """Flax module wrapping a packed PEPS log amplitude."""
 
         contraction_method: str = contraction
+        boundary_method: Any = batched_log_amplitude.boundary_method
 
         @nn.compact
         def __call__(self, x):
@@ -4627,7 +4657,7 @@ def _build_netket_peps_vmc(
     hamiltonian,
     sampler,
     config_map=None,
-    contraction="exact",
+    contraction=None,
     chi=None,
     cutoff=0.0,
     contraction_opts=None,
@@ -4672,7 +4702,7 @@ def _build_netket_peps_vmc(
     )
     preconditioner = _maybe_make_sr_preconditioner(
         ansatz,
-        contraction=contraction,
+        contraction=model.contraction_method,
         use_sr=use_sr,
         max_sr_params=max_sr_params,
         sr_diag_shift=sr_diag_shift,
@@ -4705,7 +4735,7 @@ def build_ising_vmc(
     edges=None,
     graph=None,
     config_map=None,
-    contraction="exact",
+    contraction=None,
     chi=None,
     cutoff=0.0,
     contraction_opts=None,
@@ -4730,6 +4760,9 @@ def build_ising_vmc(
     basis="z",
 ):
     """Create NetKet VMC objects for a spin-1/2 transverse-field Ising PEPS.
+
+    With ``chi`` alone, use boundary MPS and prefer ``dm-jacobi`` on supported
+    dense PEPS. Uncapped calls default to exact contraction.
 
     ``basis="z"`` uses the usual computational-basis Ising operator and local
     spin flips. ``basis="x"`` uses the original TFIM X eigenbasis, the rotated
@@ -4868,7 +4901,7 @@ def build_heisenberg_vmc(
     graph=None,
     d_max=1,
     config_map=None,
-    contraction="exact",
+    contraction=None,
     chi=None,
     cutoff=0.0,
     contraction_opts=None,
@@ -4890,7 +4923,7 @@ def build_heisenberg_vmc(
     sr_solver_restart=False,
     param_dtype=None,
 ):
-    """Create NetKet VMC objects for a spin-1/2 Heisenberg PEPS."""
+    """Create a Heisenberg setup with the same cap defaults as the Ising builder."""
     (
         n_samples,
         n_chains,

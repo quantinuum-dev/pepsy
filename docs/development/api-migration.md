@@ -3,6 +3,16 @@
 Use the owning namespaces and canonical imports below. This does not imply
 that every optimizer mode, default, or supported Python version is unchanged.
 
+## Unreleased NetKet spin boundary default
+
+The spin amplitude factories and Ising and Heisenberg builders interpret
+`chi` alone as a request for boundary MPS. Previously the default exact
+contraction ignored that cap. Pass `contraction="exact"` to keep exact
+references. On eligible dense JIT layouts, boundary compression now uses
+[`dm-jacobi`](../api/vmc.md#configuration-dependent-density-matrix-compression).
+Set `contraction_opts={"method": "mps"}` to reproduce the earlier Quimb
+boundary method. Check amplitudes and derivatives before comparing trajectories.
+
 ## Unreleased DMT error measurements
 
 `MpoOptimizer.apply_mpo_sandwich` now defaults to `measure_errors=False`,
