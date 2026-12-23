@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pepsy · Positive tensor contraction</title>
+<style>
+:root {color-scheme:light dark; --ink:light-dark(#132b3e,#e2eaf4); --soft:light-dark(#526475,#acbdcf);
+ --line:light-dark(#d8e1e8,#384450); --paper:light-dark(#f7fafc,#151d24);
+ --accent:light-dark(#166857,#65d7bf)}
+* {box-sizing:border-box} body{font:15px/1.45 system-ui,sans-serif;margin:auto;padding:3vw;
+ max-width:1050px;color:var(--ink);background:var(--paper);font-variant-numeric:tabular-nums}
+h1{font-size:clamp(25px,4vw,39px);letter-spacing:-.04em;margin:5px 0}
+header{font-weight:700;letter-spacing:.12em;font-size:12px;color:var(--accent)}
+p{color:var(--soft);margin:5px 0 15px} nav,#key{display:flex;gap:10px 18px;flex-wrap:wrap;margin:16px 0}
+label{display:grid;gap:4px;font-weight:550;font-size:13px}
+select{font:inherit;border:1px solid var(--line);border-radius:7px;padding:9px;color:inherit;
+ background:Canvas} #key{font-size:13px} #key span{display:inline-flex;align-items:center;gap:6px}
+svg{display:block} #plot{width:100%} text{font-family:inherit;font-size:12px;fill:var(--soft)}
+#readout {margin:6px 0 14px;border-left:3px solid var(--accent);padding:7px 11px}
+table{border-collapse:collapse;font-size:14px;white-space:nowrap;text-align:right;width:100%}
+td,th{padding:8px 10px;border-bottom:1px solid var(--line)} th{color:var(--soft);font-weight:550}
+td:first-child,th:first-child{text-align:left} tbody tr:hover, tr.active {background:color-mix(in srgb,var(--accent) 10%,transparent)}
+button{background:none;border:0;color:inherit;padding:2px;font:inherit;cursor:pointer;text-align:left}
+article{overflow-x:auto} footer{margin:24px 0;color:var(--soft);font-size:13px}
+</style>
+<header>PEPSY &nbsp; / &nbsp; POSITIVE TENSOR NETWORKS</header>
+<h1>Accuracy versus contraction time</h1>
+<p>12 inputs per setting · CPU · One BLAS thread · Lower and farther left is better</p>
+<nav>
+<label>Network<select id="grid">
+<option value="flat">6 × 6 flat · D = 3</option><option value="norm">4 × 4 norm · D = 3, physical 2</option>
+</select></label>
+<label>Tensor entries<select id="family">
+<option value="uniform">Uniform (0, 1)</option><option value="lognormal">Lognormal · σ = 1.25</option>
+</select></label>
+<label>Relative error<select id="metric">
+<option value="rmse_pct">Root mean square</option><option value="median_pct">Median absolute</option>
+<option value="worst_pct">Worst absolute</option></select></label>
+</nav>
+<p id="policy"></p>
+<div id="key"></div>
+<svg id="plot" role="img" aria-label="Relative error in percent versus median milliseconds. Numeric results below."></svg>
+<div id="readout" aria-live="polite"></div>
+<article><table><thead><tr><th>Method</th><th>Budget</th><th>RMSE %</th><th>Median %</th>
+<th>Worst %</th><th>Median ms</th><th>P90 ms</th></tr></thead><tbody id="values"></tbody></table></article>
+<footer>Both axes are logarithmic. Points below 10⁻¹¹ % share the bottom line. The dashed line gives
+the median time of exact greedy contraction. Timings include the BP solve where used and exclude
+input preparation, reusable geometry and initial dispatch. Loop budgets count excited edges.
+BP + K stores complete assignments. Sparse MPS budgets list K / χ / b, including the vacuum.
+Wide uses the same sparse algorithm with loose caps. Dense MPS uses QR and SVD.
+The norm contracts each physical leg with its conjugate, giving fused dimension 9.</footer>
+<script id="results" type="application/json">[]</script>
+<script>
+const el = id => document.getElementById(id);
+const all = JSON.parse(el('results').textContent);
+const complexStudy = all.some(r=>r.family==='complex_uniform');
+if(complexStudy){
+  el('family').innerHTML='<option value="gaussian">Centered complex Gaussian</option>'+
+    '<option value="complex_uniform">Uniform real and imaginary parts</option>';
+  document.querySelector('header').textContent='PEPSY  /  COMPLEX TENSOR NETWORKS';
+  document.title='Pepsy · Complex scalar contractions';
+}
+const names = {bp:'BP',loops:'BP loops',strings:'BP + K',sparse:'Sparse MPS',wide:'Wide sparse MPS',mps:'Dense MPS'};
+const shapes = ['M-5,-5H5V5H-5Z','M0,-6L6,5H-6Z','M0,-6L6,0L0,6L-6,0Z',
+  'M-5,0A5,5 0 1,1 5,0A5,5 0 1,1 -5,0','M-2,-6H2V-2H6V2H2V6H-2V2H-6V-2H-2Z','M-6,-4H6L0,6Z'];
+const palette = ['#637280','#c45121','#3374bf','#10816a','#9952b6','#ac3961'];
+const index = m => Object.keys(names).indexOf(m);
+const icon = m => '<path d="'+shapes[index(m)]+'" fill="'+palette[index(m)]+'"/>';
+const num = v => v < 0.001 ? v.toExponential(2) : Number(v.toPrecision(4)).toString();
+const budget = r => ({bp:'—', loops:'≤ '+r.degree, strings:'K '+r.k, mps:'χ '+r.chi})[r.method]
+  || [r.k,r.chi,r.b].join(' / ');
+let selected = -1;
+function draw(){
+  const rows = all.filter(r => r.grid===el('grid').value && r.family===el('family').value)
+    .sort((a,b)=>index(a.method)-index(b.method));
+  if (!rows.length) return;
+  const raw = complexStudy && el('grid').value==='flat' && el('family').value==='gaussian';
+  const count = rows.find(r=>r.method==='bp')?.samples || 0;
+  names.strings = raw ? 'K-state' : 'BP + K';
+  names.sparse = raw ? 'Pivoted sparse MPS' : 'Sparse MPS';
+  names.wide = raw ? 'Wide pivoted MPS' : 'Wide sparse MPS';
+  el('key').innerHTML = Object.entries(names).filter(([m])=>rows.some(r=>r.method===m)).map(([m,n]) =>
+    '<span><svg aria-hidden="true" width="16" height="16"><g transform="translate(8,8)">'+icon(m)+'</g></svg>'+n+'</span>').join('');
+  el('policy').textContent=complexStudy ? 'BP converged on '+count+' of 12 inputs. '+
+    (raw ? 'K-state and sparse MPS use the original basis. Sparse MPS selects a new reference per cut. Failed BP time is separate.' :
+    'Loop corrections sum explicit complex terms through the indicated edge count. Errors include both quadratures.') : '';
+  if(selected>=rows.length) selected=-1;
+  const metric=el('metric').value, plot=el('plot'), w=plot.clientWidth, h=385;
+  plot.setAttribute('height',h);
+  const top=28, bottom=h-49, left=53, right=w-17;
+  const lo=Math.floor(Math.log10(Math.min(rows[0].exact_ms,...rows.map(r=>r.total_ms))));
+  const hi=Math.ceil(Math.log10(Math.max(rows[0].exact_ms,...rows.map(r=>r.total_ms))));
+  const x=ms=>left+(right-left)*(Math.log10(ms)-lo)/(hi-lo);
+  const ymax=Math.max(3, Math.ceil(Math.log10(Math.max(...rows.map(r=>r[metric])))));
+  const y=p=>bottom-(bottom-top)*(Math.log10(Math.max(1e-11,p))+11)/(ymax+11);
+  const text=(a,b,s,align='middle')=>'<text x="'+a+'" y="'+b+'" text-anchor="'+align+'">'+s+'</text>';
+  const line=(a,b,c,d)=>'<path stroke="var(--line)" d="M'+a+','+b+'L'+c+','+d+'"/>';
+  let svg=text(0,14,'Relative error (%)','start')+text((left+right)/2,h-5,'Median time (ms)');
+  for(let i=lo;i<=hi;i++){
+    const a=x(10**i);
+    svg+=line(a,top,a,bottom)+text(a,bottom+19,10**i);
+  }
+  for(let i=-11;i<=ymax;i+=Math.max(2,Math.ceil((ymax+11)/8))){
+    const a=y(10**i);
+    svg+=line(left,a,right,a)+text(left-9,a+4,i< -2 || i>3?'1e'+i:10**i,'end');
+  }
+  const exact=x(rows[0].exact_ms);
+  svg+='<path stroke="var(--soft)" stroke-dasharray="4 4" d="M'+exact+','+top+'V'+bottom+'"/>';
+  svg+=text(exact+5,top+14,'Exact','start');
+  for(const m of Object.keys(names)){
+    const points=rows.filter(r=>r.method===m).map(r=>x(r.total_ms)+','+y(r[metric]));
+    svg+='<polyline stroke="'+palette[index(m)]+'" stroke-opacity=".6" fill="none" points="'+points.join(' ')+'"/>';
+  }
+  rows.forEach((r,i)=>{
+    svg+='<g data-i="'+i+'" transform="translate('+x(r.total_ms)+','+y(r[metric])+')" style="cursor:pointer">'+
+      '<circle r="9" fill="transparent"/>'+icon(r.method)+'</g>';
+  });
+  plot.innerHTML=svg+'<circle id="highlight" r="9" stroke="currentColor" fill="none" pointer-events="none" visibility="hidden"/>';
+  el('values').innerHTML=rows.map((r,i)=>'<tr data-i="'+i+'"><td><button type="button">'+names[r.method]+
+    '</button></td><td>'+budget(r)+'</td>'+[r.rmse_pct,r.median_pct,r.worst_pct,r.total_ms,r.p90_ms].map(
+      v=>'<td>'+num(v)+'</td>').join('')+'</tr>').join('');
+  function inspect(i){
+    selected=i;
+    const r=rows[i];
+    const msg = r ? [names[r.method],budget(r),num(r[metric])+'%',num(r.total_ms)+' ms'].join(' · ') :
+      'Select a point or a method in the table';
+    el('readout').textContent=msg+'  |  Exact median '+num(rows[0].exact_ms)+' ms';
+    el('values').querySelectorAll('tr').forEach(tr=>tr.classList.toggle('active',+tr.dataset.i===i));
+    if(r){
+      const mark=el('highlight');
+      mark.setAttribute('cx',x(r.total_ms));mark.setAttribute('cy',y(r[metric]));
+      mark.setAttribute('visibility','visible');
+    }
+  }
+  document.querySelectorAll('[data-i]').forEach(node=>{
+    node.onclick=()=>inspect(+node.dataset.i);
+    node.onpointerenter=()=>inspect(+node.dataset.i);
+  });
+  inspect(selected);
+}
+document.querySelectorAll('select').forEach(s=>s.onchange=draw);
+window.addEventListener('resize',draw);
+draw();
+</script>
+</html>

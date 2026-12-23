@@ -1,6 +1,6 @@
 """SVD-free BP frontier. Sparse path cores and bounded prefix projection.
 
-This prototype specializes to strictly positive, pairwise, open NumPy grids
+This prototype specializes to positive real or complex pairwise NumPy grids
 with one tensor per site and equal bond dimensions. Local replacements only.
 """
 from bisect import bisect_right
@@ -10,7 +10,7 @@ from math import fsum, log10
 from numbers import Integral
 
 import numpy as np
-from bp_basis import gauges, solve
+from bp_basis import gauges, solve, weighted_sum
 from scipy.sparse import csr_matrix, eye
 
 from pepsy.boundary import FrontierOptimizer
@@ -42,9 +42,9 @@ def _check(tn):
         raise ValueError("Expected a common bond dimension >= 2")
     for t in tn.tensors:
         if (len(t.inds) != len(set(t.inds)) or not isinstance(t.data, np.ndarray)
-                or t.data.dtype.kind not in "iuf" or not np.isfinite(t.data).all()
-                or not (t.data > 0).all()):
-            raise ValueError("Expected strictly positive real NumPy arrays without traces")
+                or t.data.dtype.kind not in "iufc" or not np.isfinite(t.data).all()
+                or (not np.iscomplexobj(t.data) and not (t.data > 0).all())):
+            raise ValueError("Expected positive real or complex NumPy arrays without traces")
     return int(dims.pop())
 
 
@@ -133,6 +133,81 @@ def _geometry(tn, order, axis, d, window):
     return [Move(tid, left, len(old), len(new), width,
                  *_routing(old, new, tn.tensor_map[tid].inds, d))
             for tid, left, old, new, width in layout]
+
+
+def _cap_states(paths, width, d, chi):
+    """Greedily project each virtual bond using absolute path weights.
+
+    A nonidle state is the unconsumed suffix of every interval reaching
+    that state. Its deterministic continuation returns to idle at 'end'.
+    Rank the entire group by its left mass times the idle mass after end.
+    Deleting a state deletes every start leading to it, including paths
+    that began outside the latest edit. Never delete the idle state.
+    """
+    if chi is None or len(paths) < chi or width < 2:
+        return paths, 0
+    powers = [d**i for i in range(width)]
+    starts = [[] for _ in range(width)]
+    for j, (word, weight) in enumerate(paths):
+        code = int(word)
+        if code <= 0:
+            raise ValueError("The vacuum is implicit and cannot be an interval")
+        start = width - bisect_right(powers, code)
+        end = width
+        digits = code
+        while digits % d == 0:
+            digits //= d
+            end -= 1
+        starts[start].append((j, code, float(abs(weight)), end))
+
+    # Every future interval starts strictly to the right of a cut already
+    # pruned. Thus these right environments remain valid during the pass.
+    right = [1.] * (width + 1)
+    for i in reversed(range(width)):
+        right[i] = right[i+1] + sum(w * right[e] for _, _, w, e in starts[i])
+    if not np.isfinite(right[0]):
+        raise FloatingPointError("Nonfinite absolute path mass in chi selection")
+
+    left = 1.
+    alive = [True] * len(paths)
+    pending = {}
+    cuts = 0
+    for i, place in enumerate(reversed(powers)):
+        if place == 1:
+            break
+        following = {}
+        completed = 0.
+        for tail, (mass, end, members) in pending.items():
+            key = tail % place
+            if not key:
+                completed += mass
+            elif key in following:
+                other, _, ids = following[key]
+                ids.extend(members)
+                following[key] = (other + mass, end, ids)
+            else:
+                following[key] = (mass, end, members)
+        for j, code, weight, end in starts[i]:
+            key = code % place
+            if not key:
+                completed += weight * left
+            else:
+                mass, _, members = following.get(key, (0., end, []))
+                members.append(j)
+                following[key] = (mass + weight * left, end, members)
+        if len(following) >= chi:
+            cuts += 1
+            ranked = sorted(following, key=lambda key: (
+                -following[key][0] * right[following[key][1]], key))
+            for tail in ranked[chi-1:]:
+                for j in following.pop(tail)[2]:
+                    alive[j] = False
+        left += completed
+        pending = following
+
+    if not cuts:
+        return paths, 0
+    return [p for j, p in enumerate(paths) if alive[j]], cuts
 
 
 def _cores(paths, width, d, cache=None):
@@ -225,7 +300,7 @@ def _replace(cores, move, kernel, d):
         prev = cores[a-1]
         link = prev.reshape((-1, nleft)).tocsr() @ updated
         return cores[:a-1] + [link.reshape((prev.shape[0], -1)).tocsr()], None, peak
-    return [], float(updated[0, 0]), peak
+    return [], updated[0, 0].item(), peak
 
 
 def _environments(cores, d):
@@ -242,10 +317,9 @@ def _environments(cores, d):
         src = np.repeat(np.arange(nl), np.diff(core.indptr))
         digit, dst = divmod(core.indices, nr)
         live = digit == 0
-        left.append(np.bincount(dst[live], weights=core.data[live] * left[-1][src[live]],
-                                minlength=nr))
+        left.append(weighted_sum(dst[live], core.data[live] * left[-1][src[live]], nr))
         routes.append((src * d + digit, dst))
-    zero = float(left[-1][0])
+    zero = left[-1][0].item()
     if not np.isfinite(zero) or zero == 0.:
         raise FloatingPointError("Connected path projection requires a finite nonzero vacuum")
     # A terminal nonidle state has exactly one deterministic, nonempty
@@ -258,7 +332,7 @@ def _environments(cores, d):
         src, dst = routes[i]
         data = cores[i].data
         n = cores[i].shape[0] * d
-        ending = np.bincount(src, weights=data * right[i+1][dst], minlength=n).reshape(-1, d)
+        ending = weighted_sum(src, data * right[i+1][dst], n).reshape(-1, d)
         right[i] = ending[:, 0]
         # For nonzero emissions, subtract the disconnected continuation.
         # A coefficient can end now or later. Bound both with the triangle
@@ -284,6 +358,15 @@ class PathStats:
     unresolved: bool
     projected: int
     reused: int
+    chi_dropped: int
+    chi_cuts: int
+    branch_dropped: int
+    max_outgoing: int
+    branching_rows: int
+    pool_dropped: int = 0
+    refit_updates: int = 0
+    error2_before: float = 0.
+    error2_after: float = 0.
 
 
 def _compress(cores, d, k, beam):
@@ -293,7 +376,7 @@ def _compress(cores, d, k, beam):
     # Words are sparse integer keys. Use Python integers for very wide cuts.
     dtype = object if d**width > np.iinfo(np.int64).max else np.int64
     keys = np.zeros(1, dtype=dtype)
-    vectors = np.ones((1, 1))
+    vectors = np.ones((1, 1), dtype=np.result_type(zero, float))
     best_keys = keys[:0]
     best = np.empty(0)
     scored = dropped = pending = 0
@@ -337,18 +420,89 @@ def _compress(cores, d, k, beam):
     return zero, paths, scored, pending, dropped, bool(dropped and discarded >= floor)
 
 
+def _reference_word(cores, d):
+    """Pick a live reference using the actual boundary, without a dense cut."""
+    # Start with a uniform product on the suffix. Greedily fix a digit
+    # from the left, then improve each digit against the chosen neighbors.
+    suffix = [None] * len(cores) + [np.ones(1)]
+    for i in reversed(range(len(cores))):
+        suffix[i] = cores[i] @ np.tile(suffix[i+1], d)
+    left = [np.ones(1)]
+    for i, core in enumerate(cores):
+        block = (core.T @ left[-1]).reshape(d, -1)
+        left.append(block[np.argmax(abs(block @ suffix[i+1]))])
+    right = np.ones(1)
+    word = 0
+    for i in reversed(range(len(cores))):
+        core = cores[i]
+        block = (core.T @ left[i]).reshape(d, -1)
+        digit = int(np.argmax(abs(block @ right)))
+        word += digit * d**(len(cores)-i-1)
+        one = np.zeros((d, len(right)), dtype=right.dtype)
+        one[digit] = right
+        right = core @ one.ravel()
+    return word
+
+
+def _swap_reference(cores, d, word):
+    """Exchange one assignment with the vacuum by independent digit swaps."""
+    result = list(cores)
+    for i in reversed(range(len(cores))):
+        word, digit = divmod(word, d)
+        if digit:
+            nr = cores[i].shape[1] // d
+            indices = np.arange(d * nr).reshape(d, nr)
+            indices[[0, digit]] = indices[[digit, 0]]
+            result[i] = cores[i][:, indices.ravel()]
+    if word:
+        raise ValueError("Reference assignment exceeds the boundary")
+    return result
+
+
+def _kernel(tn, move, frames):
+    """Apply the same BP frames and leg ordering in both sparse representations."""
+    tensor = tn.tensor_map[move.tid]
+    a = np.asarray(tensor.data, dtype=np.result_type(tensor.data, float))
+    if frames is None:
+        return a.transpose(move.axes).reshape((-1, move.targets.shape[1]))
+    for ix in tensor.inds:
+        a = np.tensordot(a, frames[ix, move.tid], axes=(0, 0))
+    return a.transpose(move.axes).reshape((-1, move.targets.shape[1]))
+
+
 class SparsePathPlan:
-    """Reusable geometry for positive flat 2D and 3D grids.
+    """Reusable geometry for positive real or complex flat 2D and 3D grids.
 
     K counts the protected all-zero weight. Beam bounds pending prefixes.
+    Optional chi caps retained states per virtual bond, including idle.
+    Set b to use branching prefix states and limit the number of outgoing
+    transitions per retained row, including the idle self-loop. With b=None
+    use the original deterministic suffixes and absolute state pruning.
+    This extra projection follows K selection and does not cap workspace.
+    With branching, candidate_k sets the initial magnitude pool, including
+    vacuum. ranking="gram" scores individual deletions in that pool before
+    K selection. refit=True adjusts retained weights against the same pool.
     If no order is supplied, Cotengra searches for a single-site sweep.
     """
 
-    def __init__(self, tn, *, k, beam=None, order=None, axis="auto",
-                 max_window=4, max_repeats=32):
+    def __init__(self, tn, *, k, chi=None, b=None, beam=None, order=None, axis="auto",
+                 max_window=4, max_repeats=32, candidate_k=None, ranking="magnitude",
+                 refit=False):
         self.d = _check(tn)
         self.k = _positive(k, "k")
-        self.beam = _positive(self.k if beam is None else beam, "beam")
+        self.chi = None if chi is None else _positive(chi, "chi")
+        self.b = None if b is None else _positive(b, "b")
+        if ranking not in ("magnitude", "gram"):
+            raise ValueError("ranking must be 'magnitude' or 'gram'")
+        if not isinstance(refit, bool):
+            raise ValueError("refit must be a boolean")
+        if self.b is None and (ranking == "gram" or refit or candidate_k is not None):
+            raise ValueError("Gram options and candidate_k require a branching cap b")
+        self.ranking, self.refit = ranking, refit
+        self.candidate_k = self.k if candidate_k is None else _positive(candidate_k, "candidate_k")
+        if self.candidate_k < self.k:
+            raise ValueError("candidate_k must be at least k")
+        self.beam = _positive(self.candidate_k if beam is None else beam, "beam")
         self.max_window = _positive(max_window, "max_window")
         if order is None:
             opt = FrontierOptimizer(max_states=self.k, max_repeats=max_repeats)
@@ -370,45 +524,76 @@ class SparsePathPlan:
         return {tid: pins(tid, t) for tid, t in tn.tensor_map.items()}
 
     def contract(self, tn, *, messages=None, return_report=False, strip_exponent=False,
-                 incremental=False):
+                 incremental=False, basis="bp", pivot=False):
         """Sweep once, optionally reprojecting only the affected interval.
 
         Incremental mode carries paths crossing either interface and reuses
         identical sparse cores from the previous step. The global K limit
         still applies. A finite beam can change either mode's selection.
         Inspect each report's unresolved flag when comparing sweeps.
+        With basis="original" skip the BP transform. Optional pivoting
+        chooses a new reference at each step and requires full projection.
         """
         if _check(tn) != self.d or self._signature(tn) != self.topology:
             raise ValueError("The ordered operand topology changed")
-        if messages is None:
+        if basis not in ("bp", "original") or (basis == "original" and messages is not None):
+            raise ValueError("Choose bp or original basis. Only bp accepts messages.")
+        if pivot and incremental:
+            raise ValueError("Pivoting requires full projection")
+        if (self.ranking == "gram" or self.refit) and any(np.iscomplexobj(x) for x in tn.arrays):
+            raise ValueError("Gram ranking and refitting require real tensors")
+        if messages is None and basis == "bp":
             messages = solve(tn).messages
         if incremental:
             from path_segments import Segments
             cache = Segments()
         else:
             cache = None
-        frames = gauges(tn, messages)
+        frames = gauges(tn, messages) if basis == "bp" else None
         scales = [float(tn.exponent)]
         cores, stats, sign = [], [], 1.
         for move in self.layout:
-            tensor = tn.tensor_map[move.tid]
-            a = np.asarray(tensor.data, dtype=float)
-            for ix in tensor.inds:
-                a = np.tensordot(a, frames[ix, move.tid], axes=(0, 0))
-            mat = a.transpose(move.axes).reshape((-1, move.targets.shape[1]))
+            mat = _kernel(tn, move, frames)
             cores, scalar, terms = _replace(cores, move, mat, self.d)
             width = len(cores)
             projected, reused = width, 0
+            chi_dropped = chi_cuts = branch_dropped = 0
+            pool_dropped = refit_updates = 0
+            error2_before = error2_after = 0.
             if scalar is None:
+                if pivot:
+                    word = _reference_word(cores, self.d)
+                    cores = _swap_reference(cores, self.d, word)
                 if incremental:
                     scalar, paths, scored, active, dropped, unresolved, projected = cache.update(
-                        cores, move, self.d, self.k, self.beam, _environments)
+                        cores, move, self.d, self.candidate_k, self.beam, _environments)
                 else:
                     scalar, paths, scored, active, dropped, unresolved = _compress(
-                        cores, self.d, self.k, self.beam)
-                cores = _cores(paths, width, self.d, cache)
+                        cores, self.d, self.candidate_k, self.beam)
+                pool_dropped = max(0, len(paths) + 1 - self.k)
+                if self.ranking == "gram" or self.refit:
+                    from gram import project
+                    cores, paths, chi_dropped, chi_cuts, branch_dropped, fit = project(
+                        paths, width, self.d, self.k, self.chi, self.b, cache,
+                        self.ranking, self.refit)
+                    refit_updates = fit.updates
+                    error2_before, error2_after = fit.before, fit.after
+                elif self.b is not None:
+                    from branching import compile_paths
+                    cores, paths, chi_dropped, chi_cuts, branch_dropped = compile_paths(
+                        paths[:self.k-1], width, self.d, self.chi, self.b, cache)
+                else:
+                    if self.chi is not None:
+                        count = len(paths)
+                        paths, chi_cuts = _cap_states(paths, width, self.d, self.chi)
+                        chi_dropped = count - len(paths)
+                        if incremental:
+                            cache.paths = paths
+                    cores = _cores(paths, width, self.d, cache)
                 if incremental:
                     reused = cache.reused
+                if pivot:
+                    cores = _swap_reference(cores, self.d, word)
             else:
                 paths, scored, active, dropped, unresolved = [], 0, 0, 0, False
                 if incremental:
@@ -416,11 +601,16 @@ class SparsePathPlan:
             if not np.isfinite(scalar) or scalar == 0:
                 raise FloatingPointError("Nonfinite or zero intermediate normalization")
             scales.append(log10(abs(scalar)))
-            sign *= np.sign(scalar)
+            sign *= scalar / abs(scalar)
             if return_report:
+                degrees = [np.diff(c.indptr) for c in cores]
                 stats.append(PathStats(width, len(paths) + 1, sum(c.nnz for c in cores),
                                        max((c.shape[0] for c in cores), default=1),
-                                       terms, scored, active, dropped, unresolved, projected, reused))
+                                       terms, scored, active, dropped, unresolved, projected, reused,
+                                       chi_dropped, chi_cuts, branch_dropped,
+                                       max((int(x.max()) for x in degrees), default=0),
+                                       sum(np.count_nonzero(x[1:] > 1) for x in degrees),
+                                       pool_dropped, refit_updates, error2_before, error2_after))
         assert not cores
         exponent = fsum(scales)
         value = (sign, exponent) if strip_exponent else sign * 10.**exponent

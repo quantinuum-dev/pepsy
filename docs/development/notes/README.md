@@ -7,6 +7,21 @@ and [tutorials](../../tutorials/index.md).
 
 ## Contents
 
+- [Complex grids and double-layer PEPS](2026-12-22-frontier-complex.md)
+  compares complex amplitudes and norms with and without a coherent mean.
+
+- [Positive grids and double-layer PEPS](2026-12-22-frontier-positive.md)
+  compares BP, loops, K-state Frontier and two MPS approaches.
+
+- [Gram pruning and weight redistribution](2026-12-22-frontier-gram.md)
+  compares local sparse MPS error with exact partition functions.
+
+- [Branching sparse MPS](2026-12-22-frontier-branching.md) tests an
+  outgoing-transition budget alongside K and χ on positive grids.
+
+- [K and χ budgets in sparse Frontier](2026-12-22-frontier-budgets.md)
+  compares virtual-state pruning, complete BP assignments, MPS and loops.
+
 - [Sparse patch frontiers](2026-12-22-patch-frontier.md) —
   Cotengra order search, weighted sampling, Quimb adapter and comparisons
   with exact contraction, boundary MPS and BP.

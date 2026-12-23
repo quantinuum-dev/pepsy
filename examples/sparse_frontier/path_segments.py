@@ -1,5 +1,6 @@
 """Incremental connected-coefficient projection for sparse BP paths."""
 import numpy as np
+from bp_basis import weighted_sum
 
 
 def _zero(core, d, vector, backward):
@@ -10,8 +11,8 @@ def _zero(core, d, vector, backward):
     mask = core.indices < nr
     rows, cols = rows[mask], core.indices[mask]
     if backward:
-        return np.bincount(rows, weights=core.data[mask] * vector[cols], minlength=nl)
-    return np.bincount(cols, weights=core.data[mask] * vector[rows], minlength=nr)
+        return weighted_sum(rows, core.data[mask] * vector[cols], nl)
+    return weighted_sum(cols, core.data[mask] * vector[rows], nr)
 
 
 def _span(cores, move, d):
@@ -45,10 +46,12 @@ class Segments:
     def __init__(self):
         self.paths = []
         self.tails = [{0: 0}]
+        self.pivots = {}
+        self.has_prefix = []
         self.matrices = {}
         self.reused = 0
 
-    def _outside(self, move, a, width, nright, d, dtype):
+    def _outside(self, move, a, width, nright, d, dtype, amplitude_dtype):
         # Unchanged, completed intervals compete for K alongside new paths.
         # A left crossing instead supplies a weighted starting state at a.
         old_factor, factor = d**(move.before-a), d**(width-a)
@@ -63,8 +66,13 @@ class Segments:
                 values.append(value)
             elif head:
                 row = starts.setdefault(head * factor, len(starts))
-                entries.append((row, self.tails[a][tail], value))
-        vectors = np.zeros((len(starts), len(self.tails[a])))
+                if self.pivots.get(int(word), -1) >= a:
+                    # Shared prefixes have a single incoming route. The
+                    # coefficient has yet to be emitted by the weighted edge.
+                    entries.append((row, self.tails[a][-head], 1.))
+                else:
+                    entries.append((row, self.tails[a][tail], value))
+        vectors = np.zeros((len(starts), len(self.tails[a])), dtype=amplitude_dtype)
         for row, col, value in entries:
             vectors[row, col] = value
         return (np.asarray(codes, dtype=dtype), np.asarray(values),
@@ -73,11 +81,16 @@ class Segments:
     def update(self, cores, move, d, k, beam, environments):
         width = len(cores)
         a, b = _span(cores, move, d)
+        # A prefix can emit more than one suffix. Include its branching
+        # region in the projection before using the deterministic tail join.
+        while b < width and self.has_prefix and self.has_prefix[move.before - (width-b)]:
+            b += 1
         nright = width - b
         local = cores[a:b]
         zero, left, right, bound = environments(local, d)
         dtype = object if d**width > np.iinfo(np.int64).max else np.int64
-        words, best, keys, vectors = self._outside(move, a, width, nright, d, dtype)
+        words, best, keys, vectors = self._outside(
+            move, a, width, nright, d, dtype, np.result_type(zero, float))
         # Rank before dividing by the vacuum just as in the full sweep.
         # Rounding two distinct raw weights to one normalized value can
         # otherwise change which member of a symmetry pair survives.

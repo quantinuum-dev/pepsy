@@ -32,11 +32,93 @@ can be much smaller than the number of represented assignments.
 After the [BP basis change](bp_basis.py) coefficients can be signed.
 The truncated result has no lower-bound guarantee.
 
+## Independent budgets
+
+After top-K selection, set `chi` to cap the states on **each retained bond**.
+The default `chi=None` preserves the original algorithm. A shared suffix is
+one state. With `b=None`, an SVD-free pass ranks these states using absolute transition
+weights and keeps idle plus at most $\chi-1$ suffixes. A discarded suffix
+removes every pattern using it. This can leave fewer than K patterns.
+
+For example, pass `k=256, chi=32, beam=4096` to `SparsePathPlan`.
+`chi_cuts` counts bonds pruned at a step and `chi_dropped` counts the
+patterns removed by this second pass. Neither budget caps temporary arrays.
+See the [budget study](../../docs/development/notes/2026-12-22-frontier-budgets.md)
+for the capacity bound, all 48 settings and baseline comparisons.
+
+### Branching states
+
+Set `b` to a positive integer to enable [prefix and suffix sharing](branching.py).
+It caps the outgoing transitions per row across all symbols and destinations.
+The idle self-loop counts as one transition. With `b=1` only the vacuum survives.
+
+```text
+                 weighted edge
+                      ↓
+   10 ───────┬── 0, +0.25 ────── 01      10001
+             └── 1, −0.30 ──┐            10111
+   11 ────────── 1, +0.40 ──┴─── 11      11111
+  prefix                        suffix
+```
+
+Each pattern has exactly one weighted edge. The other transitions carry
+unit weight. Here the first two paths share the prefix `10`. The last two
+share the suffix `11`. No path produces `11011` from these patterns alone.
+
+By default the compiler visits patterns in descending absolute weight and
+prefers a weighted edge near the middle. It tries other positions before
+discarding a pattern. This replaces the absolute-mass state pruning pass.
+`chi_dropped` counts patterns that cannot fit the bond caps alone.
+`branch_dropped` counts additional rejections when enforcing the row cap.
+`max_outgoing` includes idle. `branching_rows` counts nonidle rows with
+multiple outgoing transitions. Incremental updates extend through pending
+branches before joining the remaining deterministic suffixes.
+
+See the [branching comparison](../../docs/development/notes/2026-12-22-frontier-branching.md)
+for matched results, including cases where larger b increased error.
+
+### Gram ranking and weight redistribution
+
+Enable the two experiments independently with a positive `b`.
+
+```python
+plan = SparsePathPlan(tn, k=256, candidate_k=512, chi=16, b=16, beam=4096,
+                      ranking="gram", refit=True, order=order, max_window=7)
+z, trace = plan.contract(tn, incremental=True, return_report=True)
+```
+
+1. Collect up to `candidate_k` patterns by magnitude, counting the vacuum.
+   The default is `k`. A larger pool lets the ranking change the top K.
+2. `ranking="gram"` scores the cost of deleting one weighted transition
+   from the candidate MPS $U$. Keep the vacuum and the top $K-1$ patterns,
+   then enforce $\chi$ and $b$ in that order of priority.
+3. `refit=True` adjusts one surviving weight at a time in the packed MPS $X$.
+   The vacuum, unit edges and graph stay fixed.
+
+$$
+{\color{purple}w_q}\gets{\color{purple}w_q}
++\frac{\langle{\color{green}F_q},{\color{blue}U}-X\rangle}
+{\langle{\color{green}F_q},{\color{green}F_q}\rangle},
+\qquad {\color{green}F_q}=\partial X/\partial w_q.
+$$
+
+The [Gram contractions](gram.py) use dense virtual environments and sparse
+cores. They require no SVD or full physical boundary. `pool_dropped` counts
+rejections between the pool and K. With refitting enabled, `error2_before`
+and `error2_after` measure $\|U-X\|_F^2$ in the normalized BP basis.
+`refit_updates` counts changed weights.
+
+**Keep the default magnitude ranking and refitting off for now.** In the
+[paired study](../../docs/development/notes/2026-12-22-frontier-gram.md),
+the combined method reduced local error and increased final $Z$ RMSE
+in all six settings.
+
 ## Quick start
 
 Use an installed Pepsy checkout. Run this snippet from `examples/sparse_frontier`.
-Inputs must be closed 2D or 3D grids with one strictly positive real NumPy
-tensor per site, pairwise edges and a common bond dimension.
+Inputs must be closed 2D or 3D grids with one positive real or complex
+NumPy tensor per site, pairwise edges and a common bond dimension.
+Gram ranking and refitting currently support real tensors only.
 
 ```python
 import numpy as np
@@ -46,14 +128,14 @@ from sparse_paths import SparsePathPlan
 tn = qtn.TN3D_from_fill_fn(np.random.default_rng(900).random, 4, 4, 4, 2)
 order = tuple(next(iter(tn.tag_map[tn.site_tag(*p)]))
               for p in sorted(tn.gen_site_coos()))
-plan = SparsePathPlan(tn, k=256, order=order, max_window=7)
+plan = SparsePathPlan(tn, k=256, chi=16, b=16, beam=4096, order=order, max_window=7)
 z, report = plan.contract(tn, incremental=True, return_report=True)
 print(z, sum(s.projected for s in report), sum(s.unresolved for s in report))
 ```
 
 Omit `incremental=True` for full projection. Omitting `order` requests
 Pepsy's Cotengra search. The chosen order must fit `max_window` (default 4).
-`beam` bounds the number of unfinished prefixes, defaulting to K.
+`beam` bounds the number of unfinished prefixes, defaulting to `candidate_k`.
 Increase it if any step reports `unresolved=True`.
 
 From the repository root, run the tests and optional benchmarks separately.
@@ -65,7 +147,60 @@ python -m pytest -q -o addopts='' examples/sparse_frontier
 python examples/sparse_frontier/incremental_check.py
 python examples/sparse_frontier/matched_3d.py
 python examples/sparse_frontier/cube_5.py
+python examples/sparse_frontier/k_chi.py
+python examples/sparse_frontier/k_chi_report.py
+python examples/sparse_frontier/branching_bench.py
+python examples/sparse_frontier/k_chi_report.py --branching
+python examples/sparse_frontier/gram_bench.py
+python examples/sparse_frontier/gram_diagnostic.py
 ```
+
+The budget, branching and Gram studies each write raw and summary CSVs.
+The dense 6×6 diagnostic writes `gram_cuts.csv` separately.
+The report commands generate `k_chi.html` and `branching.html` in the
+local results directory. Open either file in a browser to switch metrics.
+
+## Positive grids and PEPS norms
+
+Compare BP, edge-loop corrections, complete K-state assignments, sparse
+MPS and dense MPS against exact contraction on 6×6 flat grids and 4×4
+PEPS norms. Both inputs have bond dimension 3 before doubling. Source
+entries are uniform or lognormal. See the [results and timing protocol](../../docs/development/notes/2026-12-22-frontier-positive.md).
+
+Run the [driver](positive_bench.py) in a fresh process from the repository root.
+
+```bash
+OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+    python examples/sparse_frontier/positive_bench.py
+```
+
+Open `examples/sparse_frontier/results/positive.html` to switch the grid,
+distribution and error metric. The raw samples, summaries and preparation
+times are in `positive.csv`, `positive_summary.csv` and `positive_setup.csv`.
+
+## Complex grids and PEPS norms
+
+The [complex comparison](../../docs/development/notes/2026-12-22-frontier-complex.md)
+uses centered complex Gaussian entries and a control with uniform real
+and imaginary parts in $(0,1)$ before rescaling. For the PEPS norm, the
+bra is conjugated before fusion.
+
+```bash
+OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+    python examples/sparse_frontier/complex_bench.py
+```
+
+Open `examples/sparse_frontier/results/complex.html`. The CSVs retain
+both quadratures, BP convergence attempts, preparation times and summaries.
+The [driver](complex_bench.py) explicitly sums loop configurations through
+eight edges. It reports BP and loops only for converged solves.
+
+For the centered flat ensemble, bypass BP with
+`plan.contract(tn, basis="original", pivot=True)`. The [sparse sweep](sparse_paths.py)
+selects a reference assignment from the current boundary and temporarily
+swaps its digits with zero before full projection. This helps numerical
+stability at full capacity. Strong cancellation can still make truncated
+answers inaccurate. Pivoting requires `incremental=False`.
 
 ## Measured results
 

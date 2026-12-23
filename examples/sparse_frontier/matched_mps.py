@@ -22,7 +22,7 @@ def _position(cores, center, a, b):
         cores[center] = cores[center] @ r.T
 
 
-def boundary_mps(tn, plan, chi):
+def boundary_mps(tn, plan, chi, *, trace=None):
     """Contract a connected sweep in the original basis, at fixed bond cap."""
     d = plan.d
     cores = []
@@ -49,7 +49,7 @@ def boundary_mps(tn, plan, chi):
         block = (transfer @ matrix).reshape(-1, nl, nr).transpose(1, 0, 2)
         if not move.new:
             if a == 0 and b == len(cores):
-                return float(block[0, 0, 0]) * 10.**tn.exponent
+                return block[0, 0, 0].item() * 10.**tn.exponent
             bond = block[:, 0, :]
             del cores[a:b]
             if a < len(cores):
@@ -69,4 +69,7 @@ def boundary_mps(tn, plan, chi):
         update.append(block.reshape(nl, d, nr))
         cores[a:b] = update
         center = a + move.new - 1
+        if trace is not None:
+            trace.append((max(x.shape[2] for x in cores),
+                          sum(np.count_nonzero(x) for x in cores)))
     raise ValueError("Expected a single connected scalar network")
