@@ -1,5 +1,16 @@
 # VMC module map
 
+## Analytical spin backend
+
+The `VMC` factory in `api.py` lazily selects `backend="analytic"` for
+symbolic X, Z and ZZ terms. [`analytic.py`](../../../src/pepsy/vmc/analytic.py) maps dense open PEPS to
+row-major tensors, assigns chains, measures Ising energy and advances the
+[midpoint driver](../../api/vmc.md#analytical-ising-peps-time-evolution).
+`_analytic_boundary.py` owns stage-local projected boundaries, row proposals
+and environments. `_analytic_fit.py` builds the weighted sample metric,
+distributes CPU columns or fits on one CUDA device and compares ridge shifts.
+The distributed paths receive a communicator from the caller.
+
 ## NetKet bridge
 
 `netket.py` owns packing, configuration adapters, amplitude factories, and

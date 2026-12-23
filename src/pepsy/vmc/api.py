@@ -828,8 +828,8 @@ class VMC:
         if not isinstance(variational_state, MCState):
             raise TypeError("variational_state must be an MCState.")
         backend = str(backend).lower()
-        if backend not in {"torch", "netket"}:
-            raise ValueError("backend must be 'torch' or 'netket'.")
+        if backend not in {"torch", "netket", "analytic"}:
+            raise ValueError("backend must be 'torch', 'netket' or 'analytic'.")
 
         self.hamiltonian = hamiltonian
         self.variational_state = variational_state
@@ -838,7 +838,17 @@ class VMC:
             hamiltonian,
             observables=observables,
         )
-        if backend == "torch":
+        if backend == "analytic":
+            from .analytic import _AnalyticSetup
+
+            self._setup = _AnalyticSetup(
+                self.problem,
+                fermion=fermion,
+                contraction=contraction,
+                sampling=variational_state.sampling,
+                **build_kwargs,
+            )
+        elif backend == "torch":
             from .torch import build_torch_vmc
 
             self._setup = build_torch_vmc(
@@ -866,7 +876,7 @@ class VMC:
 
     @property
     def native(self):
-        """The underlying native Torch or NetKet setup."""
+        """The underlying native setup."""
         return self._setup.native
 
     @property

@@ -15,6 +15,8 @@ builders. Use `pepsy.vmc.torch` for the lower-level native Torch workflow:
 
 - `pepsy.vmc.api`: shared terms, sampling/optimization settings, portable
   state/measurement/result records, and the `VMC` façade.
+- `pepsy.vmc.analytic` provides [analytical Ising tVMC](#analytical-ising-peps-time-evolution)
+  with NumPy, optional MPI and a CUDA fit.
 - `pepsy.vmc.netket`: NetKet builders, packed ansätze, and JAX/NetKet-specific
   controls.
 - `pepsy.vmc.torch`: public Torch models, samplers, connection builders,
@@ -129,6 +131,142 @@ driver = setup.make_driver(learning_rate=0.02)
 Lower-level functions such as `pack_peps_ansatz(...)`,
 `make_peps_batched_amplitude_function(...)`, and `make_netket_vmc_driver(...)`
 remain public for custom flows and profiling.
+
+### Analytical Ising PEPS time evolution
+
+Use `AnalyticIsingVMC` for dense spin-½ PEPS on an open square grid with
+nearest-neighbor Ising couplings. The class is an independent opt-in backend.
+The existing NetKet and Torch builders keep their defaults.
+
+```python
+import quimb.tensor as qtn
+from pepsy.vmc import AnalyticIsingVMC, SamplingConfig
+
+peps = qtn.PEPS.rand(2, 3, bond_dim=2, dtype="complex128", seed=7)
+model = AnalyticIsingVMC(peps, J=-1, h=-1, chi=48, cutoff=1e-8)
+sampling = SamplingConfig(n_samples=512, n_chains=32, seed=17,
+                          n_discard_per_chain=4, sweep_size=2)
+driver = model.make_tdvp_driver(
+    dt=0.01, sampling=sampling, diag_shift=(1e-5, 1e-4, 1e-3),
+    validation_chains=4, heldout_chains=4,
+)
+start, midpoint = driver.step()
+evolved = model.to_peps()
+batch = model.sample(SamplingConfig(n_samples=1024, n_chains=32, seed=50,
+                                    n_discard_per_chain=16, sweep_size=2))
+measurement = model.measure_samples(batch)
+```
+
+The Hamiltonian is $H=J\sum_{\langle ij\rangle} Z_i Z_j-h\sum_i X_i$.
+The example uses the positive transverse field term $+\sum_i X_i$.
+Columns follow `model.sites` in row-major order. Spins $+1,-1$ select
+physical slices 0, 1. Couplings and energy use Pauli normalization.
+
+Pass a Quimb PEPS backed by NumPy or a mapping from zero-based
+`(row, column)` to dense NumPy tensors with axes
+`(row-, row+, column-, column+, physical)`. Omit holes from the mapping.
+Missing and exterior legs have dimension one. Adjacent virtual dimensions
+must match and may vary across bonds. The backend copies the state into
+a complex128 vector and keeps its layout fixed. `to_peps()` returns a copy
+in the supplied layout. Only the mapping route supports holes.
+
+For site-dependent fields or couplings, select the backend on `VMC`.
+Real symbolic `ProductTerm` entries may contain one Pauli X, one Z, or
+two Z factors on PEPS coordinates. Their coefficients enter directly.
+The same terms work for named observables, reusing all flip ratios.
+
+```python
+from pepsy.vmc import MCState, OperatorFactor, OperatorSum, ProductTerm, VMC
+
+field = ProductTerm(0.5, (OperatorFactor((0, 0), "x"),))
+bond = ProductTerm(-1.0, (OperatorFactor((0, 0), "z"), OperatorFactor((0, 1), "z")))
+state = MCState(peps, sampling=sampling)
+vmc = VMC(OperatorSum((field, bond)), state, backend="analytic", chi=48)
+vmc.make_tdvp_driver(dt=0.01).step()
+result = vmc.expect(OperatorSum((bond,)))
+```
+
+The portable adapter supports sampling, unweighted measurement and
+real-time evolution. Ground-state optimization, fermions, symmetry
+sectors and custom site permutations are unsupported.
+
+**Contraction.** For a given spin string, sweep projected rows from both
+edges. The fixed sampling amplitude joins the two halves after
+`height // 2` rows. Leave one site out to get its environment $B_i$.
+With $s_i$ the occupied index and $A_i$ the local tensor,
+
+$$
+{\color{blue} R_i}=\frac{B_i\cdot A_i(1-s_i)}{B_i\cdot A_i(s_i)},
+\qquad
+{\color{purple} O_{i,s}}=\frac{\delta_{s,s_i} B_i}{B_i\cdot A_i(s_i)}.
+$$
+
+`model.evaluate(spins)` returns all flip ratios $R$ and the complex
+log derivatives $O$ in packed parameter order for a two-dimensional
+batch. With `chi=None`, contractions are exact and intermediate dimensions
+can grow exponentially. With a cap, right QR and left SVD limit each
+projected boundary. A positive `cutoff` targets a relative discarded
+2-norm at each split. Small bonds up to `min(4, chi)` stay exact when
+possible. Under truncation both quantities are local approximations.
+The derivative holds the external environments fixed and omits the
+derivative of compression. Use small exact systems to check accuracy.
+
+**Sampling.** One sweep proposes a forward or reversed path through all
+sites. `metropolis_mix` in $[0,1)$ interpolates from heat bath to a
+Metropolis flip, default 0.5. Both obey conditional detailed balance.
+The full path uses the reverse proposal probability and the fixed-cut
+Born ratio to accept or reject all changes together. Only identical
+projected prefixes or suffixes at the same parameters can share a boundary.
+`cache_size` bounds the number of entries per rank. `chunk_size` bounds
+the batch for row scans. Each chain has its own random stream.
+
+Use `initial` with shape `(chains, sites)` for states with zeros or a
+concentrated distribution. The default start is uniform. A singular
+conditional or zero initial amplitude raises an error. Sampling returns
+`VMCSamples` in `(draw, chain, site)` order. The driver retains endpoints
+between stages and applies the configured burn-in and stride at each
+stage. Readouts on fresh chains provide the complex total energy, real
+energy standard error across chain means and chain-shaped local energies.
+
+**Regularization.** For centered, square-root weighted derivatives $C$
+and centered, square-root weighted local energies $e$, solve
+
+$$
+\min_v \|{\color{blue} C v + i e}\|_2^2 +
+{\color{purple}\lambda}\|v-v_0\|_2^2.
+$$
+
+`model.fit(spins, weights=..., diag_shift=..., validation=..., heldout=...)`
+returns the velocity and diagnostics without a step. Training multiplicities
+or explicit nonnegative weights determine the covariance. A single positive
+shift is fixed. For several shifts, reserve at least two validation draws.
+The candidate with the smallest centered validation residual wins. Holdout
+draws never select the shift. The driver reserves entire chains from the
+total, first training, then validation, then holdout.
+
+The default prior $v_0$ is zero. A fixed fit accepts `prior_velocity`.
+In the driver, `previous_velocity_weight` in $[0,1]$ scales the previous
+stage velocity in the same tensor coordinates. Start with zero. A helpful
+prior on a single batch can compound trajectory error over many steps.
+Both stages must pass `solver_max_relative_residual` before committing the
+midpoint update. Check `train_error`, `heldout_error`, `unseen_error`,
+`move_rate`, `max_rank` and `cap_limited` alongside `solve_residual`.
+Zero target norm uses an absolute error. Measure accepted tensors separately.
+
+**Execution.** Use NumPy on CPU by default. SciPy enables a Hermitian
+Gram update and Cholesky. Pass `comm=MPI.COMM_WORLD` from `pepsy[mpi]`
+on every rank and invoke sampling, measurement, fitting and evolution
+collectively with identical inputs. CPU ranks distribute chains, unique
+strings and Gram contributions across parameter blocks. Rank zero solves
+the sample system. With `device="cuda"` or `"cuda:N"` and CUDA-enabled
+`pepsy[torch]`, rank zero runs the Gram construction, solve and velocity
+on that GPU. CPU ranks still sample and build environments. The dense fit
+requires storage proportional to samples times parameters plus the square
+of the number of distinct training strings.
+
+The [98-spin example](../../examples/analytic_ising_wall.py) and
+[benchmark record](../development/notes/2026-12-23-analytic-ising.md)
+cover MPI, CUDA, time evolution and sample-count sensitivity.
 
 ### JAX boundary compression
 

@@ -1,0 +1,188 @@
+"""Reproduce a 98-spin Ising wall benchmark. See the analytical tVMC guide."""
+
+import argparse
+import json
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from pepsy.vmc import AnalyticIsingVMC, SamplingConfig
+
+
+def wall(bond):
+    """Start at 0.10 using one (D=2) or two (D=4) Strang steps."""
+    steps = {2: 1, 4: 2}[bond]
+    dt = 0.1 / steps
+    rx = np.cos(dt / 2) * np.eye(2) - 1j * np.sin(dt / 2) * np.eye(2)[::-1]
+    weights = np.array(
+        [np.sqrt(np.cos(dt)) * np.ones(2), np.sqrt(1j * np.sin(dt)) * np.array([1, -1])]
+    )
+    sites = set(np.ndindex(10, 10)) - {(0, 9), (9, 0)}
+    tensors = {}
+    for i, j in sorted(sites):
+        spinor = (
+            [-0.12600429248272813, 0.9920296962671667]
+            if j < 5
+            else [0.9920296962671667, -0.1260042924827281]
+        )
+        neighbors = ((i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1))
+        dims = tuple(bond if s in sites else 1 for s in neighbors)
+        indices = np.indices(dims).reshape(4, -1)
+        v = np.broadcast_to(rx @ np.asarray(spinor, complex), (indices.shape[1], 2)).copy()
+        for bit in range(steps):
+            for k, site in enumerate(neighbors):
+                if site in sites:
+                    v *= weights[(indices[k] >> bit) & 1]
+            v = v @ rx.T
+            if bit + 1 < steps:
+                v = v @ rx.T
+        tensors[i, j] = v.reshape(*dims, 2)
+    return tensors
+
+
+def readout(model, signs, seed, n, mix):
+    config = SamplingConfig(n_chains=n, n_samples=8 * n, burn_in=12, thin=2, seed=seed)
+    samples = model.sample(config, initial=np.tile(signs, (n, 1)), metropolis_mix=mix)
+    energy = model.measure_samples(samples)
+    x = samples.configs
+    a, b = model.edges.T
+    values = dict(
+        energy=energy.local_values.real / model.n_sites,
+        imaginary=energy.local_values.imag / model.n_sites,
+        imbalance=(x * signs).mean(-1),
+        length=(x[..., a] != x[..., b]).sum(-1),
+    )
+    result = {}
+    for name, series in values.items():
+        means = series.mean(0)
+        result[name] = float(means.mean())
+        result[name + "_se"] = float(means.std(ddof=1) / np.sqrt(n))
+        variance = means.var(ddof=1)
+        if variance > 0:
+            result[name + "_ess"] = min(series.size, float(n * series.var(ddof=1) / variance))
+    return result, x, energy.local_values
+
+
+def run(args, comm, bond, seed):
+    root = comm is None or comm.rank == 0
+    folder = args.out / f"D{bond}_s{seed}"
+    if root:
+        folder.mkdir(parents=True, exist_ok=False)
+    t = perf_counter()
+    model = AnalyticIsingVMC(
+        wall(bond), J=-1, h=-1, chi=args.chi, cutoff=1.0e-8, comm=comm, device=args.device
+    )
+    signs = np.array([1 if j >= 5 else -1 for i, j in model.sites])
+    n = args.train + 2 * args.reserve
+    config = SamplingConfig(
+        n_chains=n, n_samples=n * args.draws, seed=seed, burn_in=args.burn, thin=args.thin
+    )
+    rng = np.random.default_rng([seed, 1001])
+    initial = signs * np.where(rng.random((n, len(signs))) < (1 - np.sqrt(15) / 4) / 2, -1, 1)
+    driver = model.make_tdvp_driver(
+        sampling=config,
+        dt=args.dt,
+        t0=0.1,
+        initial=initial,
+        validation_chains=args.reserve,
+        heldout_chains=args.reserve,
+        diag_shift=args.shifts,
+        metropolis_mix=args.mix,
+        previous_velocity_weight=args.previous_velocity_weight,
+    )
+    meta = dict(
+        vars(args),
+        out=str(args.out),
+        ranks=1 if comm is None else comm.size,
+        n_params=model.n_params,
+        setup_seconds=perf_counter() - t,
+    )
+    if root:
+        if args.device.startswith("cuda"):
+            import torch
+
+            start = perf_counter()
+            meta["gpu"] = torch.cuda.get_device_name(args.device)
+            torch.ones(1, device=args.device)
+            torch.cuda.synchronize(args.device)
+            torch.cuda.reset_peak_memory_stats(args.device)
+            meta["cuda_init_seconds"] = perf_counter() - start
+        (folder / "settings.json").write_text(json.dumps(meta, indent=2))
+    if comm is not None:
+        comm.Barrier()
+    for step in range(1, args.steps + 1):
+        start_time = driver.time
+        stages = driver.step()
+        if root:
+            for i, stage in enumerate(stages):
+                stage["time"] = start_time + i * args.dt / 2
+                stage["imbalance"] = float(stage.pop("mean_spins") @ signs / len(signs))
+                stage["length"] = (len(model.edges) - stage.pop("mean_zz")) / 2
+                stage["energy"], stage["imaginary"] = np.array(
+                    [stage["energy"].real, stage["energy"].imag]
+                ) / len(signs)
+            record = dict(step=step, time=driver.time, stages=stages)
+            if args.device.startswith("cuda"):
+                record["peak_cuda_bytes"] = torch.cuda.max_memory_allocated(args.device)
+            with (folder / "steps.jsonl").open("a") as f:
+                print(json.dumps(record, allow_nan=False), file=f)
+            print(
+                f"D={bond} seed={seed} t={driver.time:.3f} start E/N={stages[0]['energy']:.6f} "
+                f"start held={stages[0]['heldout_error']} elapsed={perf_counter() - t:.1f}s",
+                flush=True,
+            )
+            if step == args.steps or step % 10 == 0:
+                np.savez(
+                    folder / f"step{step:04d}.npz",
+                    parameters=model.parameters,
+                    endpoints=driver.initial,
+                    previous_velocity=driver.previous_velocity,
+                    time=driver.time,
+                )
+    result, spins, values = readout(model, signs, seed + 1000000, args.readout, args.mix)
+    if root:
+        np.savez(folder / "readout.npz", configs=spins, energies=values)
+        (folder / "readout.json").write_text(json.dumps(result, indent=2, allow_nan=False))
+        print(result, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--mpi", action="store_true")
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--bonds", nargs="+", type=int, choices=(2, 4), default=[2, 4])
+    parser.add_argument("--seeds", nargs="+", type=int, default=[20261227, 20261228, 20261229])
+    parser.add_argument("--steps", type=int, default=59)
+    parser.add_argument("--dt", type=float, default=0.1)
+    parser.add_argument("--train", type=int, default=128)
+    parser.add_argument("--reserve", type=int, default=32)
+    parser.add_argument("--draws", type=int, default=1)
+    parser.add_argument("--thin", type=int, default=1)
+    parser.add_argument("--burn", type=int, default=0)
+    parser.add_argument("--mix", type=float, default=0.5)
+    parser.add_argument("--previous-velocity-weight", type=float, default=0.0)
+    parser.add_argument("--shifts", nargs="+", type=float, default=[1.0e-4, 1.0e-3, 1.0e-2])
+    parser.add_argument("--chi", type=int, default=48)
+    parser.add_argument("--readout", type=int, default=128)
+    args = parser.parse_args()
+    if args.steps < 1 or args.train < 1 or args.readout < 2:
+        parser.error("Use positive step and training counts, and at least two readout chains")
+    comm = None
+    if args.mpi:
+        from mpi4py import MPI
+
+        comm = MPI.COMM_WORLD
+    targets = [args.out / f"D{d}_s{s}" for d in args.bonds for s in args.seeds]
+    if len(set(targets)) != len(targets) or any(path.exists() for path in targets):
+        raise ValueError("Each trajectory needs a distinct new folder")
+    if comm is not None:
+        comm.Barrier()
+    for seed in args.seeds:
+        for bond in args.bonds:
+            run(args, comm, bond, seed)
+
+
+if __name__ == "__main__":
+    main()
