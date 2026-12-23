@@ -7,6 +7,10 @@ and [tutorials](../../tutorials/index.md).
 
 ## Contents
 
+- [Sparse patch frontiers](2026-12-22-patch-frontier.md) —
+  Cotengra order search, weighted sampling, Quimb adapter and comparisons
+  with exact contraction, boundary MPS and BP.
+
 - [Canonical metadata ownership](2026-11-19-dmt-canonical-info.md) —
   Independent Pauli state/driver info, a common synchronization convention,
   validated native gauge reuse and mutation/failure checks.

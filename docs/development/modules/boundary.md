@@ -14,6 +14,11 @@ changes here should be made carefully because downstream packages such as
 - `patches.py`: `PatchContract`, reusable region geometry, ordered sweeps,
   batched contractions, and contraction cost reports. `contract_bp`
   delegates the BP solve and loop-cluster estimate to `pepsy.bp`.
+- `frontier.py` drives nonnegative scalar sweeps. `_frontier_kernels.py`
+  applies implicit copy tensors, batched patch contractions and row selection.
+  `frontier_order.py` scores Cotengra trees. `frontier_optimizer.py` provides
+  [Quimb execution](../../api/boundary/sweeps.md#sparse-frontier-sweeps-experimental)
+  through `FrontierOptimizer`.
 
 `contract_flat(..., method="mps", mps_factorization="projector")` routes all
 direct-boundary canonicalization, reductions, and compression through the

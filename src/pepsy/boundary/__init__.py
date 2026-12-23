@@ -26,6 +26,8 @@ _SYMBOL_MODULES = {
     "PatchGeometryCache": "._patch_geometry",
     "PatchContractionReport": ".patches",
     "PatchRegionCost": ".patches",
+    "FrontierStats": ".frontier",
+    "FrontierOptimizer": ".frontier_optimizer",
 }
 
 __all__ = [*_SYMBOL_MODULES, "metrics", "states", "sweeps"]

@@ -196,6 +196,138 @@ values = contract_many(*arrays_by_tensor)
 Each entry of `arrays_by_tensor` has a leading batch axis and the shape of
 one tensor on its remaining axes.
 
+### Sparse frontier sweeps (experimental)
+
+For a **closed, nonnegative real NumPy network**, use `FrontierOptimizer`
+to search for a sweep and keep at most `max_states` assignments per cut.
+
+```python
+import quimb.tensor as qtn
+from pepsy.boundary import FrontierOptimizer
+
+tn = qtn.TN2D_classical_ising_partition_function(6, 6, beta=0.44)
+options = {"max_states": 128, "selection": "reweighted", "seed": 42, "lookahead": 0.8}
+opt = FrontierOptimizer(**options, max_repeats=32)
+z = tn.contract(all, optimize=opt)
+```
+
+For hyperindices pass `output_inds=()` explicitly. Reuse `opt` for matching
+topologies. Its cache holds up to 16 orders and trees, independent of tensor
+values. For large scales request `strip_exponent=True` to return a mantissa
+and a base-10 exponent. Quimb applies the parent network's exponent.
+
+**Keep the tree to replay pruning.** A bare path records only dense pairwise
+contractions. Cotengra's tree FLOP and size estimates describe that dense path.
+The installed Cotengra version contracts one or two operands exactly before
+dispatching custom optimizers. Use `PatchContract` to enforce pruning and
+input checks on those networks.
+
+For diagnostics or custom patches, reuse the tree's operand order or supply
+ordered sets of tensor IDs. Overlapping patches absorb each tensor only once.
+
+```python
+from pepsy.boundary import PatchContract
+from pepsy.tensors import build_optimizer
+
+tree = tn.contraction_tree(optimize=opt, output_inds=())
+ids = tuple(tn.tensor_map)
+patches = [(ids[i],) for i in tree.frontier_order]
+runner = PatchContract(patches, boundary="frontier", frontier_options=options,
+                       optimize=build_optimizer(parallel=False))
+z_replay, report = runner.contract(tn, return_report=True)
+print(z_replay, max(s.width for s in report.frontier_steps))
+
+# Search for a linear order once, then reuse it across matching networks.
+ordered = PatchContract.from_frontier_order(
+    tn, frontier_options={"max_states": 128}, max_repeats=32
+)
+z_ordered = ordered.contract(tn)
+```
+
+**Ordering.** An explicit schedule fixes the sweep. Its `optimize` argument
+controls local contractions inside patches. `from_frontier_order` builds
+singleton patches from Cotengra trees. It scores forward and reverse leaf
+orders and connected walks by cut dimension, total branch count and peak
+branch count. An explicit `optimize` there supplies the tree.
+Otherwise `max_repeats` controls the
+search. Reuse `runner.patches` to replay an order with a different budget
+or seed. `from_sliding_windows` also accepts `boundary="frontier"`.
+
+**Sparse boundary.** Each label $a$ stores one value $s_{ia}$ per live
+index $r_i$. The state index is shared by the entire cut.
+
+$$
+{\color{purple}\widetilde T}(r_1,\ldots,r_m)
+=\sum_{a=1}^k {\color{green}w_a}
+\prod_{i=1}^m {\color{blue}\delta_{r_i,s_{ia}}},\qquad k\le K.
+$$
+
+The delta factors are integer gathers. A multi-tensor patch contracts its
+distinct incoming assignments together on one shared index. Let $g(a)$
+denote the surviving old values and $y$ the new legs. The sweep merges
+matching outputs before selection.
+
+$$
+{\color{purple}C_{g,y}}
+=\sum_a {\color{blue}\delta_{g,g(a)}}\,{\color{green}w_a}\,A_{a,y}.
+$$
+
+The kernel performs this sum in log space. A singleton without traces
+needs only indexing and a transpose. Adaptive selection uses ranking or
+sampling, followed by a gather of the selected rows. No SVD is needed.
+`report.batch_sizes` counts distinct inputs per patch and
+`report.frontier_steps` records branches, merged candidates and retained rows.
+
+**Selection.** Supply a positive integer `max_states`. Each patch fixes only
+the incoming indices it touches, sums internal indices and merges identical
+outgoing labels. By default selection ranks accumulated weights. Set
+`lookahead` to an exponent $\alpha$ between zero (default) and one to
+score local continuations when pruning.
+
+$$
+{\color{purple}Q_x}={\color{green}w_x}\,{\color{blue}\widehat R_x}^{\,\alpha}.
+$$
+
+With a label fixed, lookahead evaluates neighboring unprocessed tensors
+with at most one free index. Factors sharing a free index multiply before
+summing that index. Their local sums and any fully fixed factors multiply
+to give $\widehat R_x$. A zero proves the label cannot finish. The score
+guides selection only. The sweep carries the original or reweighted mass.
+
+- `"topk"` (default) retains the highest scores with lexicographic tie
+  breaking. Dropping nonnegative contributions gives a lower bound in exact
+  arithmetic. If all labels fit at every cut, the contraction is exact.
+- `"reweighted"` keeps large weights with certainty and samples the remaining
+  labels without replacement. When pruning, choose the threshold so that
+  the inclusion probabilities sum to the budget.
+
+$$
+{\color{blue}\pi_x}=\min(1,Q_x/\tau),\qquad
+\sum_x{\color{blue}\pi_x}=K,\qquad
+{\color{purple}\widetilde w_x}=
+\mathbf 1[x\ {\rm selected}]\,w_x/{\color{blue}\pi_x}.
+$$
+
+The expected unnormalized scalar equals the exact contraction in exact
+arithmetic. Average independent scalar estimates, including zeros. A fixed
+integer `seed` restarts the same random stream on every call. Omit it or use
+distinct seeds for independent runs. Seeding applies to selection only.
+Keep the same order when comparing seeds. The sweep factors out reversible
+powers of two before scoring to reduce sensitivity to tensor rescaling.
+
+**Cost.** For $k$ incoming labels and $b$ new dimension-$D$ legs,
+the patch can generate $kD^b$ branches before merging. The cap applies after
+merging. Local contraction workspace and candidate storage can exceed it.
+Use `frontier_options["max_states"]` here. The dense-sweep limits
+`max_frontier_entries` and `max_peak_entries` are unsupported for Frontier.
+The runner stores boundary weights in log space, evaluates local NumPy
+patches in float64 and applies `tn.exponent` once. It returns the scalar
+in the input floating result dtype, or float64 for integer inputs. Use
+smaller patches if local contractions exceed float64 range. Open outputs,
+signed or complex tensors, accelerator backends and multi-network batch calls are
+unsupported on this route.
+See the [Ising checks and timing comparisons](../../development/notes/2026-12-22-patch-frontier.md#vectorized-engine-and-quimb-adapter).
+
 ### Sliding windows
 
 ```python
@@ -336,6 +468,16 @@ logarithm of the largest dispatch's peak live tensor entries. Concurrent worker
 allocations, BP setup, and boundary bookkeeping have separate costs.
 `region_costs` gives the individual region estimates. `cache_info()` includes
 `mapped_kernels`, the number of cached native contraction functions.
+
+For `boundary="frontier"`, `report.frontier_steps` lists one `FrontierStats`
+per nonempty absorption. Each records the zero-based `step`, cut `width`,
+`branches` before merging, nonzero `candidates`, `retained` labels and
+`sampled` labels chosen randomly. `retained_weight_fraction` measures the
+fraction of candidate mass on selected labels before reweighting. This local
+fraction does not bound final relative error. `contractions` counts distinct
+local input assignments evaluated, including direct singleton slices.
+Tree costs cover local contractions only. Count sparse labels, sorting and
+lookahead separately.
 
 ## Boundary MPS sweeps
 

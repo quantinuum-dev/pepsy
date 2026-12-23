@@ -30,6 +30,7 @@ from ._complex_cmi import (
     rescale_projector_work,
 )
 from ._patch_geometry import _DEFAULT_PATCH_GEOMETRY_CACHE, _uses_graph_order
+from .frontier import FrontierStats, contract_frontier, frontier_options as _frontier_options
 
 
 _SCALAR_REGION_BOUNDARIES = {"bp", "uniform", "bp-one-step"}
@@ -178,6 +179,7 @@ class PatchRegionCost:
     contractions: int
     flops: int
     peak_entries: int
+    frontier: FrontierStats | None = None
 
     @property
     def flops_log10(self):
@@ -204,6 +206,11 @@ class PatchContractionReport:
     @property
     def regions_contracted(self):
         return len(self.region_costs)
+
+    @property
+    def frontier_steps(self):
+        """Sparse diagnostics in absorption order, skipping fully covered patches."""
+        return tuple(region.frontier for region in self.region_costs if region.frontier is not None)
 
     @property
     def contractions(self):
@@ -336,6 +343,10 @@ class PatchContract:
     and CMI probes per input. ``max_peak_entries`` caps the contraction
     tree's estimated live entries per dispatch, including mapped lanes.
 
+    Experimental ``boundary="frontier"`` keeps at most ``frontier_options["max_states"]``
+    weighted assignments at each patch boundary. It accepts closed nonnegative
+    NumPy networks. Selection is deterministic ``"topk"`` or seeded ``"reweighted"``.
+
     Each instance caches topology and paths, never tensor values. ``workers``
     controls independent exact marginal or BP region contractions on the
     scalar route. ``batch_size`` caps aligned sweep inputs per chunk and
@@ -344,11 +355,17 @@ class PatchContract:
     """
 
     def __init__(self, patches, *, boundary="exact", max_overlap_size=2, max_frontier_entries=None,
-                 max_peak_entries=None, optimize="greedy", workers=1, batch_size=32, bp_options=None):
+                 max_peak_entries=None, optimize="greedy", workers=1, batch_size=32, bp_options=None,
+                 frontier_options=None):
         if boundary == "conditional":
             boundary = "cmi"
-        if boundary not in {"exact", "cmi"} | _SCALAR_REGION_BOUNDARIES:
-            raise ValueError("boundary must be 'exact', 'cmi', 'bp', 'uniform', or 'bp-one-step'")
+        if boundary not in {"exact", "cmi", "frontier"} | _SCALAR_REGION_BOUNDARIES:
+            raise ValueError("boundary must be 'exact', 'cmi', 'bp', 'uniform', 'bp-one-step', or 'frontier'")
+        if boundary == "frontier" and max_frontier_entries is not None:
+            raise ValueError("Use frontier_options['max_states'] instead of max_frontier_entries for Frontier")
+        if frontier_options is not None and boundary != "frontier":
+            raise ValueError("frontier_options requires boundary='frontier'")
+        self.frontier_options = _frontier_options(frontier_options) if boundary == "frontier" else None
         self._patches = tuple(frozenset(patch) for patch in patches)
         if not self.patches or any(not patch for patch in self.patches):
             raise ValueError("patches must contain nonempty tensor-id sets")
@@ -381,6 +398,20 @@ class PatchContract:
     def patches(self):
         """The ordered, immutable patch schedule."""
         return self._patches
+
+    @classmethod
+    def from_frontier_order(cls, tn, *, frontier_options, optimize=None, max_repeats=32):
+        """Use Cotengra to choose a linear, one-tensor-per-patch frontier sweep.
+
+        By default, score trial trees by cut size and candidate work. With an
+        explicit optimizer, linearize its tree and compare connected walks.
+        The returned runner reuses the selected order across contractions.
+        """
+        from .frontier_order import frontier_order
+
+        options = _frontier_options(frontier_options)
+        order = frontier_order(tn, options["max_states"], optimize, max_repeats)
+        return cls(((tid,) for tid in order), boundary="frontier", frontier_options=options)
 
     @classmethod
     def from_connected_regions(cls, tn, max_region_size, *, max_regions=None,
@@ -493,7 +524,8 @@ class PatchContract:
 
         def evaluate(job):
             inds, path = job
-            value = work.contract(output_inds=inds, optimize=path, backend=backend)
+            tags = all if self.boundary == "frontier" else ...
+            value = work.contract(tags, output_inds=inds, optimize=path, backend=backend)
             return inds, value.data if isinstance(value, qtn.Tensor) else value
 
         return dict(map(evaluate, jobs) if executor is None else executor.map(evaluate, jobs))
@@ -736,6 +768,20 @@ class PatchContract:
             raise ValueError("Explicit BP messages require boundary='bp' in contract(). "
                              "Use contract_bp() to run BP with any patch plan.")
         self._check_connected_topology(tn)
+        if self.boundary == "frontier":
+            if output_inds:
+                raise ValueError("Frontier contraction requires scalar output_inds=()")
+            steps, _ = self._sweep_steps(tn, self._topology(tn), ())
+            value, stats = contract_frontier(tn, steps, self.frontier_options, self._marginals,
+                                             return_report=return_report)
+            if not return_report:
+                return value
+            costs = tuple(PatchRegionCost(self.patches[step], calls, flops, peak, detail)
+                          for step, calls, flops, peak, detail in stats)
+            # A single batched kernel evaluates all distinct conditioned
+            # inputs of a patch. Count those logical lanes separately.
+            sizes = tuple(cost.contractions for cost in costs)
+            return value, PatchContractionReport(len(self.patches), costs, batch_sizes=sizes)
         complex_dtype = complex_cmi_dtype(tn.tensors) if self.boundary == "cmi" else None
         schedule = self._sweep_schedule(tn, output_inds, boundary_groups, boundary_support,
                                         complex_cmi=complex_dtype is not None)

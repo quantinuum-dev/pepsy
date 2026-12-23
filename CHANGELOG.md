@@ -28,6 +28,12 @@ patch versions remain compatible.
   amplitude-based phase and probe estimates. The connected transverse probe
   can be prepared and fitted directly from a PEPS using a layered operator target.
 
+- `pepsy.boundary.FrontierOptimizer` adds experimental K-state sweeps to
+  `tn.contract(all, optimize=opt)` for closed nonnegative NumPy networks.
+  `PatchContract(boundary="frontier", ...)` shares the vectorized engine,
+  with explicit patches and diagnostics. Both support Cotengra order search,
+  deterministic top-K selection, reweighted sampling and local lookahead.
+
 - **Patch contractions:** `pepsy.boundary.PatchContract` reuses ordered or
   connected region plans for exact, CMI and BP-closed contractions. It
   supports aligned exact batches and concurrent independent region jobs.
