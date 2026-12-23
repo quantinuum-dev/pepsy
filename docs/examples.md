@@ -18,6 +18,9 @@ The [examples directory](https://github.com/quantinuum-dev/pepsy/tree/develop/ex
 contains the MPS magnetization example:
 
 - [MPS magnetization notebook](https://github.com/quantinuum-dev/pepsy/blob/develop/examples/MpsMagnetization/mps_simulator.ipynb).
+- [Sparse MPS Frontier](https://github.com/quantinuum-dev/pepsy/tree/develop/examples/sparse_frontier)
+  extends K-state sweeps with reusable interval patterns and compares
+  incremental compression, BP loops and boundary MPS in 2D and 3D.
 - [Scalar patch-window series](../examples/patch_window_series.py) compares
   compact and elongated sliding covers with exact contractions on networks
   with directional domains, frustrated bonds, or a hole.
