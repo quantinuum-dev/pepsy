@@ -503,7 +503,7 @@ def test_checkpoint_checks_symbolic_hamiltonian(tmp_path):
 def test_wall_example_resumes_into_new_folder_at_absolute_step(tmp_path, monkeypatch):
     example = run_path(str(Path(__file__).parents[1] / "examples" / "analytic_ising_wall.py"))
     # Exercise the CLI and output files without a wall-sized calculation.
-    monkeypatch.setitem(example["run"].__globals__, "wall", lambda bond: _model().to_peps())
+    monkeypatch.setitem(example["run"].__globals__, "wall", lambda bond, **kw: _model().to_peps())
 
     def run(name, *opts):
         argv = [

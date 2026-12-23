@@ -18,9 +18,9 @@ The [examples directory](https://github.com/quantinuum-dev/pepsy/tree/develop/ex
 contains the MPS magnetization example:
 
 - [MPS magnetization notebook](https://github.com/quantinuum-dev/pepsy/blob/develop/examples/MpsMagnetization/mps_simulator.ipynb).
-- [Analytical Ising wall](../examples/analytic_ising_wall.py) evolves 98 spins
-  using [sampled PEPS time evolution](api/vmc.md#analytical-ising-peps-time-evolution)
-  with optional MPI and CUDA.
+- [Analytical Ising wall](../examples/analytic_ising_wall.py) supports the
+  98-spin benchmark and the [full 10 × 10 dry-run preset](../examples/analytic_ising_10x10.args)
+  with [sampled PEPS time evolution](api/vmc.md#analytical-ising-peps-time-evolution).
 - [Sparse MPS Frontier](https://github.com/quantinuum-dev/pepsy/tree/develop/examples/sparse_frontier)
   extends K-state sweeps with reusable interval patterns and compares
   incremental compression, BP loops and boundary MPS in 2D and 3D.

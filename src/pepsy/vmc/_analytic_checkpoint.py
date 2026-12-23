@@ -13,6 +13,8 @@ def _settings(driver):
     # Fixed-sample snapshots keep their original metadata. A change in
     # stopping criteria can change which walker endpoints feed the next stage.
     extra = {}
+    if driver.regularization is not None:
+        extra["regularization"] = vars(driver.regularization)
     if driver.adaptive is not None:
         extra["adaptive"] = vars(driver.adaptive)
         if driver.imbalance_signs is not None:

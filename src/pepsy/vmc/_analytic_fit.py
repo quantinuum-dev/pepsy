@@ -1,8 +1,10 @@
-"""Weighted complex sample-space TDVP with a shared root Cholesky solve."""
+"""Weighted complex sample-space TDVP with a shared root solve."""
 
 from time import perf_counter
 
 import numpy as np
+
+from ._analytic_regularization import gauge_scale, select_shift, spectral_solver, validation_scores
 
 
 def parallel(comm, operation, *, root=False):
@@ -33,7 +35,21 @@ def _loss(prediction, energy, indices):
 
 
 def solve(
-    model, strings, occupied, energies, counts, validation, heldout, shifts, prior, tolerance
+    model,
+    strings,
+    occupied,
+    energies,
+    counts,
+    validation,
+    heldout,
+    shifts,
+    prior,
+    tolerance,
+    *,
+    parameters,
+    policy,
+    validation_chains,
+    step_size,
 ):
     """Expand the occupied slices once, and share the Gram across shifts."""
     start = perf_counter()
@@ -44,6 +60,21 @@ def solve(
     e = energies[train]
     rhs = -1j * np.sqrt(weights) * (e - weights @ e)
     comm = model.comm if model.device == "cpu" and model.size > 1 else None
+    sigma = policy.validation_sigma if policy else 0.0
+    radius = policy.max_relative_update if policy else None
+    scale = None
+    metadata = {}
+    if policy and policy.gauge_sweeps:
+        scale = parallel(
+            comm, lambda: gauge_scale(model, parameters, policy.gauge_sweeps), root=True
+        )
+        metadata.update(gauge_scale_min=float(scale.min()), gauge_scale_max=float(scale.max()))
+        if prior is not None:
+            prior = scale * prior
+    if radius is not None:
+        parameter_norm = np.linalg.norm(parameters if scale is None else scale * parameters)
+        if not np.isfinite(parameter_norm) or not parameter_norm:
+            raise FloatingPointError("Invalid parameter norm for the update constraint")
     if model.device == "cpu":
         factorization_error = np.linalg.LinAlgError
         array = np.asarray
@@ -93,6 +124,7 @@ def solve(
     # Physical index is fastest. Work in complex coordinates, equivalent to
     # the doubled real linear system for the frozen-environment derivative.
     site = np.repeat(np.arange(model.n_sites), list(model.sizes.values()))
+    local_scale = scale
     if comm is not None:
         # Each rank has all columns for its local strings. Redistribute once
         # so it forms the Gram contribution for a disjoint parameter block.
@@ -102,6 +134,8 @@ def solve(
         del parts
         if prior is not None:
             prior = np.array_split(prior.reshape(-1, 2), comm.size)[comm.rank].ravel()
+        if scale is not None:
+            local_scale = np.array_split(scale.reshape(-1, 2), comm.size)[comm.rank].ravel()
     slices = array(occupied)
     mask = array(strings < 0)[:, array(site)]
     if model.device == "cpu":
@@ -112,6 +146,10 @@ def solve(
     design[:, :, 1] = slices * mask
     del slices, mask
     design = design.reshape(len(strings), -1)
+    if local_scale is not None:
+        # Transform columns only. Sampling, compression and reported updates
+        # all remain in the original PEPS coordinates.
+        design /= array(local_scale)
     w = array(weights.astype(complex))
     centered = design[array(train)]
     centered -= w @ centered
@@ -138,8 +176,25 @@ def solve(
     losses = []
     velocities = []
     rejected = []
+    scores = []
+    spectral = None
+    audit_rhs = rhs
+    if policy and policy.svd_rcond is not None:
+
+        def prepare_spectrum():
+            nonlocal spectral
+            spectral, discarded, stats = spectral_solver(gram, y, policy.svd_rcond, host)
+            return discarded, stats
+
+        # Keep eigenvectors on rank zero. Broadcast only the residual target
+        # and diagnostics, then the dual vector for each candidate shift.
+        discarded, stats = parallel(comm, prepare_spectrum, root=True)
+        audit_rhs = rhs - discarded
+        metadata["spectrum"] = stats
 
     def shifted_solve(shift):
+        if spectral is not None:
+            return spectral(shift)
         regularized = gram.clone() if model.device != "cpu" else gram.copy()
         if model.device == "cpu":
             regularized.flat[:: len(train) + 1] += shift
@@ -168,10 +223,11 @@ def solve(
             pred = total
         # Check the adjoint and centering as well as the linear solve.
         fitted = (pred[train] - weights @ pred[train]) * np.sqrt(weights)
-        residual = np.linalg.norm(fitted + shift * host(dual) - rhs)
+        residual = np.linalg.norm(fitted + shift * host(dual) - audit_rhs)
         denom = np.linalg.norm(rhs)
         relative = float(residual / denom if denom else residual)
-        velocity = host(v)
+        balanced = host(v)
+        velocity = balanced if scale is None else balanced / scale
         if (
             not np.isfinite(velocity).all()
             or not np.isfinite(pred).all()
@@ -182,7 +238,20 @@ def solve(
         if tolerance is not None and relative > tolerance:
             rejected.append(dict(shift=shift, reason="solve residual", solve_residual=relative))
             continue
+        update = {}
+        if radius is not None:
+            size = float(step_size * np.linalg.norm(balanced) / parameter_norm)
+            if not np.isfinite(size):
+                rejected.append(dict(shift=shift, reason="nonfinite relative update"))
+                continue
+            if size > radius:
+                rejected.append(dict(shift=shift, reason="update radius", relative_update=size))
+                continue
+            update["relative_update"] = size
+        if sigma:
+            scores.append(validation_scores(pred, energies, validation, validation_chains))
         diagnostics = dict(
+            **update,
             shift=shift,
             solve_residual=relative,
             train_error=float(
@@ -202,10 +271,11 @@ def solve(
     if not losses:
         raise FloatingPointError(f"No usable TDVP shift: {rejected}")
     # Never tune on the independent test chains.
-    best = min(range(len(losses)), key=lambda i: losses[i]["validation_error"])
+    best = select_shift(losses, scores, sigma)
     synchronize()
     return velocities[best], dict(
         **losses[best],
+        **metadata,
         candidates=losses,
         rejected_shifts=rejected,
         gram_seconds=gram_seconds,

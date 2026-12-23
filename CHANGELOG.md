@@ -15,6 +15,9 @@ patch versions remain compatible.
   energy sample counts and set optional energy and held-out error limits.
   Batched joins reuse row environments during sampling. Optional adaptive
   sampling extends chains using effective counts and split R̂ for spin observables.
+  Optional bond balancing, spectral filtering, paired validation errors
+  and relative update limits condition the fit. The full 10 × 10 example
+  preset defaults to preflight.
 
 - [Open PEPS patches](docs/api/boundary/sweeps.md#open-peps-environments)
   estimate density matrices, cut virtual links and reduced gate environments

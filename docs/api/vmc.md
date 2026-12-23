@@ -298,7 +298,7 @@ $$
 returns the velocity and diagnostics without a step. Training multiplicities
 or explicit nonnegative weights determine the covariance. A single positive
 shift is fixed. For several shifts, reserve at least two validation draws.
-The candidate with the smallest centered validation residual wins. Holdout
+By default the smallest centered validation residual wins. Holdout
 draws never select the shift. The driver reserves entire chains from the
 total, first training, then validation, then holdout.
 
@@ -313,6 +313,52 @@ solutions and excessive solve residuals from shift selection. Inspect
 fails. Check `train_error`, `heldout_error`, `unseen_error`,
 `move_rate`, `max_rank` and `cap_limited` alongside `solve_residual`.
 Zero target norm uses an absolute error. Measure accepted tensors separately.
+
+**Conditioning and noisy validation.** Pass an optional
+`AnalyticRegularization` to either `model.fit` or `make_tdvp_driver`.
+Each control defaults to disabled. For example, the following prepares
+a driver without taking a step.
+
+```python
+from pepsy.vmc import AnalyticRegularization
+
+policy = AnalyticRegularization(
+    gauge_sweeps=2, svd_rcond=1e-5, validation_sigma=1.0, max_relative_update=0.1,
+)
+driver = model.make_tdvp_driver(
+    dt=0.05, sampling=sampling, regularization=policy,
+    diag_shift=(1e-5, 1e-4, 1e-3, 1e-2, 1e-1),
+    validation_chains=4, heldout_chains=4,
+)
+```
+
+- `gauge_sweeps` balances virtual channels by reciprocal diagonal factors
+  on each bond and normalizes the resulting site tensors. For stage
+  parameters $p$ this gives coordinates $q=Sp$. The solve uses
+  $C S^{-1}$ and prior $S v_0$ and maps velocities back with $S^{-1}$.
+  The sampler and stored PEPS stay in their original coordinates. The
+  ridge penalty changes to $\lambda\|S(v-v_0)\|^2$. Diagonal balancing
+  leaves general gauge directions in the problem.
+- `svd_rcond` selects a Hermitian eigensolve of the sample Gram matrix,
+  shared across shifts. Retain squared singular values above
+  $\max(\mathrm{rcond}^2,n\epsilon)\,s_{\max}^2$, where $n$ is the
+  distinct training count. The filter applies to the correction from
+  the prior. `solve_residual` audits the projected equation. All reported
+  prediction errors still compare with the full tangent target. Inspect
+  `spectrum` for rank, singular values and discarded right-hand-side norm.
+- `validation_sigma` requires multiple shifts and at least two independent
+  validation chains. A fixed fit accepts validation data shaped
+  `(draw, chain, site)` for this rule. Compute a centered squared prediction
+  error per chain. For each candidate, pair the differences with the
+  best candidate on the same chains. Select the largest eligible shift
+  within the requested number of standard errors of the best mean.
+  The error bars guide selection and do not establish convergence.
+- `max_relative_update` rejects shifts with
+  $h\|Sv\|/\|Sp\|$ above the limit. Use $S=I$ without balancing.
+  The driver uses $h=\Delta t/2$ for the predictor and $h=\Delta t$
+  at the midpoint. A fixed fit requires `step_size=h`. If every candidate
+  fails, the step stops without changing the state or time. It never
+  silently clips a velocity or changes the timestep.
 
 **Optional stopping limits.** Pass `energy_window_per_site=(low, high)`
 or `max_heldout_error=limit` to `make_tdvp_driver`. Choose bounds using
@@ -333,6 +379,7 @@ settings, including an explicitly supplied seed. An unseeded driver
 recovers the saved stream. Keep the same device, libraries and MPI layout
 for reproducibility. Changes to reduction order can affect trajectories.
 Older snapshots without restart metadata are unsupported.
+Use the same regularization policy when restoring a checkpoint.
 
 For the [wall example](../../examples/analytic_ising_wall.py), pass
 `--checkpoint-every N` to save every N steps and at the end. Resume
@@ -343,6 +390,20 @@ this writes steps 11 through 18. The optional limits are
 For adaptive sampling add, for example, `--draws 4 --max-draws 32
 --target-ess 128 --max-split-rhat 1.05`. Add `--require-mixing` for strict
 stopping. Resume with the same adaptive options and imbalance signs.
+
+**Full 10 × 10 preflight.** The [pilot preset](../../examples/analytic_ising_10x10.args)
+selects 100 active spins. The original wall omits two corners and keeps
+its 98-spin default. From the repository root in an installed Pepsy
+environment, preview the preset with
+
+```bash
+python examples/analytic_ising_wall.py @examples/analytic_ising_10x10.args --dry-run
+```
+
+Preflight constructs the input and checks driver settings. It skips MPI
+initialization, sampling, evolution, CUDA setup and output writes. The
+[preparation record](../development/notes/2026-12-23-analytic-ising.md#full-grid-preflight)
+lists the proposed limits and memory estimates.
 
 **Execution.** Use NumPy on CPU by default. SciPy enables reduced LAPACK
 QR for small complex boundary matrices, a Hermitian

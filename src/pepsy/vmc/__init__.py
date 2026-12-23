@@ -9,6 +9,7 @@ from importlib import import_module
 _SYMBOL_MODULES = {
     "AdaptiveSamplingConfig": "._analytic_sampling",
     "AnalyticIsingVMC": ".analytic",
+    "AnalyticRegularization": "._analytic_regularization",
     "AnalyticTDVPDriver": ".analytic",
     "BackendCapabilityWarning": ".api",
     "BornBridge": ".correlations",

@@ -9,6 +9,7 @@ import numpy as np
 from . import _analytic_checkpoint
 from ._analytic_boundary import Boundary
 from ._analytic_fit import parallel, solve
+from ._analytic_regularization import validate_regularization
 from ._analytic_sampling import chain_statistics, sample_chains, validate_controls
 from .api import (
     OperatorSum,
@@ -299,6 +300,10 @@ class AnalyticIsingVMC:
         prior=None,
         train_chains=None,
         tolerance=None,
+        parameters=None,
+        regularization=None,
+        validation_chains=0,
+        step_size=None,
     ):
         start = perf_counter()
         all_spins = np.vstack((train, validation, heldout))
@@ -329,7 +334,20 @@ class AnalyticIsingVMC:
         def fit(energy, occupied):
             elapsed = perf_counter() - start + env.retention_seconds
             v, report = solve(
-                self, x, occupied, energy, counts, val, test, shifts, prior, tolerance
+                self,
+                x,
+                occupied,
+                energy,
+                counts,
+                val,
+                test,
+                shifts,
+                prior,
+                tolerance,
+                parameters=parameters,
+                policy=regularization,
+                validation_chains=validation_chains,
+                step_size=step_size,
             )
             if train_chains is not None:
                 # Restore draw order and multiplicity after the shared contraction.
@@ -371,11 +389,20 @@ class AnalyticIsingVMC:
         heldout=None,
         weights=None,
         prior_velocity=None,
+        regularization=None,
+        step_size=None,
     ):
         """Fit a velocity without updating the PEPS. Optional weights apply to training only."""
         train = _spins(spins, self.n_sites)
         empty = train[:0]
+        validation_chains = 0
+        if validation is not None and np.ndim(validation) == 3:
+            validation = np.asarray(validation)
+            validation_chains = validation.shape[1]
+            validation = validation.reshape(-1, validation.shape[-1])
         val = empty if validation is None else _spins(validation, self.n_sites)
+        shifts = _shifts(diag_shift, len(val))
+        validate_regularization(regularization, shifts, validation_chains, step_size)
         test = empty if heldout is None else _spins(heldout, self.n_sites)
         if prior_velocity is not None:
             prior_velocity = np.asarray(prior_velocity, complex)
@@ -395,7 +422,17 @@ class AnalyticIsingVMC:
                 raise ValueError("Expected nonnegative finite weights with positive sum")
         with Boundary(self, self.parameters) as env:
             return self._fit(
-                env, train, val, test, _shifts(diag_shift, len(val)), weights, prior=prior_velocity
+                env,
+                train,
+                val,
+                test,
+                shifts,
+                weights,
+                prior=prior_velocity,
+                parameters=self.parameters,
+                regularization=regularization,
+                validation_chains=validation_chains,
+                step_size=step_size,
             )
 
     def make_tdvp_driver(self, *, dt, sampling, **options):
@@ -523,6 +560,7 @@ class AnalyticTDVPDriver:
         energy_window_per_site=None,
         adaptive=None,
         imbalance_signs=None,
+        regularization=None,
     ):
         validation, heldout = validation_chains, heldout_chains
         tolerance = solver_max_relative_residual
@@ -537,6 +575,8 @@ class AnalyticTDVPDriver:
                 "Reserve nonnegative chain counts and keep at least one training chain"
             )
         self.shifts = _shifts(diag_shift, validation * sampling.n_samples_per_chain)
+        validate_regularization(regularization, self.shifts, validation, dt)
+        self.regularization = regularization
         if not 0 <= metropolis_mix < 1:
             raise ValueError("metropolis_mix must be in [0, 1)")
         if not 0 <= previous_velocity_weight <= 1:
@@ -614,7 +654,18 @@ class AnalyticTDVPDriver:
             if previous is not None and self.previous_velocity_weight:
                 prior = previous * self.previous_velocity_weight
             v, report = self.setup._fit(
-                env, *groups, self.shifts, None, owners, prior, self.split[0], self.tolerance
+                env,
+                *groups,
+                self.shifts,
+                None,
+                owners,
+                prior,
+                self.split[0],
+                self.tolerance,
+                p,
+                self.regularization,
+                self.split[1] - self.split[0],
+                self.dt if index % 2 else self.dt / 2,
             )
             if not report["solve_residual"] <= self.tolerance:
                 raise FloatingPointError("TDVP solver residual exceeds tolerance")

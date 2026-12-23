@@ -1,0 +1,14 @@
+# Preflight only. Full open square, including the two corners absent from the benchmark.
+--dry-run
+--full-grid
+--out store/ising-10x10-pilot
+--mpi --device cpu
+--bonds 4 --seeds 20261230
+--steps 18 --dt 0.05 --checkpoint-every 1
+--chi 48 --mix 0.5
+--train 128 --reserve 16 --draws 16 --burn 4 --thin 2
+--max-draws 32 --target-ess 1536 --max-split-rhat 1.05 --require-mixing
+--shifts 1e-5 1e-4 1e-3 1e-2 1e-1
+--gauge-sweeps 2 --svd-rcond 1e-5 --validation-sigma 1
+--max-relative-update 0.10
+--readout 128 --readout-draws 32

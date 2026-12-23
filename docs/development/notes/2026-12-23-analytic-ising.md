@@ -39,6 +39,53 @@ This leaves the sample count needed for a full trajectory unknown.
    with fresh readout chains and quantify the effect of their different
    preparation steps before attributing differences to bond dimension.
 
+## Full grid preflight
+
+**Prepared only.** The [pilot preset](../../../examples/analytic_ising_10x10.args)
+includes both missing corners. Preflight counted 100 spins, 180 bonds and
+36,992 complex parameters at D = 4. This changes the Hamiltonian, so the
+98-spin reference below cannot validate this grid. The earlier paused
+calculation is unchanged.
+
+The proposed CPU/MPI pilot uses seed 20261230, χ = 48 and two Strang
+steps to prepare t = 0.10. It schedules 18 midpoint steps of Δt = 0.05
+through t = 1, checkpointing after each completed step. For a first
+timing comparison use 16 CPU ranks with one BLAS thread per rank.
+
+- Each stage starts with 16 retained draws per chain and can double to
+  32. The 128 training chains give 2,048–4,096 draws. Validation and
+  held-out sets each have 16 separate chains. Stop if the training
+  observables miss ESS ≥ 1,536 or split R̂ ≤ 1.05 at the cap. The
+  endpoint measurement uses 4,096 fresh draws.
+- The [fit policy](../../api/vmc.md#analytical-ising-peps-time-evolution)
+  uses two balancing sweeps, relative singular cutoff 10⁻⁵ and a 10%
+  relative update limit. Among eligible shifts from 10⁻⁵ to 10⁻¹, choose
+  the largest within one paired standard error of the best validation
+  score. These are proposed thresholds. Their effect on accuracy, mixing
+  and elapsed time is unmeasured.
+- At the sample cap, a full complex128 design before MPI partitioning
+  would occupy 2,890 MiB and one training Gram matrix up to 256 MiB.
+  Peak memory also includes derivative caches, eigenvectors, temporary
+  arrays and solver workspaces.
+
+From the repository root, preview settings without initializing MPI or
+CUDA, sampling, evolving or writing results.
+
+```bash
+python examples/analytic_ising_wall.py @examples/analytic_ising_10x10.args --dry-run
+```
+
+The preset itself selects preflight. An actual run would require an
+explicit `--no-dry-run` after the preset. No job was launched.
+
+**Adopt** Pepsy's existing diagonal PEPS bond balancing and the upper
+triangle option of the Hermitian eigensolver for SciPy's Gram update.
+The [fixed-input checks](../../../tests/test_vmc_regularization.py)
+compare with a direct SVD and check the selection and rejection rules.
+The prepared environment uses NumPy 2.5.5 and SciPy 1.18.1. Preflight
+checked discovery of mpi4py 4.1.2 only. MPI execution, GPU execution and
+trajectory convergence with this policy remain unverified.
+
 ## Fresh endpoints at t = 6
 
 All six 98-spin trajectories finished. Values are means ± sample standard

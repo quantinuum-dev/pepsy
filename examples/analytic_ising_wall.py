@@ -1,16 +1,23 @@
-"""Reproduce a 98-spin Ising wall benchmark. See the analytical tVMC guide."""
+"""Prepare or evolve the 98-spin benchmark or the complete 10 x 10 Ising wall."""
 
 import argparse
+import importlib.util
 import json
+import shlex
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
-from pepsy.vmc import AdaptiveSamplingConfig, AnalyticIsingVMC, SamplingConfig
+from pepsy.vmc import (
+    AdaptiveSamplingConfig,
+    AnalyticIsingVMC,
+    AnalyticRegularization,
+    SamplingConfig,
+)
 
 
-def wall(bond):
+def wall(bond, *, full_grid=False):
     """Start at 0.10 using one (D=2) or two (D=4) Strang steps."""
     steps = {2: 1, 4: 2}[bond]
     dt = 0.1 / steps
@@ -18,7 +25,9 @@ def wall(bond):
     weights = np.array(
         [np.sqrt(np.cos(dt)) * np.ones(2), np.sqrt(1j * np.sin(dt)) * np.array([1, -1])]
     )
-    sites = set(np.ndindex(10, 10)) - {(0, 9), (9, 0)}
+    sites = set(np.ndindex(10, 10))
+    if not full_grid:
+        sites -= {(0, 9), (9, 0)}
     tensors = {}
     for i, j in sorted(sites):
         spinor = (
@@ -41,8 +50,8 @@ def wall(bond):
     return tensors
 
 
-def readout(model, signs, seed, n, mix):
-    config = SamplingConfig(n_chains=n, n_samples=8 * n, burn_in=12, thin=2, seed=seed)
+def readout(model, signs, seed, n, mix, draws):
+    config = SamplingConfig(n_chains=n, n_samples=draws * n, burn_in=12, thin=2, seed=seed)
     samples = model.sample(
         config, initial=np.tile(signs, (n, 1)), metropolis_mix=mix, imbalance_signs=signs
     )
@@ -74,7 +83,13 @@ def run(args, comm, bond, seed):
     folder = args.out / f"D{bond}_s{seed}"
     t = perf_counter()
     model = AnalyticIsingVMC(
-        wall(bond), J=-1, h=-1, chi=args.chi, cutoff=1.0e-8, comm=comm, device=args.device
+        wall(bond, full_grid=args.full_grid),
+        J=-1,
+        h=-1,
+        chi=args.chi,
+        cutoff=1.0e-8,
+        comm=comm,
+        device=args.device,
     )
     signs = np.array([1 if j >= 5 else -1 for i, j in model.sites])
     n = args.train + 2 * args.reserve
@@ -91,6 +106,12 @@ def run(args, comm, bond, seed):
             max_split_rhat=args.max_split_rhat,
             require_convergence=args.require_mixing,
         )
+    regularization = AnalyticRegularization(
+        gauge_sweeps=args.gauge_sweeps,
+        svd_rcond=args.svd_rcond,
+        validation_sigma=args.validation_sigma,
+        max_relative_update=args.max_relative_update,
+    )
     driver = model.make_tdvp_driver(
         sampling=config,
         dt=args.dt,
@@ -105,20 +126,37 @@ def run(args, comm, bond, seed):
         energy_window_per_site=args.energy_window_per_site,
         adaptive=adaptive,
         imbalance_signs=signs,
+        regularization=None if regularization == AnalyticRegularization() else regularization,
     )
     if args.resume is not None:
         driver.load_checkpoint(args.resume)
         if driver.steps > args.steps:
             raise ValueError("--steps is the total step count and precedes the checkpoint")
+    max_train = args.train * (args.max_draws or args.draws)
     meta = dict(
         vars(args),
+        bond=bond,
+        seed=seed,
+        sites=model.n_sites,
+        edges=len(model.edges),
+        end_time=round(0.1 + args.steps * args.dt, 12),
+        training_draws_per_stage=[args.train * args.draws, max_train],
+        max_single_gram_mib=16 * max_train**2 / 2**20,
+        max_full_design_mib=16 * model.n_params * n * (args.max_draws or args.draws) / 2**20,
+        readout_samples=args.readout * args.readout_draws,
         out=str(args.out),
         resume=None if args.resume is None else str(args.resume),
         start_step=driver.steps,
-        ranks=1 if comm is None else comm.size,
+        ranks=None if args.dry_run else (1 if comm is None else comm.size),
         n_params=model.n_params,
         setup_seconds=perf_counter() - t,
     )
+    if args.dry_run:
+        # Never initialize MPI/CUDA, create output folders or sample in preflight.
+        if args.mpi:
+            meta["mpi4py_discoverable"] = importlib.util.find_spec("mpi4py") is not None
+        print(json.dumps(meta, indent=2, allow_nan=False))
+        return
     if root:
         folder.mkdir(parents=True, exist_ok=False)
         if args.device.startswith("cuda"):
@@ -166,16 +204,30 @@ def run(args, comm, bond, seed):
                 f"start held={stages[0]['heldout_error']} elapsed={perf_counter() - t:.1f}s",
                 flush=True,
             )
-    result, spins, values = readout(model, signs, seed + 1000000, args.readout, args.mix)
+    result, spins, values = readout(
+        model, signs, seed + 1000000, args.readout, args.mix, args.readout_draws
+    )
     if root:
         np.savez(folder / "readout.npz", configs=spins, energies=values)
         (folder / "readout.json").write_text(json.dumps(result, indent=2, allow_nan=False))
         print(result, flush=True)
 
 
+class WallParser(argparse.ArgumentParser):
+    def convert_arg_line_to_args(self, arg_line):
+        return shlex.split(arg_line, comments=True)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = WallParser(description=__doc__, fromfile_prefix_chars="@")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--dry-run",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Validate and print settings without starting a calculation",
+    )
+    parser.add_argument("--full-grid", action="store_true", help="Include both missing corners")
     parser.add_argument("--resume", type=Path, help="Resume a single trajectory in a fresh folder")
     parser.add_argument("--checkpoint-every", type=int, default=10)
     parser.add_argument("--mpi", action="store_true")
@@ -202,8 +254,13 @@ def main():
     parser.add_argument("--max-heldout-error", type=float)
     parser.add_argument("--energy-window-per-site", type=float, nargs=2, metavar=("LOW", "HIGH"))
     parser.add_argument("--shifts", nargs="+", type=float, default=[1.0e-4, 1.0e-3, 1.0e-2])
+    parser.add_argument("--gauge-sweeps", type=int, default=0)
+    parser.add_argument("--svd-rcond", type=float)
+    parser.add_argument("--validation-sigma", type=float, default=0.0)
+    parser.add_argument("--max-relative-update", type=float)
     parser.add_argument("--chi", type=int, default=48)
     parser.add_argument("--readout", type=int, default=128)
+    parser.add_argument("--readout-draws", type=int, default=8)
     args = parser.parse_args()
     targets_set = args.target_ess is not None or args.max_split_rhat is not None
     if (args.max_draws is not None) != targets_set or (args.require_mixing and not targets_set):
@@ -212,10 +269,10 @@ def main():
         parser.error("--resume requires one bond dimension and one seed")
     if args.checkpoint_every < 1:
         parser.error("--checkpoint-every must be positive")
-    if args.steps < 1 or args.train < 1 or args.readout < 2:
+    if args.steps < 1 or args.train < 1 or args.readout < 2 or args.readout_draws < 1:
         parser.error("Use positive step and training counts, and at least two readout chains")
     comm = None
-    if args.mpi:
+    if args.mpi and not args.dry_run:
         from mpi4py import MPI
 
         comm = MPI.COMM_WORLD

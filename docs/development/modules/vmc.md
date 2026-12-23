@@ -9,6 +9,11 @@ row-major tensors, assigns chains, measures Ising energy and advances the
 `_analytic_boundary.py` owns stage-local projected boundaries, row proposals
 and environments. `_analytic_fit.py` builds the weighted sample metric,
 distributes CPU columns or fits on one CUDA device and compares ridge shifts.
+`_analytic_regularization.py` applies the diagonal PEPS bond balance to
+the tangent coordinates, filters the sample spectrum and selects shifts
+using paired validation chains. `_analytic_sampling.py` extends chains
+and records mixing diagnostics. `_analytic_checkpoint.py` verifies
+settings and restores completed midpoint steps.
 The distributed paths receive a communicator from the caller.
 
 ## NetKet bridge
