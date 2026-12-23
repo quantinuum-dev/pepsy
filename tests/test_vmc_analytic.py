@@ -1,5 +1,7 @@
 """Small independent numerical references for analytical spin PEPS tVMC."""
 
+import json
+import sys
 from pathlib import Path
 from runpy import run_path
 
@@ -19,7 +21,7 @@ from pepsy.vmc import (
     VMCBackendCapabilityError,
     VMCSamples,
 )
-from pepsy.vmc._analytic_boundary import Boundary
+from pepsy.vmc._analytic_boundary import Boundary, _qr_driver
 
 pytestmark = pytest.mark.vmc
 
@@ -222,6 +224,256 @@ def test_seeded_sampling_preserves_chains_and_chunk_independence():
     expected = (-0.8 * (spins[:, i] * spins[:, j]).sum(1) - 0.37 * r.sum(1)).reshape(4, 7)
     np.testing.assert_allclose(m.local_values, expected)
     np.testing.assert_allclose(m.energy_stderr, expected.real.mean(0).std(ddof=1) / np.sqrt(7))
+    ess = min(28, 7 * expected.real.var(ddof=1) / expected.real.mean(0).var(ddof=1))
+    np.testing.assert_allclose(m.effective_sample_size, ess)
+
+
+@pytest.mark.parametrize("shape", [(3, 8), (8, 3), (4, 4)])
+def test_boundary_qr_preserves_rank_deficient_inputs(shape):
+    rng = np.random.default_rng(23)
+    a = np.asfortranarray(rng.normal(size=shape) + 1j * rng.normal(size=shape))
+    a[:, 1] = a[:, 0]
+    original = a.copy()
+    q, r = _qr_driver()(a)
+    np.testing.assert_array_equal(a, original)
+    np.testing.assert_allclose(q.conj().T @ q, np.eye(min(shape)), atol=1e-14)
+    np.testing.assert_allclose(q @ r, original, atol=1e-14)
+    np.testing.assert_array_equal(np.tril(r, -1), 0)
+
+
+def test_compressed_sampling_and_derivatives_match_numpy_qr(monkeypatch):
+    model = _model((3, 3), chi=2, cutoff=1e-8)
+    config = SamplingConfig(n_samples=32, n_chains=8, seed=89)
+    batch = model.sample(config)
+    ratios, g = model.evaluate(batch.configs[0])
+    monkeypatch.setattr("pepsy.vmc._analytic_boundary._qr_driver", lambda: np.linalg.qr)
+    baseline = model.sample(config)
+    np.testing.assert_array_equal(batch.configs, baseline.configs)
+    reference, gradients = model.evaluate(baseline.configs[0])
+    np.testing.assert_allclose(ratios, reference, atol=1e-11)
+    np.testing.assert_allclose(g, gradients, atol=1e-11)
+
+
+def test_training_energy_diagnostics_preserve_chain_order_and_repeats():
+    model = _model()
+    config = SamplingConfig(n_samples=48, n_chains=8, seed=95)
+    batch = model.sample(config)
+    measurement = model.measure_samples(VMCSamples(batch.configs[:, :5]))
+    driver = model.make_tdvp_driver(dt=0.01, sampling=config, validation_chains=1, heldout_chains=2)
+    first, _ = driver.step()
+    assert first["unique_train"] < 30
+    np.testing.assert_allclose(first["energy_ess"], measurement.effective_sample_size)
+    np.testing.assert_allclose(first["energy_stderr_per_site"], measurement.energy_stderr / 4)
+    assert model.measure_samples(VMCSamples(batch.configs[:1])).effective_sample_size is None
+
+
+@pytest.mark.parametrize("seed", [73, None])
+def test_checkpoint_replays_next_step_and_prior(tmp_path, seed):
+    settings = dict(
+        sampling=SamplingConfig(n_samples=48, n_chains=8, sampler_seed=seed),
+        t0=0.1,
+        dt=0.02,
+        validation_chains=2,
+        heldout_chains=2,
+        diag_shift=[1e-4, 1e-2],
+        previous_velocity_weight=0.7,
+    )
+    driver = _model().make_tdvp_driver(**settings)
+    path = tmp_path / "step.npz"
+    driver.step()
+    driver.save_checkpoint(path)
+    expected = driver.step()
+    resumed = _model().make_tdvp_driver(**settings)
+    resumed.load_checkpoint(path)
+    actual = resumed.step()
+    assert resumed.steps == driver.steps == 2 and resumed.time == driver.time
+    np.testing.assert_array_equal(resumed.initial, driver.initial)
+    np.testing.assert_array_equal(resumed.setup.parameters, driver.setup.parameters)
+    np.testing.assert_array_equal(resumed.previous_velocity, driver.previous_velocity)
+    assert [s["heldout_error"] for s in actual] == [s["heldout_error"] for s in expected]
+
+
+def test_checkpoint_validates_before_restoring_and_replaces_atomically(tmp_path, monkeypatch):
+    sampling = SamplingConfig(n_samples=12, n_chains=4, seed=23)
+    path = tmp_path / "state.npz"
+    model = _model()
+    driver = model.make_tdvp_driver(dt=0.01, sampling=sampling)
+    with pytest.raises(ValueError, match="completed"):
+        driver.save_checkpoint(path)
+    driver.step()
+    driver.save_checkpoint(path)
+    with np.load(path, allow_pickle=False) as data:
+        state = dict(data)
+    driver.step()
+    before = model.parameters.copy()
+    other = _model().make_tdvp_driver(dt=0.02, sampling=sampling)
+    with pytest.raises(ValueError, match="settings"):
+        other.load_checkpoint(path)
+    other = _model().make_tdvp_driver(
+        dt=0.01, sampling=SamplingConfig(n_samples=12, n_chains=4, seed=55)
+    )
+    with pytest.raises(ValueError, match="seed"):
+        other.load_checkpoint(path)
+    for key, invalid in (
+        ("steps", 0),
+        ("time", 0.2),
+        ("endpoints", np.zeros_like(state["endpoints"])),
+        ("parameters", np.full_like(before, np.nan)),
+        ("previous_velocity", before[:-1]),
+    ):
+        np.savez(tmp_path / "bad.npz", **{**state, key: invalid})
+        with pytest.raises(ValueError, match="checkpoint"):
+            driver.load_checkpoint(tmp_path / "bad.npz")
+        np.testing.assert_array_equal(before, model.parameters)
+        assert driver.steps == 2
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(np, "savez", fail)
+    with pytest.raises(OSError, match="disk full"):
+        driver.save_checkpoint(path)
+    driver.load_checkpoint(path)
+    assert driver.steps == 1
+    np.testing.assert_array_equal(model.parameters, state["parameters"])
+
+
+def test_checkpoint_checks_symbolic_hamiltonian(tmp_path):
+    def make(field):
+        sampling = SamplingConfig(n_samples=24, n_chains=6, seed=4)
+        state = MCState(_model().to_peps(), sampling=sampling)
+        term = ProductTerm(field, (OperatorFactor((0, 1), "x"),))
+        return VMC(OperatorSum((term,)), state, backend="analytic").make_tdvp_driver(dt=0.01)
+
+    first = make(0.3)
+    first.step()
+    first.save_checkpoint(tmp_path / "stage.npz")
+    second = make(0.3)
+    second.load_checkpoint(tmp_path / "stage.npz")
+    np.testing.assert_array_equal(first.setup.parameters, second.setup.parameters)
+    with pytest.raises(ValueError, match="settings"):
+        make(-0.3).load_checkpoint(tmp_path / "stage.npz")
+
+
+def test_wall_example_resumes_into_new_folder_at_absolute_step(tmp_path, monkeypatch):
+    example = run_path(str(Path(__file__).parents[1] / "examples" / "analytic_ising_wall.py"))
+    # Exercise the CLI and output files without a wall-sized calculation.
+    monkeypatch.setitem(example["run"].__globals__, "wall", lambda bond: _model().to_peps())
+
+    def run(name, *opts):
+        argv = [
+            "wall",
+            "--out",
+            str(tmp_path / name),
+            "--seeds",
+            "42",
+            "--bonds",
+            "2",
+            "--train",
+            "8",
+            "--reserve",
+            "2",
+            "--readout",
+            "2",
+            "--draws",
+            "2",
+            "--steps",
+            "2",
+            "--dt",
+            "0.01",
+            *opts,
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        example["main"]()
+        return tmp_path / name / "D2_s42"
+
+    full = run("first", "--checkpoint-every", "1")
+    snapshot = full / "step0001.npz"
+    before = snapshot.read_bytes()
+    resumed = run("second", "--resume", str(snapshot))
+    assert snapshot.read_bytes() == before
+    assert json.loads((resumed / "steps.jsonl").read_text())["step"] == 2
+    with np.load(full / "step0002.npz") as expected, np.load(resumed / "step0002.npz") as actual:
+        for key in expected:
+            np.testing.assert_array_equal(actual[key], expected[key])
+
+
+def test_invalid_shift_does_not_hide_usable_candidate(monkeypatch):
+    scipy = pytest.importorskip("scipy.linalg")
+    model = _model()
+    x = _strings(4)
+    reference, reference_stats = model.fit(x, diag_shift=[0.01, 0.1], validation=x[:4])
+    factor = scipy.cho_factor
+    calls = []
+
+    def reject_first(a):
+        calls.append(1)
+        if len(calls) == 1:
+            raise np.linalg.LinAlgError("singular")
+        return factor(a)
+
+    monkeypatch.setattr(scipy, "cho_factor", reject_first)
+    v, stats = model.fit(x, diag_shift=[1e-12, 0.01, 0.1], validation=x[:4])
+    assert stats["rejected_shifts"] == [{"shift": 1e-12, "reason": "factorization"}]
+    assert stats["shift"] == reference_stats["shift"]
+    np.testing.assert_allclose(v, reference)
+    calls.clear()
+    with pytest.raises(FloatingPointError, match="factorization"):
+        model.fit(x, diag_shift=1e-12)
+
+
+def test_shift_with_bad_solve_residual_is_excluded_before_selection(monkeypatch):
+    scipy = pytest.importorskip("scipy.linalg")
+    original = scipy.cho_solve
+    calls = []
+
+    def inaccurate_first(factor, rhs):
+        calls.append(1)
+        return np.zeros_like(rhs) if len(calls) == 1 else original(factor, rhs)
+
+    monkeypatch.setattr(scipy, "cho_solve", inaccurate_first)
+    driver = _model().make_tdvp_driver(
+        dt=0.01,
+        sampling=SamplingConfig(n_samples=32, n_chains=8, seed=62),
+        validation_chains=2,
+        diag_shift=[1e-5, 1e-3],
+    )
+    first, _ = driver.step()
+    assert first["shift"] == 1e-3
+    (rejected,) = first["rejected_shifts"]
+    assert rejected["shift"] == 1e-5 and rejected["solve_residual"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("guard", ["heldout", "energy"])
+def test_stage_guards_preserve_last_completed_step(guard, monkeypatch):
+    model = _model()
+    d = model.make_tdvp_driver(
+        dt=0.01,
+        sampling=SamplingConfig(n_chains=8, n_samples=32, seed=51),
+        heldout_chains=2,
+        max_heldout_error=100,
+        energy_window_per_site=(-100, 100),
+    )
+    d.step()
+    saved = [x.copy() for x in (model.parameters, d.initial, d.previous_velocity)]
+    solve = model._fit
+    calls = []
+
+    def spike(*args):
+        v, stats = solve(*args)
+        calls.append(1)
+        if len(calls) == 2:
+            stats["heldout_error" if guard == "heldout" else "energy"] = 1e5
+        return v, stats
+
+    monkeypatch.setattr(model, "_fit", spike)
+    with pytest.raises(FloatingPointError, match="Stage 3"):
+        d.step()
+    assert d.steps == 1 and d.time == 0.01
+    for actual, expected in zip(
+        (model.parameters, d.initial, d.previous_velocity), saved, strict=True
+    ):
+        np.testing.assert_array_equal(actual, expected)
 
 
 def test_truncated_sweep_preserves_fixed_cut_distribution():
@@ -309,6 +561,9 @@ def test_failure_guards_for_controls():
         dict(dt=-1.0),
         dict(dt=0.1, metropolis_mix=1.0),
         dict(dt=0.1, previous_velocity_weight=-1.0),
+        dict(dt=0.1, energy_window_per_site=(1, 0)),
+        dict(dt=0.1, max_heldout_error=1),
+        dict(dt=0.1, heldout_chains=1, max_heldout_error=np.nan),
         dict(dt=np.nan),
     ):
         with pytest.raises(ValueError):
@@ -384,7 +639,7 @@ def test_cuda_matches_cpu_both_midpoint_stages():
 
 
 @pytest.mark.integration
-def test_mpi_matches_serial():
+def test_mpi_matches_serial(tmp_path):
     mpi = pytest.importorskip("mpi4py.MPI")
     if mpi.COMM_WORLD.size == 1:
         pytest.skip("Launch under mpiexec with two or more ranks")
@@ -403,6 +658,16 @@ def test_mpi_matches_serial():
     b.step()
     np.testing.assert_array_equal(a.initial, b.initial)
     np.testing.assert_allclose(serial.parameters, distributed.parameters, atol=1.0e-10)
+    path = tmp_path / "stage.npz"
+    b.save_checkpoint(path)
+    resumed = _model(comm=mpi.COMM_WORLD).make_tdvp_driver(**kw)
+    resumed.load_checkpoint(path)
+    b.step()
+    resumed.step()
+    np.testing.assert_array_equal(b.initial, resumed.initial)
+    np.testing.assert_allclose(distributed.parameters, resumed.setup.parameters, atol=1e-12)
+    with pytest.raises(RuntimeError, match="FileNotFoundError"):
+        resumed.load_checkpoint(tmp_path / "absent.npz")
     x = _strings(4)[:1]
     np.testing.assert_allclose(distributed.fit(x)[0], serial.fit(x)[0])
     single = AnalyticIsingVMC({(0, 0): np.ones((1, 1, 1, 1, 2))}, comm=mpi.COMM_WORLD)

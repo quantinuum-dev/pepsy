@@ -227,6 +227,14 @@ conditional or zero initial amplitude raises an error. Sampling returns
 between stages and applies the configured burn-in and stride at each
 stage. Readouts on fresh chains provide the complex total energy, real
 energy standard error across chain means and chain-shaped local energies.
+The measurement's `effective_sample_size` estimates the number of
+independent real-energy samples. It divides the pooled draw variance by
+the estimated variance of the grand mean across independent chains and
+caps the result at the draw count. It returns `None` for fewer than two
+chains, one draw per chain or zero variance across chain means. This
+estimate can be noisy for short chains. For training chains only, each
+stage reports `energy_ess` and `energy_stderr_per_site`. Compare effective
+counts per `sampling_seconds` at the same state and sampling settings.
 
 **Regularization.** For centered, square-root weighted derivatives $C$
 and centered, square-root weighted local energies $e$, solve
@@ -249,11 +257,42 @@ In the driver, `previous_velocity_weight` in $[0,1]$ scales the previous
 stage velocity in the same tensor coordinates. Start with zero. A helpful
 prior on a single batch can compound trajectory error over many steps.
 Both stages must pass `solver_max_relative_residual` before committing the
-midpoint update. Check `train_error`, `heldout_error`, `unseen_error`,
+midpoint update. The driver excludes failed factorizations, nonfinite
+solutions and excessive solve residuals from shift selection. Inspect
+`rejected_shifts` for the reasons. If no supplied shift passes, the step
+fails. Check `train_error`, `heldout_error`, `unseen_error`,
 `move_rate`, `max_rank` and `cap_limited` alongside `solve_residual`.
 Zero target norm uses an absolute error. Measure accepted tensors separately.
 
-**Execution.** Use NumPy on CPU by default. SciPy enables a Hermitian
+**Optional stopping limits.** Pass `energy_window_per_site=(low, high)`
+or `max_heldout_error=limit` to `make_tdvp_driver`. Choose bounds using
+independent measurements and their uncertainties. Each stage tests its
+real training energy per site and the selected fit's held-out error.
+The latter requires at least two held-out draws. A violation raises
+`FloatingPointError` and preserves the previous completed state. These
+estimates fluctuate and neither tests the final updated tensor directly.
+Both limits default to disabled.
+
+**Restart.** Call `driver.save_checkpoint(path)` after a complete step.
+Rebuild the same model and driver and call `driver.load_checkpoint(path)`
+before the next `driver.step()`. Rank zero replaces the NPZ file atomically.
+All ranks must participate. The snapshot restores parameters, chain
+endpoints, previous velocity, time, step count and sampler seed. It
+checks the layout, Hamiltonian, compression, sampler and integrator
+settings, including an explicitly supplied seed. An unseeded driver
+recovers the saved stream. Keep the same device, libraries and MPI layout
+for reproducibility. Changes to reduction order can affect trajectories.
+Older snapshots without restart metadata are unsupported.
+
+For the [wall example](../../examples/analytic_ising_wall.py), pass
+`--checkpoint-every N` to save every N steps and at the end. Resume
+with `--resume path/to/step0010.npz`, the same numerical options, one
+bond dimension, one seed and a new `--out` directory. With `--steps 18`
+this writes steps 11 through 18. The optional limits are
+`--energy-window-per-site LOW HIGH` and `--max-heldout-error LIMIT`.
+
+**Execution.** Use NumPy on CPU by default. SciPy enables reduced LAPACK
+QR for small complex boundary matrices, a Hermitian
 Gram update and Cholesky. Pass `comm=MPI.COMM_WORLD` from `pepsy[mpi]`
 on every rank and invoke sampling, measurement, fitting and evolution
 collectively with identical inputs. CPU ranks distribute chains, unique

@@ -1,10 +1,12 @@
 """Analytical Ising PEPS tVMC with optional MPI sampling and CUDA fitting."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from time import perf_counter
 
 import numpy as np
 
+from . import _analytic_checkpoint
 from ._analytic_boundary import Boundary
 from ._analytic_fit import parallel, solve
 from .api import (
@@ -55,6 +57,23 @@ def _shifts(value, validation):
     if len(a) > 1 and validation < 2:
         raise ValueError("Multiple shifts require at least two separate validation draws")
     return a.tolist()
+
+
+def _energy_statistics(values):
+    """Estimate real-energy uncertainty from independent chain means."""
+    draws, chains = values.shape
+    if chains < 2:
+        return None, None
+    means = values.real.mean(axis=0)
+    if np.ptp(means) == 0:
+        return 0.0, None
+    variance = means.var(ddof=1) / chains
+    # A single draw per chain cannot reveal autocorrelation. Avoid reporting
+    # perfect mixing for a constant energy or identical chain means.
+    ess = None
+    if draws > 1 and variance > 0:
+        ess = min(float(values.size), float(values.real.var(ddof=1) / variance))
+    return float(np.sqrt(variance)), ess
 
 
 class AnalyticIsingVMC:
@@ -275,16 +294,29 @@ class AnalyticIsingVMC:
         if self.comm is not None:
             energies = np.concatenate(self.comm.allgather(energies))
         values = energies[inv, 0].reshape(shape[:2])
-        se = values.real.mean(0).std(ddof=1) / np.sqrt(shape[1]) if shape[1] > 1 else None
+        se, ess = _energy_statistics(values)
         return VMCMeasurement(
             energy_mean=values.mean(),
             energy_variance=values.var(),
             energy_stderr=se,
+            effective_sample_size=ess,
             local_values=values,
             observables={name: energies[inv, j].mean() for j, name in enumerate(observables, 1)},
         )
 
-    def _fit(self, env, train, validation, heldout, shifts, weights, owners=None, prior=None):
+    def _fit(
+        self,
+        env,
+        train,
+        validation,
+        heldout,
+        shifts,
+        weights,
+        owners=None,
+        prior=None,
+        train_chains=None,
+        tolerance=None,
+    ):
         start = perf_counter()
         all_spins = np.vstack((train, validation, heldout))
         x, first, inv = np.unique(all_spins, axis=0, return_inverse=True, return_index=True)
@@ -311,7 +343,16 @@ class AnalyticIsingVMC:
 
         def fit(energy, occupied):
             elapsed = perf_counter() - start
-            v, report = solve(self, x, occupied, energy, counts, val, test, shifts, prior)
+            v, report = solve(
+                self, x, occupied, energy, counts, val, test, shifts, prior, tolerance
+            )
+            if train_chains is not None:
+                # Restore draw order and multiplicity after the shared contraction.
+                values = energy[inv[: len(train)]].reshape(-1, train_chains)
+                se, ess = _energy_statistics(values)
+                report.update(
+                    energy_stderr_per_site=None if se is None else se / self.n_sites, energy_ess=ess
+                )
             report.update(
                 stats, contraction_seconds=elapsed, energy=complex(counts @ energy / counts.sum())
             )
@@ -438,6 +479,7 @@ class _AnalyticSetup(AnalyticIsingVMC):
         if problem.site_order not in (None, self.sites):
             raise VMCBackendCapabilityError("Analytic tVMC uses row-major site order")
         self._hamiltonian = _compile_spin_terms(problem.hamiltonian, self.sites)
+        self._symbolic_operator = problem.hamiltonian
         self.sampling = sampling
         self.observables = problem.observables
 
@@ -489,6 +531,8 @@ class AnalyticTDVPDriver:
         metropolis_mix=0.5,
         solver_max_relative_residual=1.0e-6,
         previous_velocity_weight=0.0,
+        max_heldout_error=None,
+        energy_window_per_site=None,
     ):
         validation, heldout = validation_chains, heldout_chains
         tolerance = solver_max_relative_residual
@@ -507,17 +551,50 @@ class AnalyticTDVPDriver:
             raise ValueError("metropolis_mix must be in [0, 1)")
         if not 0 <= previous_velocity_weight <= 1:
             raise ValueError("previous_velocity_weight must be in [0, 1]")
+        if max_heldout_error is not None and (
+            not np.isfinite(max_heldout_error)
+            or max_heldout_error <= 0
+            or heldout * sampling.n_samples_per_chain < 2
+        ):
+            raise ValueError("max_heldout_error requires a positive limit and two held-out draws")
+        if energy_window_per_site is not None:
+            window = np.asarray(energy_window_per_site, float)
+            if window.shape != (2,) or not np.isfinite(window).all() or window[0] >= window[1]:
+                raise ValueError("energy_window_per_site requires finite increasing bounds")
+            energy_window_per_site = tuple(window)
+        self.max_heldout_error = max_heldout_error
+        self.energy_window_per_site = energy_window_per_site
         self.previous_velocity_weight = previous_velocity_weight
         self.previous_velocity = None
         self.setup, self.sampling, self.initial = setup, sampling, initial
-        self.dt, self.time, self.steps = dt, t0, 0
+        self.dt, self.t0, self.time, self.steps = float(dt), float(t0), float(t0), 0
         self.mix, self.tolerance = metropolis_mix, tolerance
         self.split = [sampling.n_chains - validation - heldout, sampling.n_chains - heldout]
+        seed = sampling.sampler_seed if sampling.sampler_seed is not None else sampling.seed
+        if seed is not None and (not isinstance(seed, (int, np.integer)) or seed < 0):
+            raise ValueError("Expected a nonnegative integer sampler seed")
+        self._explicit_seed = seed is not None
+        self._stream_seed = (
+            int(seed)
+            if self._explicit_seed
+            else parallel(setup.comm, lambda: np.random.SeedSequence().entropy, root=True)
+        )
+
+    def save_checkpoint(self, path):
+        """Collectively save an atomic NPZ snapshot after a completed step."""
+        parallel(self.setup.comm, lambda: _analytic_checkpoint.save(self, path), root=True)
+
+    def load_checkpoint(self, path):
+        """Collectively restore into a compatible driver after validating the snapshot."""
+        state = parallel(self.setup.comm, lambda: _analytic_checkpoint.load(self, path), root=True)
+        self.steps, self.time, self._stream_seed, p, self.previous_velocity, self.initial = state
+        self.setup.parameters = p
 
     def _stage(self, p, initial, index, previous):
         t = perf_counter()
         with Boundary(self.setup, p) as env:
-            batch = self.setup._sample(env, self.sampling, initial, self.mix, index)
+            sampling = replace(self.sampling, sampler_seed=self._stream_seed)
+            batch = self.setup._sample(env, sampling, initial, self.mix, index)
             sampling_seconds = perf_counter() - t
             groups = [
                 x.reshape(-1, self.setup.n_sites)
@@ -533,9 +610,25 @@ class AnalyticTDVPDriver:
             prior = None
             if previous is not None and self.previous_velocity_weight:
                 prior = previous * self.previous_velocity_weight
-            v, report = self.setup._fit(env, *groups, self.shifts, None, owners, prior)
-            if report["solve_residual"] > self.tolerance:
+            v, report = self.setup._fit(
+                env, *groups, self.shifts, None, owners, prior, self.split[0], self.tolerance
+            )
+            if not report["solve_residual"] <= self.tolerance:
                 raise FloatingPointError("TDVP solver residual exceeds tolerance")
+            if (
+                self.max_heldout_error is not None
+                and not report["heldout_error"] <= self.max_heldout_error
+            ):
+                raise FloatingPointError(
+                    f"Stage {index} held-out error {report['heldout_error']} exceeds {self.max_heldout_error}"
+                )
+            if self.energy_window_per_site is not None:
+                lo, hi = self.energy_window_per_site
+                energy = report["energy"].real / self.setup.n_sites
+                if not lo <= energy <= hi:
+                    raise FloatingPointError(
+                        f"Stage {index} energy per site {energy} outside [{lo}, {hi}]"
+                    )
             report.update(
                 batch.diagnostics,
                 acceptance_rate=batch.acceptance_rate,

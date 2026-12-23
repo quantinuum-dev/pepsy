@@ -32,15 +32,20 @@ def _loss(prediction, energy, indices):
     return float(error / norm if norm else error)
 
 
-def solve(model, strings, occupied, energies, counts, validation, heldout, shifts, prior):
+def solve(
+    model, strings, occupied, energies, counts, validation, heldout, shifts, prior, tolerance
+):
     """Expand the occupied slices once, and share the Gram across shifts."""
     start = perf_counter()
+    if not np.isfinite(energies).all():
+        raise FloatingPointError("Nonfinite local energy in TDVP fit")
     train = np.flatnonzero(counts)
     weights = counts[train] / counts.sum()
     e = energies[train]
     rhs = -1j * np.sqrt(weights) * (e - weights @ e)
     comm = model.comm if model.device == "cpu" and model.size > 1 else None
     if model.device == "cpu":
+        factorization_error = np.linalg.LinAlgError
         array = np.asarray
         host = np.asarray
 
@@ -67,6 +72,8 @@ def solve(model, strings, occupied, energies, counts, validation, heldout, shift
                 return cho_solve(cho_factor(gram), rhs)
     else:
         import torch
+
+        factorization_error = torch.linalg.LinAlgError
 
         def array(a):
             return torch.as_tensor(a, device=model.device)
@@ -130,6 +137,7 @@ def solve(model, strings, occupied, energies, counts, validation, heldout, shift
     start = perf_counter()
     losses = []
     velocities = []
+    rejected = []
 
     def shifted_solve(shift):
         regularized = gram.clone() if model.device != "cpu" else gram.copy()
@@ -137,10 +145,18 @@ def solve(model, strings, occupied, energies, counts, validation, heldout, shift
             regularized.flat[:: len(train) + 1] += shift
         else:
             regularized.diagonal().add_(shift)
-        return cholesky(regularized, y)
+        try:
+            return cholesky(regularized, y)
+        except factorization_error:
+            # A shift below roundoff can leave a singular Gram. Broadcast
+            # failure before any rank starts the next velocity reduction.
+            return None
 
     for shift in shifts:
         dual = parallel(comm, lambda: shifted_solve(shift), root=True)
+        if dual is None:
+            rejected.append(dict(shift=shift, reason="factorization"))
+            continue
         v = centered.conj().T @ dual
         if prior is not None:
             v += prior
@@ -154,37 +170,44 @@ def solve(model, strings, occupied, energies, counts, validation, heldout, shift
         fitted = (pred[train] - weights @ pred[train]) * np.sqrt(weights)
         residual = np.linalg.norm(fitted + shift * host(dual) - rhs)
         denom = np.linalg.norm(rhs)
+        relative = float(residual / denom if denom else residual)
         velocity = host(v)
         if (
             not np.isfinite(velocity).all()
             or not np.isfinite(pred).all()
-            or not np.isfinite(residual)
+            or not np.isfinite(relative)
         ):
-            raise FloatingPointError("Nonfinite TDVP solution")
-        velocities.append(velocity)
-        losses.append(
-            dict(
-                shift=shift,
-                solve_residual=float(residual / denom if denom else residual),
-                train_error=float(
-                    np.linalg.norm(fitted - rhs) / denom if denom else np.linalg.norm(fitted)
-                ),
-                validation_error=_loss(pred, energies, validation),
-                heldout_error=_loss(pred, energies, heldout),
-                unseen_error=_loss(pred, energies, heldout[counts[heldout] == 0]),
-                velocity_norm=float(np.linalg.norm(velocity)),
-            )
+            rejected.append(dict(shift=shift, reason="nonfinite solution"))
+            continue
+        if tolerance is not None and relative > tolerance:
+            rejected.append(dict(shift=shift, reason="solve residual", solve_residual=relative))
+            continue
+        diagnostics = dict(
+            shift=shift,
+            solve_residual=relative,
+            train_error=float(
+                np.linalg.norm(fitted - rhs) / denom if denom else np.linalg.norm(fitted)
+            ),
+            validation_error=_loss(pred, energies, validation),
+            heldout_error=_loss(pred, energies, heldout),
+            unseen_error=_loss(pred, energies, heldout[counts[heldout] == 0]),
+            velocity_norm=float(np.linalg.norm(velocity)),
         )
+        # A nonfinite report cannot be logged or used for validation. Abort
+        # the stage instead of allowing test-chain values to select a shift.
+        if not all(np.isfinite(v) for v in diagnostics.values() if v is not None):
+            raise FloatingPointError("Nonfinite TDVP diagnostics")
+        velocities.append(velocity)
+        losses.append(diagnostics)
+    if not losses:
+        raise FloatingPointError(f"No usable TDVP shift: {rejected}")
     # Never tune on the independent test chains.
-    best = (
-        min(range(len(shifts)), key=lambda i: losses[i]["validation_error"])
-        if len(shifts) > 1
-        else 0
-    )
+    best = min(range(len(losses)), key=lambda i: losses[i]["validation_error"])
     synchronize()
     return velocities[best], dict(
         **losses[best],
         candidates=losses,
+        rejected_shifts=rejected,
         gram_seconds=gram_seconds,
         solve_seconds=perf_counter() - start,
         device=model.device,

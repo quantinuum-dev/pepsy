@@ -67,8 +67,6 @@ def readout(model, signs, seed, n, mix):
 def run(args, comm, bond, seed):
     root = comm is None or comm.rank == 0
     folder = args.out / f"D{bond}_s{seed}"
-    if root:
-        folder.mkdir(parents=True, exist_ok=False)
     t = perf_counter()
     model = AnalyticIsingVMC(
         wall(bond), J=-1, h=-1, chi=args.chi, cutoff=1.0e-8, comm=comm, device=args.device
@@ -90,15 +88,24 @@ def run(args, comm, bond, seed):
         diag_shift=args.shifts,
         metropolis_mix=args.mix,
         previous_velocity_weight=args.previous_velocity_weight,
+        max_heldout_error=args.max_heldout_error,
+        energy_window_per_site=args.energy_window_per_site,
     )
+    if args.resume is not None:
+        driver.load_checkpoint(args.resume)
+        if driver.steps > args.steps:
+            raise ValueError("--steps is the total step count and precedes the checkpoint")
     meta = dict(
         vars(args),
         out=str(args.out),
+        resume=None if args.resume is None else str(args.resume),
+        start_step=driver.steps,
         ranks=1 if comm is None else comm.size,
         n_params=model.n_params,
         setup_seconds=perf_counter() - t,
     )
     if root:
+        folder.mkdir(parents=True, exist_ok=False)
         if args.device.startswith("cuda"):
             import torch
 
@@ -111,9 +118,19 @@ def run(args, comm, bond, seed):
         (folder / "settings.json").write_text(json.dumps(meta, indent=2))
     if comm is not None:
         comm.Barrier()
-    for step in range(1, args.steps + 1):
+    last_saved = driver.steps
+    for step in range(driver.steps + 1, args.steps + 1):
         start_time = driver.time
-        stages = driver.step()
+        try:
+            stages = driver.step()
+        except FloatingPointError:
+            # No state from a rejected midpoint is published.
+            if driver.steps > last_saved:
+                driver.save_checkpoint(folder / f"step{driver.steps:04d}.npz")
+            raise
+        if step == args.steps or step % args.checkpoint_every == 0:
+            driver.save_checkpoint(folder / f"step{step:04d}.npz")
+            last_saved = step
         if root:
             for i, stage in enumerate(stages):
                 stage["time"] = start_time + i * args.dt / 2
@@ -132,14 +149,6 @@ def run(args, comm, bond, seed):
                 f"start held={stages[0]['heldout_error']} elapsed={perf_counter() - t:.1f}s",
                 flush=True,
             )
-            if step == args.steps or step % 10 == 0:
-                np.savez(
-                    folder / f"step{step:04d}.npz",
-                    parameters=model.parameters,
-                    endpoints=driver.initial,
-                    previous_velocity=driver.previous_velocity,
-                    time=driver.time,
-                )
     result, spins, values = readout(model, signs, seed + 1000000, args.readout, args.mix)
     if root:
         np.savez(folder / "readout.npz", configs=spins, energies=values)
@@ -150,11 +159,13 @@ def run(args, comm, bond, seed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--resume", type=Path, help="Resume a single trajectory in a fresh folder")
+    parser.add_argument("--checkpoint-every", type=int, default=10)
     parser.add_argument("--mpi", action="store_true")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--bonds", nargs="+", type=int, choices=(2, 4), default=[2, 4])
     parser.add_argument("--seeds", nargs="+", type=int, default=[20261227, 20261228, 20261229])
-    parser.add_argument("--steps", type=int, default=59)
+    parser.add_argument("--steps", type=int, default=59, help="Total steps including resumed steps")
     parser.add_argument("--dt", type=float, default=0.1)
     parser.add_argument("--train", type=int, default=128)
     parser.add_argument("--reserve", type=int, default=32)
@@ -163,10 +174,16 @@ def main():
     parser.add_argument("--burn", type=int, default=0)
     parser.add_argument("--mix", type=float, default=0.5)
     parser.add_argument("--previous-velocity-weight", type=float, default=0.0)
+    parser.add_argument("--max-heldout-error", type=float)
+    parser.add_argument("--energy-window-per-site", type=float, nargs=2, metavar=("LOW", "HIGH"))
     parser.add_argument("--shifts", nargs="+", type=float, default=[1.0e-4, 1.0e-3, 1.0e-2])
     parser.add_argument("--chi", type=int, default=48)
     parser.add_argument("--readout", type=int, default=128)
     args = parser.parse_args()
+    if args.resume is not None and len(args.bonds) * len(args.seeds) != 1:
+        parser.error("--resume requires one bond dimension and one seed")
+    if args.checkpoint_every < 1:
+        parser.error("--checkpoint-every must be positive")
     if args.steps < 1 or args.train < 1 or args.readout < 2:
         parser.error("Use positive step and training counts, and at least two readout chains")
     comm = None

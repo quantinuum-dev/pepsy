@@ -148,6 +148,30 @@ and 10.34 seconds respectively. Wall-length effective counts went from
 divided by the variance of the grand mean across independent chains,
 capped at 2,048. Both proposals accepted all full sweeps in this check.
 
+### Follow-up on sampling cost and restarts
+
+On the same archived D = 4 state at t = 1, use the first 16 chains
+and four draws per chain with seed 853, mix 0.5, χ = 48 and cutoff
+10⁻⁸. On one CPU process with one BLAS thread, alternate the order of
+the original and updated samplers over five pairs. Median sampling time
+fell from 1.965 to 1.615 s (17.8%). All 64 configurations matched
+elementwise in every pair. Both paths used 6,413 SVDs with maximum
+rank 11. This measures sampling on a fixed state. End-to-end speed and
+late-time mixing remain open.
+
+**Adopt** SciPy 1.17.1 complex128 LAPACK `zgeqrf` and `zungqr` for
+small reduced QR factorizations. Copy the triangular factor before
+materializing Q. NumPy 2.5.2 remains the fallback for larger matrices or
+absent SciPy. The compression criterion, sweep proposals and Metropolis
+correction are unchanged. The [regressions](../../../tests/test_vmc_analytic.py)
+check rank-deficient matrices, compressed derivatives, replay after
+interruption, and failure of an individual shift or a midpoint stage.
+
+The [restart guide](../../api/vmc.md#analytical-ising-peps-time-evolution)
+describes the new snapshot format and optional stopping limits. A
+checkpoint contains the last completed step. Older wall files and the
+paused NetKet calculation do not carry this format.
+
 ## Wall protocol
 
 The [example](../../../examples/analytic_ising_wall.py) builds the open

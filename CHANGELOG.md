@@ -11,6 +11,8 @@ patch versions remain compatible.
 - [Analytical Ising PEPS tVMC](docs/api/vmc.md#analytical-ising-peps-time-evolution)
   adds dense open grids with holes and nonuniform bonds, corrected row sampling,
   independent regularization checks and optional MPI or CUDA fitting.
+  Resume completed midpoint steps from atomic checkpoints, monitor effective
+  energy sample counts and set optional energy and held-out error limits.
 
 - [Open PEPS patches](docs/api/boundary/sweeps.md#open-peps-environments)
   estimate density matrices, cut virtual links and reduced gate environments

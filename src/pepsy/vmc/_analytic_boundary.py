@@ -5,6 +5,40 @@ from functools import lru_cache
 import numpy as np
 
 
+@lru_cache(maxsize=64)
+def _lower_indices(k):
+    return np.tril_indices(k, -1)
+
+
+@lru_cache(maxsize=1)
+def _qr_driver():
+    """Select reduced QR once, keeping SciPy optional for the dense backend."""
+    try:
+        from scipy.linalg.lapack import zgeqrf, zungqr
+    except ImportError:
+        return np.linalg.qr
+
+    def reduced_qr(a):
+        # Thousands of small complex128 factorizations per batch. Extract R
+        # before reusing the LAPACK workspace for Q. Never overwrite the input,
+        # which can be a view into a cached boundary.
+        if min(a.shape) > 128:
+            # Do not cache quadratic index arrays for large boundaries.
+            return np.linalg.qr(a)
+        packed, tau, _, info = zgeqrf(a, lwork=32 * a.shape[1])
+        if info:
+            raise np.linalg.LinAlgError(f"zgeqrf failed with info={info}")
+        k = len(tau)
+        r = packed[:k].copy()
+        r[_lower_indices(k)] = 0
+        q, _, info = zungqr(packed[:, :k], tau, lwork=32 * k, overwrite_a=1)
+        if info:
+            raise np.linalg.LinAlgError(f"zungqr failed with info={info}")
+        return q, r
+
+    return reduced_qr
+
+
 def _compress(row, cap, cutoff, stats):
     """Right canonicalize, then truncate by relative discarded 2-norm."""
     if cap is None:
@@ -14,9 +48,10 @@ def _compress(row, cap, cutoff, stats):
     threshold = min(4, cap) if cutoff else cap
     if max(m.shape[-1] for m in row) <= threshold:
         return
+    qr = _qr_driver()
     for j in range(len(row) - 1, 0, -1):
         left, phys, right = row[j].shape
-        q, r = np.linalg.qr(row[j].reshape(left, -1).T)
+        q, r = qr(row[j].reshape(left, -1).T)
         row[j] = q.T.reshape(-1, phys, right)
         row[j - 1] = row[j - 1] @ r.T
     for j in range(len(row) - 1):
@@ -42,7 +77,7 @@ def _compress(row, cap, cutoff, stats):
         else:
             # Skipping the orthogonalization here would invalidate the
             # discarded-weight criterion at subsequent cuts.
-            q, transfer = np.linalg.qr(m)
+            q, transfer = qr(m)
             row[j] = q.reshape(left, phys, -1)
         nxt = row[j + 1]
         row[j + 1] = (transfer @ nxt.reshape(right, -1)).reshape(-1, *nxt.shape[1:])
