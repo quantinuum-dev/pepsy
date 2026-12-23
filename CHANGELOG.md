@@ -8,6 +8,11 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Batched simple update](docs/api/bp.md#simple-update-schedules) fuses
+  shared bonds by default and compiles direct JAX sweeps with on-device
+  stopping. [SU patches](docs/api/boundary/sweeps.md#simple-update-boundaries)
+  track scale through contractions and signed intersections.
+
 - [Simple-update patch boundaries](docs/api/boundary/sweeps.md#simple-update-boundaries)
   add `boundary="su"` for closed networks. Compute weights once per call
   or reuse a core and its separate weights without a BP solve.

@@ -92,7 +92,9 @@ from .._internal.quimb import (
     quimb_gloop_options as _quimb_gloop_options,
 )
 from .._internal.validation import normalize_integer
-from ..tensors._batch import contraction_signature, stack_columns
+from ..tensors._batch import (
+    contraction_signature, scaled_scalar_contract, scaled_sum, stack_columns, strip_peak,
+)
 
 __all__ = [
     "BPCandidateScore",
@@ -660,6 +662,47 @@ def _remove_dangling(region, neighbors):
     return frozenset(region)
 
 
+def _combine_scaled_regions(bp, zvals, combine, empty_weight, strip_exponent):
+    """Apply signed cluster counts to local scales and the TN scale once."""
+    phase, exponent = bp.sign, bp.exponent
+    if combine == "sum":
+        terms = [(z * count, power) for (z, power), count in zvals]
+        if empty_weight:
+            terms.append((ar.do("ones_like", terms[0][0]) * empty_weight,
+                          ar.do("zeros_like", terms[0][1])))
+        value, power = scaled_sum(terms)
+        phase = phase * value
+        exponent = exponent + power
+    else:
+        # Combine all regions together to avoid one device dispatch per term.
+        pairs, counts = zip(*zvals, strict=True)
+        values, powers = (ar.do("stack", xs) for xs in zip(*pairs, strict=True))
+        counts = ar.do("asarray", counts, like=powers)
+        magnitude = ar.do("abs", values)
+        missing = magnitude == 0
+        safe = ar.do("where", missing, 1, magnitude)
+        unit = values / safe
+        # A zero overlap can have a nonzero derivative. Keep linear factors
+        # live and avoid evaluating negative or complex powers at zero.
+        powered = ar.do("where", missing, 1, unit)**counts
+        phases = ar.do("where", counts == 1, unit, powered)
+        logs = counts * (powers + ar.do("log10", safe))
+        # NumPy promotes single precision when combining with integer arrays.
+        if bp.backend == "numpy":
+            phases = phases.astype(unit.dtype, copy=False)
+            logs = logs.astype(powers.dtype, copy=False)
+        exponent = exponent + ar.do("sum", logs)
+        # Match Quimb's zero convention even for a vanishing intersection.
+        singular = ar.do("any", missing & (counts != 1))
+        phase = ar.do("where", singular, 0, phase * ar.do("prod", phases))
+    if strip_exponent:
+        return phase, ar.do("where", phase == 0, 0, exponent)
+    # Retain the scale of the derivative unless it would produce 0 * inf.
+    limit = np.log10(float(ar.do("finfo", exponent.dtype, like=exponent).max))
+    exponent = ar.do("where", (phase == 0) & (exponent >= limit), 0, exponent)
+    return phase * 10**exponent
+
+
 def _expand_scalar_bp(
     bp,
     region_counts,
@@ -673,6 +716,7 @@ def _expand_scalar_bp(
     contraction_cache=None,
     _region_batch=None,
     _record_region_batch=None,
+    _scale_regions=False,
     **contract_opts,
 ):
     """Evaluate a scalar BP loop-cluster expansion with a Bethe baseline."""
@@ -682,6 +726,12 @@ def _expand_scalar_bp(
     if combine not in {"prod", "sum"}:
         raise ValueError("combine must be either 'prod' or 'sum'")
 
+    scaled = bp.backend in {"numpy", "torch", "jax"} and (
+        _scale_regions or strip_exponent or not isinstance(bp.exponent, (int, float))
+        or bp.exponent != 0
+    )
+    if scaled and contract_opts.get("backend") == bp.backend:
+        contract_opts.pop("backend")
     # With this convention the product of singleton regions is exactly the
     # BP/Bethe contraction. It is also the convention used in the paper.
     bp.normalize_message_pairs()
@@ -753,13 +803,30 @@ def _expand_scalar_bp(
         for region, cluster, count in region_jobs():
             signature = contraction_signature(cluster.tensors) if share_paths else None
             path = (plan(cluster, signature=signature)
-                    if contraction_cache is not None or workers > 1 or _record_region_batch else optimize)
+                    if scaled or contraction_cache is not None or workers > 1 or _record_region_batch
+                    else optimize)
             if _record_region_batch is not None:
                 _record_region_batch((region,), path, (1,))
             yield cluster, count, path
 
     def contract_region(job):
         cluster, count, path = job
+        if scaled:
+            if contract_opts:
+                # Custom options use Quimb's contraction. Its first pair
+                # also needs bounded inputs before stripping intermediates.
+                shift = 0.0
+                for tensor in cluster.tensors:
+                    data, power = strip_peak(tensor.data)
+                    tensor.modify(data=data)
+                    shift = shift + power
+                value, power = cluster.contract(
+                    optimize=path, strip_exponent=True,
+                    **{"backend": bp.backend, "check_zero": True, **contract_opts},
+                )
+                return (value, shift + power), count
+            value, power = scaled_scalar_contract(path, cluster.arrays, bp.backend)
+            return (value, power + cluster.exponent), count
         return cluster.contract(optimize=path, **{"backend": bp.backend, **contract_opts}), count
 
     if _region_batch is not None and bp.backend in {"torch", "jax"} and not contract_opts:
@@ -790,9 +857,13 @@ def _expand_scalar_bp(
                         results = (result,)
                     else:
                         args, axes = stack_columns(zip(*(row for _, row in chunk), strict=True))
-                        results = mapper.contract(tree, args, axes, bp.backend)
-                        results = tuple(value * 10**window[i][1].exponent
-                                        for value, (i, _) in zip(results, chunk, strict=True))
+                        results = mapper.contract(tree, args, axes, bp.backend, scaled=scaled)
+                        if scaled:
+                            results = tuple((value, power + window[i][1].exponent)
+                                            for value, power, (i, _) in zip(*results, chunk, strict=True))
+                        else:
+                            results = tuple(value * 10**window[i][1].exponent
+                                            for value, (i, _) in zip(results, chunk, strict=True))
                     for result, (i, _) in zip(results, chunk, strict=True):
                         values[i] = result, window[i][2]
                     if _record_region_batch is not None:
@@ -809,6 +880,8 @@ def _expand_scalar_bp(
             while batch := tuple(islice(jobs, workers)):
                 zvals.extend(pool.map(contract_region, batch))
 
+    if scaled and zvals:
+        return _combine_scaled_regions(bp, zvals, combine, empty_weight, strip_exponent)
     if combine == "sum":
         mantissa = bp.sign * sum((z_region * count for z_region, count in zvals), empty_weight)
         if strip_exponent:
@@ -1584,6 +1657,7 @@ def loop_cluster_expand(
             contraction_cache=contraction_cache,
             _region_batch=_region_batch,
             _record_region_batch=_record_region_batch,
+            _scale_regions=gauges is not None,
             **contract_opts,
         )
     else:

@@ -50,6 +50,20 @@ def test_batched_su_zero_and_large_spectra_remain_finite():
     assert core.contract(all, optimize="greedy") == pytest.approx(0.)
 
 
+def test_batched_su_zero_warm_start_is_safe_on_a_spectator():
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.ones(2), inds=("a",)),
+        qtn.Tensor(np.eye(2), inds=("a", "b")),
+        qtn.Tensor(np.ones(2), inds=("b",)),
+    ])
+    with np.errstate(invalid="raise", divide="raise"):
+        core, weights, _ = gauge_all_simple(
+            tn, schedule="batched", gauges={"b": np.zeros(2)}, max_iterations=2, equalize_norms=True,
+        )
+        core.gauge_simple_insert(weights)
+        assert core.contract(all, optimize="greedy") == 0.
+
+
 def test_batched_su_handles_thin_bonds_and_reuses_external_weights():
     rng = np.random.default_rng(819)
     tn = qtn.TensorNetwork([
@@ -71,8 +85,76 @@ def test_batched_su_handles_thin_bonds_and_reuses_external_weights():
     assert continued.contract(all, optimize="greedy") == pytest.approx(ref, rel=1e-12)
 
 
+@pytest.mark.parametrize("options", [{}, {"fuse_multibonds": True}, {"fuse_multibonds": False}])
+def test_batched_su_fuses_multibonds_with_a_partial_warm_start(options):
+    rng = np.random.default_rng(179)
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(rng.random((2, 3, 5)), inds=("a", "b", "p"), tags="L"),
+        qtn.Tensor(rng.random((3, 2, 5)), inds=("b", "a", "q"), tags="R"),
+    ])
+    gauges = {"b": np.array([.7, .5, .3])}
+    ref = np.einsum("abp,baq,b->pq", *tn.arrays, gauges["b"])
+    idle, _, _ = gauge_all_simple(tn, schedule="batched", gauges=gauges, max_iterations=0, **options)
+    assert set(idle.inner_inds()) == {"a", "b"} and set(gauges) == {"b"}
+    core, weights, _ = gauge_all_simple(
+        tn, schedule="batched", gauges=gauges, max_iterations=2, **options,
+    )
+    assert set(tn.inner_inds()) == {"a", "b"}
+    assert core.tags == tn.tags and set(core.tensor_map) == set(tn.tensor_map)
+    assert weights is gauges and set(weights) == set(core.inner_inds())
+    assert len(weights) == (1 if options.get("fuse_multibonds", True) else 2)
+    core.gauge_simple_insert(weights)
+    np.testing.assert_allclose(core.to_dense(("p",), ("q",)), ref, rtol=1e-12)
+
+
+def test_local_batched_su_only_fuses_touched_bonds():
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.ones((2, 3)), inds=inds)
+        for inds in (("a", "b"), ("a", "b"), ("c", "d"), ("c", "d"))
+    ])
+    core, weights, _ = gauge_all_simple(
+        tn, schedule="batched", touched_tids=iter([0]), max_iterations=1,
+    )
+    assert len(weights) == 1 and set(core.inner_inds()) == set(weights) | {"c", "d"}
+    core.gauge_simple_insert(weights)
+    assert core.contract(all, optimize="greedy") == pytest.approx(36.)
+
+
+def test_batched_su_preserves_real_warm_weights_on_complex_torch_sites():
+    torch = pytest.importorskip("torch")
+    data = torch.arange(6, dtype=torch.float64).reshape(2, 3).to(torch.complex128)
+    tn = qtn.TensorNetwork([qtn.Tensor(x, inds=("a", "b")) for x in (data, 1j * data)])
+    weight = torch.tensor([.5, .8], dtype=torch.float64)
+    core, gauges, _ = gauge_all_simple(
+        tn, schedule="batched", gauges={"a": weight}, max_iterations=2, inplace=True,
+    )
+    assert core is tn and len(gauges) == 1
+    core.gauge_simple_insert(gauges)
+    torch.testing.assert_close(core.contract(all, optimize="greedy"), (1j * data**2 * weight[:, None]).sum())
+
+
+def test_jax_batched_su_warm_start_after_thin_splits():
+    jax = pytest.importorskip("jax")
+    rng = np.random.default_rng(918)
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(jax.numpy.asarray(rng.random(shape)), inds=inds)
+        for shape, inds in (((3,), ("a",)), ((3, 2), ("a", "b")), ((2,), ("b",)))
+    ])
+    opts = dict(schedule="batched", max_iterations=6, tol=1e-5, equalize_norms=True)
+    core, weights, info = gauge_all_simple(tn, **opts)
+    assert info["converged"] and info["iterations"] == len(info["su_max_sdiffs"]) < 6
+    assert np.isinf(info["legs"][0]["max_sdiffs"][0])
+    assert core.ind_size("a") == core.ind_size("b") == 1
+    core, _, info = gauge_all_simple(core, gauges=weights, inplace=True, **opts)
+    assert info["iterations"] == 1
+    core.gauge_simple_insert(weights)
+    assert float(core.contract(all, optimize="greedy")) == pytest.approx(
+        float(tn.contract(all, optimize="greedy")), rel=5e-6,
+    )
+
+
 @pytest.mark.parametrize("options", [
-    {"batch_size": 0}, {"max_workers": 3}, {"fuse_multibonds": True}, {"compress_opts": {"max_bond": 1}},
+    {"batch_size": 0}, {"max_workers": 3}, {"compress_opts": {"max_bond": 1}},
 ])
 def test_batched_su_rejects_incompatible_controls(options):
     with pytest.raises(ValueError):

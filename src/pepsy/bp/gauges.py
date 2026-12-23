@@ -909,7 +909,9 @@ def _simple_gauge_sweep(tn, gauges, *, schedule, colors, max_workers, batch_size
     if schedule == "batched":
         from ._batched_su import batched_simple_gauge_sweep
 
-        return batched_simple_gauge_sweep(tn, gauges, colors, batch_size=batch_size, **gauge_opts)
+        return _as_float(batched_simple_gauge_sweep(
+            tn, gauges, colors, batch_size=batch_size, **gauge_opts,
+        ))
     if schedule == "parallel":
         return _parallel_simple_gauge_sweep(
             tn,
@@ -1059,13 +1061,19 @@ def gauge_all_simple(
     D1BP residual induced by the current external SU gauges.
 
     ``tol`` measures the final external-gauge L2 residual, after optional
-    Relay memory, damping, and DIIS. The raw Quimb SU residual is retained in
+    Relay memory, damping, and DIIS. The raw SU residual is retained in
     ``info["su_max_sdiffs"]`` for diagnostics. When both ``tol`` and
     ``bp_tol`` are nonzero, both must pass for convergence.
 
-    Relay, DIIS, and the two edge-coloured schedules require stable bond ids,
-    and therefore require ``fuse_multibonds=False``. The returned core and
-    external gauges always represent the input tensor network exactly.
+    Batched sweeps fuse parallel bonds and their external weights once,
+    before coloring. Pass ``fuse_multibonds=False`` to keep separate indices.
+    Threaded sweeps and sequential Relay, damping and DIIS require stable
+    bond ids. The returned core and weights together represent the input.
+
+    With ``equalize_norms=True``, batched SU stores the removed log10 scale
+    in the returned core's ``exponent``. Direct batched JAX sweeps compile
+    with on-device stopping. Progress bars, BP checks, damping, Relay and
+    DIIS use the eager loop.
     """
     if not isinstance(max_iterations, (int, np.integer)) or max_iterations < 0:
         raise ValueError("max_iterations must be a nonnegative integer")
@@ -1106,7 +1114,7 @@ def gauge_all_simple(
     needs_stable_gauges = (
         relay is not None or damping != 0.0 or bool(diis) or parallel
     )
-    if needs_stable_gauges:
+    if needs_stable_gauges and schedule != "batched":
         gauge_opts.setdefault("fuse_multibonds", False)
         if gauge_opts["fuse_multibonds"]:
             raise ValueError(
@@ -1119,18 +1127,37 @@ def gauge_all_simple(
     info = {} if info is None else info
     bp_opts = {} if bp_opts is None else dict(bp_opts)
     progbar = gauge_opts.pop("progbar", False)
-    colors = _edge_color_batches(work, gauge_opts.get("touched_tids")) if parallel else None
+    touched = gauge_opts.get("touched_tids")
     if schedule == "batched":
         if work.backend not in {"numpy", "torch", "jax"}:
             raise ValueError("batched simple-update requires dense NumPy, Torch or JAX tensors")
         if max_workers is not None:
             raise ValueError("max_workers controls schedule='parallel', use batch_size for 'batched'")
-        gauge_opts.pop("fuse_multibonds", None)
+        fuse = gauge_opts.pop("fuse_multibonds", True)
         gauge_opts.pop("touched_tids", None)
         unsupported = gauge_opts.keys() - {"smudge", "power", "equalize_norms"}
         if unsupported:
             raise ValueError(f"unsupported batched simple-update options: {sorted(unsupported)}")
         _ensure_dense_backend_dispatch(work.backend)
+        if max_iterations and fuse:
+            if any(len(work.ind_map[ix]) != 2 for ix in work.inner_inds()):
+                raise ValueError("batched simple-update requires pairwise internal bonds")
+            include = None
+            if touched is not None:
+                touched = set(touched)
+                include = tuple(ix for ix, tids in work.ind_map.items() if not touched.isdisjoint(tids))
+            # Quimb otherwise builds missing factors like the site tensor.
+            # On complex Torch sites that makes a real warm start complex,
+            # which breaks the maximum used for spectator regularization.
+            if gauges:
+                for group in work.get_multibonds(include=include):
+                    sample = next((gauges[ix] for ix in group if ix in gauges), None)
+                    if sample is not None:
+                        for ix in group:
+                            if ix not in gauges:
+                                gauges[ix] = ar.do("ones", (work.ind_size(ix),), like=sample)
+            work.fuse_multibonds_(gauges=gauges, include=include)
+    colors = _edge_color_batches(work, touched) if parallel else None
     bonds = tuple(work._inner_inds)
     if not bonds:
         info.update(
@@ -1204,7 +1231,16 @@ def gauge_all_simple(
         iteration = 0
         mix = any(gamma_by_bond.values())
         direct_batch = schedule == "batched" and not mix and accelerator is None
-        for iteration in range(1, max_iterations + 1):
+        iterations = range(1, max_iterations + 1)
+        if (direct_batch and work.backend == "jax" and relay is None
+                and bp_check_every is None and not progbar):
+            from ._batched_su import jax_simple_gauge_sweeps
+
+            iteration, raw_sdiffs, residuals = jax_simple_gauge_sweeps(
+                work, gauges, colors, batch_size, max_iterations, tol, gauge_opts,
+            )
+            iterations = ()
+        for iteration in iterations:
             # Batched splits replace each vector and already reduce the
             # residual on device. Avoid a host synchronization per bond.
             previous = gauges.copy() if direct_batch else copy_gauges(gauges)
@@ -1269,7 +1305,7 @@ def gauge_all_simple(
             bp_checks.append({"iteration": iteration, "max_mdiff": last_bp_mdiff})
             last_bp_check_iteration = iteration
 
-        final_sdiff = residuals[-1] if residuals else float("nan")
+        final_sdiff = residuals[-1]
         if not converged:
             converged = _should_stop(tol, final_sdiff, bp_tol, last_bp_mdiff)
         leg_info = {
@@ -1279,14 +1315,14 @@ def gauge_all_simple(
             "diis_steps": diis_steps,
             "iterations": iteration,
             "converged": converged,
-            "gauge_converged": bool(tol > 0.0 and final_sdiff <= tol),
+            "gauge_converged": tol > 0.0 and final_sdiff <= tol,
             "bp_converged": bool(
                 bp_tol is not None
                 and last_bp_mdiff is not None
                 and last_bp_mdiff <= bp_tol
             ),
             "max_sdiff": final_sdiff,
-            "raw_max_sdiff": raw_sdiffs[-1] if raw_sdiffs else float("nan"),
+            "raw_max_sdiff": raw_sdiffs[-1],
             "max_sdiffs": residuals,
             "su_max_sdiffs": raw_sdiffs,
             "bp_max_mdiff": last_bp_mdiff,
@@ -1294,7 +1330,7 @@ def gauge_all_simple(
             "bp_checks": bp_checks,
         }
         legs.append(leg_info)
-        score = (0 if converged else 1, final_sdiff)
+        score = None if num_legs == 1 else (0 if converged else 1, final_sdiff)
         if num_legs == 1:
             # Nothing can overwrite this solution. Keep the live arrays,
             # including their gradients, and avoid an extra copy per bond.

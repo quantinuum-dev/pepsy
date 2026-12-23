@@ -137,6 +137,32 @@ for shape in ((2, 2), (2, 3), (3, 3)):
     value = plan.contract(core, gauges=weights)
 ```
 
+For large scales, pass `equalize_norms=True` to batched SU and request a
+base-ten mantissa and exponent from the patch plan.
+
+```python
+plan = PatchContract.from_sliding_windows(
+    tn, (3, 3), boundary="su",
+    su_options={"schedule": "batched", "equalize_norms": True},
+    bp_options={"strip_exponent": True},
+)
+mantissa, exponent = plan.contract(tn)
+```
+
+The product formula adds the network exponent once. Each region
+contributes its own exponent with its signed count, including intersections.
+For nonzero region values $Z_r=m_r10^{e_r}$ the total exponent is
+
+$$
+{color{blue}E} = E_{\rm core}
+  + \sum_r {\color{purple}c_r}\left(e_r+\log_{10}|m_r|\right).
+$$
+
+The phase stays in the mantissa. Keep the pair separate if
+$10^E$ would exceed the dtype range. The ordinary scalar result uses
+the same intermediate rescaling. On JAX use the explicit batched schedule
+to trace direct SU and the scalar estimate together.
+
 Keep the weights separate from the core. The contraction inserts
 $\sqrt{\lambda}$ on both ends of each internal bond and closes each cut
 with a vector proportional to $\sqrt{\lambda}$. Supplying a core with

@@ -1,6 +1,7 @@
 """Batched reduced simple-update splits on tensor-disjoint bonds."""
 
 from collections import defaultdict
+from functools import lru_cache
 
 import autoray as ar
 
@@ -17,7 +18,24 @@ def _stack_gauges(gauges, indices):
     return ar.do("stack", vectors)
 
 
-def _dress(tensors, axis, outer, *, left):
+def _normalize_batch(data, exponents, *, unit_norm=False):
+    """Remove a positive scale per matrix, including for very large entries."""
+    shape = data.shape
+    flat = ar.do("reshape", data, (shape[0], -1))
+    scale = ar.do("max", ar.do("abs", flat), axis=-1, keepdims=True)
+    scale = ar.do("where", scale == 0, 1, scale)
+    flat = flat / scale
+    log_scale = ar.do("log10", scale)
+    if unit_norm:
+        norms = ar.do("linalg.norm", flat, axis=-1, keepdims=True)
+        norms = ar.do("where", norms == 0, 1, norms)
+        flat = flat / norms
+        log_scale = log_scale + ar.do("log10", norms)
+    exponents.append(ar.do("sum", log_scale))
+    return ar.do("reshape", flat, shape)
+
+
+def _dress(tensors, axis, outer, *, left, scales):
     """Insert spectator gauges and expose the active bond as a matrix axis."""
     data = ar.do("stack", [t.data for t in tensors])
     factors = []
@@ -44,6 +62,8 @@ def _dress(tensors, axis, outer, *, left):
         result = ar.do("moveaxis", ar.do("reshape", matrix, tuple(shape)), bond_axis, axis + 1)
         for factor in factors:
             result = result / factor
+        if scales is not None:
+            result = _normalize_batch(result, scales, unit_norm=True)
         for tensor, array in zip(tensors, result, strict=True):
             tensor.modify(data=array)
 
@@ -68,25 +88,30 @@ def batched_simple_gauge_sweep(tn, gauges, colors, *, batch_size, smudge=1e-12,
     def condition(s):
         if smudge:
             s = s + smudge * ar.do("max", s, axis=-1, keepdims=True)
-        else:
-            # A zero spectator weight has no effect on the represented
-            # network. Use an invertible factor on this unused subspace.
-            s = ar.do("where", s == 0, 1, s)
+        # Relative regularization leaves an all-zero warm start unchanged.
+        # Keep spectator dressing invertible even on this unused subspace.
+        s = ar.do("where", s == 0, 1, s)
         return s if power == 1 else s**power
 
     # Only the outer weights are regularized. The shared bond always carries
     # its original weight exactly once so that the split preserves the state.
     outer = {ix: condition(v) for ix, v in gauges.items()}
     exponents, differences = [], []
+    scales = exponents if equalize_norms else None
     for color in colors:
         for (ia, ib, *_), edges in _groups(tn, color).items():
             for start in range(0, len(edges), batch_size):
                 indices, left, right = zip(*edges[start:start + batch_size], strict=True)
-                a, restore_a = _dress(left, ia, outer, left=True)
-                b, restore_b = _dress(right, ib, outer, left=False)
+                a, restore_a = _dress(left, ia, outer, left=True, scales=scales)
+                b, restore_b = _dress(right, ib, outer, left=False, scales=scales)
                 old = _stack_gauges(gauges, indices)
                 if old is not None:
                     a = a * old[:, None, :]
+                if equalize_norms:
+                    # The reduced product can overflow before its SVD even
+                    # when both inputs and the final mantissa are finite.
+                    a = _normalize_batch(a, scales)
+                    b = _normalize_batch(b, scales)
                 q, _, r = array_split(a, method="qr", absorb="right")
                 l, _, p = array_split(b, method="qr", absorb="left")
                 u, s, vh = array_split(r @ l, method="svd", absorb=None, cutoff=0.0)
@@ -107,16 +132,88 @@ def batched_simple_gauge_sweep(tn, gauges, colors, *, batch_size, smudge=1e-12,
                 differences.append(ar.do("max", ar.do("linalg.norm", s - old, axis=-1)))
                 gauges.update(zip(indices, s, strict=True))
                 outer.update(zip(indices, condition(s), strict=True))
-        if equalize_norms:
-            for ix in color:
-                for tid in tn.ind_map[ix]:
-                    tn.strip_exponent(tid, check_zero=True)
-
     if not exponents:
         return -1.0
     exponent = ar.do("sum", ar.do("stack", exponents))
     if equalize_norms:
-        tn.exponent += float(ar.do("to_numpy", exponent))
+        tn.exponent = tn.exponent + exponent
     else:
         tn.multiply_each_(10 ** (exponent / tn.num_tensors))
-    return float(ar.do("to_numpy", ar.do("max", ar.do("stack", differences))))
+    return ar.do("max", ar.do("stack", differences))
+
+
+@lru_cache(maxsize=32)
+def _jax_kernel(inds, colors, batch_size, steps, options):
+    """Cache only static geometry. Tensor data and warm starts are arguments."""
+    import jax
+    import jax.numpy as jnp
+    from quimb.tensor import Tensor, TensorNetwork
+
+    def sweep(state):
+        arrays, weights, exponent = state
+        # These temporary wrappers exist only at trace time. Keep the caller's
+        # tensor ids, tags and network subclass outside the compiled function.
+        tn = TensorNetwork([Tensor(x, inds=ix) for x, ix in zip(arrays, inds, strict=True)])
+        tn.exponent = exponent
+        updated = weights.copy()
+        raw = batched_simple_gauge_sweep(
+            tn, updated, colors, batch_size=batch_size, **dict(options),
+        )
+        return (tn.arrays, updated, tn.exponent), jnp.asarray(raw)
+
+    @jax.jit
+    def run(state, tol):
+        # Thin QR may propagate a rank reduction across multiple colors or
+        # sweeps. A scan carry must have fixed keys, shapes and dtypes.
+        prefix = []
+        for _ in range(steps):
+            updated, raw = sweep(state)
+            same = state[1].keys() == updated[1].keys() and all(
+                v.shape == updated[1][ix].shape for ix, v in state[1].items()
+            )
+            state = updated
+            prefix.append(jnp.stack((raw, jnp.maximum(raw, 0) if same else jnp.inf)))
+            if same:
+                break
+
+        def advance(carry, _):
+            state, last, count = carry
+
+            def step():
+                updated, raw = sweep(state)
+                return updated, jnp.stack((raw, jnp.maximum(raw, 0))), count + 1
+
+            carry = jax.lax.cond((tol > 0) & (last[1] <= tol), lambda: carry, step)
+            return carry, carry[1]
+
+        history = jnp.stack(prefix)
+        count = len(prefix)
+        if count < steps:
+            (state, _, count), tail = jax.lax.scan(
+                advance, (state, prefix[-1], count), None, length=steps - count,
+            )
+            history = jnp.concatenate((history, tail))
+        return state, count, history
+
+    return run
+
+
+def jax_simple_gauge_sweeps(tn, gauges, colors, batch_size, steps, tol, options):
+    """Run direct SU on device and materialize eager diagnostics only once."""
+    import jax
+
+    run = _jax_kernel(
+        tuple(t.inds for t in tn.tensors), colors, batch_size, steps, tuple(sorted(options.items())),
+    )
+    (arrays, weights, exponent), count, history = run((tn.arrays, gauges, tn.exponent), tol)
+    for t, x in zip(tn.tensors, arrays, strict=True):
+        t.modify(data=x)
+    gauges.update(weights)
+    if options.get("equalize_norms"):
+        tn.exponent = exponent
+    if isinstance(history, jax.core.Tracer):
+        # Traced histories have a fixed length. Only the first count entries
+        # represent executed iterations. The tail holds the last residual.
+        return count, history[:, 0], history[:, 1]
+    count, history = jax.device_get((count, history))
+    return int(count), history[:count, 0].tolist(), history[:count, 1].tolist()

@@ -1125,17 +1125,138 @@ def test_su_retry_respects_explicit_schedule(monkeypatch):
         explicit.contract(tn)
 
 
-def test_su_full_window_preserves_torch_derivatives():
+def test_su_full_window_carries_large_exponent_through_the_tree():
+    rng = np.random.default_rng(374)
+    tn = qtn.TN2D_from_fill_fn(lambda shape: rng.uniform(.3, 1., shape), 5, 5, 2)
+    tn.exponent = 4.5
+    ref = tn.contract(all, optimize="greedy")
+    core, weights, _ = gauge_all_simple(tn, schedule="batched", max_iterations=4, equalize_norms=True)
+    assert core.exponent > 320
+    plan = PatchContract.from_sliding_windows(core, (5, 5), boundary="su")
+    assert plan.contract(core, gauges=weights) == pytest.approx(ref, rel=2e-11)
+    core.exponent += 500
+    plan = PatchContract.from_sliding_windows(
+        core, (5, 5), boundary="su", bp_options={"strip_exponent": True},
+    )
+    phase, exponent = plan.contract(core, gauges=weights)
+    assert phase == pytest.approx(1.)
+    assert exponent == pytest.approx(500 + np.log10(ref), abs=1e-11)
+
+
+@pytest.mark.parametrize("scale", [1e180, 1e-200])
+def test_batched_su_scales_before_reduced_product(scale):
+    tn = qtn.TensorNetwork([qtn.Tensor(np.full(2, scale), inds=("x",)) for _ in range(2)])
+    tn.exponent = -2 * np.log10(scale)
+    plan = PatchContract([(0, 1)], boundary="su",
+                         su_options={"schedule": "batched", "equalize_norms": True})
+    assert plan.contract(tn) == pytest.approx(2., rel=1e-12)
+
+
+@pytest.mark.parametrize("combine", ["prod", "sum"])
+def test_su_signed_windows_are_invariant_to_core_rescaling(combine):
+    rng = np.random.default_rng(374)
+    tn = qtn.TN2D_from_fill_fn(lambda shape: rng.uniform(.3, 1., shape), 3, 4, 2)
+    core, weights, _ = gauge_all_simple(tn, schedule="batched", max_iterations=2)
+    plan = PatchContract.from_sliding_windows(
+        core, (2, 2), boundary="su", bp_options={"combine": combine}, workers=2,
+    )
+    ref = plan.contract(core, gauges=weights)
+    core.multiply_each_(1e-100)
+    core.exponent += 100 * core.num_tensors
+    assert plan.contract(core, gauges=weights) == pytest.approx(ref, rel=2e-11)
+
+
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_su_mapped_regions_keep_their_own_exponents_and_zeros(backend):
+    if backend == "torch":
+        array = pytest.importorskip("torch").as_tensor
+    else:
+        array = pytest.importorskip("jax").numpy.asarray
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(array(np.full(2, scale, dtype=np.float32)), inds=(ix,))
+        for ix, scale in (("a", 1e-24), ("a", 1e-24), ("b", 1e24), ("b", 1e24))
+    ])
+    runner = PatchContract([(0, 1), (2, 3)], boundary="su", batch_size=4)
+    value, report = runner.contract(tn, gauges={}, return_report=True)
+    assert report.batch_sizes == (2,)
+    assert float(value) == pytest.approx(4., rel=5e-5)
+    tn.tensors[0].modify(data=tn.arrays[0] * 0.)
+    assert float(runner.contract(tn, gauges={})) == 0.
+
+
+@pytest.mark.parametrize("options", [{}, {"backend": "numpy"}, {"autojit": False}])
+def test_su_sliced_tree_combines_scaled_slices(options):
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.full((2, 2), 1e-150), inds=inds)
+        for inds in (("x", "y"), ("y", "z"), ("z", "x"))
+    ])
+    tn.exponent = 450.
+    tree = tn.contraction_tree(output_inds=(), optimize="greedy")
+    sliced = tree.remove_ind(next(iter(tree.size_dict)))
+    plan = PatchContract(
+        [(0, 1, 2)], boundary="su", optimize=sliced, bp_options={"contract_opts": options},
+    )
+    assert plan.contract(tn, gauges={}) == pytest.approx(8., rel=1e-12)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "complex128"])
+def test_su_orthogonal_overlap_keeps_its_scaled_torch_gradient(dtype):
+    torch = pytest.importorskip("torch")
+    x = torch.tensor([1., 0.], dtype=getattr(torch, dtype), requires_grad=True)
+    y = torch.tensor([0., 2.], dtype=x.dtype)
+    tn = qtn.TensorNetwork([qtn.Tensor(v, inds=("a",)) for v in (x, y)])
+    tn.exponent = 1.
+    plan = PatchContract([(0, 1)], boundary="su")
+    value = plan.contract(tn, gauges={})
+    assert value.item() == 0.
+    torch.testing.assert_close(torch.autograd.grad(value.real, x)[0], 10 * y)
+    tn.exponent = 500.
+    assert plan.contract(tn, gauges={}).item() == 0.
+
+
+@pytest.mark.parametrize("equalize", [False, True])
+def test_su_full_window_preserves_torch_derivatives(equalize):
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(721)
     tn = qtn.TN2D_from_fill_fn(
         lambda shape: torch.as_tensor(rng.uniform(.2, 1., shape)).requires_grad_(), 2, 3, 2,
     )
-    plan = PatchContract.from_sliding_windows(tn, (2, 3), boundary="su", su_options={"schedule": "batched"})
+    plan = PatchContract.from_sliding_windows(
+        tn, (2, 3), boundary="su", su_options={"schedule": "batched", "equalize_norms": equalize},
+    )
     actual = torch.autograd.grad(plan.contract(tn), tn.arrays)
     expected = torch.autograd.grad(tn.contract(all, optimize="greedy"), tn.arrays)
     for a, b in zip(actual, expected, strict=True):
         torch.testing.assert_close(a, b, atol=1e-10, rtol=1e-10)
+
+
+def test_jitted_su_stops_on_device_and_differentiates_through_scale():
+    jax = pytest.importorskip("jax")
+    rng = np.random.default_rng(887)
+    tn = qtn.TN2D_from_fill_fn(
+        lambda shape: jax.numpy.asarray(rng.uniform(.3, 1., shape)), 2, 2, 2,
+    )
+    opts = dict(max_iterations=6, tol=1e-3, schedule="batched", equalize_norms=True)
+    plan = PatchContract.from_sliding_windows(tn, (2, 2), boundary="su")
+
+    def evaluate(x):
+        work = tn.copy()
+        work.tensors[0].modify(data=x)
+        core, gauges, info = gauge_all_simple(work, **opts)
+        return plan.contract(core, gauges=gauges), (info["iterations"], info["max_sdiff"])
+
+    def exact(x):
+        work = tn.copy()
+        work.tensors[0].modify(data=x)
+        return work.contract(all, optimize="greedy")
+
+    compiled = jax.jit(jax.value_and_grad(evaluate, has_aux=True))
+    for x in (tn.arrays[0], 1.1 * tn.arrays[0]):
+        (value, (count, residual)), grad = compiled(x)
+        assert 1 < int(count) < opts["max_iterations"] and float(residual) <= opts["tol"]
+        expected, expected_grad = jax.value_and_grad(exact)(x)
+        np.testing.assert_allclose(value, expected, rtol=2e-5)
+        np.testing.assert_allclose(grad, expected_grad, rtol=3e-4)
 
 
 @pytest.mark.parametrize("backend", ["torch", "cuda", "jax"])

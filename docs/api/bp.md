@@ -31,15 +31,51 @@ the maximum change of the bond weights. BP checks are optional.
 | --- | --- |
 | `"sequential"` (default) | Quimb updates one bond at a time in its sweep order. |
 | `"parallel"` | NumPy threads update tensor-disjoint bonds. Set `max_workers` to bound the pool. |
-| `"batched"` | NumPy, Torch or eager JAX split compatible dense pairs together. Set `batch_size` to bound the number of pairs per group (default 64). |
+| `"batched"` | NumPy, Torch or JAX split compatible dense pairs together. Set `batch_size` to bound the number of pairs per group (default 64). |
 
 The two parallel schedules color the edges once. Every color sees the
-updates from previous colors. They keep the bond names fixed and require
-pairwise bonds with `fuse_multibonds=False`. Their finite-sweep weights can
-differ from sequential SU. Batching groups pairs by endpoint shapes, bond
-axes and dtypes. It uses QR and LQ reductions followed by an untruncated
-SVD of the smaller product. Custom split options require a different
-schedule. Tensor-dependent grouping and scalar diagnostics run eagerly.
+updates from previous colors. Both require pairwise bonds. Their finite-sweep
+weights can differ from sequential SU. Batching groups pairs by endpoint
+shapes, bond axes and dtypes. It uses QR and LQ reductions followed by an
+untruncated SVD of the smaller product.
+
+```python
+from pepsy.bp import gauge_all_simple
+
+core, weights, info = gauge_all_simple(
+    tn, schedule="batched", batch_size=64,
+    max_iterations=20, tol=1e-6, equalize_norms=True,
+)
+print(info["iterations"], info["max_sdiff"], core.exponent)
+```
+
+- **Scale tracking** keeps each updated weight at unit Euclidean norm. With
+  `equalize_norms=True`, updated nonzero cores also have unit Frobenius
+  norm. The removed scale accumulates in `core.exponent` in base ten.
+  By default each sweep distributes its scale over the tensors.
+- **Bond fusion** combines multiple indices between a pair
+  before coloring. Quimb combines their weights by Kronecker product.
+  Missing factors are identities. A supplied `gauges` dictionary is updated
+  in place, including its keys. Use the returned core with those weights.
+  Pass `fuse_multibonds=False` to keep the separate indices. With
+  `touched_tids`, fusion only affects pairs touching those tensors.
+  The threaded schedule keeps separate indices. Zero sweeps leave
+  topology unchanged.
+- **Stopping** uses the largest L2 change across weight vectors.
+  A new vector or changed dimension gives an infinite residual for that
+  sweep. The first comparable residual at or below a positive `tol` stops
+  the loop. `tol=0` runs the full budget. The raw split residuals are in
+  `info["su_max_sdiffs"]`. Set `bp_tol` to require a BP check as well.
+
+Direct batched JAX sweeps compile automatically. The first call includes
+compilation. A fixed-shape scan follows any initial changes to bond ranks
+and weight keys. The tolerance check runs on device. Eager calls return
+trimmed lists of residuals. Inside `jax.jit`, read the first
+`info["iterations"]` entries of the fixed-length histories. Remaining
+entries repeat the last residual. Build a local network and local gauge
+dictionary inside a traced function to keep its inputs immutable.
+Relay, damping, DIIS, BP checks and progress bars use the eager loop.
+Custom decomposition options require the sequential schedule.
 
 Use [SU patch boundaries](boundary/sweeps.md#simple-update-boundaries)
 to reuse one set of weights across multiple closed scalar covers.
