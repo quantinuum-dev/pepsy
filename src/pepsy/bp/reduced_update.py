@@ -735,6 +735,145 @@ def _reduce_tree_like_region(
     return frozenset(remaining)
 
 
+class _OpenCluster:
+    """Build double layers for one frozen state, sharing bras and cut messages.
+
+    The cache lifetime is one environment evaluation. Only the contraction
+    trees and region memberships may outlive the input state.
+    """
+
+    def __init__(self, tn, su_gauges, boundary_messages, ket_inds, *,
+                 replacements=None, bra_inds=None):
+        self.tn = tn
+        self.su_gauges = su_gauges
+        self.boundary_messages = boundary_messages
+        self.replacements = {} if replacements is None else replacements
+        self.dual = _stable_dual_index_map(tn, set(tn.inner_inds()) | set(ket_inds))
+        if bra_inds is not None:
+            self.dual.update(zip(ket_inds, bra_inds, strict=True))
+        self.outputs = (*ket_inds, *(self.dual[ix] for ix in ket_inds))
+        self.bras = {}
+        self.caps = {}
+
+    def _su_boundary_message(self, index: str, inside_tid):
+        """Return the unnormalized two-norm SU closure on one cut bond."""
+        try:
+            gauge = self.su_gauges[index]
+        except KeyError as exc:
+            raise ValueError(
+                "SU-boundary cluster needs a stored gauge for each cut "
+                f"virtual bond; missing gauge for {index!r}"
+            ) from exc
+
+        if is_symmray_array(gauge) and hasattr(gauge, "blocks"):
+            from .gauges import _d2bp_diagonal_message
+
+            return _d2bp_diagonal_message(
+                self.tn,
+                index,
+                inside_tid,
+                gauge,
+            )
+
+        gauge = _native(gauge)
+        if gauge.ndim != 1 or gauge.shape != (self.tn.ind_size(index),):
+            raise ValueError(
+                f"SU gauge for {index!r} has shape {gauge.shape}, expected "
+                f"({self.tn.ind_size(index)},)"
+            )
+        if _is_complex(gauge):
+            if _scalar_float(
+                ar.do("max", _backend_abs(ar.do("imag", gauge)))
+            ) > 1e-12:
+                raise ValueError(
+                    f"SU gauge for {index!r} must be a finite real vector"
+                )
+            gauge = _real(gauge)
+        if not _all_finite(gauge):
+            raise ValueError(
+                f"SU gauge for {index!r} must be a finite real vector"
+            )
+        if _scalar_bool(ar.do("any", gauge < 0.0)):
+            raise ValueError(
+                f"SU gauge for {index!r} must be nonnegative"
+            )
+
+        # gauge_simple_insert has put sqrt(lambda) on both endpoint tensors.
+        # The discarded endpoint's two-layer (D2) SU environment is therefore
+        # diag(lambda), with bra index first and ket index second.
+        message = ar.do("diag", _real(gauge))
+        reference = self.tn.tensor_map[tuple(self.tn.ind_map[index])[0]].data
+        return _cast_like(message, reference)
+
+    def _boundary_message(self, index: str, inside_tid: Any):
+        """Return the D2 boundary closure for a cluster cut.
+
+        D2BP stores directed messages as messages[index, destination_tid].
+        The destination is the tensor retained inside the local cluster, so
+        the selected message is the contraction of the omitted exterior into
+        that tensor.
+        """
+        if self.boundary_messages is None:
+            return self._su_boundary_message(index, inside_tid)
+
+        key = (index, inside_tid)
+        try:
+            message = self.boundary_messages[key]
+        except KeyError as exc:
+            raise ValueError(
+                "D2BP boundary cluster needs a message for every cut bond; "
+                f"missing directed message {key!r}"
+            ) from exc
+
+        message = _native(message)
+        expected = (self.tn.ind_size(index),) * 2
+        if message.shape != expected:
+            raise ValueError(
+                f"D2BP boundary message {key!r} has shape {message.shape}, "
+                f"expected {expected}"
+            )
+        if not _all_finite(message):
+            raise ValueError(
+                f"D2BP boundary message {key!r} contains non-finite values"
+            )
+        reference = self.tn.tensor_map[inside_tid].data
+        return _cast_like(message, reference)
+
+    def network(self, tids):
+        """Keep the same outputs and close just the omitted exterior."""
+        import quimb.tensor as qtn
+
+        tensors = []
+        for tid in tids:
+            ket = self.replacements.get(tid, self.tn.tensor_map[tid])
+            tensors.append(ket)
+            if tid not in self.bras:
+                bra = ket.conj()
+                bra.reindex_({i: self.dual[i] for i in ket.inds if i in self.dual})
+                self.bras[tid] = bra
+        environment = qtn.TensorNetwork((*tensors, *(self.bras[t] for t in tids)))
+        outer = set(environment.outer_inds()).difference(self.outputs)
+        boundary_inds = []
+        for ix in self.tn.inner_inds():
+            if ix not in outer:
+                continue
+            ixc = self.dual[ix]
+            if ixc not in outer:
+                raise RuntimeError(f"cluster boundary index {ix!r} lacks its bra leg")
+            inside = [tid for tid in self.tn.ind_map[ix] if tid in tids]
+            if len(inside) != 1:
+                raise RuntimeError(
+                    f"cluster boundary index {ix!r} has "
+                    f"{len(inside)} retained endpoints; expected one"
+                )
+            key = ix, inside[0]
+            if key not in self.caps:
+                self.caps[key] = self._boundary_message(*key)
+            environment.add_tensor(qtn.Tensor(self.caps[key], inds=(ixc, ix)))
+            boundary_inds.append(ix)
+        return environment, tuple(boundary_inds)
+
+
 @dataclass
 class ReducedBondPair:
     """QR/LQ reduced representation of one PEPS or PEPO bond.
@@ -974,89 +1113,16 @@ class ReducedBondPair:
             if tid not in active_tids and tid in patch.tensor_map
         )
 
-    def _su_boundary_message(self, index: str, inside_tid):
-        """Return the unnormalized two-norm SU closure on one cut bond."""
-        try:
-            gauge = self.su_gauges[index]
-        except KeyError as exc:
-            raise ValueError(
-                "SU-boundary cluster needs a stored gauge for each cut "
-                f"virtual bond; missing gauge for {index!r}"
-            ) from exc
+    def _open_cluster(self):
+        return _OpenCluster(
+            self.tn, self.su_gauges, self.boundary_messages,
+            (self.reduced_left_ind, self.reduced_right_ind),
+            bra_inds=(self.reduced_left_bra_ind, self.reduced_right_bra_ind),
+            replacements={self.left_tid: self.q_left, self.right_tid: self.q_right},
+        )
 
-        if is_symmray_array(gauge) and hasattr(gauge, "blocks"):
-            from .gauges import _d2bp_diagonal_message
-
-            return _d2bp_diagonal_message(
-                self.tn,
-                index,
-                inside_tid,
-                gauge,
-            )
-
-        gauge = _native(gauge)
-        if gauge.ndim != 1 or gauge.shape != (self.tn.ind_size(index),):
-            raise ValueError(
-                f"SU gauge for {index!r} has shape {gauge.shape}, expected "
-                f"({self.tn.ind_size(index)},)"
-            )
-        if _is_complex(gauge):
-            if _scalar_float(
-                ar.do("max", _backend_abs(ar.do("imag", gauge)))
-            ) > 1e-12:
-                raise ValueError(
-                    f"SU gauge for {index!r} must be a finite real vector"
-                )
-            gauge = _real(gauge)
-        if not _all_finite(gauge):
-            raise ValueError(
-                f"SU gauge for {index!r} must be a finite real vector"
-            )
-        if _scalar_bool(ar.do("any", gauge < 0.0)):
-            raise ValueError(
-                f"SU gauge for {index!r} must be nonnegative"
-            )
-
-        # gauge_simple_insert has put sqrt(lambda) on both endpoint tensors.
-        # The discarded endpoint's two-layer (D2) SU environment is therefore
-        # diag(lambda), with bra index first and ket index second.
-        message = ar.do("diag", _real(gauge))
-        reference = self.tn.tensor_map[tuple(self.tn.ind_map[index])[0]].data
-        return _cast_like(message, reference)
-
-    def _boundary_message(self, index: str, inside_tid: Any):
-        """Return the D2 boundary closure for a cluster cut.
-
-        D2BP stores directed messages as messages[index, destination_tid].
-        The destination is the tensor retained inside the local cluster, so
-        the selected message is the contraction of the omitted exterior into
-        that tensor.
-        """
-        if self.boundary_messages is None:
-            return self._su_boundary_message(index, inside_tid)
-
-        key = (index, inside_tid)
-        try:
-            message = self.boundary_messages[key]
-        except KeyError as exc:
-            raise ValueError(
-                "D2BP boundary cluster needs a message for every cut bond; "
-                f"missing directed message {key!r}"
-            ) from exc
-
-        message = _native(message)
-        expected = (self.tn.ind_size(index),) * 2
-        if message.shape != expected:
-            raise ValueError(
-                f"D2BP boundary message {key!r} has shape {message.shape}, "
-                f"expected {expected}"
-            )
-        if not _all_finite(message):
-            raise ValueError(
-                f"D2BP boundary message {key!r} contains non-finite values"
-            )
-        reference = self.tn.tensor_map[inside_tid].data
-        return _cast_like(message, reference)
+    def _boundary_message(self, index, inside_tid):
+        return self._open_cluster()._boundary_message(index, inside_tid)
 
     def _cluster_environment_network_from_tids(self, cluster_tids):
         """Build a locally closed environment network with reduced legs open.
@@ -1067,8 +1133,6 @@ class ReducedBondPair:
         ``diag(lambda)``. A system-covering cluster has no cut bonds and
         returns the exact exterior.
         """
-        import quimb.tensor as qtn
-
         active_tids = {self.left_tid, self.right_tid}
         ordered_cluster_tids = []
         seen_tids = set()
@@ -1086,60 +1150,9 @@ class ReducedBondPair:
                 "active pair is represented by q_left and q_right"
             )
 
-        inner_inds = set(self.tn.inner_inds())
-        dual_inds = _stable_dual_index_map(self.tn, inner_inds)
-        tensors = [self.q_left.copy(), self.q_right.copy()]
-        tensors.extend(self.tn.tensor_map[tid].copy() for tid in cluster_tids)
-
-        bra_tensors = []
-        for tensor in tensors:
-            bra = tensor.conj()
-            reindex_map = {
-                ix: dual_inds[ix] for ix in tensor.inds if ix in dual_inds
-            }
-            if self.reduced_left_ind in tensor.inds:
-                reindex_map[self.reduced_left_ind] = self.reduced_left_bra_ind
-            if self.reduced_right_ind in tensor.inds:
-                reindex_map[self.reduced_right_ind] = self.reduced_right_bra_ind
-            bra.reindex_(reindex_map)
-            bra_tensors.append(bra)
-
-        environment = qtn.TensorNetwork((*tensors, *bra_tensors))
-        boundary_inds = []
-        current_outer = set(environment.outer_inds())
-        retained_tids = active_tids | set(cluster_tids)
-        for ix in self.tn.inner_inds():
-            ixc = dual_inds[ix]
-            if ix in current_outer:
-                if ixc not in current_outer:
-                    raise RuntimeError(
-                        f"cluster boundary index {ix!r} lacks its bra leg"
-                    )
-                inside_tids = tuple(
-                    tid
-                    for tid in self.tn.ind_map[ix]
-                    if tid in retained_tids
-                )
-                if len(inside_tids) != 1:
-                    raise RuntimeError(
-                        f"cluster boundary index {ix!r} has "
-                        f"{len(inside_tids)} retained endpoints; expected one"
-                    )
-                environment.add_tensor(
-                    qtn.Tensor(
-                        self._boundary_message(ix, inside_tids[0]),
-                        inds=(ixc, ix),
-                    )
-                )
-                boundary_inds.append(ix)
-
-        output_inds = (
-            self.reduced_left_ind,
-            self.reduced_right_ind,
-            self.reduced_left_bra_ind,
-            self.reduced_right_bra_ind,
-        )
-        return environment, output_inds, cluster_tids, tuple(boundary_inds)
+        cluster = self._open_cluster()
+        environment, cuts = cluster.network((self.left_tid, self.right_tid, *cluster_tids))
+        return environment, cluster.outputs, cluster_tids, cuts
 
     def _cluster_environment_from_tids(
         self,
@@ -1270,6 +1283,18 @@ class ReducedEnvironmentUpdateProblem(_ReducedUpdateProblemMixin):
     target: Any
     metric: Any = None
     linear_term: Any = None
+
+    @classmethod
+    def from_patches(cls, pair, gate, patches, *, which=None, support=(), psd_project=True):
+        """Build an ALS objective in the same fixed QR/LQ basis as the cover.
+
+        Use a SU or BP :class:`pepsy.boundary.PatchContract` matching the
+        pair's stored boundary data. The pre-gate pair sets the common scale,
+        while the actual gate supplies the least-squares target.
+        """
+        target = _reduced_gate_target(pair, gate, which)
+        environment = patches.contract_open(pair, support=support, psd_project=psd_project)
+        return cls(pair, environment, target)
 
 
 @dataclass(frozen=True)
@@ -2092,6 +2117,8 @@ def _region_sort_key(region) -> tuple[int, tuple[str, ...]]:
 def _stable_dual_index_map(tn, inner_inds):
     """Return collision-free, topology-stable names for bra indices."""
     used = set(tn.ind_map)
+    # A cut virtual link can introduce a second ket name outside the TN.
+    used.update(inner_inds)
     used.update(tn.outer_inds())
     dual_inds = {}
     for index in sorted(inner_inds, key=repr):

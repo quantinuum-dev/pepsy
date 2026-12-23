@@ -14,6 +14,10 @@ changes here should be made carefully because downstream packages such as
 - `patches.py`: `PatchContract`, reusable region geometry, ordered sweeps,
   batched contractions, and contraction cost reports. `contract_bp`
   delegates the BP solve and loop-cluster estimate to `pepsy.bp`.
+- [Open patches](../../api/boundary/sweeps.md#open-peps-environments)
+  use `_open_patches.py` to pin output support, count intersections and
+  normalize signed double layers. `bp/reduced_update.py` owns the shared
+  region network builder and the reduced ALS adapter.
 - `frontier.py` drives nonnegative scalar sweeps. `_frontier_kernels.py`
   applies implicit copy tensors, batched patch contractions and row selection.
   `frontier_order.py` scores Cotengra trees. `frontier_optimizer.py` provides

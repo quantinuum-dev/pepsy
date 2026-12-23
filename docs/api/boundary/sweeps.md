@@ -11,6 +11,7 @@ based on the result you need.
 | `contract(tn, output_inds=...)` | Execute the configured sweep or region contraction. Return a scalar or a tensor with the requested open indices. |
 | `contract_batch(networks, output_inds=...)` | Run the same exact or CMI sweep on aligned networks. Return a tensor with a leading batch index. |
 | `contract_bp(tn, norm="2norm", ...)` | Run a loop-cluster expansion over the patches. Return a `LoopClusterResult` with the estimate, messages, and convergence diagnostics. |
+| `contract_open(tn, output_inds=...)` | Estimate a normalized double layer with open physical or virtual legs. Pass a prepared pair instead of `tn` for a gate environment. |
 
 An exact sweep absorbs each tensor at its first occurrence. Exact sweeps
 and scalar BP contractions reuse their geometry and contraction trees
@@ -32,6 +33,97 @@ matching batch shapes and dtypes reuse compiled kernels as values change.
 Exact sweeps keep identical operands unbatched. `batch_size` limits the number of
 lanes per dispatch and defaults to 32. Each sweep step consumes the preceding
 boundary. `workers` runs independent marginals or scalar BP jobs concurrently.
+
+### Open PEPS environments
+
+Use `contract_open` on a dense single-layer state for an open double layer.
+Use `contract(..., output_inds=...)` with exact or CMI boundaries for a
+single-layer sweep. The scalar SU and BP products still require closed networks.
+
+For a 10×10 PEPS with separate SU weights, select the inner 4×4 cluster
+from the core. The selected tensors keep their original IDs. Pass the
+**full** core to the contraction so the exterior bonds remain identifiable.
+
+```python
+from itertools import product
+from pepsy.boundary import PatchContract
+from pepsy.bp import prepare_reduced_bond_pair
+
+where = ((4, 4), (4, 5))
+sites = list(product(range(3, 7), repeat=2))
+tags = [core.site_tag(*xy) for xy in sites]
+cluster = core.select(tags, which="any")
+coords = {next(iter(core.tag_map[tag])): xy for tag, xy in zip(tags, sites)}
+plan = PatchContract.from_sliding_windows(
+    cluster, (4, 3), coordinates=coords, boundary="su",
+)
+physical = tuple(core.site_ind(*xy) for xy in where)
+rho = plan.contract_open(core, output_inds=physical, gauges=weights)
+cut = plan.contract_open(core, output_inds=(core.bond(*where),), gauges=weights)
+pair = prepare_reduced_bond_pair(core, weights, where=where, run_bp=False)
+env, report = plan.contract_open(pair, return_report=True)
+```
+
+For one direct cluster, use `PatchContract([set(coords)], boundary="su")`.
+Extra `support` tensor IDs or PEPS coordinates pin a larger base in every
+term. Both endpoints of a cut link or a reduced pair are always pinned.
+Physical outputs are automatically pinned too.
+
+| Request | Returned Quimb tensor and normalization |
+| --- | --- |
+| Physical ket indices in the desired order | Ket legs followed by matching bra legs. Tracing each pair gives unit trace. |
+| An internal bond name | Two ket ends in tensor-map order followed by their two bra partners. Contracting both pairs of ends with identities gives one. |
+| A prepared pair | Ket-left, ket-right, bra-left, bra-right in the fixed QR/LQ basis. Inserting the pre-gate reduced pair gives one. |
+
+Combine physical and virtual requests in one `output_inds` sequence.
+Each virtual name expands to two consecutive ket legs. Read the generated
+names from `result.inds`. Supply separate SU weights when opening a virtual
+link to fix its basis. For physical outputs, omitting weights runs the
+plan's SU sweeps on a copy. A prepared pair supplies its own boundary data.
+
+For BP, create the same cover with `boundary="bp"`. Pass a physical network
+with directed D2BP matrices keyed by `(bond, destination_tid)`. The network
+route Hermitianizes and PSD-projects the cut messages on a private copy,
+matching the default pair preparation even for finite DIIS runs. Omit messages
+to solve once per call, or reuse a frozen snapshot as below.
+
+```python
+from pepsy.bp import two_norm_bp
+
+state = pair.tn
+bp = two_norm_bp(state, max_iterations=40, tol=1e-7)
+bp_plan = PatchContract(plan.patches, boundary="bp")
+rho_bp = bp_plan.contract_open(state, output_inds=physical, messages=bp.messages)
+bp_pair = prepare_reduced_bond_pair(
+    state, where=where, boundary_messages=bp.messages, run_bp=False,
+)
+env_bp = bp_plan.contract_open(bp_pair)
+```
+
+Each window includes the common support before intersection counting.
+For each retained region $R$, let $E_R$ be its open tensor and $z_R$ the
+positive scalar obtained by closing its outputs as in the table. With
+signed counts $c_R$, the approximation before PSD correction is
+
+$$
+{\color{blue}\widehat E}=\sum_R c_R\,
+{\color{purple}\frac{E_R}{z_R}}.
+$$
+
+For two overlapping 4×3 windows this adds the two normalized windows and
+subtracts their normalized 4×2 overlap. A single full-network region gives
+the exact normalized result. A smaller cluster still approximates the
+discarded exterior. The TN exponent cancels from each ratio.
+
+The sum is Hermitianized. By default, negative eigenvalues are clipped
+once after summation and the reference normalization is restored.
+`psd_project=False` skips the eigensolve. Inspect `report.region_counts`
+alongside `report.region_costs`, `report.raw_min_eigenvalue` and
+`report.clipped_eigenvalues`. Costs cover contraction trees only.
+The plan reuses topology and paths while reading fresh arrays. For custom
+path search use a reusable optimizer across different region shapes.
+Dense eager execution is supported. The validation and diagnostic scalars
+can synchronize accelerators. See [reduced ALS](../bp.md#open-patch-als).
 
 ### Native fermionic networks
 

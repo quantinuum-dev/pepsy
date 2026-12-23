@@ -468,6 +468,28 @@ block-sparse through the graded SVD adapter; use `solver="auto"` or
 `solver="quimb"` there. Dense QR/autodiff refinement is intentionally not
 available for native arrays because it would flatten charge sectors.
 
+### Open patch ALS
+
+Use the [open PEPS example](boundary/sweeps.md#open-peps-environments) to
+prepare a pair and a matching SU or D2BP cover. A single cluster and a
+sliding cover use the same adapter.
+
+```python
+from pepsy.bp import ReducedEnvironmentUpdateProblem, solve_reduced_als
+
+problem = ReducedEnvironmentUpdateProblem.from_patches(pair, gate, plan)
+solution = solve_reduced_als(problem, max_bond=4, max_iterations=6)
+cost = problem.cost(solution.theta())
+```
+
+The adapter uses the original reduced tensor to normalize every regional
+environment, then applies the gate to form the fit target. Pass `which` for
+a one-sided dense PEPO gate. The physical identities remain implicit.
+The solution contains local factors. Installing them and updating the
+external weights are separate operations. Refresh the pair and its boundary
+data after changing the state. The existing loop-cluster builder retains
+its own additive convention.
+
 ### Dense Torch ALS and local fidelity
 
 For dense Torch PEPS/PEPOs, opt into `als_opts={"solver": "torch"}`.

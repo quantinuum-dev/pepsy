@@ -235,6 +235,9 @@ class PatchContractionReport:
     region_costs: tuple[PatchRegionCost, ...]
     batch_sizes: tuple[int, ...] = ()
     batch_peak_entries: int = 0
+    region_counts: tuple[int, ...] = ()
+    raw_min_eigenvalue: float | None = None
+    clipped_eigenvalues: int = 0
 
     @property
     def regions_contracted(self):
@@ -358,6 +361,8 @@ class PatchContract:
 
     ``patches`` is an ordered iterable of sets of tensor ids. Exact and CMI
     sweeps absorb each tensor once in schedule order and retain ``output_inds``.
+    :meth:`contract_open` estimates a normalized double-layer tensor with
+    fixed physical, virtual or reduced legs using SU or D2BP closures.
     Scalar region contractions use the same cluster product with converged
     BP messages (``boundary='bp'``), all-ones messages (``'uniform'``), or one
     parallel D1BP update from all-ones messages (``'bp-one-step'``).
@@ -438,6 +443,8 @@ class PatchContract:
         self._lock = RLock()
         self._stages = {}
         self._cluster_caches = {}
+        self._open_counts = {}
+        self._open_layouts = {}
         self._paths = ContractionPlanCache()
         self._mapped = MappedContractions()
 
@@ -518,7 +525,7 @@ class PatchContract:
         with self._lock:
             return {**self._paths.snapshot(), "sweeps": len(self._stages),
                     "mapped_kernels": len(self._mapped.kernels),
-                    "region_plans": sum(len(cache.counted_regions)
+                    "region_plans": len(self._open_counts) + sum(len(cache.counted_regions)
                                         for cache in self._cluster_caches.values())}
 
     @staticmethod
@@ -763,6 +770,39 @@ class PatchContract:
                 topology = ScalarClusterCache._signature(tn)
                 options["cache"] = self._cluster_caches.setdefault(topology, ScalarClusterCache())
             return loop_cluster_expand(tn, self.patches, norm=norm, messages=messages, **options)
+
+    def contract_open(self, tn, *, output_inds=None, support=(), gauges=None,
+                      messages=None, psd_project=True, return_report=False):
+        """Estimate a normalized open double layer using SU or D2BP caps.
+
+        For a dense single-layer network, supply the ket index names in
+        ``output_inds``. Each outer index produces one leg. Each requested
+        internal bond is cut into two legs in tensor-map order. The returned
+        Quimb tensor has all ket legs followed by their bra partners.
+        Alternatively pass a prepared ``ReducedBondPair`` as ``tn`` and omit
+        ``output_inds`` to return its four-leg gate environment.
+
+        The plan may cover a subcluster of the supplied network. Every
+        region retains the output sites and any extra tensor IDs or PEPS
+        coordinates in ``support``. With ``boundary="su"``, pass a core and its separate
+        ``gauges`` or allow automatic gauging for physical outputs. With
+        ``boundary="bp"``, supply a physical network and directed D2BP
+        ``messages`` or allow one fresh solve. A prepared pair already owns
+        its boundary data.
+
+        Each term is normalized by reconnecting the requested legs or
+        inserting the pre-gate pair. Sum with signed intersection counts,
+        Hermitianize, optionally project to PSD, then normalize again.
+        ``return_report=True`` also returns counts, costs and PSD diagnostics.
+        Use :meth:`contract` with exact boundaries for unnormalized amplitudes.
+        """
+        from ._open_patches import contract_open
+
+        return contract_open(
+            self, tn, output_inds=output_inds, support=support,
+            gauges=gauges, messages=messages, psd_project=psd_project,
+            return_report=return_report,
+        )
 
     def contract(self, tn, *, output_inds=(), boundary_groups=None, boundary_support=None,
                  messages=None, gauges=None, return_report=False, validate_cmi=True):

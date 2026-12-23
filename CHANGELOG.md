@@ -8,6 +8,11 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Open PEPS patches](docs/api/boundary/sweeps.md#open-peps-environments)
+  estimate density matrices, cut virtual links and reduced gate environments
+  with frozen SU or D2BP boundaries. `ReducedEnvironmentUpdateProblem.from_patches`
+  feeds the same environment to the existing ALS solvers.
+
 - [Batched simple update](docs/api/bp.md#simple-update-schedules) fuses
   shared bonds by default and compiles direct JAX sweeps with on-device
   stopping. [SU patches](docs/api/boundary/sweeps.md#simple-update-boundaries)
