@@ -1,6 +1,6 @@
 ---
 name: pepsy-vmc
-description: Design, implement, debug, or review Pepsy variational Monte Carlo workflows with PyTorch, Quimb PEPS/MPS amplitudes, Symmray fermionic tensors, Metropolis-Hastings sampling, local estimators, observables, gradients, and stochastic reconfiguration. Use for work in src/pepsy/vmc, Fermi-Hubbard VMC examples, PEPS amplitude batching, symmetry-constrained samplers, or integrations inspired by sjdu10/vmc_torch.
+description: Design, implement, debug, or review Pepsy VMC workflows with NetKet/JAX or PyTorch. Use for PEPS tVMC, configuration-dependent boundary MPS compression, batched amplitudes, local energies, real-time TDVP with Monte Carlo sampling, stochastic reconfiguration, Symmray fermions, and symmetry-constrained Metropolis sampling in src/pepsy/vmc.
 ---
 
 # Pepsy VMC
@@ -12,8 +12,9 @@ signs, amplitude contraction mode, and numerical scaling explicit.
 ## Read first
 
 - Read `AGENTS.md` and nested instructions.
-- Read the current VMC implementation in `src/pepsy/vmc/torch/` and its
-  focused API tests in `tests/test_vmc_api.py`.
+- For NetKet/JAX, start with [the VMC guide](../../../docs/api/vmc.md),
+  `src/pepsy/vmc/netket.py`, `_netket_tdvp.py` and `tests/test_netket_tdvp.py`.
+- For Torch, read `src/pepsy/vmc/torch/` and `tests/test_vmc_api.py`.
 - Read the native fermion guidance in
   `.github/skills/pepsy-fermion-operators/SKILL.md` and
   `.github/skills/pepsy-fermion-operators/references/design.md` when changing
@@ -24,6 +25,28 @@ signs, amplitude contraction mode, and numerical scaling explicit.
   stale stored outputs.
 - Read `references/vmc_torch.md` when using patterns from the upstream
   `sjdu10/vmc_torch` implementation.
+
+## NetKet PEPS tVMC
+
+- For a configuration-first dense boundary contraction, check the
+  [dm-jacobi limits](../../../docs/api/vmc.md#configuration-dependent-density-matrix-compression).
+  It projects physical indices before building each boundary. Select it
+  explicitly when the geometry, bond cap, dtype and backend support it.
+- Keep compressed TDVP in real and imaginary coordinates. Test real and
+  imaginary log derivatives against independent finite differences. Use
+  `tests/test_netket_jacobi_boundary.py` and the native midpoint regression
+  in `tests/test_netket_tdvp.py`.
+- Recompute bases for changed spin strings and RK stages. Only identical
+  projected halves at unchanged parameters admit direct reuse. Preserve
+  sample multiplicities when grouping duplicates and keep the original
+  chains for statistics.
+- For GPU timings, synchronize and separate setup, sampling, connected
+  amplitudes, derivatives, metric construction and solve. Report both
+  midpoint stages, regularized residuals, peak memory, and the compilation
+  state. Validate spin-flip ratios against a direct contraction.
+- The Jacobi path differentiates its own retained subspace. When inspecting
+  a Quimb SVD path, register the desired rule before the first JAX trace.
+  Check actual dispatch because Autoray can cache the namespace lookup.
 
 ## Core architecture
 

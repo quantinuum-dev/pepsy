@@ -189,6 +189,59 @@ eigendecomposition and does not inherit an SVD degeneracy guarantee.
 See the [compression differentiation review](../development/notes/2026-10-13-jax-compression-autodiff.md)
 for Pepsy `FIT`, checkpointing, literature and fixed-point requirements.
 
+#### Configuration-dependent density matrix compression
+
+For a dense open spin PEPS, `dm-jacobi` selects every physical leg before
+building a separate boundary MPS for each configuration. For example, with
+an existing 10×10 PEPS of maximum bond dimension four, enable JAX x64
+before creating the tensors and use
+
+```python
+compression = pvmc.ContractionConfig(
+    method="boundary", chi=16, cutoff=0.0, options={"method": "dm-jacobi"}
+)
+setup = pvmc.build_ising_vmc(
+    peps, Lx=10, Ly=10, J=-1., h=-1., contraction=compression,
+    parameter_mode="real-imag", n_chains=64, n_samples=1024,
+    chunk_size=32, sampler_chunk_size=32, use_sr=False,
+)
+driver = setup.make_tdvp_driver(
+    dt=0.05, integrator="midpoint", solver_space="sample",
+    holomorphic=False, diag_shift=1.e-4, linear_solver="cholesky",
+)
+driver.step()
+```
+
+This example evolves all 100 spins. For a lattice with inactive sites,
+exclude them from the Hilbert space, proposals, Hamiltonian and variational
+parameters. Embed each active string into the rectangle with those indices
+fixed before calling `make_peps_batched_amplitude_function`. Unit virtual
+bonds are supported.
+
+**Limits.** Use JIT, float64 or complex128, an even row count, at least
+four rows and four columns, and open nearest-neighbor virtual bonds.
+The sweep runs from both row edges with `sequence=("xmin", "xmax")`.
+The cap must equal $D^2$ for maximum PEPS bond dimension $D$. In this
+specialization two absorbed rows fit exactly and the two outer sites at
+either end of each boundary require no eigensolve. Other bond caps and
+native Symmray or fermionic tensors should use a compatible Quimb method.
+
+The solver keeps the leading eigenspace of the reduced boundary Gram
+matrix. GPU execution requires JAX's explicit Jacobi eigensolver. CPU
+execution uses the native Hermitian solver. This path bypasses Autoray SVD
+registration. The derivative includes retained-to-discarded subspace
+rotations, with eigenvalue gaps bounded below by the larger of
+$10^{-14}\lambda_{\max}$ and $10^{-300}$. The bound applies to derivatives
+only. Near degeneracy the derivative is a regularized approximation.
+Forming Gram matrices can also reduce accuracy for ill-conditioned inputs.
+
+**Local energy.** A spin flip changes the projected boundary. Recompute
+the affected contraction when forming amplitude ratios. Identical projected
+halves can be reused within a fixed parameter snapshot. Rebuild them at
+each midpoint stage. Check log derivatives and connected amplitudes against
+independent contractions at the same cap before interpreting timings.
+See the [98-spin GPU benchmark](../development/notes/2026-12-22-netket-jacobi-boundary.md).
+
 ### NetKet PEPS time evolution
 
 `setup.make_tdvp_driver(...)` / `make_netket_tdvp_driver(setup, ...)` connects

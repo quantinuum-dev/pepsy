@@ -2122,6 +2122,8 @@ def _boundary_contraction_options(contraction_opts, *, jit):
     method = opts.get("method", legacy or "mps")
     if legacy is not None and "method" in opts and method != legacy:
         raise ValueError("Conflicting boundary compression mode and method.")
+    if method == "dm-jacobi" and not jit:
+        raise ValueError("dm-jacobi requires the JAX spin PEPS builder with jit=True.")
     if method in {"dmrg", "dmrg2"}:
         from ..fitting import compress_jax_fit
 
@@ -3932,6 +3934,12 @@ def _make_peps_batched_amplitude_apply(
             phys = jnp.where(rows == value, phys_index, phys)
         return phys[:, site_to_config]
 
+    adaptive = contraction == "boundary" and method_opts["method"] == "dm-jacobi"
+    if adaptive:
+        from ._jacobi_boundary import make_contractor
+
+        prepare_boundary, evaluate_boundary = make_contractor(ansatz, chi, method_opts)
+
     def select_phys(tn, phys):
         if site_inds:
             return tn.isel({ind: phys[k] for k, ind in enumerate(site_inds)})
@@ -3962,11 +3970,15 @@ def _make_peps_batched_amplitude_apply(
         )
 
     def apply(config_rows, params):
-        tn = _unpack_amplitude_peps(params, ansatz, contraction, method_opts)
+        tn = (prepare_boundary(params) if adaptive else
+              _unpack_amplitude_peps(params, ansatz, contraction, method_opts))
         phys_rows = config_rows_to_phys_jax(config_rows)
 
         def evaluate_phys(phys):
-            mantissa, exponent = contract_mantissa_exponent(select_phys(tn, phys))
+            if adaptive:
+                mantissa, exponent = evaluate_boundary(tn, phys)
+            else:
+                mantissa, exponent = contract_mantissa_exponent(select_phys(tn, phys))
             if output == "mantissa_exponent":
                 return mantissa, exponent
             if output == "amplitude":
@@ -4117,6 +4129,11 @@ def make_peps_batched_amplitude_function(
     shapes and cutoff settings. ``jit=False`` evaluates rows eagerly through
     the shared physical-configuration evaluator. Install the JAX/NetKet extra
     for this optional workflow.
+
+    For dense open spin PEPS, boundary option ``method="dm-jacobi"``
+    selects the configuration-dependent density matrix sweep with a
+    differentiated subspace. It requires JIT, x64, ``chi=D**2``, zero cutoff,
+    an even row count and both dimensions at least four.
     """
     contraction, chi, cutoff, contraction_opts = _resolve_netket_contraction(
         contraction,
@@ -4186,7 +4203,9 @@ def make_peps_log_amplitude_model(
         if np.issubdtype(np.dtype(param_dtype), np.complexfloating):
             raise ValueError("real-imag coordinates require a real param_dtype.")
     if parameter_mode == "real-imag":
-        _maybe_register_stable_jax_svd(contraction)
+        opts = _contraction_options(contraction_opts)
+        if opts.get("method", opts.get("mode")) != "dm-jacobi":
+            _maybe_register_stable_jax_svd(contraction)
         init_values = tuple({"real": value.real, "imag": value.imag}
                             for value in init_values)
     batched_log_amplitude = _make_peps_batched_amplitude_apply(
@@ -4303,6 +4322,8 @@ def _make_fermionic_peps_batched_amplitude_apply(
 
     method_opts = (_boundary_contraction_options(contraction_opts, jit=True)
                    if contraction == "boundary" else _contraction_options(contraction_opts))
+    if contraction == "boundary" and method_opts["method"] == "dm-jacobi":
+        raise ValueError("dm-jacobi requires dense spin PEPS and does not support fermionic amplitudes.")
     jax, jnp = _require_jax()
     col_up = jnp.asarray(columns.up, dtype=jnp.int32)
     col_down = jnp.asarray(columns.down, dtype=jnp.int32)

@@ -12,9 +12,14 @@ NetKet setup/driver orchestration. Within its amplitude factories:
   scalar, logarithm, or mantissa/exponent pair.
 - JIT factories retain native JAX indices and `vmap`. The eager evaluator's
   Python integer conversions must not be moved into a traced path.
-- `_make_jax_scaled_contractor` supplies the identical contraction dispatch
-  for both JIT factories. It returns a mantissa and base-10 exponent; each
-  adapter retains its configuration mapping, fermion phase, and output format.
+- `_make_jax_scaled_contractor` handles Quimb contractions in both JIT factories.
+  Each adapter retains its configuration mapping, phase and output format.
+- The dense spin factory also accepts
+  [`dm-jacobi`](../../api/vmc.md#configuration-dependent-density-matrix-compression).
+  `_jacobi_boundary.py` maps Quimb indices to padded arrays, selects the
+  physical configuration, compresses the two halves, and joins them into
+  a mantissa and base-10 exponent. It owns the differentiated eigenspace
+  rule and imports JAX only when this option is requested.
 
 The evaluator captures only the supplied ansatz and contraction settings;
 it does not own sampler state, observables, or optimizer updates. JAX/NetKet

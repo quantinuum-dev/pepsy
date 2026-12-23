@@ -8,6 +8,11 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- Dense NetKet spin PEPS can select
+  [`dm-jacobi`](docs/api/vmc.md#configuration-dependent-density-matrix-compression)
+  for configuration-dependent boundary MPS compression and differentiated
+  subspaces in real-time tVMC. The existing default is unchanged.
+
 - **Packed exact MPS replay:** `MpsOptimizer` adds `exact-charge` and
   `exact-batch-charge` modes. Native Symmray U(1), U(1)×U(1), and Z₂ states
   keep amplitudes in fused charge blocks. Charge-preserving gate streams include

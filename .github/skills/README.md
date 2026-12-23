@@ -54,7 +54,8 @@ the existing router instead of adding a duplicate writing skill.
 - [PEPS TDVP](peps-tdvp/SKILL.md) for deterministic real-time evolution,
   frozen-boundary velocity solves, and exact quench comparisons.
 - [Fermion operators](pepsy-fermion-operators/SKILL.md)
-- [Variational Monte Carlo](pepsy-vmc/SKILL.md)
+- [Variational Monte Carlo](pepsy-vmc/SKILL.md) for NetKet/JAX PEPS tVMC,
+  configuration-dependent boundary compression, and Torch VMC.
 - [Stabilizer tensor networks](stabilizer-tensor-networks/SKILL.md)
 - [Tree stabilizer optimizer](tree-stabilizer-optimizer/SKILL.md)
 - [SymDMRG2](symdmrg2/SKILL.md)
