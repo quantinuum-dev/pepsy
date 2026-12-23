@@ -218,7 +218,14 @@ The full path uses the reverse proposal probability and the fixed-cut
 Born ratio to accept or reject all changes together. Only identical
 projected prefixes or suffixes at the same parameters can share a boundary.
 `cache_size` bounds the number of entries per rank. `chunk_size` bounds
-the batch for row scans. Each chain has its own random stream.
+the batch for row scans and fixed-cut joins. Each chain has its own random
+stream. With caching and multiple draws, the driver contracts each new
+retained string on its sampling rank while the row boundaries are available.
+It stores flip ratios and occupied derivative slices until the fit. Memory
+scales with distinct local strings times the parameter count. The fit
+restores multiplicities and counts each string once across MPI ranks.
+`retained_rows` reports the number reused. Standalone sampling skips
+derivative storage. QR and SVD keep per-configuration ranks.
 
 Use `initial` with shape `(chains, sites)` for states with zeros or a
 concentrated distribution. The default start is uniform. A singular
@@ -231,10 +238,53 @@ The measurement's `effective_sample_size` estimates the number of
 independent real-energy samples. It divides the pooled draw variance by
 the estimated variance of the grand mean across independent chains and
 caps the result at the draw count. It returns `None` for fewer than two
-chains, one draw per chain or zero variance across chain means. This
-estimate can be noisy for short chains. For training chains only, each
+chains, one draw per chain, frozen chains or identical chain means.
+Estimates can be noisy for short chains. For training chains only, each
 stage reports `energy_ess` and `energy_stderr_per_site`. Compare effective
 counts per `sampling_seconds` at the same state and sampling settings.
+
+**Adaptive sampling.** Fixed counts remain the default. With the model
+above, start with four draws per chain and allow up to 32, with 24
+training chains and eight reserved chains.
+
+```python
+from pepsy.vmc import AdaptiveSamplingConfig, SamplingConfig
+
+sampling = SamplingConfig(n_chains=32, n_samples=128, seed=17,
+                          n_discard_per_chain=4, sweep_size=2)
+adaptive = AdaptiveSamplingConfig(max_draws_per_chain=32, target_ess=128,
+                                  max_split_rhat=1.05)
+driver = model.make_tdvp_driver(
+    dt=0.01, sampling=sampling, adaptive=adaptive,
+    validation_chains=4, heldout_chains=4,
+)
+start, midpoint = driver.step()
+print(start["sampling_status"], start["training_samples"], start["mixing"])
+```
+
+The analytical driver and `model.sample(..., adaptive=adaptive)` double
+the retained length up to the cap. Each extension continues the existing
+walkers and random streams, applying burn-in only once per stage. The
+driver checks training chains only. Reserved chains advance to the same
+length. It builds one Gram matrix after sampling ends. Size memory for
+the maximum training sample count, including the quadratic Gram cost.
+
+Use either threshold or both. Every monitored spin observable must meet
+the requested bounds. `mixing` covers mean magnetization, wall length
+when edges exist, and imbalance if `imbalance_signs` supplies one ±1
+per site in row-major order. Standalone results expose these fields in
+`batch.diagnostics`. Each entry gives a mean, chain standard error, ESS
+and the larger of rank-normalized and folded split R̂. Split R̂ needs at
+least two chains and four draws per chain. Undefined statistics cannot
+satisfy a target. The driver separately reports `energy_split_rhat` after
+the fit. Energy does not control sampling.
+
+`sampling_status` is `fixed`, `target_met` or `limit_reached`. By default
+the last status allows a fit at the cap. Set `require_convergence=True`
+to raise `FloatingPointError` before fitting if a target remains unmet.
+Choose thresholds for the problem. Adaptive stopping can affect estimates,
+so check observables on fresh fixed-length chains. Mixing diagnostics alone
+cannot establish the accuracy of an evolved state.
 
 **Regularization.** For centered, square-root weighted derivatives $C$
 and centered, square-root weighted local energies $e$, solve
@@ -290,6 +340,9 @@ with `--resume path/to/step0010.npz`, the same numerical options, one
 bond dimension, one seed and a new `--out` directory. With `--steps 18`
 this writes steps 11 through 18. The optional limits are
 `--energy-window-per-site LOW HIGH` and `--max-heldout-error LIMIT`.
+For adaptive sampling add, for example, `--draws 4 --max-draws 32
+--target-ess 128 --max-split-rhat 1.05`. Add `--require-mixing` for strict
+stopping. Resume with the same adaptive options and imbalance signs.
 
 **Execution.** Use NumPy on CPU by default. SciPy enables reduced LAPACK
 QR for small complex boundary matrices, a Hermitian

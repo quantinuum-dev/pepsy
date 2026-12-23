@@ -7,7 +7,7 @@ from time import perf_counter
 
 import numpy as np
 
-from pepsy.vmc import AnalyticIsingVMC, SamplingConfig
+from pepsy.vmc import AdaptiveSamplingConfig, AnalyticIsingVMC, SamplingConfig
 
 
 def wall(bond):
@@ -43,7 +43,9 @@ def wall(bond):
 
 def readout(model, signs, seed, n, mix):
     config = SamplingConfig(n_chains=n, n_samples=8 * n, burn_in=12, thin=2, seed=seed)
-    samples = model.sample(config, initial=np.tile(signs, (n, 1)), metropolis_mix=mix)
+    samples = model.sample(
+        config, initial=np.tile(signs, (n, 1)), metropolis_mix=mix, imbalance_signs=signs
+    )
     energy = model.measure_samples(samples)
     x = samples.configs
     a, b = model.edges.T
@@ -54,6 +56,9 @@ def readout(model, signs, seed, n, mix):
         length=(x[..., a] != x[..., b]).sum(-1),
     )
     result = {}
+    result["energy_split_rhat"] = energy.diagnostics["energy"]["split_rhat"]
+    result["imbalance_split_rhat"] = samples.diagnostics["mixing"]["imbalance"]["split_rhat"]
+    result["length_split_rhat"] = samples.diagnostics["mixing"]["wall_length"]["split_rhat"]
     for name, series in values.items():
         means = series.mean(0)
         result[name] = float(means.mean())
@@ -78,6 +83,14 @@ def run(args, comm, bond, seed):
     )
     rng = np.random.default_rng([seed, 1001])
     initial = signs * np.where(rng.random((n, len(signs))) < (1 - np.sqrt(15) / 4) / 2, -1, 1)
+    adaptive = None
+    if args.max_draws is not None:
+        adaptive = AdaptiveSamplingConfig(
+            max_draws_per_chain=args.max_draws,
+            target_ess=args.target_ess,
+            max_split_rhat=args.max_split_rhat,
+            require_convergence=args.require_mixing,
+        )
     driver = model.make_tdvp_driver(
         sampling=config,
         dt=args.dt,
@@ -90,6 +103,8 @@ def run(args, comm, bond, seed):
         previous_velocity_weight=args.previous_velocity_weight,
         max_heldout_error=args.max_heldout_error,
         energy_window_per_site=args.energy_window_per_site,
+        adaptive=adaptive,
+        imbalance_signs=signs,
     )
     if args.resume is not None:
         driver.load_checkpoint(args.resume)
@@ -146,6 +161,8 @@ def run(args, comm, bond, seed):
                 print(json.dumps(record, allow_nan=False), file=f)
             print(
                 f"D={bond} seed={seed} t={driver.time:.3f} start E/N={stages[0]['energy']:.6f} "
+                f"draws/chain={[s['draws_per_chain'] for s in stages]} "
+                f"mixing={[s['sampling_status'] for s in stages]} "
                 f"start held={stages[0]['heldout_error']} elapsed={perf_counter() - t:.1f}s",
                 flush=True,
             )
@@ -169,7 +186,15 @@ def main():
     parser.add_argument("--dt", type=float, default=0.1)
     parser.add_argument("--train", type=int, default=128)
     parser.add_argument("--reserve", type=int, default=32)
-    parser.add_argument("--draws", type=int, default=1)
+    parser.add_argument("--draws", type=int, default=1, help="Initial retained draws per chain")
+    parser.add_argument("--max-draws", type=int, help="Hard limit per chain for adaptive sampling")
+    parser.add_argument(
+        "--target-ess", type=float, help="Minimum effective count per spin observable"
+    )
+    parser.add_argument("--max-split-rhat", type=float)
+    parser.add_argument(
+        "--require-mixing", action="store_true", help="Reject an unmet sampling target"
+    )
     parser.add_argument("--thin", type=int, default=1)
     parser.add_argument("--burn", type=int, default=0)
     parser.add_argument("--mix", type=float, default=0.5)
@@ -180,6 +205,9 @@ def main():
     parser.add_argument("--chi", type=int, default=48)
     parser.add_argument("--readout", type=int, default=128)
     args = parser.parse_args()
+    targets_set = args.target_ess is not None or args.max_split_rhat is not None
+    if (args.max_draws is not None) != targets_set or (args.require_mixing and not targets_set):
+        parser.error("Adaptive sampling needs --max-draws and --target-ess or --max-split-rhat")
     if args.resume is not None and len(args.bonds) * len(args.seeds) != 1:
         parser.error("--resume requires one bond dimension and one seed")
     if args.checkpoint_every < 1:

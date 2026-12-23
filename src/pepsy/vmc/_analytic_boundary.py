@@ -1,6 +1,7 @@
 """Single-layer boundary contractions for the dense Ising tVMC backend."""
 
 from functools import lru_cache
+from time import perf_counter
 
 import numpy as np
 
@@ -85,6 +86,8 @@ def _compress(row, cap, cutoff, stats):
 
 def _stack(column):
     """Pad only the temporary walker axis. SVD ranks remain per string."""
+    if all(m is column[0] for m in column):
+        return np.broadcast_to(column[0], (len(column), *column[0].shape))
     left, phys, right = map(max, zip(*(m.shape for m in column)))
     a = np.zeros((len(column), left, phys, right), complex)
     for k, m in enumerate(column):
@@ -129,6 +132,8 @@ class Boundary:
         if parameters.shape != (model.n_params,):
             raise ValueError("Parameter vector does not match the PEPS layout")
         self.stats = dict(cap_limited=0, svds=0, max_rank=1, max_discarded_norm=0.0)
+        self.retained = {}
+        self.retention_seconds = 0.0
         self.arrays = []
         self.scales = []
         start = 0
@@ -179,6 +184,7 @@ class Boundary:
         return self
 
     def __exit__(self, *_):
+        self.retained.clear()
         self.boundary.cache_clear()
         del self.boundary
 
@@ -191,18 +197,17 @@ class Boundary:
         """Return scaled amplitudes at one fixed cut, including for odd heights."""
         height, width = self.shape
         cut = (height // 2) * width
-        result = []
-        for x in bits:
-            upper = self.boundary(False, x[:cut].tobytes())
-            lower = self.boundary(True, x[cut:].tobytes())
-            z = np.ones((1, 1), complex)
-            for a, b in zip(upper, lower, strict=True):
-                # This is a bilinear single-layer join, without conjugation.
-                z = (a.transpose(2, 1, 0) @ z).reshape(a.shape[2], -1) @ b.transpose(
-                    1, 0, 2
-                ).reshape(-1, b.shape[2])
-            result.append(z.item())
-        return np.asarray(result)
+        n = len(bits)
+        upper = [self.boundary(False, x[:cut].tobytes()) for x in bits]
+        lower = [self.boundary(True, x[cut:].tobytes()) for x in bits]
+        z = np.ones((n, 1, 1), complex)
+        for top, bottom in zip(zip(*upper), zip(*lower), strict=True):
+            a, b = _stack(top), _stack(bottom)
+            # Join at the same cut for every walker, without conjugation.
+            z = (a.transpose(0, 3, 2, 1) @ z[:, None]).reshape(n, a.shape[3], -1) @ b.transpose(
+                0, 2, 1, 3
+            ).reshape(n, -1, b.shape[3])
+        return z[:, 0, 0]
 
     def scan(self, bits, row, reverse=False):
         """Yield the environment and both amplitudes before using the updated bit."""
@@ -251,6 +256,17 @@ class Boundary:
                     blocks.append(hole / den[:, None] / self.scales[k])
         return np.stack(ratios, axis=1), np.concatenate(blocks, axis=1) if derivatives else None
 
+    def retain(self, spins, chunk_size):
+        """Contract accepted draws while the sweep's projected rows are still cached."""
+        start = perf_counter()
+        fresh = {x.tobytes(): x for x in spins if x.tobytes() not in self.retained}
+        keys = list(fresh)
+        for i in range(0, len(keys), chunk_size):
+            subset = keys[i : i + chunk_size]
+            ratios, gradients = self.evaluate(np.stack([fresh[key] for key in subset]))
+            self.retained.update(zip(subset, zip(ratios, gradients, strict=True), strict=True))
+        self.retention_seconds += perf_counter() - start
+
     def sweep(self, bits, amplitude, rngs, mix):
         """Random forward/reverse sweeps with a global pathwise MH correction."""
         height = self.shape[0]
@@ -284,13 +300,16 @@ class Boundary:
                         correction[ids] += 2 * (np.log(z[ix, old]) - np.log(z[ix, new]))
                     trial[:, k] = new
             proposed[ids] = trial
-        candidate = self.amplitudes(proposed)
+        changed = (proposed != bits).any(axis=1)
+        candidate = amplitude.copy()
+        if changed.any():
+            candidate[changed] = self.amplitudes(proposed[changed])
         with np.errstate(divide="ignore"):
             log_ratio = 2 * (np.log(abs(candidate)) - np.log(abs(amplitude))) + correction
             accepted = np.log(draws[:, -1]) < log_ratio
         if np.isnan(log_ratio).any() or not np.isfinite(candidate).all():
             raise FloatingPointError("Invalid Metropolis ratio")
-        moved = accepted & (proposed != bits).any(axis=1)
+        moved = accepted & changed
         bits[accepted] = proposed[accepted]
         amplitude[accepted] = candidate[accepted]
         return accepted.sum(), moved.sum()

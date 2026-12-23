@@ -9,13 +9,13 @@ import numpy as np
 from . import _analytic_checkpoint
 from ._analytic_boundary import Boundary
 from ._analytic_fit import parallel, solve
+from ._analytic_sampling import chain_statistics, sample_chains, validate_controls
 from .api import (
     OperatorSum,
     ProductTerm,
     SamplingConfig,
     VMCBackendCapabilityError,
     VMCMeasurement,
-    VMCSamples,
     _resolve_contraction_config,
 )
 
@@ -57,23 +57,6 @@ def _shifts(value, validation):
     if len(a) > 1 and validation < 2:
         raise ValueError("Multiple shifts require at least two separate validation draws")
     return a.tolist()
-
-
-def _energy_statistics(values):
-    """Estimate real-energy uncertainty from independent chain means."""
-    draws, chains = values.shape
-    if chains < 2:
-        return None, None
-    means = values.real.mean(axis=0)
-    if np.ptp(means) == 0:
-        return 0.0, None
-    variance = means.var(ddof=1) / chains
-    # A single draw per chain cannot reveal autocorrelation. Avoid reporting
-    # perfect mixing for a constant energy or identical chain means.
-    ess = None
-    if draws > 1 and variance > 0:
-        ess = min(float(values.size), float(values.real.var(ddof=1) / variance))
-    return float(np.sqrt(variance)), ess
 
 
 class AnalyticIsingVMC:
@@ -195,15 +178,37 @@ class AnalyticIsingVMC:
     def _evaluate(self, env, x):
         r = np.empty((len(x), self.n_sites), complex)
         g = np.empty((len(x), self.n_params // 2), complex)
+        if env.retained:
+            # Each unique string is assigned to a rank that sampled it.
+            # Release other copies before redistributing parameter blocks.
+            for i, config in enumerate(x):
+                r[i], g[i] = env.retained.pop(config.tobytes())
+            env.retained.clear()
+            env.stats["retained_rows"] = len(x)
+            return r, g
         for i in range(0, len(x), self.chunk_size):
             part = slice(i, i + self.chunk_size)
             r[part], g[part] = env.evaluate(x[part])
         return r, g
 
-    def _sample(self, env, sampling, initial, mix, stage):
+    def _sample(
+        self,
+        env,
+        sampling,
+        initial,
+        mix,
+        stage,
+        *,
+        train_chains=None,
+        adaptive=None,
+        imbalance_signs=None,
+    ):
         if not isinstance(sampling, SamplingConfig):
             raise TypeError("sampling must be a SamplingConfig")
         n = sampling.n_chains
+        signs = validate_controls(
+            adaptive, sampling, train_chains or n, imbalance_signs, self.n_sites
+        )
         if initial is not None:
             initial = _spins(initial, self.n_sites)
             if len(initial) != n:
@@ -218,47 +223,24 @@ class AnalyticIsingVMC:
             if self.comm is not None:
                 seed = self.comm.bcast(seed, root=0)
 
-        def local():
-            ids = np.array_split(np.arange(n), self.size)[self.rank]
-            out = np.empty((sampling.n_samples_per_chain, len(ids), self.n_sites), np.int8)
-            accepted = moved = 0
-            batch = sampling.chunk_size or self.chunk_size
-            for i in range(0, len(ids), batch):
-                group = ids[i : i + batch]
-                rngs = [np.random.default_rng([seed, stage, int(k)]) for k in group]
-                x = (
-                    np.stack([r.choice([-1, 1], self.n_sites) for r in rngs])
-                    if initial is None
-                    else initial[group]
-                )
-                bits = env.bits(x)
-                amp = env.amplitudes(bits)
-                if not np.all(np.isfinite(amp) & (amp != 0)):
-                    raise ValueError("Provide initial spins with finite nonzero amplitudes")
-                for draw in range(len(out)):
-                    for _ in range(sampling.thin + (sampling.burn_in if draw == 0 else 0)):
-                        a, m = env.sweep(bits, amp, rngs, mix)
-                        accepted += int(a)
-                        moved += int(m)
-                    out[draw, i : i + len(group)] = 1 - 2 * bits[:, self.present]
-            return out, accepted, moved
-
-        result = parallel(self.comm, local)
-        parts = [result] if self.comm is None else self.comm.allgather(result)
-        configs, accepted, moved = zip(*parts)
-        total = n * sampling.burn_in + sampling.n_samples * sampling.thin
-        return VMCSamples(
-            np.concatenate(configs, axis=1),
-            n_samples_per_chain=sampling.n_samples_per_chain,
-            n_chains=n,
-            acceptance_rate=sum(accepted) / total,
-            diagnostics={"move_rate": sum(moved) / total},
+        return sample_chains(
+            self, env, sampling, initial, mix, stage, seed, train_chains, adaptive, signs
         )
 
-    def sample(self, sampling, *, initial=None, metropolis_mix=0.5):
-        """Sample independent chains and retain (draw, chain, site) axes."""
+    def sample(
+        self, sampling, *, initial=None, metropolis_mix=0.5, adaptive=None, imbalance_signs=None
+    ):
+        """Sample independent chains, optionally extending them to meet mixing targets."""
         with Boundary(self, self.parameters) as env:
-            return self._sample(env, sampling, initial, metropolis_mix, 0)
+            return self._sample(
+                env,
+                sampling,
+                initial,
+                metropolis_mix,
+                0,
+                adaptive=adaptive,
+                imbalance_signs=imbalance_signs,
+            )
 
     def _energy(self, x, ratios):
         a, b = self.edges.T
@@ -294,12 +276,13 @@ class AnalyticIsingVMC:
         if self.comm is not None:
             energies = np.concatenate(self.comm.allgather(energies))
         values = energies[inv, 0].reshape(shape[:2])
-        se, ess = _energy_statistics(values)
+        stats = chain_statistics(values.real)
         return VMCMeasurement(
             energy_mean=values.mean(),
             energy_variance=values.var(),
-            energy_stderr=se,
-            effective_sample_size=ess,
+            energy_stderr=stats["stderr"],
+            effective_sample_size=stats["ess"],
+            diagnostics={"energy": stats},
             local_values=values,
             observables={name: energies[inv, j].mean() for j, name in enumerate(observables, 1)},
         )
@@ -337,21 +320,26 @@ class AnalyticIsingVMC:
         rows = parallel(self.comm, lambda: self._evaluate(env, local))
         stats = env.stats.copy()
         stats["cache_hits"] = env.boundary.cache_info().hits
+        stats["cache_misses"] = env.boundary.cache_info().misses
+        stats.setdefault("retained_rows", 0)
         if self.comm is not None:
             reports = self.comm.allgather(stats)
             stats = {k: (max if k.startswith("max") else sum)(r[k] for r in reports) for k in stats}
 
         def fit(energy, occupied):
-            elapsed = perf_counter() - start
+            elapsed = perf_counter() - start + env.retention_seconds
             v, report = solve(
                 self, x, occupied, energy, counts, val, test, shifts, prior, tolerance
             )
             if train_chains is not None:
                 # Restore draw order and multiplicity after the shared contraction.
                 values = energy[inv[: len(train)]].reshape(-1, train_chains)
-                se, ess = _energy_statistics(values)
+                energy_stats = chain_statistics(values.real / self.n_sites)
                 report.update(
-                    energy_stderr_per_site=None if se is None else se / self.n_sites, energy_ess=ess
+                    energy_stderr_per_site=energy_stats["stderr"],
+                    energy_ess=energy_stats["ess"],
+                    energy_split_rhat=energy_stats["split_rhat"],
+                    training_samples=len(train),
                 )
             report.update(
                 stats, contraction_seconds=elapsed, energy=complex(counts @ energy / counts.sum())
@@ -533,6 +521,8 @@ class AnalyticTDVPDriver:
         previous_velocity_weight=0.0,
         max_heldout_error=None,
         energy_window_per_site=None,
+        adaptive=None,
+        imbalance_signs=None,
     ):
         validation, heldout = validation_chains, heldout_chains
         tolerance = solver_max_relative_residual
@@ -570,6 +560,10 @@ class AnalyticTDVPDriver:
         self.dt, self.t0, self.time, self.steps = float(dt), float(t0), float(t0), 0
         self.mix, self.tolerance = metropolis_mix, tolerance
         self.split = [sampling.n_chains - validation - heldout, sampling.n_chains - heldout]
+        self.adaptive = adaptive
+        self.imbalance_signs = validate_controls(
+            adaptive, sampling, self.split[0], imbalance_signs, setup.n_sites
+        )
         seed = sampling.sampler_seed if sampling.sampler_seed is not None else sampling.seed
         if seed is not None and (not isinstance(seed, (int, np.integer)) or seed < 0):
             raise ValueError("Expected a nonnegative integer sampler seed")
@@ -594,8 +588,17 @@ class AnalyticTDVPDriver:
         t = perf_counter()
         with Boundary(self.setup, p) as env:
             sampling = replace(self.sampling, sampler_seed=self._stream_seed)
-            batch = self.setup._sample(env, sampling, initial, self.mix, index)
-            sampling_seconds = perf_counter() - t
+            batch = self.setup._sample(
+                env,
+                sampling,
+                initial,
+                self.mix,
+                index,
+                train_chains=self.split[0],
+                adaptive=self.adaptive,
+                imbalance_signs=self.imbalance_signs,
+            )
+            sampling_seconds = perf_counter() - t - env.retention_seconds
             groups = [
                 x.reshape(-1, self.setup.n_sites)
                 for x in np.split(batch.configs, self.split, axis=1)

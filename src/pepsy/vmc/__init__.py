@@ -7,6 +7,7 @@ from leaf modules, for example ``pepsy.vmc.netket``.
 from importlib import import_module
 
 _SYMBOL_MODULES = {
+    "AdaptiveSamplingConfig": "._analytic_sampling",
     "AnalyticIsingVMC": ".analytic",
     "AnalyticTDVPDriver": ".analytic",
     "BackendCapabilityWarning": ".api",

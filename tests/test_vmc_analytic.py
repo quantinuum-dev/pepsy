@@ -10,6 +10,7 @@ import pytest
 import quimb.tensor as qtn
 
 from pepsy.vmc import (
+    AdaptiveSamplingConfig,
     AnalyticIsingVMC,
     ContractionConfig,
     MCState,
@@ -22,6 +23,7 @@ from pepsy.vmc import (
     VMCSamples,
 )
 from pepsy.vmc._analytic_boundary import Boundary, _qr_driver
+from pepsy.vmc._analytic_sampling import chain_statistics
 
 pytestmark = pytest.mark.vmc
 
@@ -192,7 +194,7 @@ def test_midpoint_matches_schrodinger_solution_and_keeps_input_private(monkeypat
     exact = u @ (np.exp(-1j * dt * e) * (u.conj().T @ psi))
     calls = []
 
-    def sample(env, config, initial, mix, stage):
+    def sample(env, config, initial, mix, stage, **kwargs):
         calls.append(stage)
         return VMCSamples(x[:, None, :], acceptance_rate=1.0)
 
@@ -265,6 +267,149 @@ def test_training_energy_diagnostics_preserve_chain_order_and_repeats():
     np.testing.assert_allclose(first["energy_ess"], measurement.effective_sample_size)
     np.testing.assert_allclose(first["energy_stderr_per_site"], measurement.energy_stderr / 4)
     assert model.measure_samples(VMCSamples(batch.configs[:1])).effective_sample_size is None
+
+
+@pytest.mark.parametrize("shape", [(1, 4), (3, 3), (4, 2)])
+def test_batched_boundary_join_matches_independent_bilinear_contractions(shape):
+    model = _model(shape, chi=3, cutoff=1e-6)
+    x = _strings(model.n_sites)[::7][:17]
+    with Boundary(model, model.parameters) as env:
+        bits = env.bits(x)
+        cut = (shape[0] // 2) * shape[1]
+        reference = []
+        for row in bits:
+            top = env.boundary(False, row[:cut].tobytes())
+            bottom = env.boundary(True, row[cut:].tobytes())
+            state = np.ones((1, 1), complex)
+            for a, b in zip(top, bottom, strict=True):
+                state = np.einsum("ab,apc,bpd->cd", state, a, b)
+            reference.append(state.item())
+        np.testing.assert_allclose(env.amplitudes(bits), reference, rtol=1e-12, atol=1e-13)
+
+
+def test_split_rhat_matches_rank_normalized_and_folded_reference():
+    stats = pytest.importorskip("scipy.stats")
+    x = np.random.default_rng(62).integers(-3, 4, (13, 5))
+    x[:, 1] *= 7
+    split = np.vstack([x[:6].T, x[-6:].T])
+
+    def reference(values):
+        ranks = stats.rankdata(values, axis=None).reshape(values.shape)
+        z = stats.norm.ppf((ranks - 0.375) / (values.size + 0.25))
+        within = z.var(axis=1, ddof=1).mean()
+        return np.sqrt(5 / 6 + z.mean(axis=1).var(ddof=1) / within)
+
+    folded = reference(abs(split - np.median(split)))
+    assert folded > reference(split)
+    np.testing.assert_allclose(chain_statistics(x)["split_rhat"], folded)
+    for frozen in (np.ones((7, 4)), np.tile([1, 1, -1, -1], (7, 1))):
+        result = chain_statistics(frozen)
+        assert result["split_rhat"] is None and result["ess"] is None
+        json.dumps(result, allow_nan=False)
+    assert chain_statistics(x[:3])["split_rhat"] is None
+
+
+@pytest.mark.parametrize("stop_early", [False, True])
+def test_adaptive_sampling_keeps_fixed_stream_and_burn_in(stop_early):
+    model = _model(chunk_size=3)
+    options = dict(n_chains=8, seed=65, burn_in=2, thin=2)
+    policy = AdaptiveSamplingConfig(
+        max_draws_per_chain=9,
+        target_ess=1 if stop_early else 72,
+        max_split_rhat=5.0 if stop_early else 1.0,
+    )
+    signs = np.array([-1, 1, -1, 1])
+    batch = model.sample(SamplingConfig(2, **options), adaptive=policy, imbalance_signs=signs)
+    length = 4 if stop_early else 9
+    baseline = model.sample(SamplingConfig(length, **options), imbalance_signs=signs)
+    assert batch.chain_shape == (length, 8)
+    np.testing.assert_array_equal(batch.configs, baseline.configs)
+    assert batch.acceptance_rate == baseline.acceptance_rate
+    for key in ("move_rate", "mixing"):
+        assert batch.diagnostics[key] == baseline.diagnostics[key]
+    assert batch.diagnostics["sampling_rounds"] == (2 if stop_early else 4)
+    assert batch.diagnostics["sampling_status"] == ("target_met" if stop_early else "limit_reached")
+    metrics = batch.diagnostics["mixing"]
+    assert metrics["imbalance"] == chain_statistics((batch.configs * signs).mean(-1))
+    assert set(metrics) == {"imbalance", "magnetization", "wall_length"}
+
+
+def test_adaptive_driver_uses_training_chains_only_and_reuses_each_row(tmp_path):
+    model = _model(chi=1, chunk_size=3)
+    config = SamplingConfig(2, n_chains=8, burn_in=1, thin=2, sampler_seed=57)
+    policy = AdaptiveSamplingConfig(max_draws_per_chain=5, target_ess=25)
+    kwargs = dict(dt=0.01, sampling=config, validation_chains=1, heldout_chains=2)
+    driver = model.make_tdvp_driver(**kwargs, adaptive=policy)
+    ref_model = _model(chi=1, chunk_size=3)
+    fixed = SamplingConfig(5, n_chains=8, burn_in=1, thin=2, sampler_seed=57)
+    ref = ref_model.sample(fixed)
+    training = ref.configs[:, :5]
+    v, _ = ref_model.fit(training.reshape(-1, model.n_sites))
+    velocity, stage, last = driver._stage(model.parameters, None, 0, None)
+    np.testing.assert_array_equal(last, ref.configs[-1])
+    np.testing.assert_allclose(v, velocity, atol=1e-11)
+    assert stage["mixing"]["magnetization"] == chain_statistics(training.mean(-1))
+    assert stage["training_samples"] == 25
+    assert stage["retained_rows"] == len(np.unique(ref.configs.reshape(-1, 4), axis=0))
+    assert stage["retained_rows"] < ref.configs.shape[0] * ref.configs.shape[1]
+    energy = ref_model.measure_samples(VMCSamples(training)).local_values
+    assert stage["energy_split_rhat"] == chain_statistics(energy.real / 4)["split_rhat"]
+    driver.step()
+    driver.save_checkpoint(tmp_path / "adaptive.npz")
+    with pytest.raises(ValueError, match="settings"):
+        ref_model.make_tdvp_driver(**kwargs).load_checkpoint(tmp_path / "adaptive.npz")
+    resumed = ref_model.make_tdvp_driver(**kwargs, adaptive=policy)
+    resumed.load_checkpoint(tmp_path / "adaptive.npz")
+    driver.step()
+    resumed.step()
+    np.testing.assert_array_equal(driver.initial, resumed.initial)
+    np.testing.assert_array_equal(driver.setup.parameters, resumed.setup.parameters)
+
+
+def test_unmet_strict_mixing_target_does_not_advance_or_fit(monkeypatch):
+    # A product state concentrated on one string has perfect acceptance but no motion.
+    model = AnalyticIsingVMC({(0, 0): np.array([1.0, 0.0]).reshape(1, 1, 1, 1, 2)})
+    config = SamplingConfig(1, n_chains=3, seed=24)
+    initial = np.ones((3, 1), np.int8)
+    driver = model.make_tdvp_driver(
+        dt=0.01,
+        sampling=config,
+        initial=initial,
+        adaptive=AdaptiveSamplingConfig(
+            max_draws_per_chain=4,
+            max_split_rhat=1.1,
+            require_convergence=True,
+        ),
+    )
+    monkeypatch.setattr(model, "_fit", lambda *args: pytest.fail("Unexpected fit"))
+    with pytest.raises(FloatingPointError, match="Mixing targets unmet"):
+        driver.step()
+    assert driver.steps == 0 and driver.time == 0.0
+    np.testing.assert_array_equal(driver.initial, 1)
+
+
+def test_adaptive_controls_reject_impossible_budgets():
+    for options in (
+        {},
+        dict(target_ess=0),
+        dict(target_ess=np.nan),
+        dict(max_split_rhat=0.9),
+    ):
+        with pytest.raises(ValueError):
+            AdaptiveSamplingConfig(max_draws_per_chain=8, **options)
+    model = _model()
+    policy = AdaptiveSamplingConfig(max_draws_per_chain=8, target_ess=20)
+    with pytest.raises(ValueError, match="training sample count"):
+        model.make_tdvp_driver(
+            dt=0.01,
+            sampling=SamplingConfig(4, n_chains=4),
+            heldout_chains=2,
+            adaptive=policy,
+        )
+    with pytest.raises(ValueError, match="initial draws"):
+        model.sample(SamplingConfig(9, n_chains=4), adaptive=policy)
+    with pytest.raises(ValueError, match="imbalance_signs"):
+        model.sample(SamplingConfig(1, n_chains=2), imbalance_signs=[0, 1])
 
 
 @pytest.mark.parametrize("seed", [73, None])
@@ -377,6 +522,10 @@ def test_wall_example_resumes_into_new_folder_at_absolute_step(tmp_path, monkeyp
             "2",
             "--draws",
             "2",
+            "--max-draws",
+            "4",
+            "--target-ess",
+            "24",
             "--steps",
             "2",
             "--dt",
@@ -392,7 +541,11 @@ def test_wall_example_resumes_into_new_folder_at_absolute_step(tmp_path, monkeyp
     before = snapshot.read_bytes()
     resumed = run("second", "--resume", str(snapshot))
     assert snapshot.read_bytes() == before
-    assert json.loads((resumed / "steps.jsonl").read_text())["step"] == 2
+    record = json.loads((resumed / "steps.jsonl").read_text())
+    assert record["step"] == 2
+    for stage in record["stages"]:
+        assert stage["sampling_rounds"] == 2 and stage["draws_per_chain"] == 4
+        assert "imbalance" in stage["mixing"]
     with np.load(full / "step0002.npz") as expected, np.load(resumed / "step0002.npz") as actual:
         for key in expected:
             np.testing.assert_array_equal(actual[key], expected[key])
@@ -618,7 +771,10 @@ def test_four_spin_wall_through_time_six():
 
 
 @pytest.mark.integration
-def test_cuda_matches_cpu_both_midpoint_stages():
+@pytest.mark.parametrize(
+    "adaptive", [None, AdaptiveSamplingConfig(max_draws_per_chain=6, target_ess=40)]
+)
+def test_cuda_matches_cpu_both_midpoint_stages(adaptive):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
@@ -626,6 +782,7 @@ def test_cuda_matches_cpu_both_midpoint_stages():
     kw = dict(
         dt=0.02,
         sampling=SamplingConfig(n_chains=12, n_samples=48, seed=6),
+        adaptive=adaptive,
         previous_velocity_weight=0.9,
         diag_shift=[1.0e-4, 0.01],
         validation_chains=2,
@@ -639,7 +796,10 @@ def test_cuda_matches_cpu_both_midpoint_stages():
 
 
 @pytest.mark.integration
-def test_mpi_matches_serial(tmp_path):
+@pytest.mark.parametrize(
+    "adaptive", [None, AdaptiveSamplingConfig(max_draws_per_chain=7, target_ess=24)]
+)
+def test_mpi_matches_serial(tmp_path, adaptive):
     mpi = pytest.importorskip("mpi4py.MPI")
     if mpi.COMM_WORLD.size == 1:
         pytest.skip("Launch under mpiexec with two or more ranks")
@@ -648,14 +808,17 @@ def test_mpi_matches_serial(tmp_path):
     kw = dict(
         dt=0.01,
         sampling=sampling,
+        adaptive=adaptive,
         validation_chains=1,
         heldout_chains=2,
         diag_shift=[0.001, 0.1],
         previous_velocity_weight=0.95,
     )
     a, b = serial.make_tdvp_driver(**kw), distributed.make_tdvp_driver(**kw)
-    a.step()
-    b.step()
+    sa, sb = a.step(), b.step()
+    for one, two in zip(sa, sb, strict=True):
+        assert one["mixing"] == two["mixing"]
+        assert one["sampling_rounds"] == two["sampling_rounds"] == (1 if adaptive is None else 2)
     np.testing.assert_array_equal(a.initial, b.initial)
     np.testing.assert_allclose(serial.parameters, distributed.parameters, atol=1.0e-10)
     path = tmp_path / "stage.npz"

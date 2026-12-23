@@ -172,6 +172,45 @@ describes the new snapshot format and optional stopping limits. A
 checkpoint contains the last completed step. Older wall files and the
 paused NetKet calculation do not carry this format.
 
+### Batched joins and adaptive sampling
+
+The next check compares the implementation at `d97876d4` with batched
+fixed-cut joins and reuse of the sampler's row environments. Both use
+the reduced QR above. Keep the same 16 chains from the archived t = 1
+state, six retained draws per chain, no burn-in, stride one, seed 853,
+mix 0.5 and a single shift 10⁻⁴. Alternate the order across three pairs
+on one CPU process with one BLAS thread. Each timed stage includes
+sampling, contractions, the Gram matrix and the solve for 96 training
+draws. There were no reserved chains in this timing check.
+
+| Stage implementation | Median seconds | Boundary SVDs |
+|---|---:|---:|
+| Contract after sampling | 5.143 | 17,856 |
+| Contract each new draw during sampling | 3.190 | 10,670 |
+
+The stage took **38.0% less time** with identical endpoint walkers and
+fitted velocities. The fit reused all 96 distinct local strings.
+The new path keeps derivative rows until the fit. Its memory use and
+speed at larger sample counts and across MPI ranks remain to be measured.
+
+In a separate sampling check on the same tensors and initial walkers,
+start at four draws per chain and double up to 64. Require ESS ≥ 64 and
+split R̂ ≤ 1.05 for magnetization, wall length and imbalance. The table
+reports the least favorable metric across the three observables.
+
+| Draws per chain | Minimum ESS | Maximum split R̂ |
+|---:|---:|---:|
+| 4 | 30.0 | 1.263 |
+| 8 | 106.1 | 1.181 |
+| 16 | 134.9 | 1.055 |
+| 32 | 209.6 | 1.058 |
+| 64 | 400.7 | 1.029 |
+
+Magnetization determined the stopping point. With the cap set to 16,
+the sampler reported `limit_reached`. At 64 it reported `target_met`.
+These thresholds illustrate the stopping logic on one fixed state.
+The high-sample t = 6 trajectory and independent endpoint checks remain open.
+
 ## Wall protocol
 
 The [example](../../../examples/analytic_ising_wall.py) builds the open

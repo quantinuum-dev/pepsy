@@ -10,6 +10,13 @@ import numpy as np
 
 def _settings(driver):
     model, sampling = driver.setup, driver.sampling
+    # Fixed-sample snapshots keep their original metadata. A change in
+    # stopping criteria can change which walker endpoints feed the next stage.
+    extra = {}
+    if driver.adaptive is not None:
+        extra["adaptive"] = vars(driver.adaptive)
+        if driver.imbalance_signs is not None:
+            extra["imbalance_signs"] = driver.imbalance_signs.tolist()
     operator = getattr(model, "_symbolic_operator", None)
     if operator is None:
         hamiltonian = [model.J, model.h]
@@ -40,6 +47,7 @@ def _settings(driver):
             mix=float(driver.mix),
             shifts=driver.shifts,
             prior=float(driver.previous_velocity_weight),
+            **extra,
         ),
         allow_nan=False,
     )

@@ -13,6 +13,8 @@ patch versions remain compatible.
   independent regularization checks and optional MPI or CUDA fitting.
   Resume completed midpoint steps from atomic checkpoints, monitor effective
   energy sample counts and set optional energy and held-out error limits.
+  Batched joins reuse row environments during sampling. Optional adaptive
+  sampling extends chains using effective counts and split R̂ for spin observables.
 
 - [Open PEPS patches](docs/api/boundary/sweeps.md#open-peps-environments)
   estimate density matrices, cut virtual links and reduced gate environments
