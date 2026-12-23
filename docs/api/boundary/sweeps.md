@@ -83,10 +83,11 @@ closed contractions by inclusion–exclusion.
 | --- | --- |
 | `"uniform"` | All ones, so the virtual index is summed with equal weights. |
 | `"bp-one-step"` | One parallel D1BP update starting from all ones. Each incoming message uses the tensor at the other end of the cut bond. If the updated pair cannot be normalized, that bond keeps its uniform messages. |
+| `"su"` | Simple-update bond weights computed once per input or supplied with an SU core. No BP iteration is required. |
 | `"bp"` | D1BP runs by default. Pass `messages` to reuse a previously computed boundary. |
 
 ```python
-for boundary in ("uniform", "bp-one-step", "bp"):
+for boundary in ("uniform", "bp-one-step", "su", "bp"):
     plan = PatchContract.from_sliding_windows(flat_tn, (2, 2), boundary=boundary)
     value, report = plan.contract(flat_tn, return_report=True)
 ```
@@ -96,6 +97,55 @@ values on each call and reuse the cached region schedule and contraction
 paths. They use their fixed boundary directly, including on signed networks.
 Reports count region contractions. Use the explicit `contract_bp` call when
 you need a BP solve or its convergence diagnostics.
+
+### Simple-update boundaries
+
+Use `boundary="su"` on a dense, closed network with pairwise bonds.
+The default runs two sequential SU sweeps on a copy. For parallel matrix
+operations on equal-shaped pairs, select the
+[batched schedule](../bp.md#simple-update-schedules).
+
+```python
+from pepsy.boundary import PatchContract
+
+plan = PatchContract.from_sliding_windows(
+    tn, (2, 2), boundary="su",
+    su_options={"schedule": "batched", "max_iterations": 2, "batch_size": 64},
+)
+value, report = plan.contract(tn, return_report=True)
+```
+
+Each call refreshes the weights before evaluating the patches and their
+intersections. The report counts region contractions and excludes the
+gauging work. The SU batch size controls bond pairs within a sweep.
+The plan's own `batch_size` controls compatible region contractions.
+
+An exactly zero or very small pair norm can prevent sequential SU from
+normalizing its weights. With automatic scheduling and standard controls,
+Pepsy warns and retries from the original input using scaled batched
+splits on NumPy, Torch and JAX. An explicit `schedule` disables this retry.
+
+For a window-size study, gauge once and use the same core and separate
+weights for every cover. Passing `gauges` skips the SU sweeps.
+
+```python
+from pepsy.bp import gauge_all_simple
+
+core, weights, info = gauge_all_simple(tn, schedule="batched", max_iterations=2)
+for shape in ((2, 2), (2, 3), (3, 3)):
+    plan = PatchContract.from_sliding_windows(core, shape, boundary="su")
+    value = plan.contract(core, gauges=weights)
+```
+
+Keep the weights separate from the core. The contraction inserts
+$\sqrt{\lambda}$ on both ends of each internal bond and closes each cut
+with a vector proportional to $\sqrt{\lambda}$. Supplying a core with
+the weights already absorbed would count them twice. The estimate uses
+full regions even if the SU weights have converged. A finite window can
+depend on the sweep order and the number of sweeps. Check convergence
+with window size on the same weights.
+
+### Conditional boundaries
 
 `boundary="cmi"` contracts overlapping marginal groups on a nonnegative real
 dense frontier. `boundary_groups={step: [(left, right), ...]}` supplies candidate
@@ -131,11 +181,13 @@ exact when each $A_s$ has rank at most one.
 
 With multiple covers, the score is twice the conditional Schmidt entropy,
 averaged over shared assignments with weights proportional to
-$\lVert A_s\rVert_F^2$. The Gram matrix is normalized for eigensolution and
-the projection uses the original amplitude scale. Real tensors included in
-a complex network are converted to its common complex precision. Support
-factors are nonnegative real masks. After applying a mask the complex route
-preserves the retained squared norm per shared assignment.
+$\lVert A_s\rVert_F^2$. Each tensor is rescaled at fixed $s$ before
+forming the Gram matrix to protect small slices from underflow. Cover
+scores restore the original weights, and projection uses the original
+amplitudes. Real tensors in a complex network are converted to its
+common complex precision. Support factors are nonnegative real masks.
+After applying a mask the complex route preserves the retained squared
+norm per shared assignment.
 
 The same `contract` and `contract_batch` calls apply. The frontier limit also
 checks each complex Gram output, whose exclusive dimension is squared.
@@ -152,6 +204,11 @@ to the 1-norm loop-cluster expansion. Its inclusion–exclusion geometry
 includes intersections of any order. Use
 `pepsy.bp.linked_cluster_expand` for the separate connected-polymer
 expansion of the log contraction.
+
+Set `bp_options={"autoreduce": True}` to prune tree branches after BP
+converges. Frozen messages, `boundary="uniform"`, `boundary="bp-one-step"`
+and unconverged solves retain complete regions. A fully pruned region
+contributes one in the normalized product and its signed count in a sum.
 
 On Torch and JAX, the BP closure groups independent regions by ordered tensor
 connectivity, shape, dtype, and device. Groups share a cached tree even when

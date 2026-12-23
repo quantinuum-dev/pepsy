@@ -7,7 +7,7 @@ import pytest
 import quimb.tensor as qtn
 
 from pepsy.boundary import PatchContract, PatchGeometryCache
-from pepsy.bp import CompressionBudgetError, ScalarClusterCache, loop_cluster_expand, one_norm_bp
+from pepsy.bp import CompressionBudgetError, ScalarClusterCache, gauge_all_simple, loop_cluster_expand, one_norm_bp
 from pepsy.tensors import build_optimizer
 
 
@@ -618,6 +618,47 @@ def test_complex_cmi_selects_phase_sensitive_covers_per_lane(backend):
         assert abs(complex(wrong) - expected[lane]) > 1e-2
 
 
+@pytest.mark.parametrize("backend", ("numpy", "torch", "jax"))
+def test_complex_cmi_keeps_small_rank_one_slices(backend):
+    if backend == "torch":
+        array = pytest.importorskip("torch").as_tensor
+    elif backend == "jax":
+        array = pytest.importorskip("jax").numpy.asarray
+    else:
+        array = np.asarray
+    # Both slices contribute one. Squaring the small amplitude before
+    # conditioning on s loses its Schmidt vector in single precision.
+    a = np.zeros((2, 2, 2), dtype="complex64")
+    a[0, :, 0] = (1, 1e-25j)
+    b = np.zeros_like(a)
+    b[0, :, 0] = (1, -1e25j)
+    tn = qtn.TensorNetwork([qtn.Tensor(array(x), inds=("l", "s", "r")) for x in (a, b)])
+    plan = PatchContract([(0,), (1,)], boundary="cmi")
+    np.testing.assert_allclose(plan.contract(tn), 2, rtol=2e-6)
+    np.testing.assert_allclose(plan.contract_batch((tn, tn)).data, [2, 2], rtol=2e-6)
+
+
+def test_complex_cmi_cover_scores_restore_slice_weights():
+    # The two covers rank in opposite orders under uniform and physical weights.
+    real, imag = np.random.default_rng(13).normal(size=(2, 2, 2, 2))
+    a = real + 1j * imag
+    a[:, 1] *= 10
+    covers = [(("a", "b"), ("a", "c")), (("a", "b"), ("b", "c"))]
+    estimates, scores = [], []
+    for axis in (0, 1):
+        u, s, vh = np.linalg.svd(np.moveaxis(a, axis, 0))
+        mass = (s**2).sum(axis=1)
+        p = s**2 / mass[:, None]
+        scores.append(np.average(-(p * np.log(p)).sum(axis=1), weights=mass))
+        estimates.append(np.sum(u[:, :, :1] * s[:, :1, None] * vh[:, :1]))
+    tn = qtn.TensorNetwork([qtn.Tensor(x, inds=("a", "b", "c")) for x in (a, np.ones_like(a))])
+    plan = PatchContract([(0,), (1,)], boundary="cmi")
+    expected = estimates[np.argmin(scores)]
+    np.testing.assert_allclose(plan.contract(tn, boundary_groups={0: covers}), expected)
+    np.testing.assert_allclose(plan.contract_batch((tn, tn), boundary_groups={0: covers}).data,
+                               [expected, expected])
+
+
 def test_complex_cmi_matches_conditional_svd_and_caps_gram():
     rng = np.random.default_rng(85)
     amplitudes = rng.normal(size=(2, 3, 2)) + 1j * rng.normal(size=(2, 3, 2))
@@ -940,6 +981,194 @@ def test_irregular_scalar_regions_reuse_paths_and_refresh_boundary_reductions():
     assert resized == pytest.approx(reference(changed, updated), rel=1e-12)
     assert plan.cache_info()["region_plans"] == 1
     assert plan.cache_info()["misses"] > warm["misses"]
+
+
+def test_bp_pruned_tree_keeps_normalized_sum_contribution():
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.array([1., 2.]), inds=("a",)),
+        qtn.Tensor(np.array([[3., 1.], [1., 3.]]), inds=("a", "b")),
+        qtn.Tensor(np.array([3., 1.]), inds=("b",)),
+    ])
+    plan = PatchContract.from_connected_regions(tn, 3)
+    result = plan.contract_bp(tn, norm="1norm", combine="sum", autoreduce=True, tol=1e-12)
+    assert result.bp_converged
+    assert result.estimate == pytest.approx(22)
+    value, exponent = result.expand(plan.patches, autoreduce=True, strip_exponent=True)
+    assert value * 10**exponent == pytest.approx(22)
+    # The product formula still skips the entire normalized tree.
+    plan = PatchContract(plan.patches, boundary="bp", bp_options={"autoreduce": True})
+    value, report = plan.contract(tn, return_report=True)
+    assert value == pytest.approx(22)
+    assert report.regions_contracted == 0
+
+
+def test_bp_pruned_intersection_keeps_negative_count():
+    # Two triangles meet at site 0, whose singleton region has weight -1.
+    rng = np.random.default_rng(7)
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(rng.uniform(.5, 1.5, (2,) * len(inds)), inds=tuple(inds))
+        for inds in ("acdf", "ab", "bc", "de", "ef")
+    ])
+    plan = PatchContract([(0, 1, 2), (0, 3, 4)], boundary="bp")
+    result = plan.contract_bp(tn, norm="1norm", combine="sum", autoreduce=False, tol=1e-12)
+    assert result.bp_converged
+    assert (frozenset({0}), -1) in result.region_counts
+    assert result.expand(plan.patches, autoreduce=True) == pytest.approx(result.estimate, rel=1e-11)
+
+
+@pytest.mark.filterwarnings("ignore:Belief propagation did not converge after 1 iterations:UserWarning")
+@pytest.mark.parametrize("boundary", ("uniform", "bp-one-step", "frozen", "unconverged"))
+def test_bp_pruning_requires_confirmed_convergence(boundary):
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.array([1., 2.]), inds=("a",)),
+        qtn.Tensor(np.array([[3., 1.], [1., 3.]]), inds=("a", "b")),
+        qtn.Tensor(np.array([[4., 1.], [2., 1.]]), inds=("b", "c")),
+        qtn.Tensor(np.array([3., 1.]), inds=("c",)),
+    ])
+    patches = [tuple(tn.tensor_map)]
+    if boundary in ("uniform", "bp-one-step"):
+        plan = PatchContract(patches, boundary=boundary, bp_options={"autoreduce": True})
+        value, report = plan.contract(tn, return_report=True)
+        assert report.regions_contracted == 1
+        assert value == pytest.approx(114)
+    else:
+        plan = PatchContract(patches, boundary="bp")
+        messages = {(ix, tid): np.ones(2) for ix, tids in tn.ind_map.items() for tid in tids}
+        result = plan.contract_bp(tn, norm="1norm", messages=messages, autoreduce=True,
+                                  run_bp=boundary == "unconverged", update="parallel",
+                                  max_iterations=1, require_fixed_point=False)
+        assert not result.bp_converged
+        assert result.estimate == pytest.approx(114)
+        assert result.expand(patches, autoreduce=True) == pytest.approx(114)
+
+
+@pytest.mark.parametrize("schedule", ["sequential", "parallel", "batched"])
+def test_su_windows_refresh_gauges_and_match_frozen_expansion(monkeypatch, schedule):
+    from quimb.tensor.belief_propagation import D1BP
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("SU boundaries must not run a BP solve")
+
+    monkeypatch.setattr(D1BP, "run", forbidden)
+    rng = np.random.default_rng(388)
+    tn = qtn.TN2D_from_fill_fn(lambda shape: rng.uniform(.2, 1., shape), 3, 4, 2)
+    su_options = dict(max_iterations=2, schedule=schedule)
+    if schedule == "parallel":
+        su_options["max_workers"] = 2
+    plan = PatchContract.from_sliding_windows(
+        tn, (2, 2), boundary="su", su_options=su_options, bp_options={"autoreduce": True},
+    )
+    for _ in range(2):
+        tn.tensors[0].modify(data=rng.uniform(.2, 1., tn.tensors[0].shape))
+        before = [t.data.copy() for t in tn.tensors]
+        core, weights, info = gauge_all_simple(tn, **su_options)
+        assert info["iterations"] == 2 and not info["bp_checks"]
+        reference = plan.contract_bp(core, norm="1norm", gauges=weights, run_bp=False)
+        actual, report = plan.contract(tn, return_report=True)
+        assert actual == pytest.approx(reference.estimate, rel=1e-11)
+        assert report.regions_contracted == len(reference.region_counts)
+        for old, tensor in zip(before, tn.tensors, strict=True):
+            np.testing.assert_array_equal(tensor.data, old)
+    full = PatchContract.from_sliding_windows(tn, (3, 4), boundary="su", su_options=su_options)
+    assert full.contract(tn) == pytest.approx(tn.contract(all, optimize="greedy"), rel=1e-11)
+
+
+def test_su_boundary_defaults_and_conflicts(monkeypatch):
+    rng = np.random.default_rng(988)
+    tn = qtn.TN2D_from_fill_fn(lambda shape: rng.uniform(.2, 1., shape), 2, 3, 2)
+    plan = PatchContract.from_connected_regions(tn, 3, boundary="su")
+    core, gauges, _ = gauge_all_simple(tn, max_iterations=2)
+    expected = plan.contract_bp(core, norm="1norm", gauges=gauges, run_bp=False).estimate
+    assert plan.contract(tn) == pytest.approx(expected)
+    monkeypatch.setattr("pepsy.boundary.patches.gauge_all_simple", lambda *a, **kw: pytest.fail("regauged"))
+    assert plan.contract(core, gauges=gauges) == pytest.approx(expected)
+    with pytest.raises(ValueError, match="Explicit gauges"):
+        PatchContract(plan.patches).contract(core, gauges=gauges)
+    with pytest.raises(ValueError, match="explicit messages"):
+        plan.contract(tn, messages={})
+    with pytest.raises(ValueError, match="BP solve"):
+        PatchContract(plan.patches, boundary="su", bp_options={"run_bp": True}).contract(tn)
+    with pytest.raises(ValueError, match="closed scalar"):
+        plan.contract(qtn.PEPS.rand(2, 3, 2, seed=5))
+    with pytest.raises(ValueError, match="su_options"):
+        PatchContract(plan.patches, boundary="bp", su_options={})
+    with pytest.raises(ValueError, match="su_options"):
+        PatchContract(plan.patches, boundary="su", su_options={"inplace": True})
+
+
+@pytest.mark.filterwarnings("ignore:Sequential SU encountered a numerical failure:RuntimeWarning")
+@pytest.mark.parametrize("magnitude", [0., 1.e-180])
+def test_automatic_su_handles_zero_and_underflowing_pair_norms(magnitude):
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.array([1., 0.]), inds=("x",)),
+        qtn.Tensor(np.array([magnitude, 1.]), inds=("x",)),
+    ])
+    plan = PatchContract([(0, 1)], boundary="su")
+    with np.errstate(invalid="raise", divide="raise"):
+        actual = plan.contract(tn)
+    assert actual == pytest.approx(magnitude, rel=1e-12, abs=0)
+    assert np.array_equal(tn.tensors[1].data, [magnitude, 1.])
+
+
+def test_su_retry_respects_explicit_schedule(monkeypatch):
+    def fail_sequential(tn, **opts):
+        if opts.get("schedule") != "batched":
+            raise np.linalg.LinAlgError("singular pair")
+        return gauge_all_simple(tn, **opts)
+
+    monkeypatch.setattr("pepsy.boundary.patches.gauge_all_simple", fail_sequential)
+    tn = qtn.TN2D_from_fill_fn(lambda shape: np.ones(shape), 2, 2, 2)
+    with pytest.warns(RuntimeWarning, match="Retrying"):
+        assert PatchContract([(0, 1, 2, 3)], boundary="su").contract(tn) == pytest.approx(16)
+    explicit = PatchContract([(0, 1, 2, 3)], boundary="su", su_options={"schedule": "sequential"})
+    with pytest.raises(np.linalg.LinAlgError, match="singular pair"):
+        explicit.contract(tn)
+
+
+def test_su_full_window_preserves_torch_derivatives():
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(721)
+    tn = qtn.TN2D_from_fill_fn(
+        lambda shape: torch.as_tensor(rng.uniform(.2, 1., shape)).requires_grad_(), 2, 3, 2,
+    )
+    plan = PatchContract.from_sliding_windows(tn, (2, 3), boundary="su", su_options={"schedule": "batched"})
+    actual = torch.autograd.grad(plan.contract(tn), tn.arrays)
+    expected = torch.autograd.grad(tn.contract(all, optimize="greedy"), tn.arrays)
+    for a, b in zip(actual, expected, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize("backend", ["torch", "cuda", "jax"])
+def test_su_complex_windows_on_dense_backends(backend):
+    if backend == "jax":
+        array = pytest.importorskip("jax").numpy.asarray
+    else:
+        torch = pytest.importorskip("torch")
+        if backend == "cuda" and not torch.cuda.is_available():
+            pytest.skip("CUDA unavailable")
+        device = "cuda" if backend == "cuda" else "cpu"
+
+        def array(x):
+            return torch.as_tensor(x, device=device)
+
+    rng = np.random.default_rng(87)
+    tn = qtn.TN2D_from_fill_fn(
+        lambda shape: array((rng.random(shape) + 1j * rng.random(shape)).astype("complex64")), 2, 3, 2,
+    )
+    plan = PatchContract.from_sliding_windows(tn, (2, 2), boundary="su", su_options={"schedule": "batched"})
+    value = plan.contract(tn)
+    if backend != "jax":
+        assert value.device.type == device
+    assert np.isfinite(complex(value))
+    full = PatchContract.from_sliding_windows(tn, (2, 3), boundary="su", su_options={"schedule": "batched"})
+    assert complex(full.contract(tn)) == pytest.approx(complex(tn.contract(all, optimize="greedy")), rel=2e-5)
+    zero = qtn.TensorNetwork([
+        qtn.Tensor(array(row), inds=("x",)) for row in np.eye(2, dtype="complex64")
+    ])
+    result = PatchContract([(0, 1)], boundary="su", su_options={"schedule": "batched"}).contract(zero)
+    assert result.dtype == zero.tensors[0].dtype and complex(result) == 0
+    if backend != "jax":
+        assert result.device.type == device
 
 
 @pytest.mark.parametrize("boundary", ("uniform", "bp-one-step"))

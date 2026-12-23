@@ -7,10 +7,76 @@ import quimb.tensor as qtn
 
 from pepsy.bp import (
     apply_reduced_loop_cluster_gate, compress_reduced_loop_cluster,
-    prepare_reduced_bond_pair,
+    gauge_all_simple, prepare_reduced_bond_pair,
 )
 from pepsy.bp.reduced_update import ReducedALSSolution, _local_svd_reduced_state
 from pepsy.operators import gate_loop_cluster
+
+
+@pytest.mark.parametrize("dtype", ["float64", "complex128"])
+def test_batched_su_matches_colored_quimb_bonds_and_reconstructs(dtype, monkeypatch):
+    state = qtn.PEPS.rand(3, 4, bond_dim=2, dtype=dtype, seed=65)
+    original = state.to_dense(optimize="greedy")
+    options = dict(max_iterations=3, smudge=1e-9, power=.9, equalize_norms=True)
+    _, reference, ref_info = gauge_all_simple(state, schedule="parallel", max_workers=2, **options)
+    sizes = []
+    split = qtn.decomp.array_split
+
+    def counted(x, *args, **kwargs):
+        if kwargs.get("method") == "svd":
+            sizes.append(x.shape[0])
+        return split(x, *args, **kwargs)
+
+    monkeypatch.setattr(qtn.decomp, "array_split", counted)
+    core, gauges, info = gauge_all_simple(state, schedule="batched", batch_size=2, **options)
+    assert sum(sizes) == 3 * len(gauges) and max(sizes) == 2
+    assert info["max_sdiff"] == pytest.approx(ref_info["max_sdiff"], abs=1e-11)
+    for ix, expected in reference.items():
+        np.testing.assert_allclose(gauges[ix], expected, atol=2e-11)
+    core.gauge_simple_insert(gauges)
+    np.testing.assert_allclose(core.to_dense(optimize="greedy"), original, rtol=1e-9, atol=1e-10)
+
+
+def test_batched_su_zero_and_large_spectra_remain_finite():
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(np.array([scale, 0.]), inds=(ix,))
+        for ix, scale in (("a", 0.), ("a", 1.), ("b", 1e180), ("b", 1.))
+    ])
+    core, gauges, _ = gauge_all_simple(tn, schedule="batched", max_iterations=2)
+    for gauge in gauges.values():
+        assert np.linalg.norm(gauge) == pytest.approx(1.)
+    core.gauge_simple_insert(gauges)
+    assert all(np.isfinite(t.data).all() for t in core.tensors)
+    assert core.contract(all, optimize="greedy") == pytest.approx(0.)
+
+
+def test_batched_su_handles_thin_bonds_and_reuses_external_weights():
+    rng = np.random.default_rng(819)
+    tn = qtn.TensorNetwork([
+        qtn.Tensor(rng.random(4), inds=("a",)),
+        qtn.Tensor(rng.random((4, 3)), inds=("a", "b")),
+        qtn.Tensor(rng.random((3, 2)), inds=("b", "c")),
+        qtn.Tensor(rng.random(2), inds=("c",)),
+    ])
+    ref = tn.contract(all, optimize="greedy")
+    core, gauges, info = gauge_all_simple(tn, schedule="batched", max_iterations=1)
+    assert np.isinf(info["max_sdiff"])
+    assert core.ind_size("a") == core.ind_size("c") == 1
+    continued, weights, info = gauge_all_simple(
+        core, gauges=gauges, schedule="batched", tol=1e-12, max_iterations=6, inplace=True,
+    )
+    assert continued is core and weights is gauges
+    assert info["converged"] and info["iterations"] < 6
+    continued.gauge_simple_insert(weights)
+    assert continued.contract(all, optimize="greedy") == pytest.approx(ref, rel=1e-12)
+
+
+@pytest.mark.parametrize("options", [
+    {"batch_size": 0}, {"max_workers": 3}, {"fuse_multibonds": True}, {"compress_opts": {"max_bond": 1}},
+])
+def test_batched_su_rejects_incompatible_controls(options):
+    with pytest.raises(ValueError):
+        gauge_all_simple(qtn.PEPS.rand(2, 2, 2, seed=93), schedule="batched", **options)
 
 
 @pytest.mark.parametrize("kind", ["peps", "pepo"])

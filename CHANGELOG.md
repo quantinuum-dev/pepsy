@@ -8,6 +8,18 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Simple-update patch boundaries](docs/api/boundary/sweeps.md#simple-update-boundaries)
+  add `boundary="su"` for closed networks. Compute weights once per call
+  or reuse a core and its separate weights without a BP solve.
+  [Batched SU](docs/api/bp.md#simple-update-schedules) groups disjoint
+  bonds for dense NumPy, Torch and JAX splits.
+
+- [PatchContract](docs/api/boundary/sweeps.md#complex-cmi-boundaries) scales
+  complex CMI projections per shared assignment and preserves the original
+  cover weights. Scalar BP prunes trees only after convergence and retains
+  their signed contributions in sums. Reduced bond updates keep Torch QR
+  splits on the input device after NumPy use on older Autoray versions.
+
 - Dense NetKet spin PEPS can select
   [`dm-jacobi`](docs/api/vmc.md#configuration-dependent-density-matrix-compression)
   for configuration-dependent boundary MPS compression and differentiated

@@ -9,6 +9,7 @@ from functools import cache
 from itertools import product
 from math import log2, log10, prod
 from threading import RLock
+import warnings
 
 import autoray as ar
 import numpy as np
@@ -18,7 +19,7 @@ from .._internal.validation import normalize_integer
 from ..backends.config import _ensure_dense_backend_dispatch
 from ..bp._compression_utils import CompressionBudgetError, ContractionPlanCache
 from ..bp.cluster import LoopClusterResult, ScalarClusterCache, loop_cluster_expand
-from ..bp.gauges import _validate_d1_graph
+from ..bp.gauges import _validate_d1_graph, gauge_all_simple
 from ..tensors._batch import MappedContractions, stack_columns
 from ._complex_cmi import (
     cast_complex_network,
@@ -27,13 +28,45 @@ from ._complex_cmi import (
     complex_projector,
     divide_positive as _divide,
     orient_complex_cover,
-    rescale_projector_work,
 )
 from ._patch_geometry import _DEFAULT_PATCH_GEOMETRY_CACHE, _uses_graph_order
 from .frontier import FrontierStats, contract_frontier, frontier_options as _frontier_options
 
 
-_SCALAR_REGION_BOUNDARIES = {"bp", "uniform", "bp-one-step"}
+_SCALAR_REGION_BOUNDARIES = {"bp", "uniform", "bp-one-step", "su"}
+
+
+def _su_patch_input(tn, options):
+    """Retry automatic SU with scaled singular values if Quimb cannot normalize."""
+    # An explicit schedule or custom decomposition must retain the requested
+    # update order. Only the default dense path may retry from the original.
+    if (tn.backend not in {"numpy", "torch", "jax"} or
+            options.keys() - {"max_iterations", "tol", "smudge", "power", "equalize_norms", "progbar"}):
+        return gauge_all_simple(tn, **options)
+
+    errors = (FloatingPointError, np.linalg.LinAlgError)
+    if tn.backend == "torch":
+        import torch
+
+        errors += (torch.linalg.LinAlgError,)
+    try:
+        with np.errstate(divide="raise", invalid="raise", over="raise"):
+            result = gauge_all_simple(tn, **options)
+        # A zero bond norm can leave NaNs on the final sweep, before a
+        # subsequent decomposition has a chance to signal failure.
+        weights = result[1]
+        if weights:
+            values = ar.do("concatenate", tuple(weights.values()))
+            if not bool(ar.do("to_numpy", ar.do("all", ar.do("isfinite", values)))):
+                raise FloatingPointError("nonfinite SU weights")
+        return result
+    except errors:
+        warnings.warn(
+            "Sequential SU encountered a numerical failure. Retrying from the original "
+            "network with schedule='batched', which can change finite-window estimates.",
+            RuntimeWarning, stacklevel=4,
+        )
+        return gauge_all_simple(tn, schedule="batched", **options)
 
 
 def _fixed_scalar_messages(tn, boundary):
@@ -328,6 +361,9 @@ class PatchContract:
     Scalar region contractions use the same cluster product with converged
     BP messages (``boundary='bp'``), all-ones messages (``'uniform'``), or one
     parallel D1BP update from all-ones messages (``'bp-one-step'``).
+    ``boundary='su'`` computes simple-update gauges once per input, then
+    closes all regions with them without running BP. ``su_options`` controls
+    :func:`pepsy.bp.gauge_all_simple` and defaults to two sequential sweeps.
     :meth:`contract_bp` runs a BP expansion over the same patches and returns
     the estimate, messages and convergence information.
 
@@ -356,11 +392,22 @@ class PatchContract:
 
     def __init__(self, patches, *, boundary="exact", max_overlap_size=2, max_frontier_entries=None,
                  max_peak_entries=None, optimize="greedy", workers=1, batch_size=32, bp_options=None,
-                 frontier_options=None):
+                 frontier_options=None, su_options=None):
         if boundary == "conditional":
             boundary = "cmi"
         if boundary not in {"exact", "cmi", "frontier"} | _SCALAR_REGION_BOUNDARIES:
-            raise ValueError("boundary must be 'exact', 'cmi', 'bp', 'uniform', 'bp-one-step', or 'frontier'")
+            raise ValueError("boundary must be 'exact', 'cmi', 'bp', 'uniform', 'bp-one-step', 'su', or 'frontier'")
+        if su_options is not None and boundary != "su":
+            raise ValueError("su_options requires boundary='su'")
+        self.su_options = {"max_iterations": 2, **(su_options or {})}
+        if boundary == "su":
+            # A reusable plan must never update the caller's network or carry
+            # numerical gauge data from one input to the next.
+            reserved = {"gauges", "info", "inplace", "bp_tol", "bp_check_every", "bp_opts"}
+            if reserved.intersection(self.su_options):
+                raise ValueError("su_options cannot supply external gauges, info, inplace or BP controls")
+            if (bp_options or {}).get("gauges") is not None:
+                raise ValueError("Pass saved SU weights to contract(core, gauges=...)")
         if boundary == "frontier" and max_frontier_entries is not None:
             raise ValueError("Use frontier_options['max_states'] instead of max_frontier_entries for Frontier")
         if frontier_options is not None and boundary != "frontier":
@@ -614,8 +661,7 @@ class PatchContract:
 
     def _choose_complex_covers(self, work, covers, marginals, batch_ind):
         adaptive = len(covers) > 1
-        scaled = rescale_projector_work(work, batch_ind)
-        projectors, scores = zip(*(complex_projector(scaled, cover, marginals, batch_ind, score=adaptive)
+        projectors, scores = zip(*(complex_projector(work, cover, marginals, batch_ind, score=adaptive)
                                    for cover in covers), strict=True)
         if not adaptive:
             return ((covers[0], None, projectors[0]),)
@@ -698,7 +744,13 @@ class PatchContract:
         if boundary != "bp":
             if backend == "symmray":
                 raise ValueError(f"boundary={boundary!r} requires a dense scalar network")
-            messages = _fixed_scalar_messages(tn, boundary)
+            if boundary == "su":
+                _validate_d1_graph(tn)
+                if options.get("gauges") is None:
+                    tn, weights, _ = _su_patch_input(tn, self.su_options)
+                    options["gauges"] = weights
+            else:
+                messages = _fixed_scalar_messages(tn, boundary)
             options["run_bp"] = False
         options.setdefault("workers", self.workers)
         options.setdefault("contraction_cache", self._paths)
@@ -713,7 +765,7 @@ class PatchContract:
             return loop_cluster_expand(tn, self.patches, norm=norm, messages=messages, **options)
 
     def contract(self, tn, *, output_inds=(), boundary_groups=None, boundary_support=None,
-                 messages=None, return_report=False, validate_cmi=True):
+                 messages=None, gauges=None, return_report=False, validate_cmi=True):
         """Contract a network using the boundary selected at construction.
 
         For exact and CMI sweeps, ``output_inds`` gives the retained index order.
@@ -727,12 +779,18 @@ class PatchContract:
         close the regions directly unless ``bp_options["run_bp"]`` is enabled.
         With ``"uniform"`` or ``"bp-one-step"``, generate the fixed messages
         from the input and use them to close the scalar regions.
+        With ``"su"``, gauge a copy of the closed network and use the resulting
+        bond weights for every patch and intersection, without a BP solve.
+        Supply ``contract(core, gauges=weights)`` to reuse an external SU
+        representation and skip gauging. The weights must still be separate.
         Use :meth:`contract_bp` for the full BP result or a squared norm.
         With ``return_report=True``, return ``(value, PatchContractionReport)``.
         The report covers planned region contractions and CMI probes, including
         complex Gram and projection contractions.
         """
         output_inds = tuple(output_inds)
+        if gauges is not None and self.boundary != "su":
+            raise ValueError("Explicit gauges require boundary='su' in contract()")
         if (boundary_groups is not None or boundary_support is not None) and self.boundary != "cmi":
             raise ValueError("Boundary groups and support are only used for CMI boundaries")
         if self.boundary in _SCALAR_REGION_BOUNDARIES:
@@ -740,6 +798,8 @@ class PatchContract:
                 raise ValueError("BP patch contraction requires a closed scalar network. "
                                  "Use boundary='exact' for open outputs.")
             options = dict(self.bp_options)
+            if gauges is not None:
+                options["gauges"] = gauges
             if self.boundary != "bp" and (messages is not None or options.get("run_bp")):
                 raise ValueError("Use boundary='bp' for explicit messages or a BP solve.")
             if messages is not None:

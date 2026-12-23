@@ -17,7 +17,8 @@ see the [BP API guide](../../api/bp.md).
 | `prepared_update.py` | Prepared six-site PEPO replay, contraction programs and optional disjoint patch batches |
 | `_reduced_torch.py`, `_reduced_torch_batch.py` | Dense Torch ALS kernels and independent per-member batched solves |
 | `cluster_updates.py` | Scalar local-fidelity tracking across gate streams |
-| `gauges.py` | BP/simple-update gauge conversion |
+| `gauges.py` | BP/simple-update gauge conversion, edge coloring and sweep schedules |
+| `_batched_su.py` | Dense QR, LQ and SVD batches for disjoint simple-update bonds |
 | `observables.py` | Boundary and path-cluster observables |
 | `_symmray.py` | Native array/charge/fermionic compatibility |
 | `_compression_utils.py`, `_backend.py` | Shared cost policy and array adapters |

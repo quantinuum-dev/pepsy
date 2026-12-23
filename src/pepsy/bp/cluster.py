@@ -707,11 +707,17 @@ def _expand_scalar_bp(
             tensor.vector_reduce_(ix, bp.messages[ix, tid])
         return tensor
 
+    empty_weight = 0
+
     def region_jobs():
+        nonlocal empty_weight
         for region, count in region_counts:
             if autoreduce:
                 region = _remove_dangling(region, neighbors)
                 if not region:
+                    # A normalized tree contributes one. It drops out of a
+                    # product but its signed count still belongs in a sum.
+                    empty_weight += count
                     continue
             ordered = tuple(sorted(region, key=positions.__getitem__))
             try:
@@ -804,10 +810,16 @@ def _expand_scalar_bp(
                 zvals.extend(pool.map(contract_region, batch))
 
     if combine == "sum":
-        mantissa = bp.sign * sum(z_region * count for z_region, count in zvals)
+        mantissa = bp.sign * sum((z_region * count for z_region, count in zvals), empty_weight)
         if strip_exponent:
             return mantissa, bp.exponent
         return mantissa * 10**bp.exponent
+
+    # A single covering region needs no phase/log decomposition. Quimb's
+    # product helper divides by zero before returning a Python float for
+    # orthogonal inputs, losing the scalar's dtype and device.
+    if len(zvals) == 1 and zvals[0][1] == 1 and not strip_exponent and bp.exponent == 0:
+        return bp.sign * zvals[0][0]
 
     return combine_local_contractions(
         zvals,
@@ -917,7 +929,7 @@ class LoopClusterResult:
                 combine,
                 optimize,
                 strip_exponent,
-                autoreduce=autoreduce,
+                autoreduce=autoreduce and bool(self.bp_converged),
                 progbar=progbar,
                 **contract_opts,
             )
@@ -1358,8 +1370,8 @@ def loop_cluster_expand(
         network topology and tensor ids are unchanged.
     autocomplete, autoreduce : bool, optional
         Scalar-region graph controls. ``autoreduce`` removes dangling tree
-        branches after local BP/SU normalization; it assumes fixed-point quality
-        messages, just like quimb's gauge-based norm expansion.
+        branches after a converged BP solve. Frozen boundaries and unconverged
+        solves keep complete regions, including on subsequent ``expand`` calls.
     max_region_terms : int, optional
         Cap the scalar region family, including singleton terms and intersections,
         before the BP solve and contractions. Counts regions before pruning zero weights.
@@ -1557,13 +1569,16 @@ def loop_cluster_expand(
         if region_counts is None:
             region_counts = scalar_cache.regions_for(bp.tn, gloops, autocomplete=autocomplete,
                                                      gloop_opts=gloop_opts)
+        # Replacing a leaf by its outgoing message requires a fixed point.
+        # Supplied caps (including uniform and one-step messages) carry no
+        # convergence evidence when the solve is skipped.
         estimate = _expand_scalar_bp(
             bp,
             region_counts,
             combine,
             optimize,
             strip_exponent,
-            autoreduce=autoreduce,
+            autoreduce=autoreduce and info.get("converged", False),
             progbar=progbar,
             workers=workers,
             contraction_cache=contraction_cache,
@@ -1627,8 +1642,8 @@ def norm1_gloop_expand(
     initialization before contracting the clusters.
 
     By default ``run_bp=False`` to mirror quimb's gauge-based norm expansion:
-    the supplied ``gauges`` are used directly as boundary data.  If the gauges
-    were converged for this same scalar TN, they should already be BP-like.
+    the supplied ``gauges`` are used directly as boundary data. Tree pruning
+    with ``autoreduce=True`` only takes effect after a converged BP solve.
     Set ``run_bp=True`` and, for harder or projection-changed cases,
     ``bp_runner="relay"`` to refine the SU initialization into D1BP messages.
     """

@@ -20,6 +20,30 @@ For a reusable connected-region or sliding-window cover, call
 It runs the same loop-cluster expansion over the plan's patches and returns
 the `LoopClusterResult`. Pass a closed graph and `norm="1norm"` for D1BP.
 
+## Simple-update schedules
+
+`pepsy.bp.gauge_all_simple(tn, ...)` returns a core, separate bond weights
+and diagnostics. The standalone default is 20 sweeps with `tol=0`. Set
+`max_iterations` for a fixed budget or supply a positive `tol` to stop on
+the maximum change of the bond weights. BP checks are optional.
+
+| `schedule` | Execution |
+| --- | --- |
+| `"sequential"` (default) | Quimb updates one bond at a time in its sweep order. |
+| `"parallel"` | NumPy threads update tensor-disjoint bonds. Set `max_workers` to bound the pool. |
+| `"batched"` | NumPy, Torch or eager JAX split compatible dense pairs together. Set `batch_size` to bound the number of pairs per group (default 64). |
+
+The two parallel schedules color the edges once. Every color sees the
+updates from previous colors. They keep the bond names fixed and require
+pairwise bonds with `fuse_multibonds=False`. Their finite-sweep weights can
+differ from sequential SU. Batching groups pairs by endpoint shapes, bond
+axes and dtypes. It uses QR and LQ reductions followed by an untruncated
+SVD of the smaller product. Custom split options require a different
+schedule. Tensor-dependent grouping and scalar diagnostics run eagerly.
+
+Use [SU patch boundaries](boundary/sweeps.md#simple-update-boundaries)
+to reuse one set of weights across multiple closed scalar covers.
+
 ## Sliding partitioned expansion
 
 `sliding_partitioned_expand` contracts a closed, dense NumPy network by
@@ -136,7 +160,18 @@ correction = loop_cluster_expand(
 )
 ```
 
+For `norm="1norm"`, `autoreduce=True` prunes dangling tree branches only
+after a converged BP solve. With `run_bp=False` or an unconverged solve,
+the expansion and subsequent `result.expand(gloops)` calls retain whole regions.
+This also applies to `norm1_gloop_expand` with frozen gauges. With
+`combine="sum"`, each fully pruned region still contributes its signed
+inclusion–exclusion count before the overall BP scale is restored.
+
 ## Reduced loop-cluster compression
+
+Reduced bond preparation initializes backend dispatch before the QR splits.
+Torch inputs retain their device and gradient tracking even when a NumPy
+contraction has already initialized Autoray.
 
 ### Centered six-site gate updates
 

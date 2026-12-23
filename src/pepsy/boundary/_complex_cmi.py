@@ -36,21 +36,33 @@ def orient_complex_cover(tn, cover):
     return cover
 
 
-def _rescale_amplitudes(data, axes):
-    if not prod(data.shape):
-        return data
+def _amplitude_scale(data, axes):
     magnitude = ar.do("abs", data)
-    scale = ar.do("max", magnitude, axis=axes, keepdims=True) if axes else magnitude
-    return divide_positive(data, scale)
+    return ar.do("max", magnitude, axis=axes, keepdims=True) if axes else magnitude
 
 
-def rescale_projector_work(work, batch_ind):
-    """Keep squared amplitudes in range without changing Schmidt projectors."""
+def _rescale_projector_work(work, common, score):
+    """Scale each shared assignment independently before squaring amplitudes."""
     scaled = work.copy()
+    log_scale = None
     for tensor in scaled.tensors:
-        axes = tuple(axis for axis, ix in enumerate(tensor.inds) if batch_ind is None or ix != batch_ind)
-        tensor.modify(data=_rescale_amplitudes(tensor.data, axes))
-    return scaled
+        if not tensor.size:
+            continue
+        # Only common indices are fixed in the Gram contraction. Scaling
+        # other legs separately would change the leading Schmidt vector.
+        fixed = tuple(ix for ix in common if tensor.inds.count(ix) == 1)
+        axes = tuple(i for i, ix in enumerate(tensor.inds) if ix not in fixed)
+        scale = _amplitude_scale(tensor.data, axes)
+        tensor.modify(data=divide_positive(tensor.data, scale))
+        if score and fixed:
+            # Align partial sets of shared legs, including the batch axis.
+            # Use logs so neither products of scales nor their squares overflow.
+            order = tuple(tensor.inds.index(ix) for ix in fixed) + axes
+            shape = tuple(tensor.ind_size(ix) if ix in fixed else 1 for ix in common)
+            scale = ar.do("reshape", ar.do("transpose", scale, order), shape)
+            term = ar.do("log", ar.do("where", scale > 0, scale, 1))
+            log_scale = term if log_scale is None else log_scale + term
+    return scaled, log_scale
 
 
 def _gram(work, basis, common, summed, marginals):
@@ -71,11 +83,21 @@ def _gram(work, basis, common, summed, marginals):
     return marginals(doubled, (inds,))[inds]
 
 
-def _quantum_cmi(spectrum, num_lanes):
+def _quantum_cmi(spectrum, num_lanes, log_scale):
     """Twice the average Schmidt entropy at fixed shared coordinates."""
-    weights = ar.do("reshape", spectrum, (num_lanes, -1, spectrum.shape[-1]))
-    weights = ar.do("where", weights > 0, weights, 0)
-    weights = divide_positive(weights, ar.do("max", weights, axis=(1, 2), keepdims=True))
+    shape = (num_lanes, -1, spectrum.shape[-1])
+    if log_scale is None:
+        weights = ar.do("reshape", spectrum, shape)
+        weights = ar.do("where", weights > 0, weights, 0)
+        weights = divide_positive(weights, ar.do("max", weights, axis=(1, 2), keepdims=True))
+    else:
+        # The projector is invariant under scaling. The probability of
+        # each shared assignment must still use its original squared norm.
+        positive = spectrum > 0
+        logs = ar.do("log", ar.do("where", positive, spectrum, 1)) + 2 * log_scale[..., None]
+        logs = ar.do("reshape", ar.do("where", positive, logs, -np.inf), shape)
+        peak = ar.do("max", logs, axis=(1, 2), keepdims=True)
+        weights = ar.do("exp", logs - ar.do("where", ar.do("isfinite", peak), peak, 0))
     joint = divide_positive(weights, ar.do("sum", weights, axis=(1, 2), keepdims=True))
     shared = ar.do("sum", joint, axis=-1, keepdims=True)
     probability = divide_positive(joint, shared)
@@ -85,7 +107,8 @@ def _quantum_cmi(spectrum, num_lanes):
 
 def complex_projector(work, cover, marginals, batch_ind, *, score):
     basis, common, summed = cover
-    gram = _gram(work, basis, common, summed, marginals)
+    scaled, log_scale = _rescale_projector_work(work, common, score)
+    gram = _gram(scaled, basis, common, summed, marginals)
     common_shape = tuple(work.ind_size(ix) for ix in common)
     basis_shape = tuple(work.ind_size(ix) for ix in basis)
     dim = prod(basis_shape)
@@ -94,7 +117,7 @@ def complex_projector(work, cover, marginals, batch_ind, *, score):
     basis_vector = ar.do("reshape", vectors[..., -1], (*common_shape, *basis_shape))
     info = None
     if score:
-        info = _quantum_cmi(spectrum, work.ind_size(batch_ind) if batch_ind is not None else 1)
+        info = _quantum_cmi(spectrum, work.ind_size(batch_ind) if batch_ind is not None else 1, log_scale)
     return qtn.Tensor(basis_vector, inds=common + basis), info
 
 
@@ -110,7 +133,7 @@ def close_complex_boundary(work, cover, projector, support, marginals, validate)
     # A support mask can remove some of the retained amplitude. Preserve its
     # squared norm at each shared coordinate using a real positive multiplier.
     axes = tuple(range(len(common), len(inds)))
-    scaled = _rescale_amplitudes(amplitude, axes)
+    scaled = divide_positive(amplitude, _amplitude_scale(amplitude, axes))
     masked = qtn.TensorNetwork((projector, qtn.Tensor(scaled, inds=inds)))
     masked = masked.combine(support, virtual=True, check_collisions=False)
     mass = ar.do("abs", scaled) ** 2

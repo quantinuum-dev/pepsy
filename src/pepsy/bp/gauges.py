@@ -10,6 +10,7 @@ from typing import Any
 import autoray as ar
 import numpy as np
 
+from ..backends.config import _ensure_dense_backend_dispatch
 from ._symmray import (
     d2bp_uses_fermionic_operators,
     dense_bp_tn as _dense_bp_tn,
@@ -110,6 +111,12 @@ def _as_numpy(x):
     if hasattr(x, "to_dense"):
         x = x.to_dense()
     return np.asarray(ar.to_numpy(x))
+
+
+def _live_copy(x):
+    # Autoray's Torch copy detaches. Only diagnostic snapshots should lose
+    # the derivative of the bond weights or the reconstructed tensor data.
+    return x.clone() if getattr(x, "requires_grad", False) else _copy_array(x)
 
 
 def _gauge_values_numpy(gauge):
@@ -283,7 +290,7 @@ def _ones_for_index(tn, ix):
 
 
 def _smudge_gauge(gauge, smudge):
-    gauge = _copy_array(gauge)
+    gauge = _live_copy(gauge)
     if smudge:
         gauge = gauge + smudge * ar.do("max", gauge)
     return gauge
@@ -331,6 +338,7 @@ def simple_update_messages_from_gauges(
     _validate_d1_graph(tn)
     gauges = {} if gauges is None else gauges
 
+    torch_network = tn.backend == "torch"
     messages = {}
     for ix, tids in tn.ind_map.items():
         if ix in gauges:
@@ -344,8 +352,12 @@ def simple_update_messages_from_gauges(
 
         message = gauge**message_power
         tida, tidb = tids
-        messages[ix, tida] = _copy_array(message)
-        messages[ix, tidb] = _copy_array(message)
+        # Torch tensordot requires the real singular values to be promoted
+        # before closing a complex site with a vector.
+        if torch_network and tn.tensor_map[tida].data.is_complex():
+            message = message.to(dtype=tn.tensor_map[tida].dtype)
+        messages[ix, tida] = _live_copy(message)
+        messages[ix, tidb] = _live_copy(message)
 
     return messages
 
@@ -380,7 +392,7 @@ def d1bp_from_simple_update_gauges(
         gauges = _dense_message_tree(gauges)
     _validate_d1_graph(tn)
     work = tn.copy()
-    gauges_copy = copy_gauges(gauges)
+    gauges_copy = {ix: _live_copy(v) for ix, v in (gauges or {}).items()}
 
     if insert_gauges:
         work.gauge_simple_insert(gauges_copy, smudge=smudge)
@@ -828,7 +840,7 @@ def _edge_color_batches(tn, touched_tids=None):
     return tuple(tuple(batch) for batch in batches)
 
 
-def _parallel_simple_gauge_sweep(tn, gauges, *, max_workers=None, **gauge_opts):
+def _parallel_simple_gauge_sweep(tn, gauges, colors, *, max_workers=None, **gauge_opts):
     """Perform one edge-coloured, tensor-disjoint simple-update sweep.
 
     Each colour batch owns disjoint endpoint tensors and distinct updated
@@ -871,20 +883,18 @@ def _parallel_simple_gauge_sweep(tn, gauges, *, max_workers=None, **gauge_opts):
         )
         return step_info["exponent"], step_info["max_sdiff"]
 
-    for batch in _edge_color_batches(tn, gauge_opts.get("touched_tids")):
-        if len(batch) == 1:
-            updates = (update(batch[0]),)
-        else:
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                updates = tuple(executor.map(update, batch))
-        for step_exponent, step_sdiff in updates:
-            exponent += _as_float(step_exponent)
-            max_sdiff = max(max_sdiff, _as_float(step_sdiff))
-        if equalize_norms:
-            for index in batch:
-                tida, tidb = tn.ind_map[index]
-                tn.strip_exponent(tida)
-                tn.strip_exponent(tidb)
+    # A color is a synchronization barrier. Keep the workers across barriers.
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        for batch in colors:
+            updates = map(update, batch) if len(batch) == 1 or max_workers == 1 else executor.map(update, batch)
+            for step_exponent, step_sdiff in updates:
+                exponent += _as_float(step_exponent)
+                max_sdiff = max(max_sdiff, _as_float(step_sdiff))
+            if equalize_norms:
+                for index in batch:
+                    tida, tidb = tn.ind_map[index]
+                    tn.strip_exponent(tida)
+                    tn.strip_exponent(tidb)
 
     if exponent:
         if equalize_norms:
@@ -894,12 +904,17 @@ def _parallel_simple_gauge_sweep(tn, gauges, *, max_workers=None, **gauge_opts):
     return max_sdiff
 
 
-def _simple_gauge_sweep(tn, gauges, *, parallel, max_workers, gauge_opts):
+def _simple_gauge_sweep(tn, gauges, *, schedule, colors, max_workers, batch_size, gauge_opts):
     """Run one full simple-update sweep with a usable gauge-difference trace."""
-    if parallel:
+    if schedule == "batched":
+        from ._batched_su import batched_simple_gauge_sweep
+
+        return batched_simple_gauge_sweep(tn, gauges, colors, batch_size=batch_size, **gauge_opts)
+    if schedule == "parallel":
         return _parallel_simple_gauge_sweep(
             tn,
             gauges,
+            colors,
             max_workers=max_workers,
             **gauge_opts,
         )
@@ -913,7 +928,7 @@ def _simple_gauge_sweep(tn, gauges, *, parallel, max_workers, gauge_opts):
         info=step_info,
         **gauge_opts,
     )
-    return float(step_info.get("max_sdiff", float("nan")))
+    return _as_float(step_info.get("max_sdiff", float("nan")))
 
 
 def _restore_tensor_network_data(destination, source) -> None:
@@ -924,7 +939,7 @@ def _restore_tensor_network_data(destination, source) -> None:
         source_tensor = source.tensor_map[tid]
         if tensor.inds != source_tensor.inds:
             raise ValueError("cannot restore a relay gauge leg with changed indices")
-        tensor.modify(data=_copy_array(source_tensor.data))
+        tensor.modify(data=_live_copy(source_tensor.data))
     destination.exponent = source.exponent
 
 
@@ -1026,6 +1041,7 @@ def gauge_all_simple(
     diis: bool | dict[str, Any] = False,
     schedule: str = "sequential",
     max_workers: int | None = None,
+    batch_size: int = 64,
     gauges=None,
     info: dict[str, Any] | None = None,
     bp_opts: dict[str, Any] | None = None,
@@ -1037,7 +1053,9 @@ def gauge_all_simple(
     Ordinary simple-update gauging is the default. Supply
     :class:`RelayGaugeOptions` to add disordered-memory relay legs, and set
     ``schedule="parallel"`` to update edge-coloured, tensor-disjoint bonds in
-    CPU threads. ``bp_tol`` and ``bp_check_every`` optionally check the
+    CPU threads. ``schedule="batched"`` groups independent dense bonds by
+    shape and splits up to ``batch_size`` pairs per QR, LQ and SVD dispatch.
+    ``bp_tol`` and ``bp_check_every`` optionally check the
     D1BP residual induced by the current external SU gauges.
 
     ``tol`` measures the final external-gauge L2 residual, after optional
@@ -1045,7 +1063,7 @@ def gauge_all_simple(
     ``info["su_max_sdiffs"]`` for diagnostics. When both ``tol`` and
     ``bp_tol`` are nonzero, both must pass for convergence.
 
-    Relay, DIIS, and the parallel schedule require stable external bond ids,
+    Relay, DIIS, and the two edge-coloured schedules require stable bond ids,
     and therefore require ``fuse_multibonds=False``. The returned core and
     external gauges always represent the input tensor network exactly.
     """
@@ -1057,8 +1075,10 @@ def gauge_all_simple(
         raise ValueError("bp_tol must be nonnegative or None")
     if not np.isfinite(damping) or not 0.0 <= damping < 1.0:
         raise ValueError("damping must satisfy finite 0 <= damping < 1")
-    if schedule not in {"sequential", "parallel"}:
-        raise ValueError("schedule must be 'sequential' or 'parallel'")
+    if schedule not in {"sequential", "parallel", "batched"}:
+        raise ValueError("schedule must be 'sequential', 'parallel' or 'batched'")
+    if not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer")
     if max_workers is not None and (
         not isinstance(max_workers, (int, np.integer)) or max_workers < 1
     ):
@@ -1071,7 +1091,7 @@ def gauge_all_simple(
     num_legs, gamma_min, gamma_max, memory_first_leg, seed = (
         _validate_relay_options(relay)
     )
-    parallel = schedule == "parallel"
+    parallel = schedule != "sequential"
     gauge_opts = dict(gauge_opts)
     controlled = {
         "gauges", "info", "inplace", "max_iterations", "tol", "bp_tol",
@@ -1090,7 +1110,7 @@ def gauge_all_simple(
         gauge_opts.setdefault("fuse_multibonds", False)
         if gauge_opts["fuse_multibonds"]:
             raise ValueError(
-                "Relay, DIIS, or parallel simple-update requires "
+                "Relay, DIIS, or edge-coloured simple-update requires "
                 "fuse_multibonds=False so external gauge keys remain stable"
             )
 
@@ -1099,6 +1119,18 @@ def gauge_all_simple(
     info = {} if info is None else info
     bp_opts = {} if bp_opts is None else dict(bp_opts)
     progbar = gauge_opts.pop("progbar", False)
+    colors = _edge_color_batches(work, gauge_opts.get("touched_tids")) if parallel else None
+    if schedule == "batched":
+        if work.backend not in {"numpy", "torch", "jax"}:
+            raise ValueError("batched simple-update requires dense NumPy, Torch or JAX tensors")
+        if max_workers is not None:
+            raise ValueError("max_workers controls schedule='parallel', use batch_size for 'batched'")
+        gauge_opts.pop("fuse_multibonds", None)
+        gauge_opts.pop("touched_tids", None)
+        unsupported = gauge_opts.keys() - {"smudge", "power", "equalize_norms"}
+        if unsupported:
+            raise ValueError(f"unsupported batched simple-update options: {sorted(unsupported)}")
+        _ensure_dense_backend_dispatch(work.backend)
     bonds = tuple(work._inner_inds)
     if not bonds:
         info.update(
@@ -1170,21 +1202,33 @@ def gauge_all_simple(
         diis_steps = 0
         converged = False
         iteration = 0
+        mix = any(gamma_by_bond.values())
+        direct_batch = schedule == "batched" and not mix and accelerator is None
         for iteration in range(1, max_iterations + 1):
-            previous = copy_gauges(gauges)
+            # Batched splits replace each vector and already reduce the
+            # residual on device. Avoid a host synchronization per bond.
+            previous = gauges.copy() if direct_batch else copy_gauges(gauges)
             raw_sdiff = _simple_gauge_sweep(
                 work,
                 gauges,
-                parallel=parallel,
+                schedule=schedule,
+                colors=colors,
+                batch_size=batch_size,
                 max_workers=max_workers,
                 gauge_opts=gauge_opts,
             )
             raw_sdiffs.append(raw_sdiff)
-            if any(gamma_by_bond.values()):
+            if mix:
                 _mix_relay_gauges(work, gauges, previous, gamma_by_bond)
             if accelerator is not None and set(previous) == set(gauges):
                 diis_steps += _apply_gauge_diis(work, gauges, accelerator)
-            max_sdiff = _external_gauge_residual(previous, gauges)
+            if direct_batch:
+                unchanged = previous.keys() == gauges.keys() and all(
+                    g.shape == gauges[ix].shape for ix, g in previous.items()
+                )
+                max_sdiff = max(raw_sdiff, 0.0) if unchanged else float("inf")
+            else:
+                max_sdiff = _external_gauge_residual(previous, gauges)
             residuals.append(max_sdiff)
 
             if bp_check_every is not None and iteration % bp_check_every == 0:
@@ -1251,19 +1295,24 @@ def gauge_all_simple(
         }
         legs.append(leg_info)
         score = (0 if converged else 1, final_sdiff)
-        if best is None or score < best[0]:
-            best = (score, work.copy(), copy_gauges(gauges), leg_info)
+        if num_legs == 1:
+            # Nothing can overwrite this solution. Keep the live arrays,
+            # including their gradients, and avoid an extra copy per bond.
+            best = (score, work, gauges, leg_info)
+        elif best is None or score < best[0]:
+            best = (score, work.copy(), {ix: _live_copy(v) for ix, v in gauges.items()}, leg_info)
 
     if pbar is not None:
         pbar.close()
 
     _, best_work, best_gauges, best_leg = best
-    if inplace:
-        _restore_tensor_network_data(work, best_work)
-    else:
-        work = best_work
-    gauges.clear()
-    gauges.update(best_gauges)
+    if num_legs > 1:
+        if inplace:
+            _restore_tensor_network_data(work, best_work)
+        else:
+            work = best_work
+        gauges.clear()
+        gauges.update(best_gauges)
     info.update(
         {
             "converged": best_leg["converged"],

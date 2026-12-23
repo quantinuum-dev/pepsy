@@ -19,6 +19,7 @@ import warnings
 import numpy as np
 import autoray as ar
 
+from ..backends.config import _ensure_dense_backend_dispatch
 from ._backend import (
     abs as _backend_abs,
     all_finite as _all_finite,
@@ -1547,6 +1548,9 @@ def prepare_reduced_bond_pair(
         raise TypeError("run_bp must be a bool")
     if not isinstance(bp_opts, (dict, type(None))):
         raise TypeError("bp_opts must be a mapping or None")
+    # On older Autoray a preceding NumPy contraction can otherwise route
+    # Quimb's Torch QR reshapes through NumPy, even on a fresh BP call.
+    _ensure_dense_backend_dispatch(tn.backend)
     work, gauge_inputs, resolved_input_mode = prepare_working_network(
         tn,
         gauges,

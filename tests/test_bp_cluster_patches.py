@@ -1,5 +1,9 @@
 """Centered loop-union patches and their SU-closed reduced environments."""
 
+import os
+import subprocess
+import sys
+
 import autoray as ar
 import numpy as np
 import pytest
@@ -157,6 +161,26 @@ def test_pepo_gate_stream_preserves_spectator_legs_and_matches_dense(side):
     for site in where:
         assert tn.lower_ind(*site) in rebuilt[rebuilt.site_tag(site)].inds
         assert tn.upper_ind(*site) in rebuilt[rebuilt.site_tag(site)].inds
+
+
+def test_reduced_pair_initializes_torch_dispatch_in_fresh_process():
+    pytest.importorskip("torch")
+    # Other Pepsy entry points can already have initialized the process-wide
+    # Autoray cache. A grad-tracked CPU input catches a NumPy fallback even on CPU CI.
+    script = """
+import autoray as ar
+import quimb.tensor as qtn
+import torch
+from pepsy.bp import prepare_reduced_bond_pair
+
+ar.get_namespace(like="numpy")
+tn = qtn.PEPS.rand(2, 2, bond_dim=2, dtype="complex128", seed=91)
+tn.apply_to_arrays(lambda a: torch.as_tensor(a).requires_grad_())
+pair = prepare_reduced_bond_pair(tn, where=((0, 0), (0, 1)), run_bp=False)
+assert pair.q_left.data.requires_grad and pair.q_right.data.requires_grad
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
