@@ -1,17 +1,22 @@
 # `pepsy.vmc`
 
-Optional VMC integrations live under `pepsy.vmc`. The NetKet bridge can
-wrap a packed PEPS as a Flax model for spin systems, while keeping the
-Fermi-Hubbard helper as a specialization.
+Choose a VMC entry point by the Hamiltonian and the calculation you need.
 
-Start with the [public workflow](#recommended-public-workflow), or jump to
-[imports](#import-boundaries) and
-[Torch sampling and energy kernels](#torch-sampling-and-local-energy-kernels).
+| Task | Entry point |
+| --- | --- |
+| Dense open spin PEPS with uniform Ising couplings | [`AnalyticIsingVMC(peps, J=..., h=...)`](#analytical-ising-peps-time-evolution) |
+| Site-dependent real X, Z and ZZ terms | [`VMC(hamiltonian, state, backend="analytic")`](#analytical-ising-peps-time-evolution) |
+| Native Torch sampling and energy estimates | [`TorchFermionVMC`](#torch-sampling-and-local-energy-kernels) |
+| Spin PEPS with NetKet | [`build_ising_vmc` or `build_heisenberg_vmc`](#netket-builders) |
+| Portable fermion optimization | [`VMC` with Torch or NetKet](#portable-torch--netket-vmc-façade) |
+
+The [shared workflow](#recommended-public-workflow) uses `MCState` and
+`VMC`. Import public names from `pepsy.vmc`. The analytical CPU backend
+works with the [base installation](../installation.md#install-from-a-checkout).
 
 ## Import boundaries
 
-Use `pepsy.vmc` for the stable backend-neutral API and the common Torch/NetKet
-builders. Use `pepsy.vmc.torch` for the lower-level native Torch workflow:
+The package resolves each implementation on demand.
 
 - `pepsy.vmc.api`: shared terms, sampling/optimization settings, portable
   state/measurement/result records, and the `VMC` façade.
@@ -35,30 +40,52 @@ the responsibility-specific leaf module when inspecting implementation code.
 
 ## Recommended public workflow
 
-Keep the workflow in four steps: build a setup, collect samples, measure
-those samples, and optimize only when an update is wanted. Use
-`SamplingConfig` for chain count/burn-in/thinning, `ContractionConfig` for
-amplitude approximation, and `OptimizationConfig` for update settings through
-the backend-neutral `VMC` API. The backend-specific builders retain their
-documented keyword interfaces.
+Build an `MCState` with the PEPS and a `SamplingConfig`. Attach the
+Hamiltonian with `VMC(hamiltonian, state, backend=...)`. Pass a
+`ContractionConfig` to select an amplitude approximation. Reuse a batch
+for energy and other observables with `vmc.measure(samples=batch)`.
+
+```python
+import quimb.tensor as qtn
+from pepsy.vmc import MCState, OperatorFactor, OperatorSum, ProductTerm, VMC
+
+peps = qtn.PEPS.rand(2, 2, bond_dim=2, dtype="complex128", seed=7)
+field = ProductTerm(-1.0, (OperatorFactor((0, 0), "x"),))
+bond = ProductTerm(-1.0, (OperatorFactor((0, 0), "z"), OperatorFactor((0, 1), "z")))
+hamiltonian = OperatorSum((field, bond))
+state = MCState(peps, n_samples=512, n_chains=32, seed=17)
+vmc = VMC(hamiltonian, state, backend="analytic", chi=48)
+batch = vmc.sample()
+result = vmc.measure(samples=batch)
+print(result.energy, result.energy_stderr)
+```
+
+`vmc.sample(sampling=None, **options)` forwards options to the selected
+setup. The analytical setup accepts `initial`, `metropolis_mix`, `adaptive`
+and `imbalance_signs`. Inspect `vmc.setup.backend` and `vmc.setup.problem`
+for the engine and operator specification. Use `vmc.native` for the
+backend's own API. Torch and NetKet also support energy optimization
+through `vmc.run(...)` and `OptimizationConfig`.
 
 Use `vmc.make_tdvp_driver(dt=..., **options)` to evolve the current variational
-state. The portable `VMC` class and the native Torch and NetKet setups share
+state. The portable `VMC` class and the three native setups share
 this entry point. Call `dynamics.step()` to take one step, read
 `dynamics.time` for the accepted time, and use `vmc.to_peps()` to reconstruct
 the current PEPS. The backend-specific sections below show the coordinate and
-solver options for real-time PEPS. The evolution driver shares the model and
-sampler with VMC, so a second driver on the same setup also shares that state.
+solver options for real-time PEPS. Drivers on the same setup share model
+parameters. Each analytical driver owns its own walkers and random stream.
 
 | Question | Inspect or configure |
 | --- | --- |
 | Which tensor/basis order is used? | Packed ansatz sites and the spin or fermion configuration adapter |
 | Which approximation evaluates amplitudes? | Exact/boundary/HOTRG/CTMRG settings, bond cap, and cutoff |
-| Are fresh samples needed? | `sample(...)`; pass a retained batch to `measure_samples(...)` to reuse it |
-| Will parameters change? | Measurement keeps parameters; optimization updates them |
+| How can I reuse a batch? | `vmc.measure(samples=batch)` or `vmc.expect(observable, samples=batch)` |
+| Will parameters change? | Measurements and fixed fits preserve parameters. Accepted evolution and optimization steps update them. |
 | Is execution traced? | JIT requires supported static shapes/cutoffs; eager evaluation is a separate route |
 
-Use the model-specific builders for NetKet-backed VMC:
+### NetKet builders
+
+NetKet provides model-specific builders for spins and fermions.
 
 - `build_ising_vmc(...)`
 - `build_heisenberg_vmc(...)`
@@ -183,12 +210,21 @@ bond = ProductTerm(-1.0, (OperatorFactor((0, 0), "z"), OperatorFactor((0, 1), "z
 state = MCState(peps, sampling=sampling)
 vmc = VMC(OperatorSum((field, bond)), state, backend="analytic", chi=48)
 vmc.make_tdvp_driver(dt=0.01).step()
-result = vmc.expect(OperatorSum((bond,)))
+bond_sum = OperatorSum((bond,))
+result = vmc.expect(bond_sum)
 ```
 
-The portable adapter supports sampling, unweighted measurement and
-real-time evolution. Ground-state optimization, fermions, symmetry
+The portable analytical adapter supports sampling, unweighted measurement
+and real-time evolution. Ground-state optimization, fermions, symmetry
 sectors and custom site permutations are unsupported.
+
+Both entry points can measure named `OperatorSum` observables on a retained
+batch. Use `model.measure_samples(batch, observables={"bond": bond_sum})`
+with `AnalyticIsingVMC` or `vmc.measure({"bond": bond_sum}, samples=batch)`
+with `VMC`. The returned `VMCMeasurement` holds the Hamiltonian mean in
+`.energy` and the additional mean in `.observables["bond"]`. The name
+`"energy"` is reserved. Each distinct spin string supplies one set of flip
+ratios for all operators in the call.
 
 **Contraction.** For a given spin string, sweep projected rows from both
 edges. The fixed sampling amplitude joins the two halves after
@@ -294,10 +330,28 @@ $$
 {\color{purple}\lambda}\|v-v_0\|_2^2.
 $$
 
-`model.fit(spins, weights=..., diag_shift=..., validation=..., heldout=...)`
-returns the velocity and diagnostics without a step. Training multiplicities
-or explicit nonnegative weights determine the covariance. A single positive
-shift is fixed. For several shifts, reserve at least two validation draws.
+`model.fit(batch, diag_shift=..., validation=..., heldout=...)` returns
+the velocity and diagnostics without a step. Each batch can be an unweighted
+`VMCSamples`, a `(draw, chain, site)` array or a `(sample, site)` matrix.
+Preserve the chain axis for paired validation and training error bars.
+For example, split a retained batch of 32 chains into disjoint groups
+at the same model parameters.
+
+```python
+batch = model.sample(sampling)
+x = batch.configs
+velocity, report = model.fit(
+    x[:, :24], validation=x[:, 24:28], heldout=x[:, 28:],
+    diag_shift=(1e-5, 1e-4, 1e-3),
+)
+```
+
+Training multiplicities determine the covariance by default. For a
+weighted fit supply training configurations and nonnegative `weights`
+in `(draw, chain)` shape or flattened in draw-major order. Weighted fits
+omit chain error estimates. Batches carrying embedded weights or proposal
+densities are rejected. A single positive shift is fixed. For several
+shifts, reserve at least two validation draws.
 By default the smallest centered validation residual wins. Holdout
 draws never select the shift. The driver reserves entire chains from the
 total, first training, then validation, then holdout.

@@ -349,6 +349,27 @@ def test_netket_measure_samples_compiles_eta_pair_on_retained_batch(monkeypatch)
     )
 
 
+def test_portable_netket_forwards_sampling_controls(monkeypatch):
+    import pepsy.vmc.netket as netket_vmc
+
+    state = MCState(object(), n_samples=4, n_chains=2)
+    batch = VMCSamples(np.ones((2, 2, 1)))
+
+    def sample(*, fresh, progress, **options):
+        assert fresh and progress
+        return batch
+
+    def build(problem, *, sampling, **options):
+        assert sampling is state.sampling
+        return netket_vmc.NetKetVMCSetup(setup=SimpleNamespace(sample=sample), problem=problem)
+
+    monkeypatch.setattr(netket_vmc, "build_netket_vmc", build)
+    vmc = VMC(OperatorSum(), state, backend="netket")
+    assert vmc.sample(fresh=True, progress=True) is batch
+    with pytest.raises(TypeError, match="metropolis_mix"):
+        vmc.sample(metropolis_mix=0.25)
+
+
 def test_netket_portable_adapter_rejects_weighted_batches():
     from pepsy.vmc.netket import NetKetVMCSetup
 

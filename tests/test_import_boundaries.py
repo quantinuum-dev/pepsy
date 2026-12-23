@@ -96,6 +96,24 @@ print(*sorted(
     assert not loaded
 
 
+def test_analytical_vmc_setup_leaves_optional_engines_unloaded():
+    """Building a dense CPU model should need only NumPy and Pepsy."""
+    loaded = _run_clean_import(
+        """
+import sys
+import numpy as np
+from pepsy.vmc import MCState, OperatorSum, VMC
+
+state = MCState({(0, 0): np.ones((1, 1, 1, 1, 2))})
+vmc = VMC(OperatorSum(), state, backend="analytic")
+assert vmc.native.n_sites == 1
+roots = {"jax", "flax", "netket", "torch", "mpi4py", "pepsy.vmc.netket", "pepsy.vmc.torch"}
+print(*sorted(roots.intersection(sys.modules)))
+"""
+    )
+    assert not loaded
+
+
 def test_lazy_namespace_discovery_does_not_resolve_exports():
     """Completion lists fresh exports without imports, warnings, or caching."""
     modules = (

@@ -8,16 +8,29 @@ import numpy as np
 
 from . import _analytic_checkpoint
 from ._analytic_boundary import Boundary
-from ._analytic_fit import parallel, solve
-from ._analytic_regularization import validate_regularization
-from ._analytic_sampling import chain_statistics, sample_chains, validate_controls
+from ._analytic_fit import solve
+from ._analytic_operators import compile_observables, compile_spin_terms
+from ._analytic_parallel import parallel, partition_strings
+from ._analytic_regularization import AnalyticRegularization, validate_regularization
+from ._analytic_sampling import (
+    AdaptiveSamplingConfig,
+    chain_statistics,
+    sample_chains,
+    validate_controls,
+)
 from .api import (
-    OperatorSum,
-    ProductTerm,
     SamplingConfig,
     VMCBackendCapabilityError,
     VMCMeasurement,
+    VMCSamples,
     _resolve_contraction_config,
+)
+
+__all__ = (
+    "AdaptiveSamplingConfig",
+    "AnalyticIsingVMC",
+    "AnalyticRegularization",
+    "AnalyticTDVPDriver",
 )
 
 
@@ -49,6 +62,23 @@ def _spins(x, n_sites):
     if x.ndim != 2 or not len(x) or x.shape[1] != n_sites or not np.all((x == 1) | (x == -1)):
         raise ValueError("Expected nonempty (samples, sites) spins with values +/-1")
     return x.astype(np.int8)
+
+
+def _spin_batch(batch, n_sites):
+    """Flatten in draw-major order and remember the number of independent chains."""
+    if isinstance(batch, VMCSamples):
+        if batch.weights is not None or batch.proposal_log_probs is not None:
+            raise ValueError(
+                "Expected unweighted VMCSamples. For a weighted fit use "
+                "model.fit(batch.configs, weights=weights)."
+            )
+        batch = batch.configs
+    configs = np.asarray(batch)
+    chains = None
+    if configs.ndim == 3:
+        draws, chains, sites = configs.shape
+        configs = configs.reshape(draws * chains, sites)
+    return _spins(configs, n_sites), chains
 
 
 def _shifts(value, validation):
@@ -247,17 +277,18 @@ class AnalyticIsingVMC:
         a, b = self.edges.T
         return self.J * (x[:, a] * x[:, b]).sum(1) - self.h * ratios.sum(1)
 
-    def measure_samples(self, samples):
-        """Compute local energies and a real-energy standard error over chain means."""
-        return self._measure(samples, {})
+    def measure_samples(self, samples, observables=None):
+        """Measure energy and named X, Z or ZZ sums on the same unweighted chains.
+
+        Pass a VMCSamples batch or (draw, chain, site) spins. The energy
+        standard error uses the real-energy means of independent chains.
+        """
+        return self._measure(samples, compile_observables(observables, self.sites))
 
     def _measure(self, samples, observables):
-        if samples.weights is not None or samples.proposal_log_probs is not None:
-            raise ValueError("measure_samples requires unweighted chain samples")
-        shape = samples.configs.shape
-        if len(shape) != 3:
+        flat, chains = _spin_batch(samples, self.n_sites)
+        if chains is None:
             raise ValueError("Expected (draw, chain, site) samples")
-        flat = _spins(samples.configs.reshape(-1, shape[-1]), self.n_sites)
         x, inv = np.unique(flat, axis=0, return_inverse=True)
         local = np.array_split(x, self.size)[self.rank]
 
@@ -276,7 +307,7 @@ class AnalyticIsingVMC:
         energies = parallel(self.comm, measure)
         if self.comm is not None:
             energies = np.concatenate(self.comm.allgather(energies))
-        values = energies[inv, 0].reshape(shape[:2])
+        values = energies[inv, 0].reshape(-1, chains)
         stats = chain_statistics(values.real)
         return VMCMeasurement(
             energy_mean=values.mean(),
@@ -294,34 +325,26 @@ class AnalyticIsingVMC:
         train,
         validation,
         heldout,
+        *,
         shifts,
-        weights,
+        parameters,
+        weights=None,
         owners=None,
         prior=None,
         train_chains=None,
         tolerance=None,
-        parameters=None,
         regularization=None,
         validation_chains=0,
         step_size=None,
     ):
         start = perf_counter()
-        all_spins = np.vstack((train, validation, heldout))
-        x, first, inv = np.unique(all_spins, axis=0, return_inverse=True, return_index=True)
-        inv = inv.ravel()
-        if owners is None:
-            shards = np.array_split(np.arange(len(x)), self.size)
-        else:
-            # Assign repeated strings to the first chain's rank. Its cached
-            # prefixes and suffixes can be reused at this parameter stage.
-            shards = [np.flatnonzero(owners[first] == r) for r in range(self.size)]
-            order = np.concatenate(shards)
-            x = x[order]
-            inv = np.argsort(order)[inv]
+        x, inv, row_counts = partition_strings(
+            train, validation, heldout, ranks=self.size, owners=owners
+        )
         counts = np.bincount(inv[: len(train)], weights=weights, minlength=len(x))
         val, test = np.split(inv[len(train) :], [len(validation)])
-        start_row = sum(map(len, shards[: self.rank]))
-        local = x[start_row : start_row + len(shards[self.rank])]
+        start_row = sum(row_counts[: self.rank])
+        local = x[start_row : start_row + row_counts[self.rank]]
         rows = parallel(self.comm, lambda: self._evaluate(env, local))
         stats = env.stats.copy()
         stats["cache_hits"] = env.boundary.cache_info().hits
@@ -338,12 +361,12 @@ class AnalyticIsingVMC:
                 x,
                 occupied,
                 energy,
-                counts,
-                val,
-                test,
-                shifts,
-                prior,
-                tolerance,
+                counts=counts,
+                validation=val,
+                heldout=test,
+                shifts=shifts,
+                prior=prior,
+                tolerance=tolerance,
                 parameters=parameters,
                 policy=regularization,
                 validation_chains=validation_chains,
@@ -376,7 +399,7 @@ class AnalyticIsingVMC:
         occupied = parallel(
             self.comm, lambda: np.empty((len(x), width), complex) if self.rank == 0 else None
         )
-        receive = (occupied, [len(shard) * width for shard in shards]) if self.rank == 0 else None
+        receive = (occupied, [count * width for count in row_counts]) if self.rank == 0 else None
         self.comm.Gatherv(rows[1], receive, root=0)
         return parallel(self.comm, lambda: fit(energy, occupied), root=True)
 
@@ -392,18 +415,19 @@ class AnalyticIsingVMC:
         regularization=None,
         step_size=None,
     ):
-        """Fit a velocity without updating the PEPS. Optional weights apply to training only."""
-        train = _spins(spins, self.n_sites)
-        empty = train[:0]
-        validation_chains = 0
-        if validation is not None and np.ndim(validation) == 3:
-            validation = np.asarray(validation)
-            validation_chains = validation.shape[1]
-            validation = validation.reshape(-1, validation.shape[-1])
-        val = empty if validation is None else _spins(validation, self.n_sites)
+        """Fit a velocity without updating the PEPS.
+
+        Each batch accepts unweighted VMCSamples, (draw, chain, site) spins
+        or a (sample, site) matrix. Paired validation needs the chain axis.
+        Optional weights apply only to training, in draw-major order.
+        """
+        train, train_chains = _spin_batch(spins, self.n_sites)
+        val, validation_chains = train[:0], None
+        if validation is not None:
+            val, validation_chains = _spin_batch(validation, self.n_sites)
         shifts = _shifts(diag_shift, len(val))
-        validate_regularization(regularization, shifts, validation_chains, step_size)
-        test = empty if heldout is None else _spins(heldout, self.n_sites)
+        validate_regularization(regularization, shifts, validation_chains or 0, step_size)
+        test = train[:0] if heldout is None else _spin_batch(heldout, self.n_sites)[0]
         if prior_velocity is not None:
             prior_velocity = np.asarray(prior_velocity, complex)
             if (
@@ -413,6 +437,8 @@ class AnalyticIsingVMC:
                 raise ValueError("prior_velocity must match the finite packed parameters")
         if weights is not None:
             weights = np.asarray(weights, float)
+            if train_chains and weights.shape == (len(train) // train_chains, train_chains):
+                weights = weights.ravel()
             if (
                 weights.shape != (len(train),)
                 or not np.isfinite(weights).all()
@@ -426,12 +452,14 @@ class AnalyticIsingVMC:
                 train,
                 val,
                 test,
-                shifts,
-                weights,
+                shifts=shifts,
+                weights=weights,
                 prior=prior_velocity,
                 parameters=self.parameters,
                 regularization=regularization,
-                validation_chains=validation_chains,
+                # Chain-mean errors assume uniform weights within and across chains.
+                train_chains=train_chains if weights is None else None,
+                validation_chains=validation_chains or 0,
                 step_size=step_size,
             )
 
@@ -440,53 +468,10 @@ class AnalyticIsingVMC:
         return AnalyticTDVPDriver(self, dt=dt, sampling=sampling, **options)
 
 
-def _compile_spin_terms(operator, sites):
-    """Lower real Pauli X, Z and ZZ terms into existing single-flip estimators."""
-
-    def real(value):
-        scalar = complex(value)
-        if scalar.imag or not np.isfinite(scalar):
-            raise ValueError("Expected finite real Pauli coefficients")
-        return scalar.real
-
-    if not isinstance(operator, OperatorSum):
-        raise TypeError("The analytic backend requires a symbolic OperatorSum")
-    columns = {s: i for i, s in enumerate(sites)}
-    x_field = np.zeros(len(sites))
-    z_field = np.zeros(len(sites))
-    bonds = []
-    coupling = []
-    for term in operator:
-        if not isinstance(term, ProductTerm) or any(
-            f.spin is not None or f.dagger is not None for f in term.factors
-        ):
-            raise VMCBackendCapabilityError("Expected Pauli X, Z or ZZ ProductTerm entries")
-        if any(s not in columns for s in term.support):
-            raise ValueError("Use PEPS coordinates in the analytic OperatorSum")
-        names = tuple(f.name.lower() for f in term.factors)
-        idx = tuple(columns[s] for s in term.support)
-        coefficient = real(term.coefficient)
-        if names == ("x",):
-            x_field[idx[0]] += coefficient
-        elif names == ("z",):
-            z_field[idx[0]] += coefficient
-        elif names == ("z", "z"):
-            bonds.append(idx)
-            coupling.append(coefficient)
-        else:
-            raise VMCBackendCapabilityError("Only Pauli X, Z and ZZ products are supported")
-    constant = real(operator.constant)
-    a, b = np.asarray(bonds, dtype=int).reshape(-1, 2).T
-    zz = np.asarray(coupling)
-
-    def evaluate(spins, ratios):
-        return constant + ratios @ x_field + spins @ z_field + (spins[:, a] * spins[:, b]) @ zz
-
-    return evaluate
-
-
 class _AnalyticSetup(AnalyticIsingVMC):
     """Portable VMC adapter. Hamiltonian and readouts share the same flip ratios."""
+
+    backend = "analytic"
 
     def __init__(self, problem, *, fermion, contraction, sampling, chi=None, cutoff=None, **opts):
         if fermion is not None or problem.symmetry is not None:
@@ -503,7 +488,8 @@ class _AnalyticSetup(AnalyticIsingVMC):
         super().__init__(problem.peps, chi=chi, cutoff=0.0 if cutoff is None else cutoff, **opts)
         if problem.site_order not in (None, self.sites):
             raise VMCBackendCapabilityError("Analytic tVMC uses row-major site order")
-        self._hamiltonian = _compile_spin_terms(problem.hamiltonian, self.sites)
+        self.problem = problem
+        self._hamiltonian = compile_spin_terms(problem.hamiltonian, self.sites)
         self._symbolic_operator = problem.hamiltonian
         self.sampling = sampling
         self.observables = problem.observables
@@ -529,7 +515,7 @@ class _AnalyticSetup(AnalyticIsingVMC):
         if sampling is not None and samples is not None:
             raise ValueError("Choose sampling or supplied samples")
         operators = self.observables if observables is None else observables
-        compiled = {name: _compile_spin_terms(op, self.sites) for name, op in operators.items()}
+        compiled = compile_observables(operators, self.sites)
         return self._measure(self.sample(sampling) if samples is None else samples, compiled)
 
     def optimize(self, **kwargs):
@@ -656,16 +642,15 @@ class AnalyticTDVPDriver:
             v, report = self.setup._fit(
                 env,
                 *groups,
-                self.shifts,
-                None,
-                owners,
-                prior,
-                self.split[0],
-                self.tolerance,
-                p,
-                self.regularization,
-                self.split[1] - self.split[0],
-                self.dt if index % 2 else self.dt / 2,
+                shifts=self.shifts,
+                parameters=p,
+                owners=owners,
+                prior=prior,
+                train_chains=self.split[0],
+                tolerance=self.tolerance,
+                regularization=self.regularization,
+                validation_chains=self.split[1] - self.split[0],
+                step_size=self.dt if index % 2 else self.dt / 2,
             )
             if not report["solve_residual"] <= self.tolerance:
                 raise FloatingPointError("TDVP solver residual exceeds tolerance")

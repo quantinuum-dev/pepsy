@@ -1,7 +1,7 @@
-"""Variational Monte Carlo helpers.
+"""Portable and backend-specific variational Monte Carlo APIs.
 
-The VMC namespace is optional-dependency friendly. Import concrete integrations
-from leaf modules, for example ``pepsy.vmc.netket``.
+Use ``MCState`` and ``VMC`` for the shared workflow or ``AnalyticIsingVMC``
+for dense Ising PEPS. Public names load their implementations on demand.
 """
 
 from importlib import import_module

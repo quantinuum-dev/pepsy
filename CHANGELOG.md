@@ -18,6 +18,10 @@ patch versions remain compatible.
   Optional bond balancing, spectral filtering, paired validation errors
   and relative update limits condition the fit. The full 10 × 10 example
   preset defaults to preflight.
+  `VMC.sample()` forwards backend sampling options. Analytical `fit()`
+  accepts retained chain batches directly, and `measure_samples()` shares
+  flip ratios across named observables. The analytical adapter now reserves
+  `"energy"` for the Hamiltonian like Torch and NetKet.
 
 - [Open PEPS patches](docs/api/boundary/sweeps.md#open-peps-environments)
   estimate density matrices, cut virtual links and reduced gate environments

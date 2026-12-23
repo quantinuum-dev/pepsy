@@ -23,6 +23,7 @@ from pepsy.vmc import (
     VMCSamples,
 )
 from pepsy.vmc._analytic_boundary import Boundary, _qr_driver
+from pepsy.vmc._analytic_parallel import partition_strings
 from pepsy.vmc._analytic_sampling import chain_statistics
 
 pytestmark = pytest.mark.vmc
@@ -80,6 +81,62 @@ def test_portable_backend_compiles_fields_and_observables_and_shares_state():
         VMC(OperatorSum(constant=1j), state, backend="analytic")
     with pytest.raises(ValueError, match="chi"):
         VMC(OperatorSum(), state, backend="analytic", contraction="exact", chi=2)
+
+
+def test_portable_sampling_forwards_controls_and_measurement_reuses_draws(monkeypatch):
+    model = _model()
+    state = MCState(model.to_peps(), n_samples=16, n_chains=4)
+    field = OperatorSum((ProductTerm(1, (OperatorFactor((0, 1), "z"),)),))
+    vmc = VMC(field, state, backend="analytic", observables={"field": field})
+    assert vmc.setup.backend == vmc.backend == "analytic"
+    assert vmc.setup.problem is vmc.problem
+    batch = VMCSamples(_strings(4)[[0, 2, 3, 5, 1, 1, 4, 8]].reshape(2, 4, 4))
+    adaptive = AdaptiveSamplingConfig(target_ess=4, max_draws_per_chain=8)
+    initial = batch.configs[0]
+    calls = []
+
+    def fixed(self, sampling, **options):
+        calls.append(sampling)
+        assert options["adaptive"] is adaptive
+        assert options["initial"] is initial
+        assert options["metropolis_mix"] == 0.25
+        return batch
+
+    monkeypatch.setattr(AnalyticIsingVMC, "sample", fixed)
+    retained = vmc.sample(initial=initial, adaptive=adaptive, metropolis_mix=0.25)
+    measurement = vmc.measure(samples=retained)
+    expected = batch.configs[..., 1]
+    np.testing.assert_allclose(measurement.local_values, expected)
+    assert measurement.observables["field"] == expected.mean()
+    assert vmc.expect(field, samples=retained).observables["expectation"] == expected.mean()
+    direct = model.measure_samples(batch.configs, observables={"field": field})
+    assert direct.observables == measurement.observables
+    np.testing.assert_array_equal(direct.local_values, model.measure_samples(batch).local_values)
+    for bad in ({"energy": field}, {"": field}):
+        with pytest.raises(ValueError):
+            vmc.measure(bad)
+        with pytest.raises(ValueError):
+            model.measure_samples(batch, bad)
+    with pytest.raises(TypeError, match="mapping"):
+        vmc.measure(field)
+    assert calls == [state.sampling]
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_fit_row_partition_preserves_draw_order_and_first_owner(owned):
+    x = _strings(3)[[5, 2, 5, 0, 7, 3, 0, 2, 3]]
+    owners = np.array([2, 0, 1, 2, 1, 2, 0, 1, 1]) if owned else None
+    unique, inverse, counts = partition_strings(x[:4], x[4:7], x[7:], ranks=4, owners=owners)
+    np.testing.assert_array_equal(unique[inverse], x)
+    assert len(unique) == 5
+    assert len(counts) == 4 and sum(counts) == len(unique)
+    if owned:
+        for i, rank in enumerate(np.repeat(np.arange(4), counts)):
+            first = np.flatnonzero(inverse == i)[0]
+            assert owners[first] == rank
+        assert counts[-1] == 0
+    else:
+        assert counts == [2, 1, 1, 1]
 
 
 @pytest.mark.parametrize("shape,bond", [((2, 3), 2), ((3, 2), 3), ((2, 2), 1)])
@@ -381,7 +438,7 @@ def test_unmet_strict_mixing_target_does_not_advance_or_fit(monkeypatch):
             require_convergence=True,
         ),
     )
-    monkeypatch.setattr(model, "_fit", lambda *args: pytest.fail("Unexpected fit"))
+    monkeypatch.setattr(model, "_fit", lambda *a, **kw: pytest.fail("Unexpected fit"))
     with pytest.raises(FloatingPointError, match="Mixing targets unmet"):
         driver.step()
     assert driver.steps == 0 and driver.time == 0.0
@@ -612,8 +669,8 @@ def test_stage_guards_preserve_last_completed_step(guard, monkeypatch):
     solve = model._fit
     calls = []
 
-    def spike(*args):
-        v, stats = solve(*args)
+    def spike(*args, **kwargs):
+        v, stats = solve(*args, **kwargs)
         calls.append(1)
         if len(calls) == 2:
             stats["heldout_error" if guard == "heldout" else "energy"] = 1e5
@@ -656,9 +713,9 @@ def test_midpoint_failure_does_not_publish_parameters_or_walkers(monkeypatch):
 
     calls = []
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         calls.append(args[0])
-        v, stats = solve(*args)
+        v, stats = solve(*args, **kwargs)
         if len(calls) == 2:
             stats["solve_residual"] = 1.0
         return v, stats

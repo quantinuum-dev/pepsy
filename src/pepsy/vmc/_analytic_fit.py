@@ -4,23 +4,8 @@ from time import perf_counter
 
 import numpy as np
 
+from ._analytic_parallel import parallel
 from ._analytic_regularization import gauge_scale, select_shift, spectral_solver, validation_scores
-
-
-def parallel(comm, operation, *, root=False):
-    """Finish local work before entering the next collective, even on error."""
-    if comm is None:
-        return operation()
-    result = error = None
-    try:
-        if not root or comm.rank == 0:
-            result = operation()
-    except Exception as exc:
-        error = f"rank {comm.rank}: {type(exc).__name__}: {exc}"
-    for message in comm.allgather(error):
-        if message:
-            raise RuntimeError(message)
-    return comm.bcast(result, root=0) if root else result
 
 
 def _loss(prediction, energy, indices):
@@ -39,13 +24,13 @@ def solve(
     strings,
     occupied,
     energies,
+    *,
     counts,
     validation,
     heldout,
     shifts,
     prior,
     tolerance,
-    *,
     parameters,
     policy,
     validation_chains,

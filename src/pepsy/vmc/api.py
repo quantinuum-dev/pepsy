@@ -1,10 +1,8 @@
 """Backend-neutral data contracts for PEPS variational Monte Carlo.
 
-The Torch and NetKet integrations intentionally keep different numerical
-engines, but they can share the objects that describe an operator problem and
-the results returned by sampling, measurement, and optimization.  This module
-does not require Torch, JAX, Flax, or NetKet. NumPy is used only for small,
-backend-neutral result conveniences.
+The analytical, Torch and NetKet backends share operator descriptions,
+sampling settings and measurement results. Each backend owns its numerical
+engine. This module requires only NumPy and the standard library.
 """
 
 from __future__ import annotations
@@ -99,7 +97,7 @@ def _positive_int(name, value, *, allow_none=False):
 
 @dataclass(frozen=True)
 class ContractionConfig:
-    """Shared contraction settings consumed by Torch and NetKet adapters."""
+    """Shared contraction settings validated by the selected VMC backend."""
 
     method: str = "exact"
     chi: int | None = None
@@ -158,7 +156,7 @@ class SamplingConfig:
     requested across chains, ``n_discard_per_chain`` is the discarded prefix
     of every chain, and ``sweep_size`` is the number of Metropolis sweeps
     between retained configurations. The total must be divisible by
-    ``n_chains`` so both backends can return a fixed chain-shaped batch.
+    ``n_chains`` so each backend can return a chain-shaped batch.
 
     The former ``n_samples_per_chain``, ``burn_in``, and ``thin`` keywords are
     retained as compatibility aliases. They are also exposed as properties
@@ -806,12 +804,13 @@ class MCState:
 
 
 class VMC:
-    """Portable NetKet-style VMC driver over a Pepsy ``MCState``.
+    """Attach a Hamiltonian to an ``MCState`` using one VMC backend.
 
-    The class owns a Hamiltonian and a variational state recipe, then exposes
-    ``sample()``, ``expect()``, ``run()``, and ``make_tdvp_driver()``.
-    Backend-specific state and driver controls remain reachable through
-    :attr:`native`.
+    Choose ``backend="analytic"`` for dense Ising spin PEPS, ``"torch"``
+    (default) or ``"netket"``. All expose sampling, measurement and
+    ``make_tdvp_driver()``. Ground-state optimization via ``run()`` or
+    ``optimize()`` requires Torch or NetKet. Use :attr:`native` for
+    backend-specific controls.
     """
 
     def __init__(
@@ -828,7 +827,14 @@ class VMC:
         if not isinstance(variational_state, MCState):
             raise TypeError("variational_state must be an MCState.")
         backend = str(backend).lower()
-        if backend not in {"torch", "netket", "analytic"}:
+        # Import only the selected backend, even when other engines are installed.
+        if backend == "analytic":
+            from .analytic import _AnalyticSetup as build
+        elif backend == "torch":
+            from .torch import build_torch_vmc as build
+        elif backend == "netket":
+            from .netket import build_netket_vmc as build
+        else:
             raise ValueError("backend must be 'torch', 'netket' or 'analytic'.")
 
         self.hamiltonian = hamiltonian
@@ -838,36 +844,13 @@ class VMC:
             hamiltonian,
             observables=observables,
         )
-        if backend == "analytic":
-            from .analytic import _AnalyticSetup
-
-            self._setup = _AnalyticSetup(
-                self.problem,
-                fermion=fermion,
-                contraction=contraction,
-                sampling=variational_state.sampling,
-                **build_kwargs,
-            )
-        elif backend == "torch":
-            from .torch import build_torch_vmc
-
-            self._setup = build_torch_vmc(
-                self.problem,
-                fermion=fermion,
-                contraction=contraction,
-                sampling=variational_state.sampling,
-                **build_kwargs,
-            )
-        else:
-            from .netket import build_netket_vmc
-
-            self._setup = build_netket_vmc(
-                self.problem,
-                fermion=fermion,
-                contraction=contraction,
-                sampling=variational_state.sampling,
-                **build_kwargs,
-            )
+        self._setup = build(
+            self.problem,
+            fermion=fermion,
+            contraction=contraction,
+            sampling=variational_state.sampling,
+            **build_kwargs,
+        )
 
     @property
     def state(self):
@@ -897,9 +880,14 @@ class VMC:
         """Reconstruct the current native parameters as a PEPS."""
         return self._setup.to_peps(**kwargs)
 
-    def sample(self, sampling=None):
-        """Collect samples through the selected backend."""
-        return self._setup.sample(sampling)
+    def sample(self, sampling=None, **options):
+        """Collect a chain-shaped batch with optional backend sampling controls.
+
+        For example, the analytical setup accepts ``initial``, ``metropolis_mix``,
+        ``adaptive`` and ``imbalance_signs``. Pass the result to
+        ``measure(samples=batch)`` to reuse the same draws.
+        """
+        return self._setup.sample(sampling, **options)
 
     def measure(
         self,
@@ -940,15 +928,8 @@ class VMC:
         With no argument this measures the Hamiltonian. Supplying one
         observable adds it under the ``"expectation"`` key alongside energy.
         """
-        if observable is None:
-            return self.measure(
-                sampling=sampling,
-                samples=samples,
-                weights=weights,
-                proposal_log_probs=proposal_log_probs,
-            )
         return self.measure(
-            {"expectation": observable},
+            None if observable is None else {"expectation": observable},
             sampling=sampling,
             samples=samples,
             weights=weights,

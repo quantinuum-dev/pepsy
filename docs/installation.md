@@ -31,8 +31,11 @@ Autoray 0.9.1 or newer is required so changing the Torch linear-algebra
 policy invalidates cached namespace functions. Older versions can retain a
 native SVD after enabling stabilization and produce NaN DMT gradients.
 
-Documentation is kept as Markdown under `docs/`; reading it needs no extra
-documentation packages.
+The [analytical Ising PEPS backend](api/vmc.md#analytical-ising-peps-time-evolution)
+runs on CPU with the base package. Add `mpi` for distributed CPU work or
+`torch` for fitting on CUDA.
+
+Documentation is kept as Markdown under `docs/` and needs no extra packages.
 
 ## Optional features
 
@@ -44,7 +47,7 @@ sequence to run in full:
 | Torch arrays and autodiff | `python -m pip install ".[torch]"` |
 | Torch VMC | `python -m pip install ".[vmc-torch]"` |
 | NetKet/JAX VMC | `python -m pip install ".[vmc-netket]"` |
-| Both VMC integrations | `python -m pip install ".[vmc]"` |
+| Torch and NetKet VMC | `python -m pip install ".[vmc]"` |
 | Symmetry and fermions | `python -m pip install ".[symmetry]"` |
 | Stabilizer simulation | `python -m pip install ".[stabilizer]"` |
 | Accelerated contraction search | `python -m pip install ".[contraction]"` |

@@ -39,7 +39,7 @@ pepsy.fitting       local tensor fitting routines
 pepsy.interop       adapters for external circuit and tensor-network representations
 pepsy.optimizers    high-level MPS, MPO, PEPS, sweep, and global optimizers
 pepsy.sampling      MPS, vector, and PEPS samplers
-pepsy.vmc           optional Torch and NetKet/JAX VMC adapters
+pepsy.vmc           analytical Ising PEPS and optional Torch and NetKet/JAX VMC
 pepsy.bp            belief propagation, loop expansions, and PNE methods
 pepsy.experimental  lazy discovery facade for existing advanced domains
 pepsy._internal     private formatting and utility helpers

@@ -111,6 +111,45 @@ def test_noise_selection_excludes_test_chains_and_requires_validation_axes():
     assert all("validation_mse_excess_se" in s for s in first["candidates"])
 
 
+def test_fixed_fit_preserves_chain_axes_for_samples_and_arrays():
+    m, x = _problem()
+    train = x[[0, 1, 2, 3, 4, 1, 6, 7]].reshape(4, 2, 4)
+    validation, heldout = x[8:12].reshape(2, 2, 4), x[12:].reshape(2, 2, 4)
+    options = dict(
+        diag_shift=(0.001, 0.1, 1.0),
+        regularization=AnalyticRegularization(validation_sigma=1.0),
+    )
+    expected, reference = m.fit(
+        train.reshape(-1, 4), validation=validation, heldout=heldout.reshape(-1, 4), **options
+    )
+    velocity, report = m.fit(
+        VMCSamples(train), validation=VMCSamples(validation), heldout=VMCSamples(heldout), **options
+    )
+    np.testing.assert_allclose(velocity, expected)
+    assert report["candidates"] == reference["candidates"]
+    assert report["training_samples"] == 8
+    measured = m.measure_samples(train)
+    assert report["energy_stderr_per_site"] == pytest.approx(measured.energy_stderr / 4)
+
+    weights = np.arange(8).reshape(4, 2)
+    weighted, stats = m.fit(train, weights=weights)
+    flat, _ = m.fit(train.reshape(-1, 4), weights=weights.ravel())
+    np.testing.assert_allclose(weighted, flat)
+    assert "energy_stderr_per_site" not in stats
+    with pytest.raises(ValueError, match="weights"):
+        m.fit(train, weights=weights.T)
+    for key in ("weights", "proposal_log_probs"):
+        batch = VMCSamples(train, **{key: weights})
+        with pytest.raises(ValueError, match="unweighted"):
+            m.fit(batch)
+        with pytest.raises(ValueError, match="unweighted"):
+            m.fit(train, validation=batch)
+        with pytest.raises(ValueError, match="unweighted"):
+            m.fit(train, heldout=batch)
+        with pytest.raises(ValueError, match="unweighted"):
+            m.measure_samples(batch)
+
+
 def test_radius_excludes_oversized_candidates_and_rejects_all_without_clipping():
     m, x = _problem()
     original = m.parameters.copy()

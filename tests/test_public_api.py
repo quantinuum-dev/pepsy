@@ -406,6 +406,22 @@ def test_module_exports_resolve():
     assert not missing, f"missing module exports: {missing}"
 
 
+def test_vmc_shared_and_analytical_exports_match_their_owners():
+    import pepsy.vmc as vmc
+    from pepsy.vmc import analytic, api
+
+    assert set(analytic.__all__) == {
+        "AdaptiveSamplingConfig",
+        "AnalyticIsingVMC",
+        "AnalyticRegularization",
+        "AnalyticTDVPDriver",
+    }
+    for module in (api, analytic):
+        for name in module.__all__:
+            assert name in vmc.__all__
+            assert getattr(vmc, name) is getattr(module, name)
+
+
 def test_vmc_torch_package_preserves_lazy_public_exports():
     """The Torch VMC package and lazy VMC namespace expose the same objects."""
     import pepsy.vmc as vmc

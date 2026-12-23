@@ -2,10 +2,17 @@
 
 ## Analytical spin backend
 
-The `VMC` factory in `api.py` lazily selects `backend="analytic"` for
-symbolic X, Z and ZZ terms. [`analytic.py`](../../../src/pepsy/vmc/analytic.py) maps dense open PEPS to
-row-major tensors, assigns chains, measures Ising energy and advances the
-[midpoint driver](../../api/vmc.md#analytical-ising-peps-time-evolution).
+The [`VMC` constructor](../../../src/pepsy/vmc/api.py) imports the selected
+builder and passes the same problem and sampling recipe to all three
+backends. With `backend="analytic"`, [`analytic.py`](../../../src/pepsy/vmc/analytic.py)
+maps dense open PEPS to row-major tensors, validates retained batches and
+advances the [midpoint driver](../../api/vmc.md#analytical-ising-peps-time-evolution).
+[`_analytic_operators.py`](../../../src/pepsy/vmc/_analytic_operators.py)
+compiles real X, Z and ZZ Hamiltonians and named observables against the
+same column order. [`_analytic_parallel.py`](../../../src/pepsy/vmc/_analytic_parallel.py)
+coordinates collective errors and assigns repeated strings to their first
+sampling rank. Its inverse lookup restores every draw in chain order.
+
 `_analytic_boundary.py` owns stage-local projected boundaries, row proposals
 and environments. `_analytic_fit.py` builds the weighted sample metric,
 distributes CPU columns or fits on one CUDA device and compares ridge shifts.

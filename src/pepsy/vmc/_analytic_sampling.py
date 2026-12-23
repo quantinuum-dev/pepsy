@@ -5,7 +5,7 @@ from numbers import Real
 
 import numpy as np
 
-from ._analytic_fit import parallel
+from ._analytic_parallel import parallel
 from .api import VMCSamples
 
 
