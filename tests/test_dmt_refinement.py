@@ -186,6 +186,51 @@ def test_unresolved_corner_uses_safe_seed_and_zero_corner_can_share_rank():
     assert report.truncation_method == 'schur'
 
 
+def test_unresolved_corner_distinguishes_rank_lower_bound_from_unsafe_completion():
+    # A rank-two completion needs a free entry of order 1e9. Neither
+    # the unstable inverse nor a guessed rank rejection is justified.
+    m = np.diag([1., 1e-10, .3, .2, .1])
+    m[1, 2], m[2, 1] = .6, .4
+    v = np.eye(5)[:, :2]
+    with pytest.raises(FloatingPointError, match="unresolved"):
+        split(m, v, v, 2, sweeps=0)
+    # Both independent protected rows must fit even without a pivot inverse.
+    with pytest.raises(ValueError, match="protected budget of 2"):
+        split(m, v, v, 1, sweeps=0)
+    result, report = split(m, v, v, 3, sweeps=0)
+    assert report.truncation_method == 'border-svd' and report.protected_rank_cost == 3
+    np.testing.assert_allclose(result[2:, 2:], 0., atol=1e-13)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
+def test_border_svd_keeps_small_complex_pivot_below_user_cutoff(backend):
+    rng = np.random.default_rng(29309)
+    x, y = (np.linalg.qr(rng.normal(size=(9, 9)) + 1j*rng.normal(size=(9, 9)))[0] for _ in range(2))
+    s = np.array([1., 1e-10, .33, .27, .15, .09, .05, .01, .001])
+    m, lv, rv = (x*s) @ y.conj().T, x[:, :2], y[:, :2]
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        m, lv, rv = map(torch.as_tensor, (m, lv, rv))
+    elif backend == "jax":
+        jax = pytest.importorskip("jax")
+        jax.config.update("jax_enable_x64", True)
+        m, lv, rv = map(jax.numpy.asarray, (m, lv, rv))
+
+    # One residual channel remains. The cutoff applies to the free block
+    # only, even though the small protected singular value lies below it.
+    left, right, report = _split_scaled(
+        m, lv, rv, max_bond=3, cutoff=.1, variant="density", absorb="left", bond=0,
+        diagnostics=True, truncation="optimized", max_refinement_sweeps=0, reserve_rank=1,
+    )
+    assert report.truncation_method == "border-svd" and report.protected_rank_cost == 2
+    assert report.residual_rank_budget == 1
+    assert left.dtype == right.dtype == m.dtype
+    if backend != "numpy":
+        assert left.device == right.device == m.device
+    expected = (x[:, :3]*s[:3]) @ y[:, :3].conj().T
+    np.testing.assert_allclose(_host_array(left @ right), expected, atol=2e-13, rtol=0.)
+
+
 def test_cover_is_complete_minimal_and_deterministic():
     regions = [(0, 3, 4), (1, 3, 4), (0, 1, 3)]
     left, right = _region_pattern(regions, 2, 2, selection='min_cover')

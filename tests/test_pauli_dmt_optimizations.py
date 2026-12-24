@@ -7,6 +7,24 @@ from pepsy.operators import PauliMPO
 from pepsy.optimizers import PauliDMT
 
 
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_real_division_handles_subnormal_strided_and_broadcast_inputs(dtype):
+    from pepsy.operators._pauli_dmt import _norm
+    from pepsy.operators.pauli_mpo import _divide_real
+
+    scale = np.finfo(dtype).tiny / 8
+    values = np.full((4, 6), (1. + 2.j) * scale, dtype=dtype)[:, ::2]
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        for divisor in (float(scale), np.array(scale), np.full((4, 1), scale)):
+            result = _divide_real(values, divisor)
+            assert result.dtype == dtype
+            np.testing.assert_array_equal(result, 1. + 2.j)
+        assert _norm(values) / scale == pytest.approx(np.sqrt(60.), rel=1e-5)
+    promoted = _divide_real(values[:1], np.ones((4, 1), dtype=np.float64))
+    assert promoted.shape == values.shape and promoted.dtype == np.complex128
+    np.testing.assert_array_equal(promoted, values)
+
+
 @pytest.mark.parametrize('absorb', ['left', 'right'])
 def test_thin_refactor_needs_one_qr_and_preserves_the_product(monkeypatch, absorb):
     import pepsy.operators._pauli_dmt as dmt

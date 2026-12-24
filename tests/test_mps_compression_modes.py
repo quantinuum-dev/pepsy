@@ -20,13 +20,19 @@ from _mps_test_helpers import (
 pytestmark = [pytest.mark.core, pytest.mark.mps]
 
 
-def test_public_supported_modes_are_accepted_without_losing_named_schedules():
+def test_public_supported_modes_respect_backend_and_named_schedules():
     modes = py.MpsOptimizer.supported_modes()
     assert modes == tuple(sorted(set(modes)))
-    assert {'dmrg', 'dmrg2', 'dmrg3', 'perm', 'svd', 'quimb-fit', 'mpo-direct'} <= set(modes)
+    packed = {'exact-charge', 'exact-batch-charge'}
+    assert packed | {'dmrg', 'dmrg2', 'dmrg3', 'perm', 'svd', 'quimb-fit', 'mpo-direct'} <= set(modes)
     assert 'dmrg1' not in modes
     state = qtn.MPS_computational_state('000', dtype='complex128')
     for mode in modes:
+        if mode in packed:
+            # Native construction and replay are covered in test_mps_exact_packed.
+            with pytest.raises(TypeError, match="native Symmray state"):
+                py.MpsOptimizer(state, [], chi=4, mode=mode)
+            continue
         opt = py.MpsOptimizer(state, [], chi=4, mode=mode)
         if mode in ('dmrg2', 'dmrg3'):
             assert opt._dmrg_mode_alias == mode
@@ -87,13 +93,23 @@ def test_mps_optimizer_long_range_dmrg_seeds_disposable_fit_guess(mode):
         chi=4,
         mode=mode,
     )
-    out = optimizer.run(progbar=False, n_iter=4, fit_rtol=None)
+    out = optimizer.run(progbar=False, n_iter=4, fit_rtol=None, fit_init_seed=13)
 
     assert float(
         np.real(py.tn_fidelity(out, reference, contraction_opt="greedy"))
     ) == pytest.approx(1.0, abs=1.0e-12)
-    # One-site refinement retains the SRC guess rank; block modes can reduce it.
-    assert out.max_bond() == (4 if mode == "dmrg" else 2)
+    # Quimb versions differ in how much unused sketch capacity they keep.
+    # Compare the interior ranks with a separate seeded SRC replay. The
+    # edge bonds are bounded by the local dimension after canonicalization.
+    if mode == "dmrg":
+        sketch = py.MpsOptimizer(
+            qtn.MPS_computational_state("0" * 8, dtype="complex128"),
+            stream, chi=4, mode="src",
+        ).run(progbar=False, compression_seed=13)
+        assert out.bond_sizes() == [2, *sketch.bond_sizes()[1:-1], 2]
+        assert out.max_bond() <= 4
+    else:
+        assert out.bond_sizes() == [2] * 7
     assert optimizer.norm_diagnostics()["infidelity"] == pytest.approx(
         0.0, abs=1.0e-12
     )
@@ -933,9 +949,9 @@ def test_mps_optimizer_dm_uses_native_cutoff_mode_by_default(
 
 @pytest.mark.parametrize("mode", ["mpo", "swap", "svd"])
 def test_mps_optimizer_compression_timing_separates_norm_stages(mode):
-    """Enabled timing records stabilization work without diagnostic stages."""
+    """Only direct replay measures the nonunitary target in these modes."""
     optimizer = py.MpsOptimizer(
-        qtn.MPS_computational_state("0000", dtype="complex128"),
+        qtn.MPS_computational_state("+00+", dtype="complex128"),
         gates=[(_non_unitary_entangling_gate(), (0, 3))],
         chi=1,
         mode=mode,
@@ -949,7 +965,17 @@ def test_mps_optimizer_compression_timing_separates_norm_stages(mode):
     )
 
     stages = optimizer.get_run_timing()["stages"]
-    assert not any(name.startswith("infidelity.") for name in stages)
+    diagnostics = optimizer.get_nonunitary_diagnostics()
+    if mode == "mpo":
+        assert stages["infidelity.target"]["calls"] == stages["infidelity.overlap"]["calls"] == 1
+        # The rank-one optimum retains the leading Schmidt weight of the
+        # filtered endpoints. Spectator qubits stay in a product state.
+        spectrum = np.linalg.svd(np.diag(_non_unitary_entangling_gate()).reshape(2, 2), compute_uv=False)
+        expected = spectrum[0]**2 / np.sum(spectrum**2)
+        assert diagnostics["local_fidelity"] == pytest.approx(expected, abs=1e-12)
+    else:
+        assert diagnostics is None
+        assert not any(name.startswith("infidelity.") for name in stages)
     assert not any(name.endswith(".stabilize") for name in stages)
 
 

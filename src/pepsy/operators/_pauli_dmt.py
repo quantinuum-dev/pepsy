@@ -28,6 +28,7 @@ from .pauli_mpo import (
     _array_like,
     _core_bond_dimensions,
     _create_like,
+    _divide_real,
     _einsum,
     _host_array,
     _is_complex_array,
@@ -39,7 +40,7 @@ from .pauli_mpo import (
     _transpose,
 )
 from .pauli_dmt_geometry import _maximal_regions, _normalize_regions, _tier_groups, _tier_limits
-from ._pauli_dmt_sampling import PauliDMTSample, sample_density
+from ._pauli_dmt_sampling import PauliDMTSample, PauliDMTSummary, sample_density
 
 __all__ = ["PauliDMTBondReport", "PauliDMTReport"]
 
@@ -58,6 +59,10 @@ class _ProtectedBudgetError(ValueError):
             f"DMT bond {bond} needs a protected budget of {self.required_bond} "
             f"({detail}), exceeding max_bond={max_bond}."
         )
+
+
+class _ProtectionPrecisionError(FloatingPointError):
+    """No reliable completion was found and excess rank was not established."""
 
 
 class _DensityNormError(FloatingPointError):
@@ -149,6 +154,7 @@ class PauliDMTReport:
     or aggregates maximum per-split defects for a multi-gate Pauli report.
     ``rdm_samples`` contains the physical checkpoints for this operation.
     The overlap and distance fields use the metric set by ``pauli_weight``.
+    Persistent Pauli drivers attach a lifetime ``summary`` snapshot.
     """
 
     variant: str
@@ -171,6 +177,7 @@ class PauliDMTReport:
     hs_error_sum: float | None = None
     rdm_samples: tuple[PauliDMTSample, ...] = ()
     pauli_weight: float = 1.
+    summary: PauliDMTSummary | None = None
 
     @property
     def preservation_errors(self):
@@ -218,7 +225,7 @@ def _norm(x):
         return ar.do("linalg.norm", x)
     scale = ar.do("max", ar.do("abs", x))
     safe = ar.do("where", scale > 0, scale, ar.do("ones_like", scale))
-    return scale * ar.do("linalg.norm", x / safe)
+    return scale * ar.do("linalg.norm", _divide_real(x, safe))
 
 
 def _rank_above(spectrum, threshold):
@@ -231,7 +238,7 @@ def _unit(x):
     # keeping them bounded prevents identity environments from underflowing.
     norm = _norm(x)
     safe = ar.do("where", norm > 0, norm, ar.do("ones_like", norm))
-    return x / safe
+    return _divide_real(x, safe)
 
 
 def _traced(core, trace_vector=None):
@@ -251,7 +258,7 @@ def _trace_scalar_data(cores, trace_vector=None):
         value = _traced(core, trace_vector) @ value
         scale = _norm(value)
         safe = ar.do("where", scale > 0, scale, ar.do("ones_like", scale))
-        value = value / safe
+        value = _divide_real(value, safe)
         logarithm = logarithm + ar.do("log", safe)
     phase, logarithm = value.item(), _float(logarithm)
     if not cmath.isfinite(phase) or not math.isfinite(logarithm):
@@ -283,7 +290,7 @@ def _trace_fraction(cores, trace_vector=None, *, center=0):
         norm = _norm(v)
         nonzero = nonzero & (norm > 0)
         safe = ar.do("where", norm > 0, norm, ar.do("ones_like", norm))
-        v = v / safe
+        v = _divide_real(v, safe)
         log_scale = log_scale + ar.do("log", safe)
     centre_norm = _norm(cores[center])
     nonzero = nonzero & (centre_norm > 0)
@@ -338,7 +345,7 @@ def _basis(vectors, rtol):
     identity = vectors[:, :1]
     identity_norm = _norm(identity)
     ni = _float(identity_norm)
-    q0 = identity / identity_norm if ni else identity[:, :0]
+    q0 = _divide_real(identity, identity_norm) if ni else identity[:, :0]
     rest = vectors[:, 1:]
     if not rest.shape[1]:
         return q0
@@ -366,7 +373,7 @@ def _refactor(left, right, absorb):
     return left, right, 0.0
 
 
-def _scaled_cutoff(cutoff, mode, scale, nsites):
+def _scaled_cutoff(cutoff, mode, scale, nsites, log_scale=0.):
     """Convert physical-MPO units to the scaled Pauli-centre units.
 
     Logarithms avoid overflow for long chains and extreme operator scales.
@@ -375,7 +382,7 @@ def _scaled_cutoff(cutoff, mode, scale, nsites):
     if cutoff == 0.0 or mode in {"rel", "rsum1", "rsum2"}:
         return cutoff
     power = 2 if mode == "sum2" else 1
-    exponent = (math.log(cutoff) - power * math.log(scale)
+    exponent = (math.log(cutoff) - power * (math.log(scale) + log_scale)
                 - power * nsites * math.log(2.) / 2)
     return math.exp(min(exponent, math.log(np.finfo(float).max)))
 
@@ -416,7 +423,7 @@ class _SplitTarget:
             raise FloatingPointError(f"DMT bond {bond} has a nonfinite active matrix.")
         self.value = value if value > 0 else 1.0
         self.matrix = matrix
-        self.scaled = matrix / self.safe
+        self.scaled = _divide_real(matrix, self.safe)
 
     @cached_property
     def factors(self):
@@ -450,11 +457,11 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
            monitor_trace=False, _fully_protected=False, _strict_basis=False,
            truncation="paper", max_refinement_sweeps=8, constraint_mode="strict",
            constraint_weight=100., preservation_check="raise", _warned=None, density_norm_limit=None,
-           reserve_rank=0):
+           reserve_rank=0, log_scale=0.):
     _preservation_policy(preservation_check)
     cut = matrix if isinstance(matrix, _SplitTarget) else _SplitTarget(matrix, bond)
     matrix, scaled, safe, value = cut.matrix, cut.scaled, cut.safe, cut.value
-    working_cutoff = _scaled_cutoff(cutoff, cutoff_mode, value, nsites)
+    working_cutoff = _scaled_cutoff(cutoff, cutoff_mode, value, nsites, log_scale)
     norm_limit = None if density_norm_limit is None else density_norm_limit / value
     schmidt = _SchmidtCut(scaled, left_vectors, right_vectors, target=cut)
 
@@ -487,7 +494,7 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
 
     try:
         left, right, report = exact(truncation)
-    except (_ProtectedBudgetError, _DensityNormError) as exc:
+    except (_ProtectedBudgetError, _ProtectionPrecisionError, _DensityNormError) as exc:
         norm_rejected = isinstance(exc, _DensityNormError)
         if constraint_mode == "strict" and (not norm_rejected or truncation == "optimized"):
             raise
@@ -496,7 +503,7 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         if truncation != "optimized":
             try:
                 left, right, report = exact("optimized")
-            except (_ProtectedBudgetError, _DensityNormError) as retry:
+            except (_ProtectedBudgetError, _ProtectionPrecisionError, _DensityNormError) as retry:
                 if constraint_mode == "strict":
                     raise
                 left, right, report = relaxed(norm_rejected or isinstance(retry, _DensityNormError))
@@ -557,6 +564,10 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         right = right * safe
     else:
         left = left * safe
+    # The live center carries the scaled value. Absolute diagnostics use
+    # the input coefficient units, including any external power of two.
+    if log_scale:
+        value = _rescale_norm(value, log_scale)
     report = replace(
         report, discarded_weight=report.discarded_weight * value,
         support_discarded_weight=report.support_discarded_weight * value,
@@ -677,7 +688,7 @@ def _local_trace_data(cores, trace_vector=None):
 
     def normalize(v):
         norm = _float(_norm(v))
-        return (v / norm, math.log(norm)) if norm else (v, -math.inf)
+        return (_divide_real(v, norm), math.log(norm)) if norm else (v, -math.inf)
 
     right = [None] * (n + 1)
     right[n] = one, 0.
@@ -761,7 +772,7 @@ def _region_trace_data(cores, regions, trace_vector=None):
                         panel = ar.do("tensordot", panel, trace_vector, axes=((axis,), (0,)))
             panel = _reshape(panel, (-1,))
             norm = _float(_norm(panel))
-            panels.append((panel / norm, log_scale + math.log(norm)) if norm
+            panels.append((_divide_real(panel, norm), log_scale + math.log(norm)) if norm
                           else (panel, -math.inf))
         return panels
 
@@ -771,7 +782,7 @@ def _region_trace_data(cores, regions, trace_vector=None):
         # Retain final Frobenius scaling for the guard's
         # common physical reference and public diagnostic tolerances.
         norm = _float(_norm(value) if final else ar.do("max", ar.do("abs", value)))
-        return (value / norm, math.log(norm)) if norm else (value, -math.inf)
+        return (_divide_real(value, norm), math.log(norm)) if norm else (value, -math.inf)
 
     n = len(cores)
     traced = [_traced(core, trace_vector) for core in cores]
@@ -967,8 +978,8 @@ def _region_vectors(cores, bond, patterns, eye, environments):
                     # Normalize each direction using the same scaled norm as _unit.
                     scale = ar.do("amax", ar.do("abs", values), axis=1, keepdims=True)
                     safe = ar.do("where", scale > 0, scale, ar.do("ones_like", scale))
-                    norms = scale * ar.do("linalg.norm", values / safe, axis=1, keepdims=True)
-                    values = values / ar.do("where", norms > 0, norms, ar.do("ones_like", norms))
+                    norms = scale * ar.do("linalg.norm", _divide_real(values, safe), axis=1, keepdims=True)
+                    values = _divide_real(values, ar.do("where", norms > 0, norms, ar.do("ones_like", norms)))
                 current.update((prefix, value) for (prefix, _), value in zip(paths, values))
             previous = current
 
@@ -1412,8 +1423,12 @@ class _PauliDMTWorkspace:
         self.center = len(self.cores) - 1 if known_center is None else known_center
         self.environments = _TraceEnvironments(self.cores, _trace_vector)
         self.observable_log_scale = 0.
+        self.scale_exponent = 0
         self.set_protected_observables(protected_observables, side=observable_side, basis=_observable_basis)
-        if known_center is None:
+        if self.pauli_units and variant == "density" and len(self.cores) >= -np.finfo(real_dtype).minexp - 16:
+            self._prepare_long_density(known_center, np.finfo(real_dtype))
+            self.observable_log_scale = self.scale_exponent * math.log(2.)
+        elif known_center is None:
             self.move_center(0)
         if variant == "density":
             left, right = self.environments.at(self.center, self.center + 1)
@@ -1436,6 +1451,39 @@ class _PauliDMTWorkspace:
             )
         else:
             self.monitor_trace = trace_guard
+
+    def _prepare_long_density(self, known_center, limits):
+        """Extract a fixed binary exponent before the QR sweep loses precision."""
+        # A normalized, almost mixed Pauli product can shrink by a factor
+        # of two per site. Inspect blocks only during initial preparation,
+        # leaving headroom for a whole block before reaching subnormals.
+        while True:
+            a = self.cores[self.center]
+            peak = _float(ar.do("max", ar.do("abs", a)))
+            finished = known_center is not None or self.center == 0
+            if 0 < peak < math.inf:
+                exponent = math.frexp(peak)[1]
+                if exponent < limits.minexp + 32 or (finished and self.scale_exponent):
+                    # Exact powers of two preserve the dtype and gradient.
+                    # Keep the multiplier itself representable as well.
+                    shift = max(exponent, int(limits.minexp))
+                    self.cores[self.center] = a * math.ldexp(1., -shift)
+                    self.scale_exponent += shift
+                    self._invalidate(self.center, self.center + 1)
+            if finished:
+                return
+            self.move_center(max(0, self.center - 16))
+
+    def snapshot_cores(self):
+        """Restore a small overall scale without quantizing a single center."""
+        if not self.scale_exponent:
+            return self.cores
+        n = len(self.cores)
+        # Spread integer powers evenly. A prefix then differs from its
+        # share of the total exponent by less than one binary digit.
+        e = self.scale_exponent
+        return [a * math.ldexp(1., (i + 1) * e // n - i * e // n)
+                for i, a in enumerate(self.cores)]
 
     def set_protected_observables(self, observables, *, side="auto", basis=None):
         from ._dmt_observables import normalize_observables, prepare_observables
@@ -1524,13 +1572,13 @@ class _PauliDMTWorkspace:
         # Restore the 2**(N-k) trace factor and the 2**(k/2) Pauli norm.
         # These errors retain the storage weights. Only sample_density
         # removes those weights and normalizes the two traces separately.
-        log_scales = ((len(self.cores) - .5 * size) * math.log(2.) if self.pauli_units else 0.
+        log_scales = ((len(self.cores) - .5 * size + self.scale_exponent) * math.log(2.) if self.pauli_units else 0.
                       for size in sizes)
         errors = _rdm_error_norms(before, after, log_scales)
         return (max(errors), math.hypot(*errors) / math.sqrt(len(errors))) if errors else (0., 0.)
 
     def _global_error(self, coefficient_error):
-        log_scale = .5 * len(self.cores) * math.log(2.) if self.pauli_units else 0.
+        log_scale = (.5 * len(self.cores) + self.scale_exponent) * math.log(2.) if self.pauli_units else 0.
         return _rescale_norm(coefficient_error, log_scale)
 
     def _measure_update(self, target, actual, before, after):
@@ -1663,7 +1711,8 @@ class _PauliDMTWorkspace:
                 self._measure_update(target_cores[active], self.cores[active], before, after)
         if sample:
             self.window_sample = sample_density(target_cores, self.cores, self.center,
-                                                self.diagnostic_regions, self.gate_count + 1, self.pauli_weight)
+                                                self.diagnostic_regions, self.gate_count + 1, self.pauli_weight,
+                                                self.scale_exponent)
         self.gate_count += 1
 
     def _sample_due(self):
@@ -1765,7 +1814,7 @@ class _PauliDMTWorkspace:
                 self.region_candidate_plans[bond] = cached
             lv, rv = rank_aware_vectors(
                 self.cores, bond, self.regions, self.eye, self.environments,
-                matrix, left_map, right_map, plan=cached[1],
+                target, left_map, right_map, plan=cached[1],
             )
         else:
             patterns = (self.region_patterns[bond] if self.region_patterns is not None else
@@ -1794,6 +1843,7 @@ class _PauliDMTWorkspace:
             monitor_trace=self.monitor_trace,
             preservation_check=self.preservation_check, _warned=self.warned_checks,
             density_norm_limit=density_norm_limit, reserve_rank=reserve_rank,
+            log_scale=self.scale_exponent * math.log(2.),
             # At an open boundary the corresponding trace environment is
             # scalar, so the four physical directions span that entire side.
             _fully_protected=self.regions is None and transfer is not None and (
@@ -1854,7 +1904,8 @@ class _PauliDMTWorkspace:
             after_regions = self._marginal_panels(candidate)
         if sample:
             checkpoint = sample_density(target_cores, candidate, bond + (absorb == "right"),
-                                        self.diagnostic_regions, self.gate_count + 1, self.pauli_weight)
+                                        self.diagnostic_regions, self.gate_count + 1, self.pauli_weight,
+                                        self.scale_exponent)
             report = replace(report, rdm_sample=checkpoint)
         if measure_errors:
             peak, rms = self._rdm_errors(before_regions, after_regions)
@@ -1914,7 +1965,7 @@ class _PauliDMTWorkspace:
     def _overlap_product(self):
         return None if self._hs_overlap_log is None else math.exp(self._hs_overlap_log)
 
-    def report(self):
+    def report(self, *, summary=None):
         errors = self.window_errors
         if errors is None and len(self.reports) == 1:
             split = self.reports[0]
@@ -1927,7 +1978,7 @@ class _PauliDMTWorkspace:
             tuple(self.update_errors),
             max_local_rdm_error=peak, rms_local_rdm_error=rms, global_hs_error=global_error,
             hs_overlap_product=self._overlap_product(), hs_error_sum=self._hs_error_sum,
-            pauli_weight=self.pauli_weight,
+            pauli_weight=self.pauli_weight, summary=summary,
             rdm_samples=((self.window_sample,) if self.window_sample is not None else
                          tuple(b.rdm_sample for b in self.reports if b.rdm_sample is not None)),
             protected_observable_errors=(self.observable_errors if self.observable_errors is not None else tuple(
@@ -1952,6 +2003,13 @@ def _compress_checked(workspace, original, *, density_norm_limit=None):
     read_panels = workspace.check_regions or workspace.measure_errors
     before = workspace._marginal_panels(original) if read_panels else None
     observable_before = tuple(e.read(original) for e in workspace.observable_environments)
+    if workspace.scale_exponent:
+        # The standalone reference still holds the original scale. Bring
+        # its log-normalized panels into the workspace's units for checks.
+        log_scale = workspace.scale_exponent * math.log(2.)
+        if before is not None:
+            before = [(a, log - log_scale) for a, log in before]
+        observable_before = tuple((a, log - log_scale) for a, log in observable_before)
     norm = _float(_norm(workspace.cores[workspace.center]))
     if density_norm_limit is None:
         workspace.compress_sweep()
@@ -2015,14 +2073,17 @@ def compress_dmt(operator, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="
 
 
 def _finish(operator, workspace, inplace, return_report):
-    result = type(operator).from_pauli_cores(workspace.cores, copy=False)
+    result = type(operator).from_pauli_cores(workspace.snapshot_cores(), copy=False)
     report = workspace.report()
     result.compression_report = report
     if inplace:
         operator._cores, operator._terms = result._cores, None
         operator.compression_report = report
         result = operator
-    result._record_canonical_center(workspace.center)
+    if workspace.scale_exponent:
+        result._invalidate_canonicalization()
+    else:
+        result._record_canonical_center(workspace.center)
     return (result, report) if return_report else result
 
 

@@ -552,9 +552,9 @@ greater than one are rejected. PEPO opposite-leg actions on one bond can
 share that update with `fuse_pepo_legs=True`. For row/column fitting, `k_2q_batch=1` explicitly
 selects gate-by-gate fitting; `"auto"` retains automatic batching.
 
-Boundary `fit_mode` can be `"direct"`, `"dmrg"` (the default, also `"eff"`),
-or `"dmrg2"`, among the supported boundary modes. `"dmrg2"` uses two-site
-warm-up followed by one-site refinement; `"two-site"` keeps two-site sweeps.
+Two-site full update defaults to boundary `fit_mode="direct"`. Select
+`"dmrg"` (also `"eff"`) for one-site fitting or `"dmrg2"` for a two-site
+warm-up followed by one-site refinement. `"two-site"` keeps two-site sweeps.
 In `PepsOptimizer`, direct compressors (including `direct`, `zipup`, `src`,
 `sdc`, and `dm`) default to separate BRA then KET absorption, compressing
 after each layer. Variational `dmrg`/`dmrg2` retain a joint, uncontracted

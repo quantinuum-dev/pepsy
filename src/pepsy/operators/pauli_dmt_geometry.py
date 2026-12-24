@@ -1,7 +1,8 @@
 """Physical-region inventories for Pauli-MPO DMT."""
 
+from collections import Counter
 from functools import lru_cache
-from itertools import combinations, product
+from itertools import product
 import json
 from numbers import Integral, Real
 
@@ -229,15 +230,48 @@ def _maximal_regions(regions):
     return tuple(sorted(kept))
 
 
-def _cover_flow(left, right, edges, *, count_only=False):
-    """Solve a weighted bipartite cover, optionally skipping vertex recovery."""
+def _memberships(parts):
+    """Map each site to a bit mask of the crossing regions containing it."""
+    memberships = {}
+    for row, sites in enumerate(parts):
+        for site in sites:
+            memberships[site] = memberships.get(site, 0) | (1 << row)
+    return memberships
+
+
+def _string_weights(memberships, physical_dim):
+    """Count nonidentity strings without enumerating their supports or labels."""
+    weights = Counter()
+    labels = physical_dim - 1
+    for mask in memberships.values():
+        # Identity keeps existing counts. Each other label starts a string
+        # or extends one in every region shared by the old and new sites.
+        added = Counter({mask: labels})
+        for previous, count in weights.items():
+            shared = previous & mask
+            if shared:
+                added[shared] += labels * count
+        weights.update(added)
+    return weights
+
+
+def _cover_flow(crossing, physical_dim, *, count_only=False):
+    """Solve the same weighted bipartite cover for planning and live splits."""
     import numpy as np
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import breadth_first_order, maximum_flow
 
-    # A crossing edge must cost more than selecting the cheaper entire
-    # side. Larger vertex capacities can be clipped at the same value.
-    inf = 1 + min(sum(left.values()), sum(right.values()))
+    # Two strings form a required product exactly when some region contains
+    # both supports. Equal membership masks therefore have identical neighbors.
+    lm = _memberships(l for l, _ in crossing)
+    rm = _memberships(r for _, r in crossing)
+    left = _string_weights(lm, physical_dim)
+    right = _string_weights(rm, physical_dim)
+    # Picking the smaller side of each region is a feasible cover even
+    # when *both* whole sides exceed the sparse solver's capacity range.
+    # An edge costing more than this bound can never be cut.
+    bound = sum(physical_dim ** min(len(l), len(r)) - 1 for l, r in crossing)
+    inf = 1 + min(bound, sum(left.values()), sum(right.values()))
     if inf > np.iinfo(np.int32).max:
         raise OverflowError("DMT string cover exceeds the sparse flow capacity range.")
     source, sink = 0, len(left) + len(right) + 1
@@ -245,7 +279,7 @@ def _cover_flow(left, right, edges, *, count_only=False):
     ri = {s: i for i, s in enumerate(right, len(left) + 1)}
     arcs = [(source, i, min(inf, left[s])) for s, i in li.items()]
     arcs.extend((i, sink, min(inf, right[s])) for s, i in ri.items())
-    arcs.extend((li[l], ri[r], inf) for l, r in edges)
+    arcs.extend((i, j, inf) for l, i in li.items() for r, j in ri.items() if l & r)
     rows, cols, capacities = zip(*arcs)
     graph = csr_matrix((capacities, (rows, cols)), shape=(sink + 1, sink + 1))
     flow = maximum_flow(graph, source, sink)
@@ -254,7 +288,7 @@ def _cover_flow(left, right, edges, *, count_only=False):
     residual = graph - flow.flow
     residual.eliminate_zeros()
     reached = set(breadth_first_order(residual, source, return_predecessors=False))
-    return li, ri, reached
+    return (lm, {s for s, i in li.items() if i not in reached}), (rm, {s for s, i in ri.items() if i in reached})
 
 
 def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
@@ -265,15 +299,6 @@ def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
     Reversing the graph chooses the opposite side on ties.
     """
     import numpy as np
-
-    # All nonidentity labelings of one support have identical neighbors.
-    # A minimum cover takes all of them or none. Compile each support only
-    # once and remember its first occurrence for deterministic column order.
-    left, right, edges = {}, {}, set()
-
-    @lru_cache(maxsize=None)
-    def subsets(sites):
-        return tuple(s for k in range(1, len(sites) + 1) for s in combinations(sites, k))
 
     crossing = []
     if physical_dim == 1:
@@ -301,31 +326,25 @@ def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
             for digits in product(range(physical_dim), repeat=len(sites))
             if any(p != identity_label for p in digits))
         return (strings, ((),)) if take_left else (((),), strings)
-    for row, (ls, rs) in enumerate(crossing):
-        for sites, inventory in ((ls, left), (rs, right)):
-            for support in subsets(sites):
-                inventory.setdefault(support, (row, sites))
-        edges.update(product(subsets(ls), subsets(rs)))
     if reverse:
-        left, right = right, left
-        edges = {(r, l) for l, r in edges}
-
+        crossing = [(r, l) for l, r in crossing]
+    left, right = _cover_flow(crossing, physical_dim)
     labels = tuple(i for i in range(physical_dim) if i != identity_label)
 
-    li, ri, reached = _cover_flow(
-        {s: len(labels) ** len(s) for s in left},
-        {s: len(labels) ** len(s) for s in right}, edges,
-    )
-
-    # A minimum cut pays for left vertices outside the reachable set
-    # and right vertices inside it. Expanding only those vertices avoids
-    # enumerating the cross product of every pair of labeled strings.
-    def expand(nodes, inventory, keep_reached):
+    def expand(memberships, selected, side):
+        # Extending a string can only remove neighbors. If a prefix was
+        # omitted, all its neighbors are covered on the opposite side.
+        # No positive-cost extension of it belongs to a minimum cover.
+        supports = [((), (1 << len(crossing)) - 1)]
+        for site, mask in sorted(memberships.items()):
+            if mask in selected:
+                supports += [(prefix + (site,), shared) for prefix, previous in supports
+                             if (shared := previous & mask) in selected]
         ordered = []
-        for support, index in nodes.items():
-            if (index in reached) != keep_reached:
-                continue
-            row, sites = inventory[support]
+        for support, mask in supports[1:]:
+            # The lowest set bit identifies the first containing region.
+            row = (mask & -mask).bit_length() - 1
+            sites = crossing[row][side]
             for digits in product(labels, repeat=len(support)):
                 string = tuple(zip(support, digits))
                 lookup = dict(string)
@@ -335,5 +354,5 @@ def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
                 ordered.append((row, key, string))
         return ((),) + tuple(string for _, _, string in sorted(ordered))
 
-    pair = expand(li, left, False), expand(ri, right, True)
+    pair = expand(*left, 0), expand(*right, 1)
     return pair[::-1] if reverse else pair

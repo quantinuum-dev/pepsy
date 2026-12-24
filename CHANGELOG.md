@@ -8,6 +8,21 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Pauli DMT trajectory summaries](docs/api/optimizers/pauli_dmt.md#monitor-a-trajectory)
+  retain split errors, trace checks, rank use, sampled RDM extrema and
+  positivity loss across timesteps. Loss labels leave the evolution
+  unchanged. Long density chains use binary scaling during preparation.
+  With unresolved pivots the optimized splitter compares feasible border
+  completions. NumPy normalization avoids extra complex temporaries.
+
+- [Pauli DMT](docs/api/optimizers/pauli_dmt.md#protect-regions-in-priority-order)
+  now reports failed numerical preservation separately from insufficient
+  rank during tier selection. A direct border SVD can preserve optional
+  regions when the Schur pivot is unsafe to invert. Complex normalization
+  handles representable subnormal centers. Rectangular rank-aware retries reuse the
+  split SVD. Overlapping regions with small covers can avoid sparse flow
+  overflow, and weighted purity samples accumulate scales in double precision.
+
 - [Pauli DMT](docs/api/optimizers/pauli_dmt.md#reserve-rank-for-residual-correlations)
   can reserve residual rank when selecting optional protection tiers.
   [`plan_dmt_layout`](docs/api/optimizers/pauli_dmt.md#choose-a-2d-storage-order)

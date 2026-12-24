@@ -244,6 +244,29 @@ def _is_complex_array(value):
     return np.issubdtype(_host_array(value).dtype, np.complexfloating)
 
 
+def _divide_real(value, scale):
+    """Divide by a real scale without forming a complex reciprocal."""
+    if type(value) is np.ndarray:
+        if value.dtype.kind != "c":
+            return value / scale
+        # DMT norms use real scalars or a column of matching precision.
+        # Fill the two strided views of one output. Other shapes and
+        # promotions retain the backend's ordinary broadcasting rules.
+        real = value.real
+        if ((type(scale) is float and value.ndim)
+                or (isinstance(scale, (np.ndarray, np.generic)) and scale.dtype == real.dtype
+                    and (not scale.ndim or np.broadcast_shapes(value.shape, scale.shape) == value.shape))):
+            out = np.empty_like(value)
+            np.divide(real, scale, out=out.real)
+            np.divide(value.imag, scale, out=out.imag)
+            return out
+    # A subnormal real scale can overflow the reciprocal used by complex
+    # division even when each component's quotient is bounded.
+    if _is_complex_array(value):
+        return ar.do("real", value) / scale + 1j * (ar.do("imag", value) / scale)
+    return value / scale
+
+
 def _complexify(value):
     """Promote a backend array to a complex dtype while preserving its graph."""
 

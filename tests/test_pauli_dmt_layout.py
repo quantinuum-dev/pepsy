@@ -11,7 +11,7 @@ from examples.dmt_2d_window import zz_transfer
 from pepsy.operators import (
     DMTLayoutPlan, DMTLayoutScore, PauliMPO, plan_dmt_layout, square_lattice_dmt_regions,
 )
-from pepsy.operators._pauli_dmt import _region_patterns
+from pepsy.operators._pauli_dmt import _region_cover, _region_patterns
 from pepsy.optimizers import PauliDMT
 
 
@@ -132,6 +132,20 @@ def test_large_window_planning_does_not_expand_the_string_inventory(selection):
     plan = plan_dmt_layout(6, 6, max_bond=80, regions=[range(36)], modes=(),
                            region_selection=selection)
     assert plan.best.peak_strings == (4**18 + 1,)
+
+
+def test_opposite_large_windows_share_a_small_cover_in_planning_and_replay():
+    # At 19|20 each side contains 4**20 strings, but each window has
+    # only one site across the cut. The two singletons suffice.
+    regions = (tuple(range(21)), tuple(range(19, 40)))
+    plan = plan_dmt_layout(5, 8, regions=regions, max_bond=8,
+                           gate_supports=[(19, 20)], modes=())
+    assert plan.best.peak_strings == (8,)
+    assert plan.best.over_budget_splits == (0,)
+    for reverse in (False, True):
+        left, right = _region_cover(regions, 19, 4, 0, reverse=reverse)
+        assert left == ((), ((19, 1),), ((19, 2),), ((19, 3),))
+        assert right == ((), ((20, 1),), ((20, 2),), ((20, 3),))
 
 
 def test_single_site_gates_do_not_create_artificial_pressure_and_input_wins_ties():

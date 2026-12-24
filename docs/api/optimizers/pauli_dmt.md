@@ -61,7 +61,12 @@ assert rho.info_c is not run.info_c
 
 The workspace remains the driver's gauge authority. Its public dictionary
 updates after gate/evolution calls, including exceptions after partial work.
-Snapshots record the actual center in independent dictionaries. Exact
+Snapshots record the actual center in independent dictionaries when
+the gauge survives export. Long density chains can require an external
+binary scale during QR preparation. The workspace keeps a canonical
+center and accounts for this scale in absolute cutoffs, errors and trace.
+Snapshots distribute the scale across sites to preserve precision. This
+changes the isometries, so their `cur_orthog` is then `None`. Exact
 synchronization retains the last DMT diagnostics. Native state canonicalization
 reuses only metadata bound to its actual cores/version tokens; editing the
 dictionary alone cannot assert a gauge.
@@ -320,6 +325,58 @@ without compression leaves the running totals unchanged. Rejected interval
 updates discard their tentative totals. `evolve` retains just the last
 timestep's split reports while both totals persist across steps and calls.
 
+### Monitor a trajectory
+
+`run.summary` returns an immutable `pepsy.operators.PauliDMTSummary`.
+Every persistent `run.report` and `run.state.compression_report` also
+contains the summary at that point in time. Print it for a short readout
+or use `dataclasses.asdict(run.summary)` for all fields. The summary
+retains scalars and region indices across calls, including earlier steps
+of `evolve`. It stores no past tensors or lists of gate reports.
+
+For an unweighted chain of at least six sites, sample a protected triple
+and a wider region. Increase the sampling rate when short excursions
+matter. A negative RDM or excess purity is recorded without changing
+the tensors, rejecting a tier or interrupting the calculation.
+
+```python
+from pepsy.optimizers import PauliDMT
+
+run = PauliDMT(
+    rho, max_bond=80, track_overlap=True,
+    rdm_check_every=10, diagnostic_regions=[(2, 3, 4), (1, 2, 3, 4)],
+)
+for gate, where in gate_stream:
+    run.apply_gate(gate, where)
+print(run.summary)
+s = run.summary
+if s.samples:
+    print(s.positivity_loss_samples, s.samples, s.first_positivity_loss_gate)
+    print(s.min_eigenvalue, s.min_eigenvalue_region, s.min_eigenvalue_gate)
+    print(s.max_rdm_error, s.max_rdm_error_region, s.max_rdm_error_gate)
+```
+
+| Question | Summary fields |
+| --- | --- |
+| How much was measured? | `gates`, `splits`, `samples`. Each accepted transfer counts once even with zero or multiple splits. |
+| Were checked constraints preserved? | `preservation_failures` counts recorded failures. `max_relative_trace_error` measures split defects. |
+| What changed at compression? | `max_split_hs_error`, `min_squared_hs_overlap`, `hs_error_sum`, `hs_overlap_product` use the storage metric. |
+| How often did physical samples flag a loss? | `negative_samples` and `excess_purity_samples` count sampled gates. `positivity_loss_samples` counts their union once per gate. |
+| Where did it start? | `first_negative_gate`, `first_negative_region` (lowest eigenvalue at that gate), `first_excess_purity_gate`. |
+| How large were the deviations? | `initial_trace`, `last_trace`, `min_purity`, `max_purity`, `min_eigenvalue`, `max_rdm_error`. |
+| What limited the compression? | `max_protected_rank_cost`, `min_residual_rank_budget`, `tier_rejections` (attempts), `reserve_shortfalls` (splits). |
+
+Unmeasured extrema are `None`. Overlap tracking and RDM sampling remain
+opt-in. Sampling adds one initial trace contraction. With tolerance $t$,
+a checkpoint flags a loss for an RDM eigenvalue below $-t$ or purity
+above $1+t$. The default `positivity_tol=None` sets
+$t=\max(10^{-9},64\epsilon)$ using the working dtype. Supply a finite
+nonnegative value to change the labels. Raw measurements remain available.
+Sparse sampling can miss events. An accurate immediate RDM can still
+differ from the exact trajectory. Compare bond caps or a dense reference
+to estimate accumulated error. See the
+[dense comparison](../../development/notes/2026-12-24-dmt-stability-performance.md).
+
 ### Sample physical density matrices
 
 Set `rdm_check_every=k` on a density driver to sample every $k$ successful
@@ -360,7 +417,12 @@ Never apply the weighting twice.
 `track_overlap` and `measure_errors` compare operators in the **stored**
 metric. Physical samples undo the weights. At unit weight the center
 gives the norm directly. Otherwise each sampled purity requires one
-rescaled double-layer contraction over the chain. Monitoring defaults to off.
+rescaled double-layer contraction over the chain. The driver transfers
+the scalar scale factors together and sums their logarithms in double
+precision, including for single-precision cores. Monitoring defaults to off.
+Complex normalization divides the components separately to handle a finite
+subnormal center. If the backend flushes subnormals to zero, use a higher
+working precision before constructing the driver.
 
 ### Protect regions in priority order
 
@@ -389,8 +451,10 @@ for start, cores in gate_stream:
 ```
 
 Each cut tries the largest cumulative group first. A protected-rank budget
-failure drops the lowest priority group and retries the same target. Other
-failures propagate. The mandatory group and protected observables remain
+failure drops the lowest priority group and retries the same target. If a
+construction fits but no candidate passes the numerical preservation guard,
+the driver raises `FloatingPointError` without dropping a tier.
+The mandatory group and protected observables remain
 strict. Set `check_regions=True` for explicit split checks and a final
 mandatory-region check on interval transfers.
 
@@ -413,8 +477,11 @@ $$
 
 The optimized splitter counts the shared pivot once and adds the independent
 off-diagonal ranks for a resolved Schur completion. The protected SVD
-construction charges the sum of the two protected ranks. The test applies
-to the accepted construction, including any protected observables.
+construction charges the sum of the two protected ranks. When the pivot
+cannot be inverted safely, the
+[direct border SVD](../operators/mpo_dmt.md#optional-improved-bond-truncation)
+charges the numerical rank of the accepted completion. The reserve applies to the
+accepted construction, including any protected observables.
 The reserve defaults to zero. A positive value requires `region_tiers`.
 
 Read `protected_rank_cost`, `residual_rank_budget` and `requested_reserve`
@@ -433,11 +500,14 @@ and does not guarantee a particular residual rank. The default `None` uses
 the numerical budget alone. More protected regions can reduce accuracy at
 fixed bond dimension. Check convergence and physicality before relying on them.
 
-The planner groups strings by support for `min_cover`. Each workspace retains
+For `min_cover`, planning and compression group strings by the crossing
+regions that contain their support. Only the selected groups expand into
+individual strings during compression. Each workspace retains
 one structural projection plan per cut, side and level. `rank_aware` also
 retains the candidate indices separately for each level. Every attempt
 projects the current tensors and evaluates the ranks again. Retries share
-the target factorization within a split. Per-split diagnostic QR and
+the target factorization within a split, including the projection used to
+score rectangular cuts. Per-split diagnostic QR and
 marginal scans run only after a level fits the rank budget.
 
 ### Choose a 2D storage order

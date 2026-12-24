@@ -9,7 +9,7 @@ from test_peps_full_update import fixture
 @pytest.mark.parametrize('policy', ['input', 'row', 'column', 'smart'])
 @pytest.mark.parametrize('tensor_mode', ['reduced', 'full'])
 def test_ordered_two_site_caches_match_fresh_environments(monkeypatch, policy, tensor_mode):
-    import torch
+    torch = pytest.importorskip('torch')
 
     state, gate, _ = fixture(shape=(4, 4))
     x = torch.tensor([[0., 1.], [1., 0.]], dtype=gate.dtype)
@@ -23,10 +23,10 @@ def test_ordered_two_site_caches_match_fresh_environments(monkeypatch, policy, t
     gates.append((gate.conj(), ((1, 0), (1, 1))))
     outputs, orders = [], []
     for reuse in (True, False):
-        # An ample cap makes fresh and reused boundary fits exact here. Keep
-        # the normal DMRG fitter; the default-cap policy is tested separately.
+        # An ample cap makes fresh and reused boundary fits exact here.
+        # Request DMRG explicitly since full update defaults to direct.
         opt = PepsOptimizer(state, gates, chi=2, mode='full-update', gate_order=policy,
-                            boundary_chi=32, contraction_opt='greedy', normalize_initial=False,
+                            boundary_chi=32, fit_mode='dmrg', contraction_opt='greedy', normalize_initial=False,
                             full_update_kwargs={'tensor_mode': tensor_mode, 'max_iterations': 2})
         original_queue = opt.gates
         environment = opt._full_update_environment

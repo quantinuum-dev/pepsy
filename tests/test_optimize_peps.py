@@ -25,9 +25,15 @@ class DummyState:
         self.normalized = 0
         self.normalize_kwargs = []
         self.mangled = 0
+        self.tensor_map = {}
+
+    def __iter__(self):
+        # Match Quimb's iteration over tensors during the run's backend probe.
+        return iter(self.tensor_map.values())
 
     def copy(self):
         other = type(self)(self.bond, f"{self.name}.copy")
+        other.tensor_map = self.tensor_map.copy()
         other.applied = list(self.applied)
         other.normalized = self.normalized
         other.normalize_kwargs = [dict(opts) for opts in self.normalize_kwargs]

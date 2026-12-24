@@ -57,7 +57,9 @@ Explicit `cutoff=0.0` requests zero-cutoff behavior in either basis.
 For a single adjacent Pauli gate, `apply_gate_dmt` and `PauliDMT.apply_gate`
 cap only the acted-on bond. First compress the input if every bond must
 already obey `max_bond`. The first gate in `MpoOptimizer(mode="dmt")`
-performs a full protected sweep to cap all bonds.
+caps all bonds. With the default [interval update](../optimizers/mpo.md),
+an eligible distant diagonal gate compresses its span first. A full sweep
+follows only if spectator bonds still exceed the cap.
 
 ## Variational density-MPO compression
 
@@ -290,9 +292,19 @@ then attempts a Schur completion that counts rank in both off-diagonal
 protected blocks. This covers rectangular and singular corners. When the
 ranks are numerically resolved and the completion passes the preservation
 check, zero cutoff gives the fixed-border one-cut optimum. A resolved budget
-failure reports the minimum rank of that border. Ill-conditioned cases can
-use the feasible paper seed and guarded alternating factor updates. A
-positive cutoff can also leave rank for those updates.
+failure reports the minimum rank of that border.
+
+When a pivot is unsafe to invert, the solver counts the ranks of the fixed
+rows and columns and subtracts their shared pivot rank. If that fits, it
+tries a zero-filled free block and a completion using only well-conditioned
+pivot directions (`border-svd`). The latter can free residual channels even
+when the former fits. It compares feasible candidates with the paper seed
+using the actual post-QR split error and keeps the best validated result.
+The requested cutoff applies only to the residual. These constructions
+can need more rank than the minimum. If no seed fits and the minimum fits,
+strict mode raises `FloatingPointError` to signal the unresolved completion.
+Guarded alternating updates can improve the seed or use spare rank after
+a positive cutoff.
 `max_refinement_sweeps=0` tries the SVD seeds only. The optimality guarantee
 applies to an individual cut and its input. A sweep visits a sequence of
 different intermediate targets.
@@ -300,9 +312,9 @@ different intermediate targets.
 Cutoffs govern the seed residual SVDs. Refinement can reuse the available
 rank up to `max_bond`; it does not impose a final spectral cutoff or discard
 protected data afterward. This is an optional accuracy tradeoff and can be
-slower than paper DMT. Reports add `truncation_method` (`paper`, `schur`, or
-either followed by `+als`) and `refinement_sweeps`; `residual_rank=None`
-denotes optimized splits, where there is no unique paper residual rank.
+slower than paper DMT. Reports add `truncation_method` (`paper`, `schur` or
+`border-svd`, optionally followed by `+als`) and `refinement_sweeps`.
+`residual_rank=None` denotes optimized splits, where there is no unique paper residual rank.
 `discarded_weight` is then the measured one-cut Frobenius error.
 
 For explicit regions, `region_selection="min_cover"` minimizes the total

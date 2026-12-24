@@ -4,8 +4,7 @@ from itertools import product
 from dataclasses import dataclass
 
 from ._pauli_dmt import (
-    _basis, _cat, _dag, _epsilon, _float, _norm, _region_cover, _region_pattern, _region_vectors,
-    _svd, _unit,
+    _SplitTarget, _basis, _cat, _dag, _epsilon, _float, _norm, _region_cover, _region_pattern, _region_vectors,
 )
 from .pauli_dmt_geometry import _maximal_regions
 
@@ -55,10 +54,13 @@ def rank_aware_vectors(cores, bond, regions, eye, environments, matrix, left_map
     lv, rv = _region_vectors(cores, bond, plan.patterns, eye, environments)
     if left_map is not None:
         lv, rv = _dag(left_map) @ lv, right_map @ rv
-    rtol = max(matrix.shape) * _epsilon(matrix)
+    target = matrix if isinstance(matrix, _SplitTarget) else _SplitTarget(matrix, bond)
+    rtol = max(target.matrix.shape) * _epsilon(target.matrix)
     support = None
-    if matrix.shape[0] != matrix.shape[1]:
-        u, _, vh, _ = _svd(_unit(matrix))
+    if target.matrix.shape[0] != target.matrix.shape[1]:
+        # Score in the same thin Schmidt frame that the split will use.
+        # Its SVD belongs to the target and survives retries at lower tiers.
+        u, _, vh, _ = target.factors
         support = u, vh
     best, best_score = None, None
     lower_bound = sum(_float(_norm(v[:, :1])) > 0 for v in (lv, rv))

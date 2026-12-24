@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import wraps
-from numbers import Integral
+from numbers import Integral, Real
 
 import autoray as ar
 import numpy as np
@@ -11,8 +11,10 @@ import numpy as np
 from ..operators._pauli_dmt import (
     _PauliDMTWorkspace,
     _dag,
+    _epsilon,
     _gate_transfer,
 )
+from ..operators._pauli_dmt_sampling import PauliDMTSummary, initial_trace
 from ..operators.pauli_mpo import (
     PauliMPO,
     _array_like,
@@ -111,6 +113,11 @@ class PauliDMT:
     use the storage metric. ``pauli_weight`` describes preweighted input
     coefficients and transfer MPOs. Native unitary gates are transformed
     automatically. ``physical_state`` returns an unweighted snapshot.
+    The read-only ``summary`` accumulates extrema and counts across
+    successful gates. ``positivity_tol`` only labels sampled RDM eigenvalues
+    below minus the tolerance and purity above one plus the tolerance.
+    The default is max(1e-9, 64 times the working precision epsilon).
+    Positivity loss does not trigger a projection, retry or rejection.
     Under strict constraints, ``region_tiers`` adds optional region groups
     to mandatory ``regions`` in decreasing order of priority.
     ``tier_string_limit`` skips optional groups whose planned left and
@@ -126,11 +133,15 @@ class PauliDMT:
                  constraint_mode="strict", constraint_weight=100., check_regions=False,
                  preservation_check="raise", measure_errors=False, protected_observables=(), observable_side="auto",
                  track_overlap=False, rdm_check_every=None, diagnostic_regions=None,
-                 pauli_weight=1., region_tiers=(), tier_string_limit=None, tier_reserve_fraction=0.):
+                 pauli_weight=1., region_tiers=(), tier_string_limit=None, tier_reserve_fraction=0.,
+                 positivity_tol=None):
         if not isinstance(operator, PauliMPO):
             raise TypeError("operator must be a PauliMPO.")
         if mode not in {"conjugate", "heisenberg"}:
             raise ValueError("mode must be 'conjugate' or 'heisenberg'.")
+        if positivity_tol is not None and (isinstance(positivity_tol, bool)
+                or not isinstance(positivity_tol, Real) or not np.isfinite(float(positivity_tol)) or positivity_tol < 0):
+            raise ValueError("positivity_tol must be finite and nonnegative.")
         self.mode = mode
         self.time = 0.0
         self._workspace = _PauliDMTWorkspace(
@@ -146,19 +157,36 @@ class PauliDMT:
             tier_string_limit=tier_string_limit, tier_reserve_fraction=tier_reserve_fraction,
         )
         self.info_c = {"cur_orthog": (self._workspace.center,) * 2}
+        workspace = self._workspace
+        if positivity_tol is None:
+            positivity_tol = max(1e-9, 64 * _epsilon(workspace.cores[0]))
+        self._summary = PauliDMTSummary(
+            float(positivity_tol), workspace.pauli_weight,
+            initial_trace=initial_trace(workspace.cores, workspace.scale_exponent) if rdm_check_every else None,
+            hs_error_sum=0. if track_overlap else None, hs_overlap_product=1. if track_overlap else None,
+        )
+
+    @property
+    def summary(self):
+        """Lifetime split and sample diagnostics, including previous timesteps."""
+        return self._summary
 
     @property
     def state(self):
         """An independent PauliMPO snapshot, retaining backend and gradients."""
-        state = PauliMPO.from_pauli_cores(self._workspace.cores)
+        state = PauliMPO.from_pauli_cores(self._workspace.snapshot_cores(),
+                                          copy=not self._workspace.scale_exponent)
         state.compression_report = self.report
-        state._record_canonical_center(self._workspace.center)
+        # Spreading an external exponent across the snapshot changes
+        # its isometries. The live workspace remains canonical.
+        if not self._workspace.scale_exponent:
+            state._record_canonical_center(self._workspace.center)
         return state
 
     @property
     def report(self):
         """Latest gate or final timestep, plus cumulative split metrics if enabled."""
-        return self._workspace.report()
+        return self._workspace.report(summary=self.summary)
 
     @property
     def physical_state(self):
@@ -166,7 +194,7 @@ class PauliDMT:
         alpha = self._workspace.pauli_weight
         if alpha == 1.:
             return self.state
-        cores = self._workspace.cores
+        cores = self._workspace.snapshot_cores()
         # A diagonal rescaling changes the isometries. Build fresh physical
         # cores so the stored center certificate stays with the live state.
         weights = _array_like(np.array([1., alpha, alpha, alpha]), cores[0])
@@ -222,7 +250,12 @@ class PauliDMT:
             raise ValueError("DMT gates require two adjacent sites in increasing order.")
         transfer = self._transfer(gate)
         self._begin()
-        return self._workspace.split_pair(where[0], transfer)
+        return self._split_gate(where[0], transfer)
+
+    def _split_gate(self, bond, transfer, *, absorb="right"):
+        split = self._workspace.split_pair(bond, transfer, absorb=absorb)
+        self._summary = self._summary._updated((split,), split.rdm_sample)
+        return split
 
     @_tracks_canonical_info
     def apply_transfer_mpo(self, start, transfer_cores, *, absorb='auto', update='interval'):
@@ -246,6 +279,7 @@ class PauliDMT:
             absorb = 'right' if abs(self._workspace.center-start) <= abs(self._workspace.center-stop) else 'left'
         candidate = self._workspace.copy()
         candidate.apply_window(start, operators, absorb=absorb, update=update)
+        self._summary = self._summary._updated(candidate.reports, candidate.window_sample, candidate.update_errors)
         self._workspace = candidate
         return self.report
 
@@ -325,12 +359,11 @@ class PauliDMT:
             inner = reversed(odd) if forward else odd
             absorb = "right" if forward else "left"
             for bond in outer:
-                self._workspace.split_pair(bond, transfers[bond], absorb=absorb)
+                self._split_gate(bond, transfers[bond], absorb=absorb)
             for bond in inner:
-                self._workspace.split_pair(bond, transfers[bond],
-                                           absorb="left" if forward else "right")
+                self._split_gate(bond, transfers[bond], absorb="left" if forward else "right")
             for bond in even if forward else reversed(even):
-                self._workspace.split_pair(bond, transfers[bond], absorb=absorb)
+                self._split_gate(bond, transfers[bond], absorb=absorb)
             self.time += dt
             # Bound diagnostic memory by one timestep, independent of steps.
             if _ + 1 != steps:

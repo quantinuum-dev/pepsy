@@ -2199,12 +2199,24 @@ def test_mps_optimizer_submpo_diagnostics_do_not_consume_event_mpo():
     assert np.allclose(reuse_vec, expected)
 
 
-def test_mps_optimizer_submpo_method_and_optimize_are_forwarded(monkeypatch):
-    """Sub-MPO replay should expose compression method and optimizer choice."""
+@pytest.mark.parametrize("direct_supports_optimize", [False, True])
+def test_mps_optimizer_submpo_method_and_optimize_are_forwarded(monkeypatch, direct_supports_optimize):
+    """Forward an explicit optimizer only to compatible direct compressors."""
     p0 = qtn.MPS_computational_state("000000", dtype="complex128")
     mpo = _two_branch_flip_submpo(L=6, sites=(0, 5), targets=(0, 5))
     calls = []
     optimize = object()
+
+    # A catch-all option on an older compressor can leak into contraction.
+    # Exercise both signatures independently of the installed Quimb version.
+    def legacy(tn, **kwargs):
+        pass
+
+    def current(tn, *, optimize=None, **kwargs):
+        pass
+
+    compressor = current if direct_supports_optimize else legacy
+    monkeypatch.setattr(mps_optimizer_module, "quimb_1d_compression_function", lambda method: compressor)
 
     def fake_gate_with_submpo_(
         self,
@@ -2254,7 +2266,7 @@ def test_mps_optimizer_submpo_method_and_optimize_are_forwarded(monkeypatch):
     )
 
     assert calls == [
-        (mpo, (0, 5), "direct", None),
+        (mpo, (0, 5), "direct", optimize if direct_supports_optimize else None),
         (mpo, (0, 5), "fit-zipup", optimize),
     ]
 

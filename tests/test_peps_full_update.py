@@ -116,7 +116,7 @@ def test_reduction_preserves_exact_gate_and_als_preserves_outside_pair(where, dt
 
 
 def test_positive_projection_handles_indefinite_environment_and_singular_gauge():
-    import torch
+    torch = pytest.importorskip('torch')
     state, gate, _ = fixture()
     pair = ReducedPair(state, gate, ((0, 0), (0, 1)), chi=2)
     n = pair.na * pair.nb
@@ -238,7 +238,7 @@ def test_full_update_keeps_explicit_boundary_initializer_and_iterations():
 
 @pytest.mark.parametrize('tensor_mode', ['reduced', 'full'])
 def test_full_update_owns_complete_gate_stream_without_outer_metrics(monkeypatch, tensor_mode):
-    import torch
+    torch = pytest.importorskip('torch')
     state, gate, _ = fixture(shape=(3, 3))
     x = torch.tensor([[0., 1.], [1., 0.]], dtype=gate.dtype)
     gates = [(gate, ((1, 0), (1, 1))), (gate, ((1, 1), (1, 2))), (x, (0, 0))]
@@ -358,7 +358,7 @@ def test_shared_solver_routes_preserve_fidelity_and_report_solver(solver):
 @pytest.mark.parametrize('solver', ['qr', 'quimb'])
 @pytest.mark.parametrize('dtype,rtol', [('complex64', 1e-5), ('complex128', 1e-9)])
 def test_full_update_native_torch_and_automatic_stopping(monkeypatch, solver, dtype, rtol):
-    import torch
+    torch = pytest.importorskip('torch')
     state, gate, policy = fixture(dtype, bond=1)
     # Guard the whole update, including boundary construction and normalization.
     # Scalar diagnostics may synchronize; PEPS tensors and ALS matrices may not.
@@ -404,7 +404,7 @@ def test_full_update_can_disable_automatic_stopping(solver, rtol):
 
 
 def test_two_site_style_alias_and_single_site_barrier_preserve_exact_evolution():
-    import torch
+    torch = pytest.importorskip('torch')
     state, gate, policy = fixture(bond=1)
     x = torch.tensor([[0., 1.], [1., 0.]], dtype=torch.complex128)
     gates = [(gate, ((0, 0), (1, 0))), (x, (0, 0)),
@@ -429,7 +429,7 @@ def test_two_site_style_alias_and_single_site_barrier_preserve_exact_evolution()
 
 @pytest.mark.parametrize('where', [((0, 0), (0, 1)), ((0, 1), (0, 0)), ((1, 1), (0, 1))])
 def test_asymmetric_gate_matches_exact_reference_in_both_site_orders(where):
-    import torch
+    torch = pytest.importorskip('torch')
     state, _, policy = fixture()
     rng = np.random.default_rng(514)
     matrix = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
@@ -448,7 +448,7 @@ def test_asymmetric_gate_matches_exact_reference_in_both_site_orders(where):
 
 @pytest.mark.parametrize('fit_mode', ['direct', 'eff'])
 def test_cached_and_fresh_two_site_updates_agree_after_turning_a_corner(fit_mode):
-    import torch
+    torch = pytest.importorskip('torch')
     state, gate, policy = fixture(shape=(3, 3))
     gates = [(gate, ((1, 0), (1, 1))), (gate, ((0, 1), (1, 1))),
              (gate, ((1, 1), (1, 2)))]
@@ -540,7 +540,7 @@ def test_full_update_postcheck_keeps_successful_retry_cap(monkeypatch):
 def test_nonunitary_target_normalization_controls_output_scale(
     dtype, adaptive, normalize_target, exponent,
 ):
-    import torch
+    torch = pytest.importorskip('torch')
     state, _, policy = fixture(dtype=dtype, bond=1)
     state.exponent = exponent
     gate = 2 * torch.eye(4, dtype=getattr(torch, dtype))
@@ -568,7 +568,7 @@ def test_nonunitary_target_normalization_controls_output_scale(
 
 @pytest.mark.parametrize('solver', ['auto', 'quimb'])
 def test_peps_als_uses_indefinite_hermitian_part_without_projection(monkeypatch, solver):
-    import torch
+    torch = pytest.importorskip('torch')
     from pepsy.optimizers.peps import _full_update as module
 
     state, gate, _ = fixture()
@@ -613,12 +613,15 @@ def test_peps_als_uses_indefinite_hermitian_part_without_projection(monkeypatch,
 
 
 def test_hermitian_environment_validation():
-    import torch
     from pepsy.optimizers.peps._full_update import options
     with pytest.raises(TypeError, match='psd_project'):
         options({'psd_project': 'false'})
     with pytest.raises(ValueError, match='psd_project'):
         options({'psd_project': False, 'gauge': True})
+
+
+def test_zero_hermitian_part_is_rejected_without_projection():
+    torch = pytest.importorskip('torch')
     state, gate, _ = fixture()
     pair = ReducedPair(state, gate, ((0, 0), (0, 1)), chi=2)
     with pytest.raises(ValueError, match='zero Hermitian part'):
@@ -629,7 +632,7 @@ def test_hermitian_environment_validation():
     {}, {'psd_project': None}, {'psd_project': True}, {'gauge': True},
 ])
 def test_als_receives_hermitian_positive_environment(monkeypatch, controls):
-    import torch
+    torch = pytest.importorskip('torch')
     from pepsy.optimizers.peps import _full_update as module
     state, gate, _ = fixture()
     pair = ReducedPair(state, gate, ((0, 0), (0, 1)), chi=2)
@@ -659,7 +662,7 @@ def test_als_receives_hermitian_positive_environment(monkeypatch, controls):
 
 
 def test_independent_environment_gauges_whiten_a_separable_metric(monkeypatch):
-    import torch
+    torch = pytest.importorskip('torch')
     from pepsy.optimizers.peps import _full_update as module
     state, gate, _ = fixture()
     pair = ReducedPair(state, gate, ((0, 0), (0, 1)), chi=2)

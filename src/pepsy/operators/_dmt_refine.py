@@ -6,8 +6,8 @@ import warnings
 import autoray as ar
 
 from ._pauli_dmt import (
-    _DensityNormError, _ProtectedBudgetError, _cat, _constraint_targets, _constraints, _dag, _epsilon, _float, _norm,
-    _rank_above, _refactor, _svd,
+    _DensityNormError, _ProtectedBudgetError, _ProtectionPrecisionError, _cat, _constraint_targets, _constraints,
+    _dag, _epsilon, _float, _norm, _rank_above, _refactor, _svd,
 )
 from .pauli_mpo import _create_like, _zeros
 
@@ -45,12 +45,11 @@ def _resolved_rank(spectrum, scale, rtol):
     return rank
 
 
-def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank=0):
+def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank):
     """Complete an arbitrary fixed border at the minimum free-block error."""
-    row, col = _dag(ql) @ m, m @ qr
-    pivot = row @ qr
-    if min(pivot.shape):
-        pu, ps, pv, _ = _svd(pivot)
+    row, col, pivot_svd = border
+    if pivot_svd is not None:
+        pu, ps, pv, _ = pivot_svd
         pivot_rank = _resolved_rank(ps, norm, rtol)
         if pivot_rank is None:
             return None, None
@@ -110,9 +109,67 @@ def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol, reserv
     return candidate, required_bond
 
 
+def _border_seeds(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank):
+    """Return feasible fixed-border seeds and any proven rank rejection."""
+    row, col, pivot_svd = border
+    # Rank counting needs no inverse. The fixed row and column ranks
+    # include their common pivot twice. Subtract it once to get the
+    # minimum completion rank, using one absolute tolerance throughout.
+    def rank_of(spectrum):
+        if not bool(ar.do("all", ar.do("isfinite", spectrum))):
+            raise FloatingPointError("Nonfinite singular values in the DMT protected border.")
+        return _rank_above(spectrum, rtol * norm)
+
+    row_rank = rank_of(_svd(row)[1]) if row.shape[0] else 0
+    col_rank = rank_of(_svd(col)[1]) if col.shape[1] else 0
+    pivot_rank = rank_of(pivot_svd[1]) if pivot_svd is not None else 0
+    minimum = row_rank + col_rank - pivot_rank
+    if minimum > max_bond - reserve_rank:
+        return [], minimum
+
+    seeds = []
+
+    def add_seed(fixed):
+        u, s, vh, _ = _svd(fixed)
+        rank = rank_of(s)
+        budget = max_bond - rank
+        if budget < reserve_rank:
+            return
+        left, right = u[:, :rank] * s[:rank], vh[:rank]
+        if budget:
+            u, s, vh, _ = _svd(m - fixed, max_bond=budget, cutoff=cutoff, cutoff_mode=cutoff_mode)
+            u = u - ql @ (_dag(ql) @ u)
+            vh = vh - (vh @ qr) @ _dag(qr)
+            left = _cat((left, u * s), 1)
+            right = _cat((right, vh), 0)
+        seeds.append(((left, right), rank))
+
+    # In the protected bases this is [[P, B], [C, 0]]. Its SVD shares
+    # the pivot without dividing by any singular value. Only roundoff
+    # directions may be discarded here, regardless of the user's cutoff.
+    rows = ql @ row
+    outside = col - rows @ qr
+    fixed = rows + outside @ _dag(qr)
+    add_seed(fixed)
+    if pivot_rank:
+        # Even when zero fill fits, completing the resolved directions
+        # can release several channels for the residual. Compare both
+        # against the same target before spending any ALS sweeps.
+        pu, ps, pv, _ = pivot_svd
+        stable = min(pivot_rank, _rank_above(ps, math.sqrt(rtol) * ps[0]))
+        if stable:
+            strip = row - (row @ qr) @ _dag(qr)
+            extension = ((outside @ _dag(pv[:stable])) / ps[:stable]) @ (_dag(pu[:, :stable]) @ strip)
+            magnitude = _float(_norm(extension))
+            if 0 < magnitude <= norm / math.sqrt(rtol) and (not seeds or magnitude > rtol * norm):
+                add_seed(fixed + extension)
+    # Exhausting the seeds alone cannot prove an over-budget minimum.
+    return seeds, None
+
+
 def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
                 cutoff_mode, absorb, max_sweeps, norm_limit=None, reserve_rank=0):
-    """Return the best validated candidate or raise if neither seed is feasible.
+    """Return the best validated candidate or raise if no seed is feasible.
 
     A resolved Schur completion solves the fixed-border problem at zero
     cutoff. Alternating updates remain available for unresolved ranks and
@@ -155,26 +212,45 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
     if paper is not None:
         accept(*paper, canonical=True)
 
-    candidate, required_bond = _schur_split(
-        m, ql, qr, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, norm=norm, rtol=rtol,
-        reserve_rank=reserve_rank,
-    )
+    row, col = _dag(ql) @ m, m @ qr
+    pivot_svd = _svd(row @ qr) if row.shape[0] and col.shape[1] else None
+    options = dict(border=(row, col, pivot_svd), max_bond=max_bond, cutoff=cutoff,
+                   cutoff_mode=cutoff_mode, norm=norm, rtol=rtol, reserve_rank=reserve_rank)
+    method = 'schur'
+    candidate, required_bond = _schur_split(m, ql, qr, **options)
+    seeds = [] if candidate is None else [(candidate, required_bond)]
+    if candidate is None and required_bond is None:
+        # Unresolved Schur pivot. A valid paper seed is still only one
+        # feasible allocation, and can use the entire residual budget.
+        method = 'border-svd'
+        seeds, required_bond = _border_seeds(m, ql, qr, **options)
     # Report the cost of the feasible seed actually used. The paper
     # construction charges both protected spaces in full. If it merely
     # passed through an already fitting support, no free rank was allocated.
     rank_cost = ql.shape[1] + qr.shape[1]
     if rank_cost > max_bond:
         rank_cost = None
-    if candidate is not None and accept(*candidate):
-        strategy = 'schur'
-        rank_cost = required_bond
+    for seed, cost in seeds:
+        if accept(*seed):
+            strategy = method
+            rank_cost = cost
 
     if best is None:
         if norm_rejected:
             raise _DensityNormError(bond)
+        if paper is not None or seeds:
+            # At least one seed fit the budget but failed validation. A
+            # budget exception would silently drop a strict protection tier.
+            raise _ProtectionPrecisionError(
+                f"DMT bond {bond} could not preserve the in-budget border at this precision."
+            )
+        if required_bond is None:
+            raise _ProtectionPrecisionError(
+                f"DMT bond {bond} has unresolved protected rank at this precision."
+            )
         raise _ProtectedBudgetError(
             bond, ql.shape[1], qr.shape[1], max_bond - reserve_rank,
-            required_bond=required_bond if candidate is None else None,
+            required_bond=required_bond,
         )
     if max_sweeps and (strategy != 'schur' or cutoff != 0.):
         left, right = best

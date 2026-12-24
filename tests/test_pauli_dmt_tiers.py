@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
-from pepsy.operators import PauliDMTSample, PauliMPO, square_lattice_dmt_regions
+from pepsy.operators import PauliDMTSample, PauliDMTSummary, PauliMPO, square_lattice_dmt_regions
 from pepsy.operators import _pauli_dmt as kernel
 from pepsy.optimizers import PauliDMT
 from test_pauli_dmt import _density
@@ -91,8 +91,10 @@ def test_interval_sampling_counts_successful_gates_and_keeps_full_target():
     ident = np.eye(4, dtype=state.to_pauli_cores()[0].dtype)[None, None]
     first = run.apply_transfer_mpo(0, [ident])
     assert not first.rdm_samples
+    assert (first.summary.gates, first.summary.splits, first.summary.samples) == (1, 0, 0)
     with pytest.raises(ValueError, match="nonzero trace"):
         run.apply_transfer_mpo(0, [ident * 0])
+    assert run.summary == first.summary
     before = run.physical_state.to_dense()
     second = run.apply_transfer_mpo(1, [ident]*4)
     assert len(second.bond_reports) == 3
@@ -103,8 +105,14 @@ def test_interval_sampling_counts_successful_gates_and_keeps_full_target():
     errors = [np.linalg.norm(dense_marginal(before-after, 6, r)) for r in sample.regions]
     np.testing.assert_allclose(sample.rdm_errors, errors, atol=1e-12)
     assert sample.max_rdm_error > 1e-6
+    assert first.summary.samples == 0
+    assert (second.summary.gates, second.summary.splits, second.summary.samples) == (2, 3, 1)
+    assert second.summary.max_rdm_error == sample.max_rdm_error
+    assert second.summary.max_rdm_error_region == sample.regions[sample.rdm_errors.index(sample.max_rdm_error)]
+    assert second.summary.tier_rejections == sum(len(b.tier_rejections) for b in second.bond_reports)
     run.sync_canonicalization(0)
     assert run.report.rdm_samples == (sample,)
+    assert run.summary == second.summary
     assert run.apply_gate(gate, (2, 3)).rdm_sample is None
     assert run.apply_transfer_mpo(0, [ident]).rdm_samples[0].gate == 4
 
@@ -117,16 +125,82 @@ def test_sampling_uses_trace_one_units_and_reports_nonpositive_data():
     assert sample.purity == pytest.approx((1 + 1.1**2)/4)
     assert sample.min_eigenvalue == pytest.approx(-.05)
     assert sample.max_rdm_error < 1e-13
+    summary = run.summary
+    assert isinstance(summary, PauliDMTSummary) and run.report.summary is summary
+    assert summary.initial_trace == pytest.approx(4.)
+    assert summary.negative_samples == 1 and summary.excess_purity_samples == 0
+    assert summary.first_negative_gate == summary.first_positivity_loss_gate == 1
+    assert summary.positivity_loss_samples == 1 and "positivity_loss=1/1" in str(summary)
+    assert summary.first_negative_region == summary.min_eigenvalue_region == (0,)
+    assert summary.min_eigenvalue == sample.min_eigenvalue
+    assert summary.preservation_failures == 0 and summary.max_split_hs_error is None
+    run.apply_gate(np.eye(4), (0, 1))
+    assert run.summary.negative_samples == 2 and summary.negative_samples == 1
+    # A reporting threshold cannot change the evolved tensors.
+    other = PauliDMT(rho, max_bond=4, rdm_check_every=1, diagnostic_regions=[(0,)], positivity_tol=.1)
+    for _ in range(2):
+        other.apply_gate(np.eye(4), (0, 1))
+    assert other.summary.first_positivity_loss_gate is None
+    assert other.summary.min_eigenvalue == run.summary.min_eigenvalue
+    np.testing.assert_array_equal(other.state.to_dense(), run.state.to_dense())
+
+
+def test_excess_purity_records_a_loss_even_if_all_sampled_regions_are_positive():
+    # A weak but resolved pivot forces a large free-block entry at cap
+    # four. Strict preservation succeeds, and the run must continue.
+    values = (1., .004, .003, 1e-7)
+    terms = [(v / 16, "I" + b + b + "I") for b, v in zip("IXYZ", values)]
+    terms += [((.02 + .001 * (4*i+j)) / 16, a+b+b+a)
+              for i, a in enumerate("XYZ", 1) for j, b in enumerate("IXYZ")]
+    rho = PauliMPO.from_terms(4, terms + [(.01/16, "XZZI"), (.01/16, "IZZX")])
+    assert np.linalg.eigvalsh(rho.to_dense())[0] > .05
+    triples = ((0, 1, 2), (1, 2, 3))
+    run = PauliDMT(rho, max_bond=4, check_regions=True, regions=[(0, 1)],
+                   region_tiers=(triples,), region_selection="min_cover", track_overlap=True,
+                   rdm_check_every=1, diagnostic_regions=triples)
+    split = run.apply_gate(np.eye(4), (1, 2))
+    summary = run.summary
+    assert not split.preservation_errors and split.protection_tier == 1
+    assert summary.max_protected_rank_cost == 4 and summary.min_residual_rank_budget == 0
+    assert summary.max_rdm_error < 1e-12 and summary.min_eigenvalue > .12
+    assert summary.first_negative_gate is None and summary.negative_samples == 0
+    assert summary.first_positivity_loss_gate == summary.first_excess_purity_gate == 1
+    assert summary.excess_purity_samples == 1
+    actual = run.state.to_dense()
+    assert summary.max_purity == pytest.approx(np.linalg.norm(actual)**2)
+    assert summary.max_purity > 60000
+    assert summary.max_split_hs_error == pytest.approx(np.linalg.norm(actual-rho.to_dense()))
+    run.apply_gate(np.eye(4), (0, 1))
+    assert run.summary.gates == run.summary.excess_purity_samples == 2
+
+
+def test_overlapping_positivity_signals_count_one_sample():
+    rho = PauliMPO.from_terms(2, [(.25, "II"), (.5, "XI")])
+    run = PauliDMT(rho, max_bond=4, rdm_check_every=2, diagnostic_regions=[(0,), (0, 1)])
+    for _ in range(3):
+        run.apply_gate(np.eye(4), (0, 1))
+    summary = run.summary
+    assert summary.negative_samples == summary.excess_purity_samples == 1
+    assert summary.samples == summary.positivity_loss_samples == 1
+    assert summary.first_positivity_loss_gate == 2
+    assert summary.first_negative_region == (0,)
+    assert summary.gates == 3
 
 
 def test_evolve_retains_only_the_last_step_and_uses_weighted_gates():
     state, _, _ = _setup(.375)
-    run = PauliDMT(state, max_bond=64, pauli_weight=.375, rdm_check_every=3)
+    run = PauliDMT(state, max_bond=64, pauli_weight=.375, rdm_check_every=3, track_overlap=True)
     plain = PauliDMT(_density(), max_bond=64)
     hs = [np.fliplr(np.eye(4))]*5
     for obj in (run, plain):
         obj.evolve(hs, dt=.02, steps=2)
     assert [s.gate for s in run.report.rdm_samples] == [9, 12, 15]
+    assert (run.summary.gates, run.summary.splits, run.summary.samples) == (16, 16, 5)
+    assert run.summary.hs_error_sum == run.report.hs_error_sum
+    assert run.summary.hs_overlap_product == run.report.hs_overlap_product
+    assert run.summary.last_trace == run.report.rdm_samples[-1].trace
+    assert run.summary == run.state.compression_report.summary
+    assert plain.summary.samples == 0 and plain.summary.min_eigenvalue is None
     np.testing.assert_allclose(run.physical_state.to_dense(), plain.state.to_dense(), atol=1e-12)
 
 
@@ -151,6 +225,65 @@ def test_tiers_never_relax_or_swallow_numerical_failures(monkeypatch):
     assert len(calls) == 1 and run._workspace.regions == pairs
 
 
+def test_in_budget_schur_failure_does_not_drop_a_strict_tier(monkeypatch):
+    from pepsy.operators import _dmt_refine
+
+    pairs, triples, _ = _groups()
+    state, gate, _ = _setup(1.)
+    # Triples cost 13 with Schur and 20 with the conservative construction.
+    # Corrupt the only affordable seed after QR, leaving the base tier viable.
+    run = PauliDMT(state, max_bond=14, regions=pairs, region_tiers=(triples,),
+                   region_selection="min_cover", track_overlap=True, rdm_check_every=1)
+    refactor = _dmt_refine._refactor
+    attempts = []
+
+    def lose_border(*args):
+        left, right, error = refactor(*args)
+        if not attempts:
+            right = right.copy()
+            right[0, 0] += .01
+        attempts.append(left.shape[1])
+        return left, right, error
+
+    monkeypatch.setattr(_dmt_refine, "_refactor", lose_border)
+    with pytest.raises(FloatingPointError, match="in-budget border"):
+        run.apply_gate(gate, (2, 3))
+    assert attempts == [14]
+    assert run.report.hs_error_sum == 0. and not run.report.rdm_samples
+    np.testing.assert_allclose(run.state.to_dense(), state.to_dense(), atol=1e-13)
+
+
+@pytest.mark.parametrize("cap,reserve,coupling", [
+    (6, 0., 0.), (8, .25, 0.), (6, 0., .0005), (7, 0., .0005), (8, 0., .0005),
+])
+def test_small_pivot_keeps_both_triples_and_uses_the_remaining_rank(cap, reserve, coupling):
+    # The four identity-endpoint words form a diagonal pivot. Each of
+    # the three large directions can also couple to both free strips.
+    values = (1., .004, .003, 1e-10)
+    border = [(v / 16, "I" + b + b + "I") for b, v in zip("IXYZ", values)]
+    completion = []
+    if coupling:
+        for b, v in zip("IXY", values):
+            border.extend([(coupling / 16, "X"+b+b+"I"), (coupling / 16, "I"+b+b+"X")])
+            completion.append((coupling**2 / (16*v), "X"+b+b+"X"))
+    free = [((.02 + .001 * (4*i+j)) / 16, a+b+b+a)
+            for i, a in enumerate("XYZ", 1) for j, b in enumerate("IXYZ")]
+    state = PauliMPO.from_terms(4, border + free)
+    triples = ((0, 1, 2), (1, 2, 3))
+    run = PauliDMT(state, max_bond=cap, regions=[(0, 1)], region_tiers=(triples,),
+                   tier_reserve_fraction=reserve, region_selection="min_cover",
+                   check_regions=True, rdm_check_every=1, diagnostic_regions=triples)
+    result = run.apply_gate(np.eye(4), (1, 2))
+    assert result.protection_tier == 1 and not result.tier_rejections
+    assert result.protected_rank_cost == 4 and result.residual_rank_budget == cap - 4
+    assert result.reserve_shortfall == 0 and result.final_bond == cap
+    assert result.rdm_sample.max_rdm_error < 1e-13
+    # Even if zero fill (rank 7) or the paper seed (rank 8) fits, completing
+    # the three resolved directions buys extra residual channels.
+    expected = PauliMPO.from_terms(4, border + completion + free[-(cap-4):]).to_dense()
+    np.testing.assert_allclose(run.state.to_dense(), expected, atol=1e-14, rtol=0.)
+
+
 def test_retries_share_one_svd_and_refresh_it_on_the_next_split(monkeypatch):
     pairs, triples, fours = _groups()
     state, gate, _ = _setup(1.)
@@ -167,6 +300,32 @@ def test_retries_share_one_svd_and_refresh_it_on_the_next_split(monkeypatch):
     for _ in range(2):
         assert run.apply_gate(gate, (2, 3)).protection_tier == 0
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("bond", [1, 3])
+def test_rank_aware_rectangular_retries_share_the_split_svd(monkeypatch, bond):
+    pairs, triples, fours = _groups()
+    state, gate, _ = _setup(1.)
+    opts = dict(max_bond=8, regions=pairs, region_selection="rank_aware", max_refinement_sweeps=0)
+    run = PauliDMT(state, region_tiers=(triples, fours), tier_reserve_fraction=.2, **opts)
+    direct = PauliDMT(state, **opts)
+    direct.apply_gate(gate, (bond, bond+1))
+    a, b = state.to_pauli_cores()[bond:bond+2]
+    shape = (4 * a.shape[0], 4 * b.shape[1])
+    assert shape[0] != shape[1]
+    split = kernel.array_split
+    calls = []
+
+    def counted(matrix, **kwargs):
+        if kwargs["method"] == "svd" and matrix.shape == shape:
+            calls.append(shape)
+        return split(matrix, **kwargs)
+
+    monkeypatch.setattr(kernel, "array_split", counted)
+    result = run.apply_gate(gate, (bond, bond+1))
+    assert result.protection_tier == 0 and len(result.tier_rejections) == 2
+    assert calls == [shape]
+    np.testing.assert_allclose(run.state.to_dense(), direct.state.to_dense(), atol=1e-13)
 
 
 def test_string_limit_skips_only_optional_tiers_before_factorization(monkeypatch):
@@ -229,6 +388,115 @@ def test_weighted_purity_handles_a_center_whose_square_underflows():
     core = np.array([1., 0., 0., .375]).reshape(1, 1, 4) * 1e-190
     value = _physical_purity([core], 0, .375, np.log(1e-190))
     assert value == pytest.approx(1., abs=2e-13)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.complex64])
+def test_weighted_purity_of_long_pure_product_in_single_precision(dtype):
+    alpha = .375
+    core = np.array([.5, 0., 0., .5 * alpha], dtype=dtype)[None, None]
+    state = PauliMPO.from_pauli_cores([core] * 90)
+    run = PauliDMT(state, max_bond=8, pauli_weight=alpha, rdm_check_every=1,
+                   diagnostic_regions=[(0, 1)])
+    sample, = run.apply_transfer_mpo(0, [np.eye(4, dtype=dtype)[None, None]]).rdm_samples
+    assert sample.trace == pytest.approx(1., abs=1e-5)
+    assert sample.purity == pytest.approx(1., abs=1e-5)
+
+
+@pytest.mark.parametrize("adjacent", [False, True])
+def test_weighted_complex64_identity_with_subnormal_center(adjacent):
+    # The long-chain preparation now prevents this situation. Explicitly
+    # scaled short inputs can still supply a representable subnormal center.
+    core = np.array([.5, 0., 0., .1], dtype=np.complex64)[None, None]
+    scale = 2.**-127
+    rho = PauliMPO.from_pauli_cores([core * scale, core])
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        run = PauliDMT(rho, max_bond=8, pauli_weight=.2, rdm_check_every=1,
+                       diagnostic_regions=[(0, 1)], track_overlap=True, check_regions=True)
+        center = run.state.to_pauli_cores()[0]
+        assert 0 < np.max(np.abs(center)) < np.finfo(np.float32).tiny
+        identity = np.eye(4, dtype=np.complex64)
+        if adjacent:
+            sample = run.apply_gate(identity, (0, 1)).rdm_sample
+        else:
+            sample, = run.apply_transfer_mpo(0, [identity[None, None]]).rdm_samples
+    assert sample.trace / scale == pytest.approx(1., abs=1e-5)
+    assert sample.purity == pytest.approx(1., abs=1e-5)
+    assert abs(sample.min_eigenvalue) < 1e-5
+    assert sample.max_rdm_error < 1e-5
+    assert all(x.dtype == np.complex64 for x in run.state.to_pauli_cores())
+
+
+@pytest.mark.parametrize("n", [132, 150, 192])
+@pytest.mark.parametrize("adjacent", [False, True])
+def test_weighted_complex64_identity_with_small_center(adjacent, n):
+    core = np.array([.5, 0., 0., .1], dtype=np.complex64)[None, None]
+    state = PauliMPO.from_pauli_cores([core] * n)
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        run = PauliDMT(state, max_bond=8, pauli_weight=.2, rdm_check_every=1,
+                       diagnostic_regions=[(0, 1)], track_overlap=True, check_regions=True)
+        # Concentrating the norm in one complex64 core would leave
+        # subnormal values or zero. The public snapshot shares the scale.
+        assert np.hypot(.5, .1)**n < np.finfo(np.float32).tiny
+        snapshot = run.state
+        assert snapshot.info_c["cur_orthog"] is None
+        assert snapshot.trace() == pytest.approx(1., abs=1e-5)
+        assert run.summary.initial_trace == pytest.approx(1., abs=1e-5)
+        assert run.physical_state.norm() == pytest.approx(1., abs=1e-5)
+        identity = np.eye(4, dtype=np.complex64)
+        if adjacent:
+            sample = run.apply_gate(identity, (0, 1)).rdm_sample
+        else:
+            sample, = run.apply_transfer_mpo(0, [identity[None, None]]).rdm_samples
+    assert sample.trace == pytest.approx(1., abs=1e-5)
+    assert sample.purity == pytest.approx(1., abs=1e-5)
+    assert abs(sample.min_eigenvalue) < 1e-5
+    assert sample.max_rdm_error < 1e-5
+    assert all(x.dtype == np.complex64 for x in run.state.to_pauli_cores())
+    run.sync_canonicalization(n - 1)
+    assert run.physical_state.trace() == pytest.approx(1., abs=2e-5)
+    assert run.info_c["cur_orthog"] == (n - 1, n - 1)
+
+
+def test_scaled_standalone_output_roundtrips_without_a_spurious_gauge():
+    core = np.array([.5, 0., 0., 0.], dtype=np.float32)[None, None]
+    rho = PauliMPO.from_pauli_cores([core] * 160)
+    compressed = rho.compress_dmt(max_bond=4, inplace=True)
+    assert compressed is rho and rho.info_c["cur_orthog"] is None
+    assert rho.trace() == pytest.approx(1., abs=1e-6)
+    run = PauliDMT(rho, max_bond=4, rdm_check_every=1, diagnostic_regions=[(78, 79)])
+    sample = run.apply_gate(np.eye(4), (78, 79)).rdm_sample
+    assert sample.purity == pytest.approx(2.**-160, rel=1e-5, abs=0.)
+    assert sample.trace == pytest.approx(1., abs=1e-6)
+
+
+def test_scaled_lossy_split_keeps_absolute_cutoff_and_error_units():
+    # Tensoring with n maximally mixed sites preserves physical RDMs and
+    # multiplies the Hilbert-Schmidt norm by 2**(-n/2).
+    _, gate, _ = _setup(1.)
+    mixed = np.array([.5, 0., 0., 0.], dtype=np.float32)[None, None]
+    cores = [x.real.astype(np.float32) for x in _density().to_pauli_cores()]
+
+    def compress(n):
+        rho = PauliMPO.from_pauli_cores([mixed]*n + cores)
+        run = PauliDMT(rho, max_bond=16, cutoff=.001 * 2.**(-n/2), cutoff_mode="abs",
+                       track_overlap=True, rdm_check_every=1, diagnostic_regions=[tuple(range(n+1, n+5))])
+        split = run.apply_gate(gate, (n+2, n+3))
+        return split, run.state.partial_trace(range(n, n+6), keep=True).to_dense()
+
+    small, reference = compress(0)
+    large, actual = compress(160)
+    assert large.final_bond == small.final_bond < 16
+    assert large.global_hs_error * 2.**80 == pytest.approx(small.global_hs_error, rel=2e-4)
+    assert large.discarded_weight * 2.**160 == pytest.approx(small.discarded_weight, rel=2e-4)
+    assert large.rdm_sample.purity * 2.**160 == pytest.approx(small.rdm_sample.purity, rel=2e-4)
+    assert large.rdm_sample.max_rdm_error == pytest.approx(small.rdm_sample.max_rdm_error, abs=2e-6)
+    np.testing.assert_allclose(actual, reference, rtol=0., atol=2e-6)
+
+
+@pytest.mark.parametrize("tol", [-.1, float("nan"), float("inf"), False, "auto"])
+def test_positivity_reporting_tolerance_is_finite_and_nonnegative(tol):
+    with pytest.raises(ValueError, match="positivity_tol"):
+        PauliDMT(_density(), max_bond=8, positivity_tol=tol)
 
 
 @pytest.mark.parametrize("options", [

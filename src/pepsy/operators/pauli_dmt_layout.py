@@ -1,13 +1,13 @@
 """Static MPO layout selection for Pauli DMT on square-lattice graphs."""
 
-from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import accumulate
 from numbers import Integral
 
 from .pauli_dmt_geometry import (
-    _cover_flow, _maximal_regions, _normalize_regions, _tier_groups, _tier_limits,
+    _cover_flow, _maximal_regions, _memberships, _normalize_regions, _string_weights,
+    _tier_groups, _tier_limits,
 )
 
 __all__ = ["DMTLayoutPlan", "DMTLayoutScore", "plan_dmt_layout"]
@@ -141,25 +141,6 @@ def _supports(supports, n):
         yield tuple(map(int, sites))
 
 
-def _string_weights(parts):
-    """Count nonidentity Pauli strings by the regions containing their support."""
-    memberships = {}
-    for row, sites in enumerate(parts):
-        for site in sites:
-            memberships[site] = memberships.get(site, 0) | (1 << row)
-    weights = Counter()
-    for mask in memberships.values():
-        # Identity keeps the existing counts. X, Y and Z can start a string
-        # or extend one in every region shared by the old and new sites.
-        added = Counter({mask: 3})
-        for previous, count in weights.items():
-            shared = previous & mask
-            if shared:
-                added[shared] += 3 * count
-        weights.update(added)
-    return weights
-
-
 def _string_cost(crossing, selection):
     """Count both trace columns and the selected endpoints without expanding labels."""
     if not crossing:
@@ -167,15 +148,10 @@ def _string_cost(crossing, selection):
     if len(crossing) == 1:
         return 1 + 4 ** min(map(len, crossing[0]))
     if selection == "smallest":
-        left = _string_weights(l for l, r in crossing if len(l) <= len(r))
-        right = _string_weights(r for l, r in crossing if len(l) > len(r))
+        left = _string_weights(_memberships(l for l, r in crossing if len(l) <= len(r)), 4)
+        right = _string_weights(_memberships(r for l, r in crossing if len(l) > len(r)), 4)
         return 2 + sum(left.values()) + sum(right.values())
-    # Two strings form a required product exactly when some region contains
-    # both supports. Equal membership masks therefore have identical neighbors.
-    left = _string_weights(l for l, _ in crossing)
-    right = _string_weights(r for _, r in crossing)
-    edges = ((l, r) for l in left for r in right if l & r)
-    return 2 + _cover_flow(left, right, edges, count_only=True)
+    return 2 + _cover_flow(crossing, 4, count_only=True)
 
 
 def _score(name, order, supports, inventories, limits, selection):

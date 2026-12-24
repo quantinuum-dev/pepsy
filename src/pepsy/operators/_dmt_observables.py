@@ -12,7 +12,7 @@ import autoray as ar
 from quimb.tensor import MatrixProductOperator
 
 from .pauli_mpo import (
-    PauliMPO, _array_like, _complexify, _copy_array, _create_like, _einsum,
+    PauliMPO, _array_like, _complexify, _copy_array, _create_like, _divide_real, _einsum,
     _is_complex_array, _pauli_basis_tensor, _reshape, _transpose,
 )
 
@@ -110,15 +110,6 @@ def normalize_observables(observables):
     if any(not isinstance(op, (PauliMPO, MatrixProductOperator, _PreparedObservable)) for op in result):
         raise TypeError("Each protected observable must be a PauliMPO, Quimb MPO or prepared snapshot; weighted penalties use observables instead.")
     return result
-
-
-def _divide_real(value, scale):
-    # Complex division may form an overflowing reciprocal of a subnormal
-    # real scale even when every component's quotient is bounded. Real
-    # component divisions avoid that intermediate and retain native graphs.
-    if _is_complex_array(value):
-        return ar.do("real", value) / scale + 1j * (ar.do("imag", value) / scale)
-    return value / scale
 
 
 def _normalize(value):
