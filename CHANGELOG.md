@@ -8,6 +8,12 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [BP-guided Frontier](docs/api/boundary/sweeps.md#bp-guided-frontier-experimental)
+  adds deterministic K-state pruning for pairwise scalar networks and
+  PEPS squared norms in `PatchContract`. Choose BP, Gram or real parity
+  coordinates, reverse-environment ranking and optional patch reordering.
+  Existing nonnegative Frontier defaults are unchanged.
+
 - [Analytical Ising PEPS tVMC](docs/api/vmc.md#analytical-ising-peps-time-evolution)
   adds dense open grids with holes and nonuniform bonds, corrected row sampling,
   independent regularization checks and optional MPI or CUDA fitting.

@@ -165,10 +165,14 @@ def report(summary):
     return page.replace('type="application/json">[]', 'type="application/json">' + payload)
 
 
-def main():
-    # Initialize the lazy tensor contraction dispatch before eager calls.
+def warm_loop_dispatch():
+    """Initialize lazy reduction before eager BP caches a NumPy expression."""
     _ = ar.get_namespace("autoray.lazy").tensordot
     qtn.Tensor(np.ones((3,)*3), inds=tuple("abc")).vector_reduce("b", np.ones(3))
+
+
+def main():
+    warm_loop_dispatch()
     rows, setups = [], []
     for side in (6, 4):
         results, setup = study(side)

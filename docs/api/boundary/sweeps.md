@@ -13,6 +13,10 @@ based on the result you need.
 | `contract_bp(tn, norm="2norm", ...)` | Run a loop-cluster expansion over the patches. Return a `LoopClusterResult` with the estimate, messages, and convergence diagnostics. |
 | `contract_open(tn, output_inds=...)` | Estimate a normalized double layer with open physical or virtual legs. Pass a prepared pair instead of `tn` for a gate environment. |
 
+For a sparse scalar sweep, call `contract` with `boundary="frontier"`.
+Choose [nonnegative selection](#sparse-frontier-sweeps-experimental)
+or [BP-guided pruning](#bp-guided-frontier-experimental).
+
 An exact sweep absorbs each tensor at its first occurrence. Exact sweeps
 and scalar BP contractions reuse their geometry and contraction trees
 across networks with the same topology and dimensions.
@@ -419,7 +423,7 @@ ordered = PatchContract.from_frontier_order(
 z_ordered = ordered.contract(tn)
 ```
 
-**Ordering.** An explicit schedule fixes the sweep. Its `optimize` argument
+**Ordering.** An explicit schedule fixes the nonnegative sweep. Its `optimize` argument
 controls local contractions inside patches. `from_frontier_order` builds
 singleton patches from Cotengra trees. It scores forward and reverse leaf
 orders and connected walks by cut dimension, total branch count and peak
@@ -502,6 +506,154 @@ smaller patches if local contractions exceed float64 range. Open outputs,
 signed or complex tensors, accelerator backends and multi-network batch calls are
 unsupported on this route.
 See the [Ising checks and timing comparisons](../../development/notes/2026-12-22-patch-frontier.md#vectorized-engine-and-quimb-adapter).
+
+### BP-guided Frontier (experimental)
+
+Set `basis` in `PatchContract`'s `frontier_options` to retain at most $K$
+complete assignments in BP coordinates. For a PEPS ket, the following
+computes an approximation to $\langle\psi|\psi\rangle$.
+
+```python
+import quimb.tensor as qtn
+from pepsy.boundary import PatchContract
+
+ket = qtn.PEPS.rand(3, 3, bond_dim=2, seed=10)
+options = dict(basis="gram", norm="2norm", max_states=64, env_k=128, window=3)
+runner = PatchContract.from_sliding_windows(
+    ket, (1, 1), boundary="frontier", frontier_options=options
+)
+z2, report = runner.contract(ket, return_report=True)
+print(z2, report.frontier_bp_max_mdiff)
+print([s.step for s in report.frontier_steps])
+```
+
+**Choose the network.** Use `norm="1norm"` (default) to contract a closed
+pairwise scalar network, including a pre-fused double layer. Use
+`norm="2norm"` on the ket. Each site sums over all its dangling physical
+indices and fuses each ket-bra bond in ket-major order. The squared norm
+uses twice the ket's base-10 exponent. Tensor IDs, tags and input data
+are preserved.
+
+$$
+{\color{blue}\widetilde T}_{(a,a'),(b,b'),\ldots}
+=\sum_p {\color{green}B^p_{a,b,\ldots}}
+         \overline{B^p_{a',b',\ldots}},\qquad
+{\color{purple}d_e}=D_e^2 .
+$$
+
+**Choose the basis.** The first column at each end of an edge is the
+incoming BP vector up to normalization. Opposite frames are bilinear
+duals, $F_a F_b^\top=I$. The all-zero label is the BP vacuum.
+
+| `basis` | Remaining columns |
+| --- | --- |
+| `"bp"` | Use the original dual completion. Positive real messages use a balanced Householder frame. |
+| `"gram"` | Rotate excited columns by the eigenvectors of a local two-site Gram matrix. Requires nonzero local vacuum amplitudes. |
+| `"parity"` | Combine exchanged digits into normalized sums and differences. Requires a real norm with square fused dimensions and exchange-symmetric messages. |
+
+**How Gram chooses the columns.** Consider an edge $e=(a,b)$ of
+dimension $d_e$. Start with the ordinary BP frames on every edge.
+Divide each transformed site tensor by its all-zero entry. Move the
+axis for $e$ to the front, exclude row zero and flatten all other axes
+into columns. This gives $A,B$ with $d_e-1$ rows each. The column
+counts may differ. Concatenate $\overline A$ and $B$ horizontally.
+
+$$
+X=[\,\overline A\;\;B\,],\qquad
+{\color{blue}G_e}=XX^\dagger=\overline A A^\top+B B^\dagger
+= {\color{purple}U}\Lambda U^\dagger,\qquad
+\lambda_1\ge\cdots\ge\lambda_{d_e-1}.
+$$
+
+For real tensors this is $AA^\top+BB^\top$. The first $r$ eigenvectors
+maximize the combined squared amplitude in $r$ orthogonal directions,
+
+$$
+\max_{V^\dagger V=I_r}\|V^\dagger X\|_F^2
+= {\color{green}\sum_{i=1}^{r}\lambda_i}.
+$$
+
+Compute all rotations from the original sites. Multiply the excited
+columns of $F_a$ by $U$ and those of $F_b$ by $\overline U$.
+Leave both vacuum columns fixed. For a $D=3$ PEPS norm this diagonalizes
+an $8\times8$ matrix per edge and **keeps all eight directions**.
+Only the later sweep prunes complete assignments. This local objective
+does not optimize the final scalar error. Degenerate eigenspaces admit
+multiple bases that can yield different finite-$K$ results.
+
+**Choose the pruning and order.** A patch contracts its internal legs and
+sums signed or complex contributions with identical outgoing labels. Keep
+the nonzero vacuum and rank the remaining assignments by
+
+$$
+{\color{blue}S_s}=|L_s|\,|{\color{green}\widehat R_s}|^\alpha .
+$$
+
+The forward table carries the original $L_s$ up to a common positive
+scale. The reverse table estimates a joint continuation on the **same**
+cut. It keeps `env_k` assignments by magnitude, including the vacuum.
+Missing labels have zero magnitude in an exact suffix. A pruned suffix
+uses its smallest retained magnitude as a fallback.
+
+| `frontier_options` key | Default | Meaning |
+| --- | --- | --- |
+| `max_states` | required | Positive $K$ including the vacuum. |
+| `ranking` | `"environment"` | Use the joint score above. `"magnitude"` selects by $\lvert L_s\rvert$ alone. |
+| `alpha` | `0.8` | Exponent in $[0,1]$. Zero gives magnitude selection. |
+| `env_k` | `max_states` | Independent positive reverse budget. |
+| `window` | `1` | Number of pending, nonempty patches eligible for an order trial. One replays the input order. |
+| `cost_weight` | `1e-7` | Nonnegative penalty on relative branch count. |
+| `tie_order` | virtual indices in `tn.ind_map` order | Optional permutation of all virtual index names for lexicographic ties. |
+
+Supply explicit patches, a sliding cover or `PatchContract.from_frontier_order`
+to choose the base order. The latter searches the virtual graph using fused
+dimensions for a ket. Each tensor belongs to the first patch covering it
+in the base order. Reordering moves those disjoint blocks as units.
+The first patch stays fixed. Later trials may move a neighboring patch
+forward if every affected cut remains within the original maximum number
+of legs. A width bound alone does not bound the product of unequal dimensions.
+
+Trials minimize the discarded fraction of $\sum_s |L_s\widehat R_s|$
+plus `cost_weight` times the trial's branches divided by the largest trial
+branch count at that step. The suffix includes delayed patches. With
+magnitude ranking the guide still scores order trials when `window > 1`.
+Fixed magnitude sweeps skip the reverse pass and report discarded prefix
+magnitude. This also supplies the fallback when total estimated mass vanishes.
+
+**BP and diagnostics.** By default each call solves D1BP on the working
+graph with `tol=1e-10`, `tol_abs=tol`, `max_iterations=1000` and `diis=False`.
+Override these with `bp_options`. A failed solve raises. Supply
+`contract(tn, messages=...)` to freeze incoming `(index, tensor_id)` vectors
+on this graph. A fused bond of dimension $D^2$ needs a vector of that
+length. Frozen messages receive no convergence check. Use
+`bp_options={"run_bp": True}` to warm-start a solve.
+
+`report.frontier_bp_iterations` and `frontier_bp_max_mdiff` are available
+for a solve. Each `FrontierStats.trials` lists `FrontierTrial` proposals
+in ascending objective order, winner first. `step` is the original patch
+position. `loss` is the discarded fraction used in the objective.
+`retained_weight_fraction` uses absolute prefix weights. Region costs
+cover chosen forward blocks. Their `tensor_ids` list the tensors actually
+absorbed at that step. Sum proposal `branches` for forward trial work.
+`report.frontier_reverse_branches` counts reverse expansions including
+trial continuations. Neither includes the BP solve or basis setup.
+
+**Scope.** Use finite floating-point NumPy tensors on pairwise graphs
+without self-traces. Calculations use at least double precision and return
+the input result dtype. BP message pairs need nonzero overlap. Scalar
+outputs only. This deterministic mode excludes `selection`, `seed` and
+`lookahead`. `FrontierOptimizer` retains its nonnegative interface.
+The reverse tables cost $O(NmK_{\rm env})$ entries for $N$ blocks and
+maximum cut width $m$. Temporary branches can exceed either budget.
+
+With singleton patches and a nonzero BP vacuum, $K=1$ recovers the BP
+estimate. A multi-tensor block can already close loops internally.
+Keeping every forward assignment gives exact contraction up to roundoff.
+Finite-$K$ loss gives no scalar error bound. A truncated norm may have
+a negative real part or a residual imaginary component. Inspect the
+returned value before taking a square root.
+See the [PEPS comparison and validation](../../development/notes/2026-12-23-patch-bp-frontier.md)
+and [comparison with partitioned network expansions](../../development/notes/2026-12-23-frontier-evenbly.md).
 
 ### Sliding windows
 
@@ -652,7 +804,8 @@ fraction of candidate mass on selected labels before reweighting. This local
 fraction does not bound final relative error. `contractions` counts distinct
 local input assignments evaluated, including direct singleton slices.
 Tree costs cover local contractions only. Count sparse labels, sorting and
-lookahead separately.
+lookahead separately. See [BP-guided diagnostics](#bp-guided-frontier-experimental)
+for order trials, reverse work and D1BP residuals.
 
 ## Boundary MPS sweeps
 

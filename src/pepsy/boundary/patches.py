@@ -238,6 +238,9 @@ class PatchContractionReport:
     region_counts: tuple[int, ...] = ()
     raw_min_eigenvalue: float | None = None
     clipped_eigenvalues: int = 0
+    frontier_bp_iterations: int | None = None
+    frontier_bp_max_mdiff: float | None = None
+    frontier_reverse_branches: int = 0
 
     @property
     def regions_contracted(self):
@@ -385,8 +388,9 @@ class PatchContract:
     tree's estimated live entries per dispatch, including mapped lanes.
 
     Experimental ``boundary="frontier"`` keeps at most ``frontier_options["max_states"]``
-    weighted assignments at each patch boundary. It accepts closed nonnegative
-    NumPy networks. Selection is deterministic ``"topk"`` or seeded ``"reweighted"``.
+    weighted assignments at each patch boundary. Closed nonnegative NumPy
+    networks use ``"topk"`` or ``"reweighted"``. Set ``frontier_options["basis"]``
+    to ``"bp"``, ``"gram"`` or ``"parity"`` for deterministic BP-basis pruning.
 
     Each instance caches topology and paths, never tensor values. ``workers``
     controls independent exact marginal or BP region contractions on the
@@ -454,18 +458,28 @@ class PatchContract:
         return self._patches
 
     @classmethod
-    def from_frontier_order(cls, tn, *, frontier_options, optimize=None, max_repeats=32):
+    def from_frontier_order(cls, tn, *, frontier_options, optimize=None, max_repeats=32,
+                            bp_options=None):
         """Use Cotengra to choose a linear, one-tensor-per-patch frontier sweep.
 
         By default, score trial trees by cut size and candidate work. With an
         explicit optimizer, linearize its tree and compare connected walks.
         The returned runner reuses the selected order across contractions.
         """
-        from .frontier_order import frontier_order
+        from .frontier_order import frontier_order, search_order
 
         options = _frontier_options(frontier_options)
-        order = frontier_order(tn, options["max_states"], optimize, max_repeats)
-        return cls(((tid,) for tid in order), boundary="frontier", frontier_options=options)
+        if "basis" in options:
+            from ._frontier_basis import geometry
+
+            inputs, sizes = geometry(tn, options)
+            ids = tuple(tn.tensor_map)
+            order = tuple(ids[i] for i in search_order(inputs, sizes, options["max_states"],
+                                                       optimize, max_repeats))
+        else:
+            order = frontier_order(tn, options["max_states"], optimize, max_repeats)
+        return cls(((tid,) for tid in order), boundary="frontier", frontier_options=options,
+                   bp_options=bp_options)
 
     @classmethod
     def from_connected_regions(cls, tn, max_region_size, *, max_regions=None,
@@ -823,6 +837,9 @@ class PatchContract:
         bond weights for every patch and intersection, without a BP solve.
         Supply ``contract(core, gauges=weights)`` to reuse an external SU
         representation and skip gauging. The weights must still be separate.
+        For a BP-basis Frontier sweep, pass frozen D1BP messages on the
+        working graph or let the plan solve. Set ``frontier_options["norm"]``
+        to ``"2norm"`` to form and contract a ket's squared norm locally.
         Use :meth:`contract_bp` for the full BP result or a squared norm.
         With ``return_report=True``, return ``(value, PatchContractionReport)``.
         The report covers planned region contractions and CMI probes, including
@@ -864,24 +881,39 @@ class PatchContract:
             report = PatchContractionReport(len(self.patches), tuple(region_costs),
                                             tuple(batch_sizes), batch_peak)
             return result.estimate, report
-        if messages is not None:
-            raise ValueError("Explicit BP messages require boundary='bp' in contract(). "
+        bp_frontier = self.boundary == "frontier" and "basis" in self.frontier_options
+        if messages is not None and not bp_frontier:
+            raise ValueError("Explicit BP messages require boundary='bp' or BP-basis Frontier in contract(). "
                              "Use contract_bp() to run BP with any patch plan.")
         self._check_connected_topology(tn)
         if self.boundary == "frontier":
             if output_inds:
                 raise ValueError("Frontier contraction requires scalar output_inds=()")
-            steps, _ = self._sweep_steps(tn, self._topology(tn), ())
-            value, stats = contract_frontier(tn, steps, self.frontier_options, self._marginals,
-                                             return_report=return_report)
+            info = {}
+            if bp_frontier:
+                from ._bp_frontier import contract_bp_frontier
+                from ._frontier_basis import prepare_network
+
+                work = prepare_network(tn, self.frontier_options)
+                steps, _ = self._sweep_steps(work, self._topology(work), ())
+                value, stats, info = contract_bp_frontier(
+                    work, steps, self.frontier_options, self._marginals, self.bp_options,
+                    messages, return_report=return_report,
+                )
+                value = np.result_type(*(t.data.dtype for t in tn.tensors)).type(value)
+            else:
+                steps, _ = self._sweep_steps(tn, self._topology(tn), ())
+                value, stats = contract_frontier(tn, steps, self.frontier_options, self._marginals,
+                                                 return_report=return_report)
             if not return_report:
                 return value
-            costs = tuple(PatchRegionCost(self.patches[step], calls, flops, peak, detail)
+            costs = tuple(PatchRegionCost(frozenset(steps[step][0]) if bp_frontier else self.patches[step],
+                                          calls, flops, peak, detail)
                           for step, calls, flops, peak, detail in stats)
             # A single batched kernel evaluates all distinct conditioned
             # inputs of a patch. Count those logical lanes separately.
             sizes = tuple(cost.contractions for cost in costs)
-            return value, PatchContractionReport(len(self.patches), costs, batch_sizes=sizes)
+            return value, PatchContractionReport(len(self.patches), costs, batch_sizes=sizes, **info)
         complex_dtype = complex_cmi_dtype(tn.tensors) if self.boundary == "cmi" else None
         schedule = self._sweep_schedule(tn, output_inds, boundary_groups, boundary_support,
                                         complex_cmi=complex_dtype is not None)

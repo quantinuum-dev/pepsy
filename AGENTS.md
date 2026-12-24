@@ -30,6 +30,12 @@ For sampled real-time PEPS evolution, use the
 [usage guide](docs/howto/tvmc.md). For preparation-only requests, stop at
 preflight and leave paused calculations and existing checkpoints untouched.
 
+For `PatchContract`, K-state Frontier, BP-basis pruning or adaptive patch
+ordering, use the [patch-contraction skill](.github/skills/patch-contraction/SKILL.md)
+and [sweep guide](docs/api/boundary/sweeps.md). Consult the
+[BP skill](.github/skills/belief-propagation/SKILL.md) for fixed points
+and loop-series comparisons.
+
 ## How to interpret repository guidance
 
 Follow the [concise mathematical Markdown policy](docs/development/markdown_policy.md)

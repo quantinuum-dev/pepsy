@@ -80,19 +80,28 @@ def _routing(old, new, inds, d):
     return src, dst, axes
 
 
-def _layout(tn, order, axis):
+def _cut_sorter(tn, axis):
+    """Use the same digit order on a cut reached from either direction."""
     coords = _coords(tn)
     midpoint = {ix: tuple(a + b for a, b in zip(coords[i], coords[j], strict=True))
                 for ix, (i, j) in tn.ind_map.items()}
-    cut, before = [], []
-    for tid in order:
-        inds = tn.tensor_map[tid].inds
-        cut = [x for x in cut if x not in inds] + [x for x in inds if x not in cut]
+
+    def sort(cut):
         ax = axis
         if ax == "spatial":
             ax = int(np.argmax(np.ptp([midpoint[x] for x in cut], axis=0))) if cut else 0
         axes = ax if isinstance(ax, tuple) else (ax, 1 - ax)
-        after = sorted(cut, key=lambda x: tuple(midpoint[x][i] for i in axes))
+        return sorted(cut, key=lambda x: tuple(midpoint[x][i] for i in axes))
+    return sort
+
+
+def _layout(tn, order, axis):
+    sort = _cut_sorter(tn, axis)
+    cut, before = [], []
+    for tid in order:
+        inds = tn.tensor_map[tid].inds
+        cut = [x for x in cut if x not in inds] + [x for x in inds if x not in cut]
+        after = sort(cut)
         left = 0
         stop = min(len(before), len(after))
         while left < stop and before[left] == after[left]:
@@ -114,25 +123,21 @@ def _geometry(tn, order, axis, d, window):
     ndim = len(next(iter(_coords(tn).values())))
     if ndim == 3:
         axes = list(permutations(range(3)))
-        if axis == "auto":
-            layout = min((list(_layout(tn, order, a)) for a in axes), key=_width_cost)
-        elif axis in axes:
-            layout = list(_layout(tn, order, axis))
-        else:
+        if axis != "auto" and axis not in axes:
             raise ValueError("Choose 'auto' or a permutation of (0, 1, 2) for a 3D cut")
-    elif axis == "auto":
-        # A fixed axis can prevent the early part of a growing cut flipping.
-        options = [list(_layout(tn, order, a)) for a in ("spatial", 0, 1)]
-        layout = min(options, key=_width_cost)
-    elif axis in ("spatial", 0, 1):
-        layout = list(_layout(tn, order, axis))
     else:
-        raise ValueError("axis must be 'auto', 'spatial', 0 or 1")
+        # A fixed axis can prevent the early part of a growing cut flipping.
+        axes = ("spatial", 0, 1)
+        if axis != "auto" and axis not in axes:
+            raise ValueError("axis must be 'auto', 'spatial', 0 or 1")
+    options = ((a, list(_layout(tn, order, a))) for a in (axes if axis == "auto" else (axis,)))
+    axis, layout = min(options, key=lambda item: _width_cost(item[1]))
     if _width_cost(layout)[0] > window:
         raise ValueError("Nonlocal sweep. Supply a more local order or change the cut axis")
-    return [Move(tid, left, len(old), len(new), width,
-                 *_routing(old, new, tn.tensor_map[tid].inds, d))
-            for tid, left, old, new, width in layout]
+    moves = [Move(tid, left, len(old), len(new), width,
+                  *_routing(old, new, tn.tensor_map[tid].inds, d))
+             for tid, left, old, new, width in layout]
+    return axis, moves
 
 
 def _cap_states(paths, width, d, chi):
@@ -459,14 +464,19 @@ def _swap_reference(cores, d, word):
     return result
 
 
+def _site_array(tn, tid, frames):
+    """Rotate once per site when several candidate orders share the same frames."""
+    tensor = tn.tensor_map[tid]
+    a = np.asarray(tensor.data, dtype=np.result_type(tensor.data, float))
+    if frames is not None:
+        for ix in tensor.inds:
+            a = np.tensordot(a, frames[ix, tid], axes=(0, 0))
+    return a
+
+
 def _kernel(tn, move, frames):
     """Apply the same BP frames and leg ordering in both sparse representations."""
-    tensor = tn.tensor_map[move.tid]
-    a = np.asarray(tensor.data, dtype=np.result_type(tensor.data, float))
-    if frames is None:
-        return a.transpose(move.axes).reshape((-1, move.targets.shape[1]))
-    for ix in tensor.inds:
-        a = np.tensordot(a, frames[ix, move.tid], axes=(0, 0))
+    a = _site_array(tn, move.tid, frames)
     return a.transpose(move.axes).reshape((-1, move.targets.shape[1]))
 
 
@@ -512,7 +522,7 @@ class SparsePathPlan:
         self.order = tuple(order)
         if len(self.order) != tn.num_tensors or set(self.order) != set(tn.tensor_map):
             raise ValueError("Order must contain every tensor id exactly once")
-        self.layout = _geometry(tn, self.order, axis, self.d, self.max_window)
+        self.axis, self.layout = _geometry(tn, self.order, axis, self.d, self.max_window)
         self.topology = self._signature(tn)
 
     @staticmethod

@@ -74,7 +74,7 @@ skills:
   - name: patch-contraction
     path: .github/skills/patch-contraction
     role: domain
-    upload: [SKILL.md]
+    upload: [SKILL.md, references/**]
   - name: peps-sampler
     path: .github/skills/peps-sampler
     role: domain

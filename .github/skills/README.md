@@ -49,7 +49,8 @@ the existing router instead of adding a duplicate writing skill.
   independent accuracy/performance validation.
 - [Belief propagation](belief-propagation/SKILL.md)
 - [Patch contraction](patch-contraction/SKILL.md) for sliding covers,
-  exact and CMI sweeps, and fixed-point BP overlap reduction.
+  exact and CMI sweeps, fixed-point BP overlap reduction and
+  [BP-guided K-state pruning](patch-contraction/references/bp-frontier.md).
 - [Direct PEPS sampling](peps-sampler/SKILL.md)
 - [PEPS TDVP](peps-tdvp/SKILL.md) for deterministic real-time evolution,
   frozen-boundary velocity solves, and exact quench comparisons.

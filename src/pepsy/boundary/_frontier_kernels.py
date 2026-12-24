@@ -59,7 +59,7 @@ def _local(tn, arrays, added, before, labels, fresh, marginals, paths):
     return (result[inverse] if touched else result), len(unique)
 
 
-def advance(tn, arrays, added, before, after, labels, weights, marginals, report):
+def advance(tn, arrays, added, before, after, labels, weights, marginals, report, *, signed=False):
     """Contract input assignments, then sum all branches with equal outputs."""
     positions = {ix: i for i, ix in enumerate(before)}
     fresh = tuple(ix for ix in after if ix not in positions)
@@ -69,24 +69,28 @@ def advance(tn, arrays, added, before, after, labels, weights, marginals, report
     data, count = _local(tn, arrays, added, before, labels, fresh, marginals, paths)
     if not np.isfinite(data).all():
         raise FloatingPointError("Nonfinite patch contraction, use smaller patches")
-    # C[g,y] = sum_a delta[g, carry(a)] w[a] A[a,y] in base-2 log space.
+    # C[g,y] = sum_a delta[g, carry(a)] w[a] A[a,y]. BP coordinates
+    # must interfere before selection. Only nonnegative inputs use log space.
     # y contains only new legs. Never allocate a dense array over old legs.
     with np.errstate(divide="ignore"):
-        mass = weights[:, None] + np.log2(data)
+        mass = weights[:, None] * data if signed else weights[:, None] + np.log2(data)
+    accumulate = np.add if signed else np.logaddexp2
     if len(carry) == len(before):
         kept = labels[carry]
     elif not carry:
         kept = labels[:0, :1]
-        mass = np.logaddexp2.reduce(mass, axis=0, keepdims=True)
+        mass = accumulate.reduce(mass, axis=0, keepdims=True)
     else:
         kept = labels[carry]
         reps, inverse = _groups(kept)
         if len(reps) < len(weights):
-            merged = np.full((len(reps), mass.shape[1]), -np.inf)
-            np.logaddexp2.at(merged, inverse, mass)
+            merged = np.full((len(reps), mass.shape[1]), 0 if signed else -np.inf, dtype=mass.dtype)
+            accumulate.at(merged, inverse, mass)
             mass, kept = merged, kept[:, reps]
 
-    group, branch = np.nonzero(np.isfinite(mass))
+    if signed and not np.isfinite(mass).all():
+        raise FloatingPointError("Nonfinite BP frontier coefficients")
+    group, branch = np.nonzero(mass if signed else np.isfinite(mass))
     outgoing = np.empty((len(after), len(group)), dtype=np.intp)
     carry_rows = [i for i, ix in enumerate(after) if ix in positions]
     if carry_rows:

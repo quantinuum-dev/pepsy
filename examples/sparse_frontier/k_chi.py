@@ -21,6 +21,23 @@ CHIS = (4, 8, 16, 32, 64)
 BEAM = 4096
 
 
+def merge_strings(outputs, values):
+    """Combine signed contributions before measuring any importance."""
+    labels, inverse = np.unique(outputs.ravel(), return_inverse=True)
+    return labels, weighted_sum(inverse, values.ravel())
+
+
+def select_strings(totals, scores, k):
+    """Reserve the vacuum and break exact ties by increasing packed label."""
+    scale = abs(totals[0])
+    if not np.isfinite(scale) or scale == 0.:
+        raise FloatingPointError("Invalid vacuum in complete-assignment baseline")
+    ids = np.flatnonzero(totals[1:]) + 1
+    if len(ids) >= k:
+        ids = ids[np.argsort(-scores[ids], kind="stable")[:k-1]]
+    return np.r_[0, ids], scale
+
+
 def bp_strings(tn, plan, messages):
     """Retain complete BP-basis assignments, always reserving zero.
 
@@ -41,16 +58,9 @@ def bp_strings(tn, plan, messages):
         left, local = divmod(left, d**m.old)
         outputs = (left[:, None] * d**m.new + m.targets[local]) * size + right[:, None]
         values = weights[:, None] * block[m.sources[local]]
-        labels, inverse = np.unique(outputs.ravel(), return_inverse=True)
-        totals = weighted_sum(inverse, values.ravel())
+        labels, totals = merge_strings(outputs, values)
         assert labels[0] == 0
-        scale = abs(totals[0])
-        if not np.isfinite(scale) or scale == 0.:
-            raise FloatingPointError("Invalid vacuum in complete-assignment baseline")
-        ids = np.flatnonzero(totals[1:]) + 1
-        if len(ids) >= plan.k:
-            ids = ids[np.argsort(-abs(totals[ids]), kind="stable")[:plan.k-1]]
-        ids = np.r_[0, ids]
+        ids, scale = select_strings(totals, abs(totals), plan.k)
         keys, weights = labels[ids], totals[ids] / scale
         scales.append(log10(scale))
         peak = max(peak, len(keys))

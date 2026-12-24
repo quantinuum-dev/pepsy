@@ -58,7 +58,7 @@ contracts when a domain skill does not repeat them.
 - Tree stabilizer simulation → [`tree-stabilizer-optimizer`](../tree-stabilizer-optimizer/SKILL.md)
 - Symmetry-conserving DMRG2 → [`symdmrg2`](../symdmrg2/SKILL.md)
 - Belief propagation or loop/PNE methods → [`belief-propagation`](../belief-propagation/SKILL.md)
-- Patch contractions, sliding windows, or overlap reduction in `PatchContract` → [`patch-contraction`](../patch-contraction/SKILL.md)
+- `PatchContract`, sliding windows, overlap reduction, K-state Frontier or BP-guided pruning → [`patch-contraction`](../patch-contraction/SKILL.md)
 - Direct PEPS sampling, conditioned boundary MPS, or PEPS proposal batching → [`peps-sampler`](../peps-sampler/SKILL.md)
 - Deterministic finite-PEPS real-time TDVP, frozen boundary solves, or exact PEPS quench benchmarks → [`peps-tdvp`](../peps-tdvp/SKILL.md)
 - Sampled PEPS time evolution, analytical Ising tVMC, wall preflight, restart or convergence → [`pepsy-tvmc`](../pepsy-tvmc/SKILL.md)

@@ -27,6 +27,7 @@ _SYMBOL_MODULES = {
     "PatchContractionReport": ".patches",
     "PatchRegionCost": ".patches",
     "FrontierStats": ".frontier",
+    "FrontierTrial": ".frontier",
     "FrontierOptimizer": ".frontier_optimizer",
 }
 

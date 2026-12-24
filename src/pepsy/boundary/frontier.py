@@ -1,4 +1,4 @@
-"""Experimental sparse, nonnegative scalar patch sweep."""
+"""Experimental sparse scalar patch sweeps and diagnostics."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,6 +13,19 @@ from ._frontier_kernels import advance, future_scores, project
 
 
 @dataclass(frozen=True)
+class FrontierTrial:
+    """One BP-basis proposal, identified by its original patch position."""
+
+    step: int
+    width: int
+    branches: int
+    candidates: int
+    retained: int
+    loss: float
+    objective: float
+
+
+@dataclass(frozen=True)
 class FrontierStats:
     """Counts for one patch. The weight fraction is measured before reweighting."""
 
@@ -23,6 +36,7 @@ class FrontierStats:
     retained: int
     sampled: int
     retained_weight_fraction: float
+    trials: tuple[FrontierTrial, ...] = ()
 
 
 def frontier_options(options):
@@ -30,6 +44,10 @@ def frontier_options(options):
         raise ValueError("boundary='frontier' requires frontier_options with max_states")
     if not isinstance(options, Mapping):
         raise TypeError("frontier_options must be a mapping")
+    if "basis" in options:
+        from ._frontier_basis import bp_frontier_options
+
+        return bp_frontier_options(options)
     unknown = set(options) - {"max_states", "selection", "seed", "lookahead"}
     if unknown:
         raise ValueError(f"Unknown frontier_options: {unknown}")

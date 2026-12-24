@@ -1,6 +1,6 @@
 ---
 name: patch-contraction
-description: Design, benchmark, or maintain Pepsy patch contractions, including PatchContract, sliding windows, overlap inclusion–exclusion, boundary sweeps, and fixed-point BP tree reduction.
+description: Design, benchmark, or maintain Pepsy PatchContract, sliding windows, overlap inclusion–exclusion, fixed-point BP tree reduction, K-state Frontier, BP + K environment-aware pruning, Gram and parity bases for PEPS norms, and adaptive patch order.
 ---
 
 # Pepsy patch contractions
@@ -12,6 +12,11 @@ solver, D2BP, and other loop expansions.
 
 ## Pick the contraction route
 
+- For sparse scalar sweeps, use `boundary="frontier"` and an explicit
+  `max_states` budget. The original nonnegative route supports top-K and
+  reweighted sampling. Read [BP + K](references/bp-frontier.md) for
+  signed coefficients, reverse environments, Gram and parity rotations,
+  PEPS squared norms, adaptive order and comparisons against loop series.
 - Use `PatchContract.from_sliding_windows` for lattice covers and
   `from_connected_regions` or explicit tensor-ID patches for other graphs.
   For mixed window orientations, pass the union of all intended placements
@@ -72,7 +77,7 @@ bounded. For positive tensors, a componentwise bound on the
 outgoing-vector to replacement-vector ratio bounds the scalar
 error from each leaf removal. [Pruning analysis and measurements](../../../history/2026-12-19-sparse-patchwork-windows.md)
 
-## Validate a change
+## Validate a scalar BP cover change
 
 Compare pruned and unpruned scalar products with the same verified
 fixed point before comparing to an exact network reference. When

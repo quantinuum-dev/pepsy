@@ -32,6 +32,118 @@ can be much smaller than the number of represented assignments.
 After the [BP basis change](bp_basis.py) coefficients can be signed.
 The truncated result has no lower-bound guarantee.
 
+## Environment-aware BP + K
+
+Use [`PatchContract`](../../docs/api/boundary/sweeps.md#bp-guided-frontier-experimental)
+for the package implementation. Start with a fixed schedule to compare
+`"bp"`, `"parity"` and `"gram"` on the same real PEPS ket.
+
+```python
+from pepsy.boundary import PatchContract
+
+patches = [(tid,) for tid in ket.tensor_map]
+for basis in ("bp", "parity", "gram"):
+    options = dict(basis=basis, norm="2norm", max_states=256)
+    plan = PatchContract(patches, boundary="frontier", frontier_options=options)
+    z2, report = plan.contract(ket, return_report=True)
+    print(basis, z2, report.frontier_reverse_branches)
+```
+
+Run the [PEPS norm comparison](patch_norm.py) from the repository root.
+It compares all three bases and order-eight loop series to the full
+state norm using common D1BP messages. Add `--start 100` for the held-out
+seeds or `--window 3` for adaptive order.
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    python examples/sparse_frontier/patch_norm.py
+```
+
+For a closed scalar network, including an already fused norm, use
+`norm="1norm"`. See the [measurements](../../docs/development/notes/2026-12-23-patch-bp-frontier.md).
+
+### Evenbly benchmark
+
+Compare Gram pruning with BP, loop series, seven-cut PNE and slab SVD
+on the same $5\times4$ network. The [benchmark driver](evenbly.py)
+reports absolute relative errors as fractions. Use `--spectrum` to
+inspect the mean cumulative weight of the local Gram directions.
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    python examples/sparse_frontier/evenbly.py --family ising --budgets 256 1536 --spectrum
+```
+
+See [results, timing and reproduction limits](../../docs/development/notes/2026-12-23-frontier-evenbly.md)
+for the Ising, AKLT, signed random and PEPS norm runs.
+
+For positive single-layer grids run `python examples/sparse_frontier/positive6.py`.
+The [6×6 comparison](../../docs/development/notes/2026-12-23-positive6-pne.md)
+uses three single-bond PNE layouts, a sliding row expansion, BP,
+degree-eight loops, raw top-K and environment-guided BP and Gram sweeps.
+
+### Packed-label reference
+
+The [guided sweep](guided.py) retains complete BP-basis assignments, including
+the zero assignment. A reverse sweep estimates the **joint** contribution of
+the remaining network. Run from `examples/sparse_frontier` on a closed,
+pairwise grid with one positive NumPy tensor per site and uniform bond size.
+
+```python
+from bp_basis import solve
+from grid_cases import networks, order_for
+from guided import guided_strings
+from k_chi import bp_strings
+from sparse_paths import SparsePathPlan
+
+t = next(networks())
+plan = SparsePathPlan(t, k=256, order=order_for(6), axis="spatial")
+messages = solve(t).messages
+a, _ = bp_strings(t, plan, messages)
+b, _ = guided_strings(t, plan, messages)
+c, _ = guided_strings(t, plan, messages, window=3, ranking="magnitude")
+d, trace = guided_strings(t, plan, messages, window=3)
+print(a, b, c, d, t.contract(all, optimize="greedy"))
+print([row[0].tid for row in trace])
+```
+
+After summing coincident labels, rank the nonzero assignments by
+
+$$
+S_s = |{\color{blue}L_s}|\,|{\color{green}\widehat R_s}|^\alpha,
+\qquad 0\leq\alpha\leq1.
+$$
+
+The sweep carries the signed or complex prefix $L_s$. The estimated
+suffix $\widehat R_s$ affects selection only. Set `alpha=0` for magnitude
+ranking. The default is 0.8. Each reverse table keeps `env_k` assignments
+(default $K$) by magnitude. Missing entries have zero score for an exact
+suffix. After any reverse truncation, use the smallest retained magnitude
+for missing entries to avoid treating an unseen continuation as impossible.
+
+With `window=1` the plan fixes the site order. Larger windows also try
+adjacent sites among the next pending tensors. Each trial must preserve a
+completion within the original peak cut width. The first trial in each
+returned row won the comparison. Its `loss` is the estimated fraction of
+absolute contribution discarded on that cut. See the
+[objective and measured trade-offs](../../docs/development/notes/2026-12-23-guided-frontier.md).
+
+Reverse tables store $O(N K_{\rm env})$ packed labels and weights for $N$
+sites. Labels must fit signed 64-bit integers. A trial opening $b$ legs
+can generate $K D^b$ branches. The sparse MPS options `chi`, `b`, `beam`
+and Gram refitting do not apply to complete assignments. Complex inputs
+require converged BP with nondegenerate message pairs and nonzero vacuum
+coefficients. Cancellation can make the local loss a poor predictor of
+the final scalar error.
+
+Run the [four-way benchmark](guided_bench.py) in a fresh process from the
+repository root. Append `--quick` for a single 3×3 check.
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    python examples/sparse_frontier/guided_bench.py --output /tmp/guided.csv
+```
+
 ## Independent budgets
 
 After top-K selection, set `chi` to cap the states on **each retained bond**.

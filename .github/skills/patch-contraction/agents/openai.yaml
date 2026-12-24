@@ -1,4 +1,4 @@
 interface:
   display_name: "Pepsy Patch Contraction"
-  short_description: "Design and benchmark Pepsy patch contractions"
-  default_prompt: "Use $patch-contraction to validate a sliding cover and its BP overlap reductions."
+  short_description: "Validate Pepsy patch sweeps and BP-guided pruning"
+  default_prompt: "Use $patch-contraction to compare BP-guided K-state patch sweeps with an exact PEPS norm and check the pruning diagnostics."

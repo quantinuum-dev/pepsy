@@ -23,6 +23,11 @@ changes here should be made carefully because downstream packages such as
   `frontier_order.py` scores Cotengra trees. `frontier_optimizer.py` provides
   [Quimb execution](../../api/boundary/sweeps.md#sparse-frontier-sweeps-experimental)
   through `FrontierOptimizer`.
+- [BP-guided Frontier](../../api/boundary/sweeps.md#bp-guided-frontier-experimental)
+  uses `_frontier_basis.py` for local norm fusion, D1BP and dual frames.
+  `_bp_frontier.py` uses the shared signed kernel to build reverse
+  environments, select assignments and score patch orders. `frontier.py`
+  owns `FrontierStats` and `FrontierTrial`.
 
 `contract_flat(..., method="mps", mps_factorization="projector")` routes all
 direct-boundary canonicalization, reductions, and compression through the
