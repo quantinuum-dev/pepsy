@@ -25,6 +25,9 @@ changes here should be made carefully because downstream packages such as
   through `FrontierOptimizer`.
 - [BP-guided Frontier](../../api/boundary/sweeps.md#bp-guided-frontier-experimental)
   uses `_frontier_basis.py` for local norm fusion, D1BP and dual frames.
+  For [block bases](../../api/boundary/sweeps.md#disjoint-block-bp-and-gram),
+  `_patch_geometry.py` builds disjoint tiles and `patches.py` contracts
+  them with cached trees and fuses parallel bonds before the BP solve.
   `_bp_frontier.py` uses the shared signed kernel to build reverse
   environments, select assignments and score patch orders. `frontier.py`
   owns `FrontierStats` and `FrontierTrial`.

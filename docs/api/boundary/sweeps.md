@@ -549,6 +549,8 @@ duals, $F_a F_b^\top=I$. The all-zero label is the BP vacuum.
 | --- | --- |
 | `"bp"` | Use the original dual completion. Positive real messages use a balanced Householder frame. |
 | `"gram"` | Rotate excited columns by the eigenvectors of a local two-site Gram matrix. Requires nonzero local vacuum amplitudes. |
+| `"block_bp"` | Solve BP after contracting disjoint patches and fusing parallel bonds. |
+| `"block_gram"` | Use the same blocked graph and rotate the excited columns of each fused bond. |
 | `"parity"` | Combine exchanged digits into normalized sums and differences. Requires a real norm with square fused dimensions and exchange-symmetric messages. |
 
 **How Gram chooses the columns.** Consider an edge $e=(a,b)$ of
@@ -603,10 +605,10 @@ uses its smallest retained magnitude as a fallback.
 | `env_k` | `max_states` | Independent positive reverse budget. |
 | `window` | `1` | Number of pending, nonempty patches eligible for an order trial. One replays the input order. |
 | `cost_weight` | `1e-7` | Nonnegative penalty on relative branch count. |
-| `tie_order` | virtual indices in `tn.ind_map` order | Optional permutation of all virtual index names for lexicographic ties. |
+| `tie_order` | working graph's index order | Optional permutation of all working virtual index names for lexicographic ties. |
 
-Supply explicit patches, a sliding cover or `PatchContract.from_frontier_order`
-to choose the base order. The latter searches the virtual graph using fused
+Supply explicit patches or a sliding cover to choose the base order.
+For site bases, `PatchContract.from_frontier_order` searches the virtual graph using fused
 dimensions for a ket. Each tensor belongs to the first patch covering it
 in the base order. Reordering moves those disjoint blocks as units.
 The first patch stays fixed. Later trials may move a neighboring patch
@@ -654,6 +656,63 @@ a negative real part or a residual imaginary component. Inspect the
 returned value before taking a square root.
 See the [PEPS comparison and validation](../../development/notes/2026-12-23-patch-bp-frontier.md)
 and [comparison with partitioned network expansions](../../development/notes/2026-12-23-frontier-evenbly.md).
+
+#### Disjoint block BP and Gram
+
+Use `block_gram` when several bonds connect the same two blocks. Two binary
+bonds give a four-dimensional fused bond. Fixing the BP column leaves
+three directions to rotate. Compare with `block_bp` on the same partition
+to measure the effect of that rotation.
+
+```python
+import numpy as np
+import quimb.tensor as qtn
+from pepsy.boundary import PatchContract
+from pepsy.bp import one_norm_bp
+
+tn = qtn.TN2D_from_fill_fn(np.random.default_rng(0).random, 6, 6, 2)
+options = dict(basis="block_gram", block_shape=(2, 2), max_states=16,
+               ranking="environment", max_block_entries=256)
+plan = PatchContract.from_sliding_windows(
+    tn, (2, 2), boundary="frontier", frontier_options=options
+)
+value, report = plan.contract(tn, return_report=True)
+
+# Optional paired comparison with one fixed point on the fused graph.
+work = plan.frontier_network(tn)
+bp = one_norm_bp(work, method="d1bp", tol=1e-10, tol_abs=1e-10, diis=False)
+assert bp.converged
+control = PatchContract(plan.patches, boundary="frontier",
+                        frontier_options=dict(basis="block_bp", max_states=16))
+gram_value = plan.contract(tn, messages=bp.messages)
+bp_value = control.contract(tn, messages=bp.messages)
+```
+
+**Partition.** For both block bases, `from_sliding_windows` tiles from the
+minimum coordinate in each axis, keeps smaller edge blocks and skips holes.
+The stride equals the window shape. Omit `block_shape` to infer it from
+the window shape. Explicit values must agree. On a graph, a scalar width
+groups consecutive tensors in the sweep order. Alternatively pass a
+disjoint cover of all tensor IDs directly to `PatchContract`.
+
+**Working graph.** Each call forms the local squared norm first if
+`norm="2norm"`, contracts each block exactly with `optimize`, then fuses
+parallel bonds. Paths are cached across calls. `frontier_network(tn)`
+returns an independent copy of the graph before BP. Its tensor IDs are
+zero-based patch positions. Use its `ind_map` for `tie_order` and its bond
+dimensions for frozen or warm-start messages. With a nonzero vacuum,
+$K=1$ gives BP on this graph. Adaptive trials move whole blocks and
+measure width in fused bonds. Reported `tensor_ids` refer to the input.
+
+**Memory.** A block with crossing bonds of working dimensions $d_e$
+requires a dense output of $\prod_e d_e$ entries. An interior 2×2 block
+of a square PEPS ket at $D=3$ needs $9^8=43{,}046{,}721$ entries.
+Set the optional positive `max_block_entries` to check every block output
+before building any blocks. Exceeding it raises `CompressionBudgetError`.
+The limit excludes contraction workspace, other blocks, basis matrices
+and candidate tables. Region FLOPs and peak entries include the local
+contraction tree for each absorbed block. Branch counts cover the sweep.
+See the [accuracy checks](../../development/notes/2026-12-24-block-frontier.md).
 
 ### Sliding windows
 

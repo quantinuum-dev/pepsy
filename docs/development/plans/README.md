@@ -27,6 +27,7 @@ inside an older plan describe that record, not a fresh package-wide validation.
 | Native fermionic PEPO construction | [Deferred proposal](native_fermionic_pepo.md) |
 | Package and import costs | [Lightweight package](lightweight-package.md) |
 | Boundary providers and sweeps | [Optimizer boundaries](optimizers.md), [PEPS split](peps_optimizer.md), [sweep providers](sweep_optimizer.md) |
+| Sparse boundary tensors and contraction order | [K-state Frontier](k_state_frontier.md) |
 | Positive scalar patch-window contraction | [Patchwork window selection and series expansion](asymmetric-patch-window-strategy.md) |
 | Deterministic PEPS dynamics | [Finite-PEPS TDVP](peps_tdvp.md) |
 | PEPS direct sampling | [Direct sampler](peps_sampler.md) |

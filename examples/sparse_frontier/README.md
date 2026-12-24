@@ -32,6 +32,13 @@ can be much smaller than the number of represented assignments.
 After the [BP basis change](bp_basis.py) coefficients can be signed.
 The truncated result has no lower-bound guarantee.
 
+## One K-state update with Quimb
+
+Run `python examples/sparse_frontier/hyperindex.py` to keep a shared state
+index open, generate $K D$ branches and merge equal outputs before pruning.
+The [order comparison](../../docs/development/notes/2026-12-24-frontier-hyperindices.md)
+shows when contracting repeated slices before gathering can reduce the work.
+
 ## Environment-aware BP + K
 
 Use [`PatchContract`](../../docs/api/boundary/sweeps.md#bp-guided-frontier-experimental)

@@ -1,31 +1,40 @@
 """Pairwise BP coordinates for sparse scalar and PEPS squared-norm sweeps."""
 
-from math import isqrt
+from math import isqrt, prod
 from numbers import Real
 
 import numpy as np
 
 from .._internal.validation import normalize_integer
+from ..bp._compression_utils import CompressionBudgetError
+
+
+BLOCK_BASES = {"block_bp": "bp", "block_gram": "gram"}
 
 
 def bp_frontier_options(options):
     result = dict(norm="1norm", ranking="environment", window=1, alpha=0.8, cost_weight=1.e-7,
                   env_k=options.get("max_states"), tie_order=None)
+    if options["basis"] in BLOCK_BASES:
+        result["max_block_entries"] = None
     unknown = set(options) - result.keys() - {"basis", "max_states"}
     if unknown:
         raise ValueError(f"Unknown BP frontier_options: {unknown}")
     result.update(options)
     if result["tie_order"] is not None:
         result["tie_order"] = tuple(result["tie_order"])
-    if result["basis"] not in ("bp", "gram", "parity"):
-        raise ValueError("basis must be 'bp', 'gram' or 'parity'")
+    if result["basis"] not in ("bp", "gram", "parity", *BLOCK_BASES):
+        raise ValueError("basis must be 'bp', 'gram', 'parity', 'block_bp' or 'block_gram'")
     if result["norm"] not in ("1norm", "2norm"):
         raise ValueError("norm must be '1norm' or '2norm'")
     if result["ranking"] not in ("magnitude", "environment"):
         raise ValueError("ranking must be 'magnitude' or 'environment'")
     if "max_states" not in result:
         raise ValueError("frontier_options must specify max_states")
-    for key in ("max_states", "env_k", "window"):
+    limits = ["max_states", "env_k", "window"]
+    if result.get("max_block_entries") is not None:
+        limits.append("max_block_entries")
+    for key in limits:
         result[key] = normalize_integer(result[key], name=key)
         if result[key] < 1:
             raise ValueError(f"{key} must be positive")
@@ -37,6 +46,11 @@ def bp_frontier_options(options):
     if result["alpha"] > 1:
         raise ValueError("alpha must be at most one")
     return result
+
+
+def check_tie_order(order, indices):
+    if order is not None and (len(order) != len(indices) or set(order) != indices.keys()):
+        raise ValueError("tie_order must list each virtual index of the working network exactly once")
 
 
 def geometry(tn, options):
@@ -52,9 +66,9 @@ def geometry(tn, options):
         _validate_d1_graph(tn)
     sizes = {ix: tn.ind_size(ix)**(2 if double else 1)
              for ix, tids in tn.ind_map.items() if len(tids) == 2}
-    order = options["tie_order"]
-    if order is not None and (len(order) != len(sizes) or set(order) != sizes.keys()):
-        raise ValueError("tie_order must list each virtual index exactly once")
+    # A block plan orders the fused bonds, which only exist after contraction.
+    if options["basis"] not in BLOCK_BASES:
+        check_tie_order(options["tie_order"], sizes)
     if options["basis"] == "parity" and any(isqrt(d)**2 != d for d in sizes.values()):
         raise ValueError("parity needs square fused dimensions in ket-bra order")
     inputs = []
@@ -72,11 +86,22 @@ def geometry(tn, options):
     return tuple(inputs), sizes
 
 
-def prepare_network(tn, options):
+def prepare_network(tn, options, *, blocks=(), copy_data=False):
     """Keep tensor IDs and tags while closing each physical leg on its own site."""
     inputs, sizes = geometry(tn, options)
-    work = tn.copy()
+    limit = options.get("max_block_entries")
+    if limit is not None:
+        # Count each crossing bond once, using squared dimensions for a ket.
+        # Check the whole partition before materializing even the local norms.
+        for step, patch in enumerate(blocks):
+            entries = prod(int(sizes[ix]) for tid in patch for ix in tn.tensor_map[tid].inds
+                           if ix in sizes and not patch.issuperset(tn.ind_map[ix]))
+            if entries > limit:
+                raise CompressionBudgetError(
+                    f"Frontier block {step} needs {entries} dense entries, exceeding max_block_entries={limit}"
+                )
     double = options["norm"] == "2norm"
+    work = tn.copy(deep=copy_data and not double)
     if double:
         work.exponent *= 2
     for t, virtual in zip(work.tensors, inputs, strict=True):
@@ -207,6 +232,7 @@ def _excited(tn, arrays, ix, tid):
 
 def rotated_arrays(tn, basis, messages, bp_options):
     """Choose all residual rotations simultaneously, leaving digit zero fixed."""
+    basis = BLOCK_BASES.get(basis, basis)
     messages, info = _messages(tn, messages, bp_options)
     frames = {}
     for ix, (a, b) in tn.ind_map.items():

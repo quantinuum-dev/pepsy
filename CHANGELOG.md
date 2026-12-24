@@ -12,6 +12,9 @@ patch versions remain compatible.
   adds deterministic K-state pruning for pairwise scalar networks and
   PEPS squared norms in `PatchContract`. Choose BP, Gram or real parity
   coordinates, reverse-environment ranking and optional patch reordering.
+  [Block BP and Gram](docs/api/boundary/sweeps.md#disjoint-block-bp-and-gram)
+  contract disjoint patches and fuse parallel bonds before BP. Set
+  `max_block_entries` to limit each dense block output.
   Existing nonnegative Frontier defaults are unchanged.
 
 - [Analytical Ising PEPS tVMC](docs/api/vmc.md#analytical-ising-peps-time-evolution)

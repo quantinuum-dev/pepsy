@@ -29,6 +29,7 @@ from ._complex_cmi import (
     divide_positive as _divide,
     orient_complex_cover,
 )
+from ._frontier_basis import BLOCK_BASES, check_tie_order, prepare_network
 from ._patch_geometry import _DEFAULT_PATCH_GEOMETRY_CACHE, _uses_graph_order
 from .frontier import FrontierStats, contract_frontier, frontier_options as _frontier_options
 
@@ -391,6 +392,8 @@ class PatchContract:
     weighted assignments at each patch boundary. Closed nonnegative NumPy
     networks use ``"topk"`` or ``"reweighted"``. Set ``frontier_options["basis"]``
     to ``"bp"``, ``"gram"`` or ``"parity"`` for deterministic BP-basis pruning.
+    With ``"block_bp"`` or ``"block_gram"``, contract disjoint patches and fuse
+    parallel bonds before solving BP on the resulting graph.
 
     Each instance caches topology and paths, never tensor values. ``workers``
     controls independent exact marginal or BP region contractions on the
@@ -426,6 +429,9 @@ class PatchContract:
         if not self.patches or any(not patch for patch in self.patches):
             raise ValueError("patches must contain nonempty tensor-id sets")
         self._patch_tids = frozenset().union(*self.patches)
+        self._block_frontier = (self.frontier_options or {}).get("basis") in BLOCK_BASES
+        if self._block_frontier and len(self._patch_tids) != sum(map(len, self.patches)):
+            raise ValueError("Block BP and Gram require disjoint patches")
         self._connected_incidence = None
         self.boundary = boundary
         self.max_overlap_size = normalize_integer(max_overlap_size, name="max_overlap_size")
@@ -469,6 +475,8 @@ class PatchContract:
         from .frontier_order import frontier_order, search_order
 
         options = _frontier_options(frontier_options)
+        if options.get("basis") in BLOCK_BASES:
+            raise ValueError("Use explicit disjoint patches or from_sliding_windows for block bases")
         if "basis" in options:
             from ._frontier_basis import geometry
 
@@ -500,18 +508,23 @@ class PatchContract:
         return plan
 
     @classmethod
-    def from_sliding_windows(cls, tn, window_shape, *, stride=1, coordinates=None,
+    def from_sliding_windows(cls, tn, window_shape, *, stride=None, coordinates=None,
                              tensor_order=None, cover_region_size=None, max_regions=None,
                              geometry_cache=None, boundary="bp", **kwargs):
         """Build an ordered patch cover from translated open-boundary windows.
 
         ``window_shape`` is the width in lattice sites along each axis and
         ``stride`` is the spacing between window origins. A scalar repeats
-        the same value along each axis.
+        the same value along each axis. The default stride is one.
         ``coordinates`` maps tensor ids to integer lattice coordinates and
         defaults to the network's site tags. The last window on each axis is
         anchored at the far edge, and identical tensor supports are stored
         once. By default the windows seed the BP inclusion-exclusion product.
+
+        Frontier bases ``"block_bp"`` and ``"block_gram"`` instead tile the lattice
+        with disjoint windows and keep partial edge blocks. The stride defaults
+        to the window shape. An explicit stride or ``frontier_options["block_shape"]``
+        must match that shape.
 
         ``cover_region_size=L`` optionally verifies that every connected
         support of 1 through L tensors is contained in a window. ``max_regions``
@@ -525,9 +538,19 @@ class PatchContract:
         a :class:`PatchGeometryCache` to control its lifetime and size.
         """
         geometry = _DEFAULT_PATCH_GEOMETRY_CACHE if geometry_cache is None else geometry_cache
+        options = kwargs.get("frontier_options")
+        geometry_options = {}
+        if boundary == "frontier" and isinstance(options, Mapping) and options.get("basis") in BLOCK_BASES:
+            kwargs["frontier_options"] = dict(options)
+            block_shape = kwargs["frontier_options"].pop("block_shape", window_shape)
+            if block_shape is None:
+                raise ValueError("block_shape must match window_shape")
+            geometry_options["block_shape"] = block_shape
+        elif stride is None:
+            stride = 1
         patches = geometry.sliding_windows(
             tn, window_shape, stride=stride, coordinates=coordinates, tensor_order=tensor_order,
-            cover_region_size=cover_region_size, max_regions=max_regions,
+            cover_region_size=cover_region_size, max_regions=max_regions, **geometry_options,
         )
         plan = cls(patches, boundary=boundary, **kwargs)
         if _uses_graph_order(tn, coordinates, tensor_order) or cover_region_size is not None:
@@ -563,8 +586,57 @@ class PatchContract:
         key = (topology, output_inds)
         with self._lock:
             if key not in self._stages:
-                self._stages[key] = _frontier_plan(tn, self.patches, output_inds)
+                patches = self.patches
+                if self._block_frontier:
+                    patches = tuple(frozenset((i,)) for i in range(len(patches)))
+                self._stages[key] = _frontier_plan(tn, patches, output_inds)
             return self._stages[key]
+
+    def _prepare_bp_frontier(self, tn, block_costs=None, *, copy_data=False):
+        if self._block_frontier and self._patch_tids != tn.tensor_map.keys():
+            raise ValueError("Disjoint blocks must cover exactly the tensor ids of the network")
+        work = prepare_network(tn, self.frontier_options, blocks=self.patches, copy_data=copy_data)
+        if not self._block_frontier:
+            return work
+
+        positions = {tid: i for i, tid in enumerate(work.tensor_map)}
+        blocks = []
+        for step, patch in enumerate(self.patches):
+            # Follow operand order even for unordered patches. Fusion uses the
+            # resulting index order for both the bond name and its digits.
+            tensors = [work.tensor_map[i] for i in sorted(patch, key=positions.__getitem__)]
+            if len(tensors) == 1:
+                blocks.append(tensors[0])
+                continue
+            local = qtn.TensorNetwork(tensors)
+            out = local.outer_inds()
+            with self._lock:
+                tree = self._paths.plan_for(local, output_inds=out, optimize=self.optimize)[0]
+            block = local.contract(all, output_inds=out, optimize=tree, backend="numpy", preserve_tensor=True)
+            if not np.isfinite(block.data).all():
+                raise FloatingPointError("Nonfinite Frontier block tensor, use smaller blocks")
+            blocks.append(block)
+            if block_costs is not None:
+                block_costs[step] = _region_cost(patch, (tree,))
+
+        # Each local network starts at exponent zero. Carry the original
+        # exponent (doubled for a ket) exactly once on the coarse graph.
+        coarse = qtn.TensorNetwork(blocks)
+        coarse.fuse_multibonds_()
+        coarse.exponent = work.exponent
+        check_tie_order(self.frontier_options["tie_order"], coarse.ind_map)
+        return coarse
+
+    def frontier_network(self, tn):
+        """Build the working graph for BP Frontier messages and tie ordering.
+
+        Block bases number the fused tensors by zero-based patch position.
+        The returned network is independent of the input. No BP solve is run.
+        """
+        if self.boundary != "frontier" or "basis" not in self.frontier_options:
+            raise ValueError("frontier_network requires a BP-basis Frontier plan")
+        self._check_connected_topology(tn)
+        return self._prepare_bp_frontier(tn, copy_data=True)
 
     def _check_peak_entries(self, tree, lanes=1):
         if self.max_peak_entries is not None:
@@ -890,11 +962,11 @@ class PatchContract:
             if output_inds:
                 raise ValueError("Frontier contraction requires scalar output_inds=()")
             info = {}
+            block_costs = {}
             if bp_frontier:
                 from ._bp_frontier import contract_bp_frontier
-                from ._frontier_basis import prepare_network
 
-                work = prepare_network(tn, self.frontier_options)
+                work = self._prepare_bp_frontier(tn, block_costs if return_report else None)
                 steps, _ = self._sweep_steps(work, self._topology(work), ())
                 value, stats, info = contract_bp_frontier(
                     work, steps, self.frontier_options, self._marginals, self.bp_options,
@@ -907,13 +979,20 @@ class PatchContract:
                                                  return_report=return_report)
             if not return_report:
                 return value
-            costs = tuple(PatchRegionCost(frozenset(steps[step][0]) if bp_frontier else self.patches[step],
-                                          calls, flops, peak, detail)
-                          for step, calls, flops, peak, detail in stats)
+            costs = []
+            for step, calls, flops, peak, detail in stats:
+                ids = self.patches[step]
+                if step in block_costs:
+                    setup = block_costs[step]
+                    flops += setup.flops
+                    peak = max(peak, setup.peak_entries)
+                if bp_frontier and not self._block_frontier:
+                    ids = frozenset(steps[step][0])
+                costs.append(PatchRegionCost(ids, calls, flops, peak, detail))
             # A single batched kernel evaluates all distinct conditioned
             # inputs of a patch. Count those logical lanes separately.
             sizes = tuple(cost.contractions for cost in costs)
-            return value, PatchContractionReport(len(self.patches), costs, batch_sizes=sizes, **info)
+            return value, PatchContractionReport(len(self.patches), tuple(costs), batch_sizes=sizes, **info)
         complex_dtype = complex_cmi_dtype(tn.tensors) if self.boundary == "cmi" else None
         schedule = self._sweep_schedule(tn, output_inds, boundary_groups, boundary_support,
                                         complex_cmi=complex_dtype is not None)
