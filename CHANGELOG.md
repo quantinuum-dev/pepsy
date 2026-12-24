@@ -8,6 +8,24 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Pauli DMT](docs/api/optimizers/pauli_dmt.md#reserve-rank-for-residual-correlations)
+  can reserve residual rank when selecting optional protection tiers.
+  [`plan_dmt_layout`](docs/api/optimizers/pauli_dmt.md#choose-a-2d-storage-order)
+  compares 2D storage orders using gate spans and protected string counts.
+
+- [Pauli DMT](docs/api/optimizers/pauli_dmt.md#sample-physical-density-matrices)
+  adds sampled physical RDM and purity checks, explicit Pauli weighting and
+  optional strict region tiers. The planner groups equivalent supports and
+  caches structural projection plans per workspace.
+
+- [Pauli DMT](docs/api/optimizers/pauli_dmt.md#track-compression-at-the-canonical-center)
+  adds opt-in `track_overlap=True` for per-split Hilbert–Schmidt errors,
+  squared overlaps and running totals using only the canonical center.
+
+- [MPS compression](docs/api/optimizers/mps.md) now handles seeded and
+  unseeded SRC on explicit sub-MPO events with older Quimb compressors
+  that forward unknown keywords to tensor contraction.
+
 - [BP-guided Frontier](docs/api/boundary/sweeps.md#bp-guided-frontier-experimental)
   adds deterministic K-state pruning for pairwise scalar networks and
   PEPS squared norms in `PatchContract`. Choose BP, Gram or real parity
@@ -16,6 +34,13 @@ patch versions remain compatible.
   contract disjoint patches and fuse parallel bonds before BP. Set
   `max_block_entries` to limit each dense block output.
   Existing nonnegative Frontier defaults are unchanged.
+
+- [Two-site PEPS full update](docs/api/optimizers/peps.md#two-site-full-update)
+  starts truncated fits from simple update and clips negative eigenvalues
+  of the Hermitian norm environment before reduced ALS. Use
+  `full_update_kwargs={"psd_project": False}` for Hermitian averaging alone,
+  or `run(warmstart_method="compress")` for the SVD guess. Native PEPO
+  defaults are unchanged.
 
 - [Analytical Ising PEPS tVMC](docs/api/vmc.md#analytical-ising-peps-time-evolution)
   adds dense open grids with holes and nonuniform bonds, corrected row sampling,
@@ -241,9 +266,12 @@ patch versions remain compatible.
   saves the selected overlap path. Replay uses the planned norm path
   for the density-MPO candidate and accepts a log2 peak tensor limit.
 
-- **DMT interval replay:** opt in with `MpoOptimizer.run(dmt_update="interval")`
-  to compress the affected span of supported distant diagonal gates on NumPy
-  and Torch, including replay with protected regions and observable MPOs.
+- **DMT interval replay** now defaults to `dmt_update="interval"` in
+  `MpoOptimizer.run`. Supported distant diagonal gates on NumPy, Torch and CuPy
+  use a joint ket/bra transfer, including the first gate and gates with
+  protected observables. Use `dmt_update="canonical"` for the previous
+  schedule. Unprotected correlations can differ at finite bond dimension.
+  Large protected windows now build string plans on demand at active cuts.
 
 - **DMT gate update defaults:** `MpoOptimizer.apply_mpo_sandwich` and
   `apply_transfer_mpo` default to zero local alternating refinement sweeps,

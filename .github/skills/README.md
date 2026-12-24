@@ -44,9 +44,9 @@ the existing router instead of adding a duplicate writing skill.
 
 ## Domain workflows
 
-- [MPO DMT](mpo-dmt/SKILL.md): protected density-matrix truncation, local-density
-  constraints, larger windows, fast verification, ordinary/Pauli replay and
-  independent accuracy/performance validation.
+- [MPO DMT](mpo-dmt/SKILL.md) covers ordinary and Pauli MPO replay, protected
+  density-matrix truncation, rank reserves, 2D layouts, region caches and tiers, weighted diagnostics,
+  verification and independent accuracy and performance checks.
 - [Belief propagation](belief-propagation/SKILL.md)
 - [Patch contraction](patch-contraction/SKILL.md) for sliding covers,
   exact and CMI sweeps, fixed-point BP overlap reduction and

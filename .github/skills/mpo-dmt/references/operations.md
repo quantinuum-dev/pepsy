@@ -41,14 +41,18 @@ Warning reports survive without full diagnostics. Collect
 operation, not a persistent error history.
 
 With `PauliDMT(measure_errors=True)`, `max_local_rdm_error`,
-`rms_local_rdm_error`, and `global_hs_error` report physical distances to the
-current pre-truncation target. An interval report measures its complete
-input-to-output change. Its bond entries measure the individual splits.
-The measurements are independent of the preservation policy.
+`rms_local_rdm_error` and `global_hs_error` compare the compressed result
+with the exact **post-gate** target in the stored metric. An interval
+report covers the complete compression. Its bond entries measure individual
+splits. Keep these measurements independent of the preservation policy.
+For physical trace-one marginals under reweighting, use
+[density samples](../../../../docs/api/optimizers/pauli_dmt.md#sample-physical-density-matrices).
 
-Ordinary replay defaults to `dmt_update="canonical"`: retain its owned
-workspace across matching calls; handle one-site actions at the tracked
-center without a new compression sweep. `info_c` is a stable dictionary for
+Ordinary replay defaults to `dmt_update="interval"`. Use a joint transfer
+for supported distant fixed diagonal gates, including the first gate.
+Keep `dmt_update="canonical"` available for the previous routing schedule.
+Retain the owned workspace across matching calls and handle one-site actions
+at the tracked center without a new sweep. `info_c` is a stable dictionary for
 the live MPO, with scratch-target info kept separate. Invalidate reuse on
 state/tensor/array, index/gauge, exponent, backend/dtype/device or DMT-setting
 changes, and after manual canonicalization or rollback. Check object/version

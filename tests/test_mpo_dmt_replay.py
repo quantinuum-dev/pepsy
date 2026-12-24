@@ -745,8 +745,78 @@ def test_benchmark_global_compression_error_matches_dense_difference():
     assert compression_relative_error(result, weights, local) == pytest.approx(expected, rel=2e-10)
 
 
+@pytest.mark.parametrize("backend", ["numpy", "torch", pytest.param("cupy", marks=pytest.mark.optional)])
+def test_default_interval_handles_first_and_repeated_diagonal_gates(backend):
+    initial, _, _ = mixture(5, rank=16)
+    where = (4, 1)
+    diagonal = np.diag(np.exp(1j * np.array([.2, -.3, .4, -.1])))
+    full = embed(diagonal, where, 5)
+    expected = dense(initial)
+    if backend == "torch":
+        torch = pytest.importorskip("torch")
+        initial.apply_to_arrays(torch.as_tensor)
+        diagonal = torch.as_tensor(diagonal)
+    elif backend == "cupy":
+        cp = pytest.importorskip("cupy")
+        try:
+            if not cp.cuda.runtime.getDeviceCount():
+                pytest.skip("No CUDA device.")
+        except cp.cuda.runtime.CUDARuntimeError:
+            pytest.skip("CUDA runtime unavailable.")
+        initial.apply_to_arrays(cp.asarray)
+        diagonal = cp.asarray(diagonal)
+    opt = MpoOptimizer(initial, [(diagonal, where)], chi=16, mode="dmt", contraction_opt="greedy")
+    for options in ({}, {}, {"dmt_update": "interval"}):
+        result = opt.run(cutoff=0., timing=True, fidelity_samples=0, **options)
+        stages = opt.get_run_timing()["stages"]
+        assert stages["dmt.interval"]["calls"] == 1
+        assert {"dmt.target", "dmt.compress", "dmt.routed"}.isdisjoint(stages)
+        expected = full @ expected @ full.conj().T
+        np.testing.assert_allclose(dense(result), expected, atol=2e-12, rtol=0.)
+
+
+def test_first_interval_caps_oversized_spectators_after_exact_action():
+    initial, _, _ = mixture(6, rank=32)
+    where = (0, 2)
+    diagonal = np.diag(np.exp(1j * np.array([.2, -.3, .4, -.1])))
+    full = embed(diagonal, where, 6)
+    target = full @ dense(initial) @ full.conj().T
+    opt = MpoOptimizer(initial, [(diagonal, where)], chi=12, mode="dmt", contraction_opt="greedy")
+    result = opt.run(cutoff=0., timing=True, dmt_check_regions=True, fidelity_samples=0)
+    stages = opt.get_run_timing()["stages"]
+    assert stages["dmt.interval"]["calls"] == 1 and "dmt.target" not in stages
+    assert result.max_bond() <= opt.chi
+    assert np.linalg.norm(dense(result) - target) > 1e-8
+    for start in range(4):
+        region = tuple(range(start, start + 3))
+        np.testing.assert_allclose(mpo_marginal(result, region), marginal(target, 6, region),
+                                   atol=2e-12, rtol=0.)
+
+
+def test_failed_first_interval_retries_from_intact_source(monkeypatch):
+    from pepsy.optimizers.mpo import dmt
+
+    initial, _, _ = mixture(4, rank=12)
+    diagonal = np.diag([1., 1j, -1j, 1.])
+    full = embed(diagonal, (0, 3), 4)
+    expected = full @ dense(initial) @ full.conj().T
+    opt = MpoOptimizer(initial, [(diagonal, (0, 3))], chi=16, mode="dmt", contraction_opt="greedy")
+    transfer = dmt._transfer_mpo_dmt
+
+    def fail_after_transfer(*args, **kwargs):
+        transfer(*args, **kwargs)
+        raise FloatingPointError("simulated interval preservation failure")
+
+    monkeypatch.setattr(dmt, "_transfer_mpo_dmt", fail_after_transfer)
+    result = opt.run(cutoff=0., timing=True, fidelity_samples=0)
+    stages = opt.get_run_timing()["stages"]
+    assert stages["dmt.interval"]["calls"] == stages["dmt.target"]["calls"] == 1
+    np.testing.assert_allclose(dense(result), expected, atol=2e-12, rtol=0.)
+
+
+@pytest.mark.parametrize("update,stage", [("canonical", "dmt.routed"), ("interval", "dmt.interval")])
 @pytest.mark.parametrize("side", ["ket", "bra"])
-def test_routed_density_trace_stabilization_keeps_nonunitary_target_scale(side):
+def test_distant_density_updates_keep_nonunitary_target_scale(side, update, stage):
     initial, _, _ = mixture(5, rank=16)
     initial.exponent = 2.
     loss = np.diag([.2, .4, .6, .8])
@@ -757,7 +827,8 @@ def test_routed_density_trace_stabilization_keeps_nonunitary_target_scale(side):
     full = embed(loss, (4, 0), 5)
     expected = full @ expected if side == "ket" else expected @ full
     opt = MpoOptimizer(initial, queue, chi=16, mode="dmt", contraction_opt="greedy")
-    result = opt.run(cutoff=0., timing=True)
+    result = opt.run(cutoff=0., timing=True, dmt_update=update)
+    assert opt.get_run_timing()["stages"][stage]["calls"] == 1
     assert opt.get_run_timing()["stages"]["dmt.target"]["calls"] == 1
     assert abs(np.trace(expected) - 100.) > 10.
     np.testing.assert_allclose(dense(result), expected, atol=2e-12)
@@ -1124,10 +1195,11 @@ def test_warm_jax_one_site_gate_keeps_the_cached_center(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["direct", "svd", "dmrg"])
-def test_full_dmt_update_is_rejected_for_other_modes(mode):
+@pytest.mark.parametrize("update", ["canonical", "full"])
+def test_nondefault_dmt_update_is_rejected_for_other_modes(mode, update):
     initial, _, _ = mixture(4, rank=12)
     opt = MpoOptimizer(initial, [(gate(), (0, 1))], chi=16, mode=mode, contraction_opt="greedy")
     before = dense(opt.p)
     with pytest.raises(ValueError, match="dmt_.*require"):
-        opt.run(dmt_update="full")
+        opt.run(dmt_update=update)
     np.testing.assert_array_equal(dense(opt.p), before)

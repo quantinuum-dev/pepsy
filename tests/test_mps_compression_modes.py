@@ -757,6 +757,24 @@ def test_mps_optimizer_src_compression_seed_is_reproducible():
     )
 
 
+def test_src_submpo_accepts_unseeded_and_repeats_seeded_compression():
+    """Exercise the explicit sub-MPO path on legacy and seed-aware Quimb."""
+    state = qtn.MPS_rand_state(6, bond_dim=3, seed=23, dtype="complex128")
+    mpo = _two_branch_flip_submpo(L=6, sites=(0, 5), targets=(0, 5))
+    event = py.MpsOptimizer.submpo_event(mpo, (0, 5))
+
+    def replay(seed):
+        opt = py.MpsOptimizer(state.copy(deep=True), [event], chi=2, mode="src")
+        result = opt.run(cutoff=0.0, non_unitary=True, compression_seed=seed)
+        assert result.max_bond() <= 2
+        return result.to_dense()
+
+    assert np.isfinite(replay(None)).all()
+    a = replay(17)
+    assert not np.allclose(a, replay(18))
+    np.testing.assert_allclose(a, replay(17), rtol=1e-12, atol=1e-14)
+
+
 @pytest.mark.parametrize("method", ["srcmps", "fit", "fit-oversample"])
 def test_mps_optimizer_compression_seed_is_not_forwarded_as_quimb_option(method):
     """Seeded Quimb methods use Quimb's RNG without leaking ``seed`` kwargs."""

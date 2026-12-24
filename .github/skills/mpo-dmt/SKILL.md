@@ -1,6 +1,6 @@
 ---
 name: mpo-dmt
-description: 'Explain, implement, review, and profile Pepsy density-matrix truncation (DMT), ordinary or Pauli MPO replay, larger protected regions, and verification controls. Use for local-density preservation, DMT accuracy, numerical stability, and optimality questions; compose tensor-fitting for explicitly requested variational fitting.'
+description: 'Explain, implement, review and profile Pepsy density-matrix truncation (DMT) and ordinary or Pauli MPO replay. Use for PauliDMT overlap and RDM diagnostics, Pauli weighting, region caches, hierarchical protection, rank reserves, 2D layout selection, local preservation, numerical stability and optimality.'
 ---
 
 # MPO density-matrix truncation
@@ -12,9 +12,9 @@ Follow repository scope and environment instructions in
 
 For API changes, verification costs, larger windows, backend failures or
 benchmarks, read [operations and validation](references/operations.md).
-It distinguishes fast replay checks, full sweep verification and actual
-trajectory accuracy. Use the mathematical reference below when changing
-the protected construction itself.
+For `PauliDMT` sampling, weighted metrics, tiers, rank reserves, caches or 2D layouts,
+read [the persistent Pauli driver guide](references/pauli-driver.md).
+Use the mathematical reference below when changing the protected construction.
 
 ## Mathematical contract
 
@@ -42,9 +42,10 @@ $$
 {\color{blue}(A-M)F_R^T=0}.}
 $$
 
-- A constraint-satisfying result is **feasible**, not automatically optimal.
-  Canonical outer isometries make this matrix objective the physical
-  Hilbert–Schmidt error at one cut. Do not assert it for arbitrary gauges.
+- Feasibility alone does not prove optimality. Canonical outer isometries
+  make this a one-cut error in the **stored** metric. Conversion to physical
+  Hilbert–Schmidt units requires an orthonormal basis or the corresponding
+  normalization for unweighted Pauli coefficients.
 - In computational coordinates, $F_L$ has ket and bra legs on the retained
   boundary site and one virtual leg: $2\times2\times4\chi$, or a fused
   $4\times4\chi$ matrix. $F_R$ has the corresponding three legs. Partial
@@ -79,7 +80,10 @@ $$
 | --- | --- | --- |
 | Ordinary ket/bra MPO compression | [API](../../../docs/api/operators/mpo_dmt.md), [adapter](../../../src/pepsy/operators/mpo_dmt.py) | [ordinary MPO tests](../../../tests/test_mpo_dmt.py) |
 | Pauli MPO compression or shared protected split | [API](../../../docs/api/operators/pauli_mpo.md), [shared kernel](../../../src/pepsy/operators/_pauli_dmt.py) | [block-reference tests](../../../tests/test_pauli_dmt.py), [cutoffs](../../../tests/test_pauli_dmt_cutoff.py) |
-| Persistent adjacent-gate evolution | [API](../../../docs/api/optimizers/pauli_dmt.md), [driver](../../../src/pepsy/optimizers/pauli_dmt.py) | [workspace tests](../../../tests/test_pauli_dmt_optimizations.py) |
+| Persistent adjacent and interval evolution | [API](../../../docs/api/optimizers/pauli_dmt.md), [driver](../../../src/pepsy/optimizers/pauli_dmt.py) | [workspace tests](../../../tests/test_pauli_dmt_optimizations.py), [center overlap](../../../tests/test_pauli_dmt_overlap.py) |
+| Physical density samples and strict tiers | [sampling](../../../src/pepsy/operators/_pauli_dmt_sampling.py), [shared kernel](../../../src/pepsy/operators/_pauli_dmt.py) | [weighted, tier and sampling tests](../../../tests/test_pauli_dmt_tiers.py) |
+| Region planning and reuse | [geometry](../../../src/pepsy/operators/pauli_dmt_geometry.py), [rank-aware selection](../../../src/pepsy/operators/_dmt_region_selection.py) | [cache tests](../../../tests/test_dmt_planning_cache.py) |
+| Residual rank and 2D order | [Schur solver](../../../src/pepsy/operators/_dmt_refine.py), [layout planner](../../../src/pepsy/operators/pauli_dmt_layout.py) | [reserve tests](../../../tests/test_pauli_dmt_reserve.py), [mapping tests](../../../tests/test_pauli_dmt_layout.py) |
 | Ordinary MPO gate-stream replay | [MPO optimizer API](../../../docs/api/optimizers/mpo.md) | [replay tests](../../../tests/test_mpo_dmt_replay.py) |
 | Mapped 2D regions / larger squares | [region contract](../../../docs/api/optimizers/pauli_dmt.md#2d-regions-and-physically-local-gates) | [lattice tests](../../../tests/test_pauli_dmt_lattice.py), [large cases](../../../tests/test_pauli_dmt_large.py) |
 
@@ -107,6 +111,10 @@ Check current source and callers when API defaults or historical notes differ.
   scans are opt-in. Strict standalone compression checks the original and
   final windows once, avoiding redundant full scans after every bond.
   A sweep's error is not generally the sum of squared one-bond tails.
+- Distinguish monitoring from protection. A region in `diagnostic_regions`
+  is measured independently of `regions` and `region_tiers`. Report the
+  retained levels and the metric used. A product of split overlaps cannot
+  establish final-state fidelity, positivity or agreement with exact evolution.
 - The current adaptive compressor uses host decisions. Do not describe it
   as fully JIT compiled or smoothly differentiable through all rank changes.
   Follow the public guide's existing gradient/precision policies when relevant.

@@ -1,6 +1,6 @@
 """Two-site full update (Lubasch et al., arXiv:1405.3259, III B).
 
-Dense Torch/CuPy implementation: QR/LQ reduction, positive norm environment,
+Dense Torch/CuPy implementation: QR/LQ reduction, Hermitian norm environment,
 optional environment gauges and reduced ALS or pair L-BFGS. No dense full
 PEPS vector. Full-tensor L-BFGS retains the environment as a tensor network.
 """
@@ -21,13 +21,14 @@ from ...bp._backend import all_finite, dag, einsum, transpose
 from ...bp.reduced_update import (
     ReducedEnvironmentUpdateProblem, prepare_reduced_bond_pair, solve_reduced_als,
     _psd_project_metric, _svd_initial_factors, _site_physical_inds, _reduced_gate_target,
+    _validated_local_fidelity,
 )
 from ...operators.gates import _is_operator_tensor_network, _normalize_gate_which, _pair_pepo_gate_entries
 
 
 def options(values=None):
     result = {'max_iterations': 20, 'rtol': 'auto', 'rcond': None, 'gauge': False,
-              'gauge_qr': 'qr',
+              'gauge_qr': 'qr', 'psd_project': True,
               'tensor_mode': 'reduced', 'skip_exact': True,
               'solver': 'auto', 'refine_sweeps': 0, 'refine_rtol': 'auto',
               'refine_scope': 'strip', 'refine_solver': 'quimb',
@@ -56,6 +57,14 @@ def options(values=None):
         raise ValueError('refine_max_matrix_size must be a positive integer or None')
     if not isinstance(result['gauge'], bool):
         raise TypeError('full update gauge must be a bool')
+    # Finite boundary compression can leave negative directions in a Hermitian
+    # environment. Only an explicit False should expose those directions to ALS.
+    if result['psd_project'] is None:
+        result['psd_project'] = True
+    elif not isinstance(result['psd_project'], bool):
+        raise TypeError('full update psd_project must be a bool or None')
+    if result['psd_project'] is False and result['gauge']:
+        raise ValueError('full update gauge=True requires psd_project=True')
     if result['gauge_qr'] not in ('qr', 'qr:auto'):
         raise ValueError("full update gauge_qr must be 'qr' or 'qr:auto'")
     if result['gauge_qr'] == 'qr:auto':
@@ -99,6 +108,42 @@ def options(values=None):
     if result['gauge_qr'] == 'qr:auto' and not callable(getattr(qtn.decomp, 'qr_auto', None)):
         raise NotImplementedError("gauge_qr='qr:auto' requires Quimb's qr_auto")
     return result
+
+
+def _prepare_norm_metric(norm, project):
+    """Hermitianize the reduced environment, computing a spectrum only on request."""
+    if not project:
+        adjoint = dag(norm)
+        antihermitian = float(ar.do('linalg.norm', norm - adjoint))
+        return 0.5 * (norm + adjoint), None, None, dict(
+            norm_antihermitian_relative=antihermitian,
+            norm_min_eigenvalue=None, norm_negative_weight=None,
+            norm_clipped_eigenvalues=None,
+        )
+
+    on_cuda = ar.infer_backend(norm) == 'torch' and norm.is_cuda
+    projected, _, clipped, values, vectors, positive = _psd_project_metric(
+        norm, 0., return_spectrum=True, defer_diagnostics=on_cuda)
+    if on_cuda:
+        import torch
+        diagnostics = torch.stack((positive.max(), torch.linalg.norm(norm - norm.mH),
+            values.min(), (-values.clamp(max=0)).sum() / positive.sum(),
+            clipped.to(values.dtype))).detach().cpu().tolist()
+        positive_max, antihermitian, minimum, negative_weight, clipped = diagnostics
+        clipped = int(clipped)
+    else:
+        positive_max = float(positive.max())
+    if positive_max <= 0:
+        raise ValueError('full-update norm environment has no positive support')
+    if not on_cuda:
+        antihermitian = float(ar.do('linalg.norm', norm - dag(norm)))
+        minimum = float(values.min())
+        negative_weight = float((-ar.do('clip', values, None, 0)).sum() / positive.sum())
+    return projected, positive, vectors, dict(
+        norm_antihermitian_relative=antihermitian,
+        norm_min_eigenvalue=minimum, norm_negative_weight=negative_weight,
+        norm_clipped_eigenvalues=clipped,
+    )
 
 
 def _environment_gauge_r(matrix, method):
@@ -319,7 +364,7 @@ class ReducedPair:
                     reduced_physical_dimensions=self.dims,
                     success=True, converged=True, iterations=0, warmstart_loss=0.,
                     warmstart_fidelity=1., fidelity=1., infidelity=0., loss_history=[0.],
-                    termination_reason='exact_svd', environment_gauge_applied=False,
+                    termination_reason='exact_svd', environment_gauge_applied=False, psd_project=False,
                     norm_matrix_formed=False, target_rank=self.target_rank,
                     discarded_weight=self.discarded_weight,
                     fidelity_convention='untruncated local SVD; exact to floating-point precision')
@@ -399,33 +444,14 @@ class ReducedPair:
         if float(scale) == 0:
             raise ValueError('full-update norm environment is zero')
         norm = norm / scale
-        on_cuda = ar.infer_backend(norm) == 'torch' and norm.is_cuda
-        projected, _, clipped, values, vectors, positive = _psd_project_metric(
-            norm, 0., return_spectrum=True, defer_diagnostics=on_cuda)
-        if on_cuda:
-            import torch
-            diagnostics = torch.stack((positive.max(), torch.linalg.norm(norm - norm.mH),
-                values.min(), (-values.clamp(max=0)).sum() / positive.sum(),
-                clipped.to(values.dtype))).detach().cpu().tolist()
-            positive_max, antihermitian, minimum, negative_weight, clipped = diagnostics
-            clipped = int(clipped)
-        else:
-            positive_max = float(positive.max())
-        if positive_max <= 0:
-            raise ValueError('full-update norm environment has no positive support')
-        if not on_cuda:
-            antihermitian = float(ar.do('linalg.norm', norm - dag(norm)))
-            minimum = float(values.min())
-            negative_weight = float((-ar.do('clip', values, None, 0)).sum() / positive.sum())
+        project = controls['psd_project']
+        n, positive, vectors, diagnostics = _prepare_norm_metric(norm, project)
         report = {
             'norm_matrix_dimension': self.na * self.nb,
             'reduced_physical_dimensions': self.dims,
-            'norm_antihermitian_relative': antihermitian,
-            'norm_min_eigenvalue': minimum,
-            'norm_negative_weight': negative_weight,
+            'psd_project': project, **diagnostics,
             'rcond': rcond, 'environment_gauge_applied': False,
             'gauge_qr': controls['gauge_qr'] if controls['gauge'] else None,
-            'norm_clipped_eigenvalues': clipped,
         }
         theta = self.theta
         # Derive identities from existing arrays, preserving their device.
@@ -453,12 +479,11 @@ class ReducedPair:
             else:
                 ga, gb = inv_a, inv_b
             n = dag(root) @ root
-        else:
-            # PSD projection already formed V diag(s+) V.H. Rebuilding the
-            # same matrix through its square root adds a dense product per fit.
-            n = projected
         n = n.reshape(self.na, self.nb, self.na, self.nb)
-        n = n / ar.do('linalg.norm', n.reshape(-1))
+        hermitian_scale = ar.do('linalg.norm', n.reshape(-1))
+        if not project and float(hermitian_scale) == 0.:
+            raise ValueError('full-update norm environment has a zero Hermitian part')
+        n = n / hermitian_scale
 
         def inner(a, b):
             return einsum('apbq,abcd,cpdq->', a.conj(), n, b)
@@ -471,7 +496,17 @@ class ReducedPair:
         def loss(left, right):
             delta = einsum('apk,kbq->apbq', left, right) - theta
             value = float(inner(delta, delta).real / target_norm)
-            return max(0., value) if math.isfinite(value) else math.inf
+            if not math.isfinite(value):
+                return math.inf
+            # An indefinite quadratic form can be negative. Clamping it to
+            # zero would make the stopping test report an exact fit.
+            return max(0., value) if project else value
+
+        def local_fidelity(tensor):
+            eps = 2.**-23 if ar.get_dtype_name(norm) == 'complex64' else 2.**-52
+            return _validated_local_fidelity(
+                float(inner(tensor, tensor).real), target_norm_value,
+                float(abs(inner(tensor, theta))), eps)
 
         baseline = self.initial_factors
         if baseline is None:
@@ -493,9 +528,7 @@ class ReducedPair:
         baseline_right = einsum('bd,kdq->kbq', gb, baseline_right)
         baseline_loss = loss(baseline_left, baseline_right)
         baseline = einsum('apk,kbq->apbq', baseline_left, baseline_right)
-        baseline_norm = float(inner(baseline, baseline).real)
-        baseline_fidelity = (float(abs(inner(baseline, theta)) ** 2 / (baseline_norm * target_norm))
-                             if baseline_norm > 0. else None)
+        baseline_fidelity, baseline_status = local_fidelity(baseline)
         initial_loss = loss(left, right)
         if baseline_loss < initial_loss:
             left, right = baseline_left, baseline_right
@@ -509,9 +542,8 @@ class ReducedPair:
             left, right = proposed_left, proposed_right
             history.append(current)
         candidate = einsum('apk,kbq->apbq', left, right)
-        fidelity = abs(inner(candidate, theta)) ** 2 / (inner(candidate, candidate).real * target_norm)
-        fidelity_value = float(fidelity.real)
-        if not math.isfinite(fidelity_value):
+        fidelity_value, fidelity_status = local_fidelity(candidate)
+        if project and fidelity_value is None:
             raise ValueError('full-update candidate has an unusable positive-environment norm')
         # Undo the environment gauges, then balance the internal bond by SVD.
         left = einsum('ac,cpk->apk', inv_a, left)
@@ -520,7 +552,7 @@ class ReducedPair:
             left, right = self.split(einsum('apk,kbq->apbq', left, right), self.chi)
         else:
             left, right = self.balance(left, right)
-        residual_converged = tolerance > 0 and history[-1] <= tolerance
+        residual_converged = tolerance > 0 and 0. <= history[-1] <= tolerance
         reason = ('residual_tolerance' if residual_converged else
                   solution.termination_reason if accepted else 'solver_candidate_rejected')
         restarts = solution.solver_report.get('restarts')
@@ -531,7 +563,7 @@ class ReducedPair:
         report.update(backend='full-update', success=True, tensor_mode=self.tensor_mode,
                       converged=bool(residual_converged or (accepted and solution.converged)),
                       warmstart_loss=baseline_loss,
-                      warmstart_fidelity=baseline_fidelity,
+                      warmstart_fidelity=baseline_fidelity, warmstart_fidelity_status=baseline_status,
                       solver=solution.solver, solver_candidate_accepted=accepted,
                       max_iterations=controls['max_iterations'],
                       iterations=solution.iterations, rtol=tolerance,
@@ -544,8 +576,10 @@ class ReducedPair:
                                      'normalized residual or complete-sweep cost change'),
                       loss_history=history,
                       solver_costs=[float(c) / target_norm_value for c in solution.costs],
-                      fidelity=fidelity_value, infidelity=max(0., min(1., 1. - fidelity_value)),
-                      fidelity_convention='local positive-environment estimate; not global fidelity')
+                      fidelity=fidelity_value, fidelity_status=fidelity_status,
+                      infidelity=1. - fidelity_value if fidelity_value is not None else None,
+                      fidelity_convention=('local positive-environment estimate; not global fidelity' if project
+                                           else 'local Hermitian-environment estimate; not global fidelity'))
         return self.state_from(left, right), report
 
     def solve(self, n, theta, left, right, controls, tolerance, rcond):

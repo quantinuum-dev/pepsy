@@ -290,7 +290,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
            fidelity_samples, finite_check, regions, variant, diagnostics,
            truncation=None, max_refinement_sweeps=0, region_selection="smallest",
            constraint_mode="strict", constraint_weight=100., check_regions=False,
-           preservation_check="raise", update="canonical", measure_errors=False,
+           preservation_check="raise", update="interval", measure_errors=False,
            protected_observables=(), observable_side="auto"):
     from tqdm.auto import tqdm
 
@@ -301,6 +301,13 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
         check_regions, preservation_check)
     workspace = _cached_workspace(opt, options, measure_errors) if update != "full" else None
     protected_observables = normalize_observables(protected_observables)
+    split_options = dict(
+        cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant, regions=regions, diagnostics=diagnostics,
+        truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
+        region_selection=region_selection, constraint_mode=constraint_mode, constraint_weight=constraint_weight,
+        check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
+        protected_observables=protected_observables, observable_side=observable_side,
+    )
     if workspace is not None:
         workspace = workspace.copy()
         workspace.set_protected_observables(protected_observables, side=observable_side)
@@ -311,8 +318,26 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
             source = opt.p.copy()
             gate, bra_gate = _promote(source, (gate, bra_gate))
             next_workspace = None
-            if (workspace is not None and update != "full"
-                    and ar.get_dtype_name(source[0].data) == ar.get_dtype_name(workspace.cores[0])):
+            if workspace is not None and ar.get_dtype_name(source[0].data) != ar.get_dtype_name(workspace.cores[0]):
+                workspace = None
+            transfer = None
+            if update == "interval" and len(where) == 2 and abs(where[0] - where[1]) > 1:
+                transfer = _diagonal_gate_interval(gate, bra_gate, where, source)
+            if transfer is not None:
+                # A queue can start with an RZZ. Canonicalize the source exactly
+                # so even this first gate is applied before any truncation.
+                if workspace is None:
+                    workspace, _ = _prepare_mpo_dmt(source, max_bond=opt.chi, **split_options)
+                try:
+                    candidate, report, next_workspace = opt._timed_call(
+                        "dmt.interval", _transfer_mpo_dmt, source, workspace, min(where), transfer,
+                    )
+                except (_ProtectedBudgetError, FloatingPointError):
+                    # The transfer can write back to its scratch MPO. Retry
+                    # from the committed state even if the failure came late.
+                    source = opt.p.copy()
+                    gate, bra_gate = _promote(source, (gate, bra_gate))
+            elif workspace is not None and update != "full":
                 if len(where) == 1:
                     candidate, report, next_workspace = opt._timed_call(
                         "dmt.single", _gate_mpo_dmt_single, source, workspace, gate, bra_gate, where,
@@ -321,16 +346,6 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                     candidate, report, next_workspace = opt._timed_call(
                         "dmt.local", _gate_mpo_dmt, source, workspace, gate, bra_gate, where,
                     )
-                elif update == "interval" and (
-                        transfer := _diagonal_gate_interval(gate, bra_gate, where, workspace)) is not None:
-                    try:
-                        candidate, report, next_workspace = opt._timed_call(
-                            "dmt.interval", _transfer_mpo_dmt, source, workspace, min(where), transfer,
-                        )
-                    except (_ProtectedBudgetError, FloatingPointError):
-                        # The interval is transactional. A full post-gate
-                        # sweep can try a different feasible split schedule.
-                        pass
                 elif not protected_observables:
                     try:
                         candidate, report, next_workspace = opt._timed_call(
@@ -343,24 +358,13 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                         if isinstance(exc, ValueError) and "protected budget" not in str(exc):
                             raise
             if next_workspace is None:
-                # Start with a full sweep to cap every bond. This is also the
-                # reference route for cache misses, dtype changes and a
-                # failed protected routing attempt. Targets stay untruncated.
-                # This also handles nonlocal observable-protected gates
-                # without a successful exact interval transfer.
+                # Full replay also handles cold non-interval gates, failed
+                # attempts and distant observable protections without a transfer.
                 target = opt._timed_call(
                     "dmt.target", opt._build_mpo_target, source, gate, where,
                     bra_gate, cutoff=0.0, cutoff_mode="rel", gate_cutoff=0.0,
                 )
-                candidate, report, next_workspace = _compress(
-                    opt, target, cutoff=cutoff, cutoff_mode=cutoff_mode,
-                    variant=variant, regions=regions, diagnostics=diagnostics,
-                    truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
-                    region_selection=region_selection,
-                    constraint_mode=constraint_mode, constraint_weight=constraint_weight,
-                    check_regions=check_regions, preservation_check=preservation_check, measure_errors=measure_errors,
-                    protected_observables=protected_observables, observable_side=observable_side,
-                )
+                candidate, report, next_workspace = _compress(opt, target, **split_options)
             opt._check_finite(finite_check, candidate)
             _commit(opt, candidate, center=next_workspace.center)
             _remember(opt, next_workspace)

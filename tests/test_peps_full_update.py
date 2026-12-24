@@ -124,7 +124,8 @@ def test_positive_projection_handles_indefinite_environment_and_singular_gauge()
     norm[0, 0] = -.01
     norm[-1, -1] = 0
     norm[0, 1] = .01j
-    out, result = pair.optimize(norm, {'max_iterations': 4})
+    out, result = pair.optimize(norm, {'max_iterations': 4, 'psd_project': True})
+    assert result['psd_project']
     assert result['norm_negative_weight'] > 0
     assert result['norm_antihermitian_relative'] > 0
     assert bool(torch.isfinite(out.to_dense()).all())
@@ -180,9 +181,14 @@ def test_full_update_defaults_use_one_fixed_chi_and_cached_direct(monkeypatch, s
     assert opt.boundary_kwargs['fit_init_strategy'] == 'reuse-direct'
     assert opt.boundary_kwargs['n_iter'] == 4
     assert opt.full_update_kwargs['tensor_mode'] == 'reduced'
+    assert opt.full_update_kwargs['psd_project'] is True
     assert not opt.full_update_kwargs['gauge']
     records = opt.get_step_records()
     assert len(records) == len(gates)
+    assert all(r['warmstart_method'] == 'simple-update' for r in records)
+    assert all(r['optimizer_result']['psd_project'] is True for r in records)
+    assert all(not r['optimizer_result']['environment_gauge_applied'] for r in records)
+    assert records[-1]['optimizer_result']['su_gauge_reuse']['reuses'] == 1
     assert all(r['pre_infidelity'] is None and r['post_infidelity'] is None for r in records)
     assert records[-1]['accumulated_local_fidelity'] == pytest.approx(
         np.prod([r['local_fidelity'] for r in records]))
@@ -191,6 +197,21 @@ def test_full_update_defaults_use_one_fixed_chi_and_cached_direct(monkeypatch, s
     assert all(r['optimizer_result']['solver'] == 'quimb' for r in records)
     assert records[-1]['optimizer_result']['environment_reuse']['hits'] > 0
     assert float(out.norm().real) == pytest.approx(1., abs=1e-9)
+
+
+def test_full_update_explicit_compress_still_uses_the_reduced_svd():
+    state, gate, _ = fixture()
+    where = ((0, 0), (0, 1))
+    guess, target = ReducedPair(state, gate, where, chi=2).initial_states()
+    a, b = guess.to_dense().reshape(-1), target.to_dense().reshape(-1)
+    fidelity = abs(a.conj() @ b)**2 / ((a.conj() @ a).real * (b.conj() @ b).real)
+    opt = PepsOptimizer(state, [(gate, where)], chi=2, mode='full-update',
+                        normalize_initial=False, contraction_opt='greedy')
+    opt.run(warmstart_method='compress', normalize_final=False)
+    record = opt.get_step_records()[0]
+    assert record['warmstart_method'] == 'compress'
+    assert 'su_gauge_reuse' not in record['optimizer_result']
+    assert record['optimizer_result']['warmstart_fidelity'] == pytest.approx(float(fidelity), abs=1e-10)
 
 
 def test_full_update_metric_defaults_follow_explicit_boundary_chi():
@@ -545,8 +566,69 @@ def test_nonunitary_target_normalization_controls_output_scale(
                                expected_norm * expected.to_dense().numpy(), atol=tol)
 
 
-@pytest.mark.parametrize('gauge', [False, True])
-def test_als_receives_hermitian_positive_environment(monkeypatch, gauge):
+@pytest.mark.parametrize('solver', ['auto', 'quimb'])
+def test_peps_als_uses_indefinite_hermitian_part_without_projection(monkeypatch, solver):
+    import torch
+    from pepsy.optimizers.peps import _full_update as module
+
+    state, gate, _ = fixture()
+    pair = ReducedPair(state, gate, ((0, 0), (0, 1)), chi=1)
+    # The discarded component has negative weight. The retained component
+    # has positive norm but its normalized overlap would exceed one.
+    pair.theta = torch.zeros_like(pair.theta)
+    pair.theta[0, 0, 0, 0] = 1.
+    pair.theta[1, 1, 1, 1] = .5
+    pair.initial_states()
+    size = pair.na * pair.nb
+    norm = torch.eye(size, dtype=gate.dtype)
+    norm[pair.nb + 1, pair.nb + 1] = -.5
+    norm[0, 0] += .1j
+    hermitian = (norm + norm.mH) / 2
+    solve = pair.solve
+
+    def checked(n, *args):
+        torch.testing.assert_close(n.reshape(size, size), hermitian / hermitian.norm())
+        return solve(n, *args)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('psd_project=False must skip the spectral projection')
+
+    monkeypatch.setattr(pair, 'solve', checked)
+    monkeypatch.setattr(module, '_psd_project_metric', forbidden)
+    out, report = pair.optimize(norm, {'max_iterations': 3, 'solver': solver, 'psd_project': False})
+    assert torch.isfinite(out.to_dense()).all()
+    assert not report['psd_project']
+    assert report['norm_antihermitian_relative'] > 0
+    assert all(report[k] is None for k in (
+        'norm_min_eigenvalue', 'norm_negative_weight', 'norm_clipped_eigenvalues'))
+    assert report['loss_history'][-1] == pytest.approx(-1 / 7)
+    assert report['termination_reason'] != 'residual_tolerance'
+    assert report['fidelity_status'] == 'unphysical_metric'
+    assert report['fidelity'] is report['infidelity'] is report['warmstart_fidelity'] is None
+    opt = PepsOptimizer(state, chi=1, mode='full-update', contraction_opt='greedy')
+    opt._record_local_gate_fidelity(.9)
+    missing = opt._record_local_gate_fidelity(report['fidelity'])
+    assert missing['local_fidelity'] is missing['accumulated_local_fidelity'] is None
+    assert opt._record_local_gate_fidelity(.95)['accumulated_local_fidelity'] is None
+
+
+def test_hermitian_environment_validation():
+    import torch
+    from pepsy.optimizers.peps._full_update import options
+    with pytest.raises(TypeError, match='psd_project'):
+        options({'psd_project': 'false'})
+    with pytest.raises(ValueError, match='psd_project'):
+        options({'psd_project': False, 'gauge': True})
+    state, gate, _ = fixture()
+    pair = ReducedPair(state, gate, ((0, 0), (0, 1)), chi=2)
+    with pytest.raises(ValueError, match='zero Hermitian part'):
+        pair.optimize(1j * torch.eye(pair.na * pair.nb, dtype=gate.dtype), {'psd_project': False})
+
+
+@pytest.mark.parametrize('controls', [
+    {}, {'psd_project': None}, {'psd_project': True}, {'gauge': True},
+])
+def test_als_receives_hermitian_positive_environment(monkeypatch, controls):
     import torch
     from pepsy.optimizers.peps import _full_update as module
     state, gate, _ = fixture()
@@ -561,7 +643,7 @@ def test_als_receives_hermitian_positive_environment(monkeypatch, gauge):
         metric = problem.environment.data.permute(2, 3, 0, 1).reshape(n, n)
         torch.testing.assert_close(metric, metric.mH, atol=1e-12, rtol=1e-12)
         assert float(torch.linalg.eigvalsh(metric).min()) >= -1e-12
-        if not gauge:
+        if not controls.get('gauge'):
             values, vectors = torch.linalg.eigh((norm + norm.mH) / 2)
             expected = (vectors * values.clamp_min(0)) @ vectors.mH
             expected /= torch.linalg.vector_norm(expected)
@@ -569,7 +651,8 @@ def test_als_receives_hermitian_positive_environment(monkeypatch, gauge):
         received.append(metric)
         return solve(problem, **kwargs)
     monkeypatch.setattr(module, 'solve_reduced_als', checked)
-    _, report = pair.optimize(norm, {'gauge': gauge, 'max_iterations': 4})
+    _, report = pair.optimize(norm, {**controls, 'max_iterations': 4})
+    assert report['psd_project']
     assert len(received) == 1
     assert report['norm_negative_weight'] > 0
     assert report['norm_antihermitian_relative'] > 0

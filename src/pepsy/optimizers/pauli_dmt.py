@@ -93,17 +93,40 @@ class PauliDMT:
     selects observable/trace-only protection. Use ``set_protected_observables``
     to replace the snapshot without discarding canonical state.
 
-    Set ``measure_errors=True`` to report the peak and RMS physical RDM
+    Set ``measure_errors=True`` to report the peak and RMS RDM
     Frobenius errors and the global Hilbert–Schmidt distance to the current
     pre-truncation target. Measurements cover each bond and the complete
     transfer interval. They are independent of the preservation policy.
+
+    With ``track_overlap=True``, each accepted split records its squared
+    normalized Hilbert-Schmidt overlap and global Frobenius error using
+    only the canonical center. The running product and sum include every
+    split since construction. The product is a compression diagnostic.
+    It does not measure final-state fidelity or require positive operators.
+    Use ordinary, unweighted Pauli coefficients for physical metrics.
+
+    Set ``rdm_check_every`` to sample selected ``diagnostic_regions`` after
+    that many successful gates. Samples include physical purity, RDM errors
+    and minimum eigenvalues. The overlap and ``measure_errors`` fields
+    use the storage metric. ``pauli_weight`` describes preweighted input
+    coefficients and transfer MPOs. Native unitary gates are transformed
+    automatically. ``physical_state`` returns an unweighted snapshot.
+    Under strict constraints, ``region_tiers`` adds optional region groups
+    to mandatory ``regions`` in decreasing order of priority.
+    ``tier_string_limit`` skips optional groups whose planned left and
+    right string count exceeds the limit at the active cut.
+    ``tier_reserve_fraction`` reserves a fraction of ``max_bond`` for
+    residual correlations when choosing among optional tiers. The default
+    is zero. Mandatory protection takes priority over the requested reserve.
     """
 
     def __init__(self, operator, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density",
                  mode="conjugate", diagnostics=False, trace_guard="auto", regions=None,
                  truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                  constraint_mode="strict", constraint_weight=100., check_regions=False,
-                 preservation_check="raise", measure_errors=False, protected_observables=(), observable_side="auto"):
+                 preservation_check="raise", measure_errors=False, protected_observables=(), observable_side="auto",
+                 track_overlap=False, rdm_check_every=None, diagnostic_regions=None,
+                 pauli_weight=1., region_tiers=(), tier_string_limit=None, tier_reserve_fraction=0.):
         if not isinstance(operator, PauliMPO):
             raise TypeError("operator must be a PauliMPO.")
         if mode not in {"conjugate", "heisenberg"}:
@@ -118,6 +141,9 @@ class PauliDMT:
             constraint_mode=constraint_mode, constraint_weight=constraint_weight,
             check_regions=check_regions, preservation_check=preservation_check,
             measure_errors=measure_errors, protected_observables=protected_observables, observable_side=observable_side,
+            track_overlap=track_overlap, rdm_check_every=rdm_check_every,
+            diagnostic_regions=diagnostic_regions, pauli_weight=pauli_weight, region_tiers=region_tiers,
+            tier_string_limit=tier_string_limit, tier_reserve_fraction=tier_reserve_fraction,
         )
         self.info_c = {"cur_orthog": (self._workspace.center,) * 2}
 
@@ -131,7 +157,31 @@ class PauliDMT:
 
     @property
     def report(self):
+        """Latest gate or final timestep, plus cumulative split metrics if enabled."""
         return self._workspace.report()
+
+    @property
+    def physical_state(self):
+        """Independent unweighted snapshot. Unweighting changes the canonical gauge."""
+        alpha = self._workspace.pauli_weight
+        if alpha == 1.:
+            return self.state
+        cores = self._workspace.cores
+        # A diagonal rescaling changes the isometries. Build fresh physical
+        # cores so the stored center certificate stays with the live state.
+        weights = _array_like(np.array([1., alpha, alpha, alpha]), cores[0])
+        return PauliMPO.from_pauli_cores([a / weights for a in cores], copy=False)
+
+    def _transfer(self, gate):
+        transfer = _gate_transfer(gate, self._workspace.cores[0], self.mode)
+        alpha = self._workspace.pauli_weight
+        if alpha == 1.:
+            return transfer
+        # For stored coefficients S c, the map is S T S^{-1}. Rows of T
+        # are output strings, columns are inputs. Explicit transfer MPOs
+        # bypass this conversion because callers supply them in storage units.
+        weights = np.kron([1., alpha, alpha, alpha], [1., alpha, alpha, alpha])
+        return transfer * _array_like(weights[:, None] / weights[None, :], transfer)
 
     @property
     def trace_guard_active(self):
@@ -144,6 +194,7 @@ class PauliDMT:
         self._workspace.update_errors.clear()
         self._workspace.relative_density_error = None
         self._workspace.window_errors = None
+        self._workspace.window_sample = None
         self._workspace.observable_errors = None
 
     @_tracks_canonical_info
@@ -169,7 +220,7 @@ class PauliDMT:
         where = _normalize_where(where, len(self._workspace.cores))
         if len(where) != 2 or where[1] != where[0] + 1:
             raise ValueError("DMT gates require two adjacent sites in increasing order.")
-        transfer = _gate_transfer(gate, self._workspace.cores[0], self.mode)
+        transfer = self._transfer(gate)
         self._begin()
         return self._workspace.split_pair(where[0], transfer)
 
@@ -180,6 +231,7 @@ class PauliDMT:
         Each native core has axes ``(left, right, output_pauli, input_pauli)``
         with physical order I/X/Y/Z, matching the state backend/dtype. No
         factorization or truncation of the supplied transfer is performed.
+        For weighted storage, supply the map in the same weighted basis.
         ``absorb='auto'`` starts from the nearer interval endpoint. Only
         affected bonds are capped with ``update='interval'``; prepare an
         oversized input separately. ``update='full'`` caps every chain bond.
@@ -257,7 +309,7 @@ class PauliDMT:
                 else:
                     w, v = eigensystem
                     gate = (v * ar.do("exp", (-1j * dt * fraction) * w)) @ _dag(v)
-                prepared[key, fraction] = _gate_transfer(gate, self._workspace.cores[0], self.mode)
+                prepared[key, fraction] = self._transfer(gate)
             transfers.append(prepared[key, fraction])
         self._begin()
         if dt == 0.0 or steps == 0:
@@ -304,6 +356,10 @@ class PauliDMT:
         # diagnostic evidence, including warning-mode preservation failures.
         workspace.original_bonds = self._workspace.original_bonds
         workspace.reports = list(self._workspace.reports)
+        workspace.window_sample = self._workspace.window_sample
+        workspace.window_errors = self._workspace.window_errors
+        workspace.observable_errors = self._workspace.observable_errors
+        workspace.update_errors = list(self._workspace.update_errors)
         workspace.relative_density_error = self._workspace.relative_density_error
         workspace.environments.invalidate(0, len(workspace.cores))
         workspace._factor_interval(0, len(workspace.cores) - 1)

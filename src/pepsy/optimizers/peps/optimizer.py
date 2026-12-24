@@ -397,6 +397,10 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
         Dense Torch/CuPy nearest-neighbor two-site fitting controls for
         ``mode="full-update"``: ``max_iterations=20``, ``rtol="auto"``,
         dtype-dependent ``rcond=None``, ``gauge=False``, and ``solver="auto"``.
+        Reduced fits Hermitianize the norm environment and clip negative
+        eigenvalues before solving (``psd_project=True`` by default).
+        ``None`` follows the default. Set ``psd_project=False`` to retain
+        the Hermitian part alone. Environment gauges require projection.
         ``random_restarts=1`` fits the usual start plus one seeded random
         start in the same environment, keeping the lower residual. The
         default zero keeps a single trial; ``restart_seed=0`` controls draws.
@@ -407,7 +411,7 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
         ``skip_exact=True`` accepts the local SVD warm start directly when its
         numerical rank fits within ``chi``, reporting local fidelity one and
         skipping the FU environment and solver. Requested normalization still
-        applies. This initialization does not maintain SU bond weights.
+        applies. Truncated PEPS pairs default to a simple-update guess.
         ``tensor_mode="reduced"`` is the default. Auto uses existing Quimb ALS
         with a weighted-QR fallback. ``tensor_mode="full"`` selects joint
         L-BFGS on both full tensors, with ``gauge=False`` required. Full mode
@@ -2534,18 +2538,24 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
         from ._full_update import FullPair, ReducedPair
         which = self.which if which is None else which
         source, guess = self.state, None
+        pair_type = FullPair if self.full_update_kwargs['tensor_mode'] == 'full' else ReducedPair
         if warmstart_method == 'simple-update':
             from ._su_warmstart import SimpleUpdateWarmStart
             cache = getattr(self, '_full_update_su', None)
+            operator = _is_operator_tensor_network(source)
             if cache is None:
+                # An exact PEPS gate needs no guess. Delay the first global
+                # SU gauge pass so untouched sites keep their original arrays.
+                if not operator and self.full_update_kwargs['skip_exact']:
+                    pair = pair_type(source, gate_payload, where, self.chi, which=which)
+                    states = pair.initial_states(build_target=build_target)
+                    if pair.warmstart_exact:
+                        return pair, *states
                 cache = self._full_update_su = SimpleUpdateWarmStart()
             source, guess = cache.prepare(
-                source, gate_payload, where, which=(which or 'upper') if _is_operator_tensor_network(source) else None,
+                source, gate_payload, where, which=(which or 'upper') if operator else None,
                 chi=self.chi, cutoff=cutoff, cutoff_mode=cutoff_mode)
-        if self.full_update_kwargs['tensor_mode'] == 'full':
-            pair = FullPair(source, gate_payload, where, self.chi, which=which)
-        else:
-            pair = ReducedPair(source, gate_payload, where, self.chi, which=which)
+        pair = pair_type(source, gate_payload, where, self.chi, which=which)
         return pair, *pair.initial_states(guess, build_target=build_target)
 
     @timed_phase('full_update_environment')
@@ -2612,7 +2622,7 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
             'accumulated_local_fidelity': accumulated_fidelity,
             'accumulated_local_infidelity': accumulated,
             'accumulated_local_gate_count': self._local_gate_fidelity_count,
-            'local_fidelity_convention': convention or 'two-site positive-environment estimate before strip refinement',
+            'local_fidelity_convention': convention or 'two-site environment estimate before strip refinement',
         }
 
     def _run_full_update(self, *, normalize_target, normalize_final, normalize_chi, evaluation_chi,
@@ -2765,7 +2775,7 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
                     post = self.estimate_infidelity(candidate, target, **opts)
                     raw_post = self._last_evaluation_raw_infidelity
             # An unconverged/unphysical estimate cannot reject a variational
-            # result. ALS itself retains its best positive-environment cost.
+            # result. ALS compares the fit and guess in the same environment.
             roundoff = _resolve_gate_cutoff(guess, 'auto')
             reliable = (raw_pre is not None and -roundoff <= raw_pre <= 1. + roundoff
                         and (calibration is None or calibration['converged']))
@@ -2852,7 +2862,7 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
                         else:
                             loss = None
                     refine_target, refine_bonds = None, set()
-            if warmstart_method == 'simple-update':
+            if warmstart_method == 'simple-update' and getattr(self, '_full_update_su', None) is not None:
                 if refinement is not None and refinement['accepted']:
                     self._full_update_su = None
                 else:
@@ -2999,8 +3009,9 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
             Number of adjacent parallel strips allowed in a strip batch.
             Values above one require global mode. Input gate order is retained.
         warmstart_method : {"compress", "simple-update"} | None, default=None
-            None selects simple update for sweep strip batches and compression
-            otherwise.
+            None selects simple update for two-site PEPS full update and
+            sweep strip batches. Other modes, including native PEPO full
+            update, default to compression.
             Compress the exact target, or apply the batch gates individually
             to a private simple-update gauge state and absorb its gauges once.
             Simple update changes only the guess; the target stays exact.
@@ -3139,9 +3150,11 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
             k_2q_batch = 'strip' if run_mode == 'sweep' and sweep_solver == 'als' else 'auto'
         if isinstance(k_2q_batch, str):
             k_2q_batch = k_2q_batch.strip().lower()
+        operator = _is_operator_tensor_network(self.state)
         if warmstart_method is None:
-            warmstart_method = ('simple-update' if run_mode == 'sweep' and k_2q_batch == 'strip'
-                                else 'compress')
+            use_su = ((run_mode == 'full-update' and not operator)
+                      or (run_mode == 'sweep' and k_2q_batch == 'strip'))
+            warmstart_method = 'simple-update' if use_su else 'compress'
         # Resolve automatic defaults for the effective run style as well as
         # constructor selection. Explicit policies and diagnostic caps survive.
         self._active_full_update = run_mode == 'full-update'
@@ -3237,7 +3250,6 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
             else bool(sweep_progress)
         )
         normalize_target = bool(non_unitary) if normalize_target is None else bool(normalize_target)
-        operator = _is_operator_tensor_network(self.state)
         normalize_final = not operator if normalize_final is None else bool(normalize_final)
         metric_kwargs = dict(infidelity_kwargs or {})
         default_target_norm = (1.0 if not operator and not non_unitary and normalize_final
@@ -3297,11 +3309,10 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
                 or gate_kwargs):
             raise ValueError('simple-update guesses require physical PEPS gates without custom gate options')
         if run_mode == 'full-update':
-            if fuse_pepo_legs and not _is_operator_tensor_network(self.state):
+            if fuse_pepo_legs and not operator:
                 raise ValueError('fuse_pepo_legs requires a native PEPO')
             if k_2q_batch not in ('auto', 1):
                 raise ValueError('full-update is gate-by-gate; use k_2q_batch=1 or auto')
-            operator = _is_operator_tensor_network(self.state)
             for selector in [self.which, *(entry[2] for entry in self.gates)]:
                 _normalize_gate_which(selector)
                 if selector is not None and not operator:

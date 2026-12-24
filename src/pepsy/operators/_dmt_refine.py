@@ -45,7 +45,7 @@ def _resolved_rank(spectrum, scale, rtol):
     return rank
 
 
-def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol):
+def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank=0):
     """Complete an arbitrary fixed border at the minimum free-block error."""
     row, col = _dag(ql) @ m, m @ qr
     pivot = row @ qr
@@ -87,7 +87,9 @@ def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol):
         right = r[:rank]
     required_bond = pivot_rank + left.shape[1] + right.shape[0]
     budget = max_bond - required_bond
-    if budget < 0:
+    # Reserve capacity by rejecting an expensive border, never by reducing
+    # the SVD cap for the free block. A shared pivot consumes rank only once.
+    if budget < reserve_rank:
         return None, required_bond
 
     remainder = m - schur
@@ -105,11 +107,11 @@ def _schur_split(m, ql, qr, *, max_bond, cutoff, cutoff_mode, norm, rtol):
         candidate = _cat((base_l, left, strip_col, u * s), 1), _cat((base_r, strip_row, right, vh), 0)
     else:
         candidate = _cat((base_l, left, strip_col), 1), _cat((base_r, strip_row, right), 0)
-    return candidate, None
+    return candidate, required_bond
 
 
 def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
-                cutoff_mode, absorb, max_sweeps, norm_limit=None):
+                cutoff_mode, absorb, max_sweeps, norm_limit=None, reserve_rank=0):
     """Return the best validated candidate or raise if neither seed is feasible.
 
     A resolved Schur completion solves the fixed-border problem at zero
@@ -155,14 +157,25 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
 
     candidate, required_bond = _schur_split(
         m, ql, qr, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, norm=norm, rtol=rtol,
+        reserve_rank=reserve_rank,
     )
+    # Report the cost of the feasible seed actually used. The paper
+    # construction charges both protected spaces in full. If it merely
+    # passed through an already fitting support, no free rank was allocated.
+    rank_cost = ql.shape[1] + qr.shape[1]
+    if rank_cost > max_bond:
+        rank_cost = None
     if candidate is not None and accept(*candidate):
         strategy = 'schur'
+        rank_cost = required_bond
 
     if best is None:
         if norm_rejected:
             raise _DensityNormError(bond)
-        raise _ProtectedBudgetError(bond, ql.shape[1], qr.shape[1], max_bond, required_bond=required_bond)
+        raise _ProtectedBudgetError(
+            bond, ql.shape[1], qr.shape[1], max_bond - reserve_rank,
+            required_bond=required_bond if candidate is None else None,
+        )
     if max_sweeps and (strategy != 'schur' or cutoff != 0.):
         left, right = best
         # Remove null factor channels, then seed available rank using free
@@ -217,4 +230,4 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
             if pinv_failed or previous_error - best_error <= rtol * max(norm, previous_error):
                 break
     left, right = best
-    return left, right, best_error, strategy, completed
+    return left, right, best_error, strategy, completed, rank_cost

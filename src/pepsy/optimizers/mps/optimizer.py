@@ -8412,11 +8412,11 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                     )
                 else:
                     self.canonize_mps(p, (xmin, xmax))
-                    submpo_opts = dict(mpo_compress_opts)
-                    if mpo_method in _MPO_METHODS_USE_SEED:
-                        submpo_opts["seed"] = compression_seed
+                    # Older Quimb compressors forward even seed=None into
+                    # contraction. Use the same capability check as FIT guesses.
+                    quimb_seed = compression_seed if mpo_method in _MPO_METHODS_USE_SEED else None
                     _run_seeded_quimb(
-                        None,
+                        quimb_seed,
                         p.gate_with_submpo_,
                         gate,
                         where=where,
@@ -8424,7 +8424,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                         max_bond=self.chi,
                         info=self.info_c,
                         inplace_mpo=False,
-                        **submpo_opts,
+                        **mpo_compress_opts,
                     )
 
                 idx += 1

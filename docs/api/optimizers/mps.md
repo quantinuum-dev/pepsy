@@ -924,6 +924,17 @@ MPO replay; `fit_init_seed` controls randomized disposable FIT guesses. The
 Quimb method spelling is `srcmps` (without a hyphen); `src-mps` is not a
 separate compressor or alias.
 
+Explicit sub-MPO events also honor `compression_seed`. When the selected
+Quimb compressor lacks a seed argument, Pepsy seeds Quimb's generator
+under a lock for a seeded call and omits the keyword entirely.
+
+For one left-to-right one-site sweep starting from SRC, construct the
+optimizer with `mode="dmrg"` and call
+`run(n_iter=1, fit_min_iter=1, fit_rtol=None, fit_sweep_sequence="R",
+fit_init_strategy="guess-src", fit_init_seed=17)`. For a single event,
+check `get_fit_diagnostics()` for `guess_method="src"`, `guess_used=True`,
+`fallback=False` and `one_site_refinement_sweeps=1`.
+
 Older Quimb SRC implementations generate NumPy-only noise. Explicit non-NumPy
 SRC replay requires a newer backend-native compressor. For ordinary dense
 MPS FIT warm starts, Pepsy warns and uses direct compression on those builds;

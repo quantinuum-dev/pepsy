@@ -7,6 +7,14 @@ fixed across physical evolution.
 
 ## Selected connected ℓ-spin regions
 
+An explicit rectangular support in `dmt_regions` protects its entire
+reduced operator. A list of connected three-site supports inside that
+rectangle only protects those triples and their subsets. For large
+supports the default split builds the physical string plan only at an
+active cut when the potential number of strings for a balanced cut exceeds
+the bond cap. This saves setup work without changing the requested
+constraints. Full marginal verification can still be expensive.
+
 `region_size=ell` counts spins. `required_supports` chooses a deterministic
 greedy cover from all connected ℓ-spin candidates, retaining their size and
 physical connectivity:
@@ -173,10 +181,10 @@ rho = opt.run(
 ```
 
 Each ordinary optimizer call refreshes observable inputs, including raw NumPy
-changes. Adjacent gates reuse canonical workspaces. Distant gates with
-protected MPOs use the exact full-target sweep by default. With
-`dmt_update="interval"`, supported fixed diagonal gates use an exact transfer
-in physical storage order and compress only the span between their endpoints.
+changes. Adjacent gates reuse canonical workspaces. The default
+`dmt_update="interval"` applies supported distant fixed diagonal gates
+as joint ket/bra transfers in physical storage order, including gates with
+protected MPOs. Other distant gates with protected MPOs use a full sweep.
 The existing `apply_transfer_mpo` method also accepts explicit interval transfers.
 
 `DmtOptimizer` can use these options inside `dmt_seed_options` for its

@@ -585,7 +585,8 @@ optimizer = PepsOptimizer(
     fit_mode="dmrg",                        # explicit variational boundary
     full_update_kwargs={
         "max_iterations": 20, "rtol": "auto",
-        "rcond": 1e-12, "gauge": False, "solver": "auto", "tensor_mode": "reduced",
+        "rcond": 1e-12, "gauge": False, "psd_project": True,
+        "solver": "auto", "tensor_mode": "reduced",
     },
 )
 state = optimizer.run(
@@ -595,26 +596,47 @@ state = optimizer.run(
 )
 ```
 
-A local SVD supplies the initial pair. With `skip_exact=True` (default), if
-its numerical rank is at most the PEPS cap D, the gate is accepted directly:
-local fidelity is one and no FU environment, chi probes, overlap diagnostics,
+**Two-site PEPS full update starts from simple update (SU)** when a gate
+requires truncation. Use `optimizer.run(warmstart_method="compress")` for
+the previous local SVD guess. Both paths fit the untruncated gated target
+with the same boundary MPS method. Native PEPO full update still defaults
+to `"compress"`.
+
+A local SVD checks the target rank. With `skip_exact=True` (default), if
+its numerical rank is at most the PEPS cap D, the gate is accepted directly.
+Local fidelity is one and no FU environment, chi probes, overlap diagnostics,
 or ALS/L-BFGS solve are needed. This includes early evolution from D=1 and
 rank exactly equal to the cap with no discarded support. Numerical rank uses
 machine precision, independently of the fit tolerance; a genuinely truncated
 warm start still runs FU. Requested target/output normalization still applies.
 Step records identify `reason="exact_svd"`, `optimizer_attempted=False`, the
 retained target rank, and discarded SVD weight. Set `skip_exact=False` to
-exercise the solver even for an exact warm start. This local SVD initialization
-does not carry explicit SU bond weights between gates.
+exercise the solver even for an exact warm start. With the shortcut enabled,
+PEPS delays the first SU gauge pass until a pair needs truncation.
 
-QR/LQ separates fixed external factors from the two reduced tensors. The
-exact gated pair supplies the target; only its retained shared bond is
-truncated to `chi`. The untouched row/column strip is contracted using the
-cached boundary MPS. Its reduced norm matrix is Hermitianized, then negative
-eigenvalues are set to zero. Environment gauge conditioning is disabled by
-default (`gauge=False`). The existing explicit `gauge=True` option remains
-available; it uses independent gauges from the same square root when invertible.
-Reduction and positive-environment projection do not require this conditioning.
+For reduced ALS, write the input sites as $A=Q_A R$ and $B=L Q_B$.
+The outer $Q_A,Q_B$ stay fixed during the fit. Pepsy projects the SU
+guess into these bases. Each ALS sweep optimizes $R'$ with $L'$ fixed
+and $L'$ with $R'$ fixed. Their product approximates $G(RL)$ with a
+shared bond of at most `chi`. The cached boundary MPS contracts the
+untouched strip.
+
+**Reduced full update** projects the Hermitian part of the norm
+environment onto the positive semidefinite cone once per fitted pair.
+Up to a positive normalization, the metric for all ALS sweeps is
+
+$$
+{\color{blue}H}=\tfrac12(N_{\rm env}+N_{\rm env}^{\dagger})
+=U\,\mathrm{diag}(\lambda_i)\,U^\dagger,\qquad
+{\color{purple}N_+}=U\,\mathrm{diag}(\max(\lambda_i,0))\,U^\dagger .
+$$
+
+`psd_project=True` is the default. `None` selects the same behavior.
+Set `full_update_kwargs={"psd_project": False}` to use $H$ directly.
+Negative directions can then produce invalid norms and interrupt evolution.
+Quimb regularizes the smaller ALS systems separately. Environment gauge
+conditioning stays off by default and requires projection when enabled.
+Full-tensor fits and exact SVD shortcuts skip the dense projection.
 
 For dense Torch CUDA inputs, full update collects SVD-rank and norm-metric
 diagnostics in small grouped device-to-host transfers. Smart, row and column
@@ -645,26 +667,24 @@ global Torch/JAX derivative registrations. Full-tensor mode still requires
 `gauge=False`. Performance depends on matrix shape, backend, and dtype; a QR
 microbenchmark does not establish an end-to-end full-update speedup.
 
-Reduction, PSD projection, and ALS reuse `pepsy.bp.reduced_update`; this path
+Reduction, optional PSD projection, and ALS reuse `pepsy.bp.reduced_update`. This path
 does not run BP or use a BP environment. `solver="auto"` delegates to Quimb's
 public ALS fitter, with the existing weighted-QR fallback. `solver="quimb"`
 requires that route, while `solver="qr"` requires weighted least squares.
-All new contractions receive Pepsy's Cotengra optimizer. The shared solver
-starts from the target's SVD in the selected basis. Its result is compared against
-the SVD guesses in the same positive metric, retaining the
-lowest cost. Initial SVD factors are retained for the starting point and
-baseline comparison. With `gauge=False`, final balancing uses QR/LQ followed
+All new contractions receive Pepsy's Cotengra optimizer. The solver compares
+the fitted pair with its starting pair in the same Hermitian environment and
+keeps the lower cost. With `gauge=False`, final balancing uses QR/LQ followed
 by a bond-sized SVD, without reconstructing and decomposing the larger pair.
 The explicit environment-gauge path retains its full final SVD. These are
 exact factor rearrangements at the existing rank cap, not approximate SVDs.
 
-To fit from the usual SVD start and one independent random start, opt into:
+To add one independent random start to the selected guess, use
 
 ```python
 full_update_kwargs={"random_restarts": 1, "restart_seed": 7}
 ```
 
-Each trial uses the same frozen target and positive environment, rank, solver
+Each trial uses the same frozen target and environment, rank, solver
 and iteration budget. The lower actual weighted residual wins; zero restarts
 is the default. Existing SU/supplied warm starts remain the first trial when
 selected. The nonnegative integer seed is reset per local fit without changing
@@ -672,7 +692,8 @@ global random streams. Exact-SVD shortcuts still skip unnecessary ALS.
 This option requires reduced ALS, and rejects L-BFGS/full-tensor modes.
 `optimizer_result["als_restarts"]` reports the selected zero-based trial,
 per-trial errors/convergence and `total_iterations`; ordinary iteration and
-fidelity fields describe the selected fit. Outer SVD fallback still applies.
+fidelity fields describe the selected fit. The starting pair remains available
+if the solver increases the cost.
 
 Native Torch/CuPy local ALS uses dense backend solves even above Quimb's
 automatic size threshold, avoiding its incompatible SciPy LinearOperator
@@ -692,12 +713,15 @@ External PEPS tensors remain unchanged by the pair fit.
 When explicitly enabled, environment gauges use two independent unfoldings of the same square root.
 Internally `N = root.H @ root`, so the paper's QR/LQ construction for
 `N = X @ X.H` is expressed as two QR factorizations. No inverse is applied
-when either gauge fails the relative singular-value check. The weighted-QR
-ALS route regauges reduced factors after each local solve. The Quimb route
-uses its public native ALS routine for each complete sweep, retaining the same
-open overlap networks, then applies QR/LQ regauging between sweeps. Tensor
-arrays and linear algebra remain on the input backend; only scalar diagnostics
-are read on the host.
+when either gauge fails the relative singular-value check.
+
+**Balancing the shared bond** works even with `gauge=False`. For example,
+QR writes $R'=UT$ and moves $T$ into the other factor, so
+$R'L'=U(TL')$. LQ then writes $TL'=SV$ and moves $S$ back, giving
+$(US)V$. The product, outer bases and environment stay fixed up to
+roundoff. Quimb ALS does this between complete sweeps and weighted-QR
+ALS does it after each local solve. Arrays and linear algebra remain on
+the input backend. Only scalar diagnostics are read on the host.
 Requested output normalization still runs at the selected norm chi, on the
 same device and dtype. By default the FU engine completes the gate stream
 without independent pre/post global fidelity checks or outer acceptance tests.
@@ -751,8 +775,8 @@ It checks scalar norms, residuals, and fidelities for validity in the fixed
 approximate environment. Its contraction cost depends on D, boundary chi,
 geometry, and the selected path; avoiding the dense `D**12` norm storage does
 not remove those costs or autodiff's intermediate storage. Only reduced mode
-forms a dense pair norm matrix. Reduced and full estimates may differ because
-PSD projection is applied only to the reduced metric.
+forms a dense pair norm matrix. Reduced and full estimates may differ when
+the reduced metric uses PSD projection.
 
 The separation of reduction and gauge conditioning follows
 [Lubasch et al., Sec. III B](https://arxiv.org/pdf/1405.3259).
@@ -771,7 +795,7 @@ overrides remain available. Legacy paired caps use the first entry for the
 pair norm environment.
 Its boundary cache persists across gates and `run()` calls. Disable both
 independent infidelity measurements and acceptance checks for a norm-only
-workflow; ALS still evaluates its local target in the positive norm metric.
+workflow. ALS still evaluates its local target in the chosen environment.
 `norm_environment_chi` records the cap actually used.
 Paired `normalize_chi` settings use their first component. Target normalization
 honors `normalize_target` and its `non_unitary` default independently of final
@@ -824,14 +848,15 @@ Valid cuts retain their MPS objects. The trace is empty for exact-SVD updates
 that need no boundary environment.
 
 For reduced tensors, `rcond=None` selects 1e-12 for complex128 and 1e-6 for complex64. Diagnostics
-include the raw environment's anti-Hermitian residual, minimum eigenvalue,
-negative spectral weight, gauge status, accepted ALS loss history, and cache
-counts. Full-tensor reports instead include `norm_matrix_formed=False`, the
+include the anti-Hermitian residual, `psd_project`, gauge status, accepted
+ALS loss history and cache counts. Without a spectral calculation,
+`norm_min_eigenvalue`, `norm_negative_weight` and `norm_clipped_eigenvalues`
+are `None`. Full-tensor reports instead include `norm_matrix_formed=False`, the
 autodiff backend, and expression/constant counts under `contraction_cache`.
 `solver` reports the actual route, and `solver_costs` retains its cost
 diagnostics. The default `rtol="auto"` reuses Pepsy's FIT tolerance policy:
 1e-9 for complex128 and 1e-5 for complex64. After each complete ALS sweep, stop
-when either the squared residual divided by the target norm, or the absolute
+when either the nonnegative residual divided by the target norm, or the absolute
 change in that normalized cost, is at most `rtol`. This is a local objective
 criterion, not a bound on the global state error. `rtol=None` or zero disables
 tolerance stopping; `max_iterations` always bounds the solve.
@@ -840,13 +865,16 @@ tolerance stopping; `max_iterations` always bounds the solve.
 the observed stopping condition. Reasons include `residual_tolerance`,
 `cost_tolerance`, `max_iterations`, and `solver_candidate_rejected`.
 `solver_termination_reason` and `solver_converged` retain the underlying solver
-status if its result is rejected in favor of a better SVD guess. A retained
+status if its result is rejected in favor of a better initial guess. A retained
 guess that itself meets the residual tolerance reports convergence.
 `success=True` means a finite usable update was returned, even if the iteration
 budget was exhausted. Boundary convergence is recorded separately.
-Positive projection stabilizes the local solve; it is **not** proof
-that boundary contraction converged. The reported local positive-environment
-fidelity, and its accumulated product, are not exact global fidelity.
+An indefinite environment can yield a negative quadratic cost. Pepsy keeps
+its sign and does not count it as a zero residual. A nonpositive target
+norm prevents normalization and raises an error. For a nonpositive candidate
+norm or an overlap above one beyond roundoff, the local fidelity and its
+accumulated product become unavailable. Check `fidelity_status` in the fit
+report. Even valid local estimates cannot establish global fidelity.
 Timing separates target preparation, chi calibration, reduced environment
 construction, ALS, and output normalization.
 
@@ -939,8 +967,8 @@ is opt-in (`refine_sweeps=0`, `refine_scope="strip"` remain the defaults).
 
 Every two-qubit full update retains `local_fidelity` and `local_infidelity`
 in `get_step_records()`, even with both metric measurement flags disabled.
-These use the already-built positive environment for the chosen pair result;
-if outer acceptance rejects ALS, they describe the retained SVD warm start.
+These use the already-built environment for the chosen pair result.
+If outer acceptance rejects ALS, they describe the retained SU or SVD guess.
 They precede any optional strip refinement and remain separate from its
 block-target score. They require only reduced-tensor contractions, with no
 additional whole-lattice metric evaluation. `local_fidelity_convention`
@@ -1106,8 +1134,9 @@ fit = PepsOptimizer(
 operator = fit.run()
 ```
 
-Use `fit.run(warmstart_method="simple-update")` to initialize the pair solver
-from SU instead of the default reduced SVD. This works for PEPS and PEPO,
+Native PEPO uses the local SVD guess by default. Select
+`fit.run(warmstart_method="simple-update")` to use the PEPS default.
+Both guesses work for PEPS and PEPO,
 with upper/lower selection, reduced ALS or L-BFGS, and full-tensor L-BFGS.
 SU runs on a private copy, preserving scale (`renorm=False`), and changes
 only the disposable guess. Its pre-gate gauged source represents the same

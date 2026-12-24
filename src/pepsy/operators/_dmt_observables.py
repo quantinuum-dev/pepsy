@@ -45,7 +45,7 @@ class _PreparedObservable:
                     setattr(self._operator, name, None)
         self._variants = OrderedDict()
 
-    def bind(self, cores, *, pauli_units, basis, previous=None):
+    def bind(self, cores, *, pauli_units, basis, pauli_weight=1., previous=None):
         sample = cores[0]
         backend = ar.infer_backend(sample)
         cacheable = basis is None
@@ -58,11 +58,14 @@ class _PreparedObservable:
         elif backend == "jax":
             from jax.core import Tracer
             cacheable = cacheable and not any(isinstance(a, Tracer) for a in cores)
+        # The same physical observable has different covectors in two
+        # Pauli metrics, even when device, dimensions and dtype agree.
         key = (backend, ar.get_dtype_name(sample), str(getattr(sample, "device", None)),
-               len(cores), sample.shape[-1], pauli_units, inference)
+               len(cores), sample.shape[-1], pauli_units, inference, pauli_weight)
         value = self._variants.get(key) if cacheable else None
         if value is None:
-            environment, = prepare_observables((self._operator,), cores, pauli_units=pauli_units, basis=basis)
+            environment, = prepare_observables(
+                (self._operator,), cores, pauli_units=pauli_units, basis=basis, pauli_weight=pauli_weight)
             value = environment.weights, environment.logarithm
             if cacheable:
                 self._variants[key] = value
@@ -198,7 +201,7 @@ def _balance_channels(cores):
     return cores
 
 
-def prepare_observables(observables, cores, *, pauli_units, basis=None, previous=()):
+def prepare_observables(observables, cores, *, pauli_units, basis=None, previous=(), pauli_weight=1.):
     from .mpo_dmt import _extract_cores
 
     prepared = []
@@ -206,7 +209,8 @@ def prepare_observables(observables, cores, *, pauli_units, basis=None, previous
     for index, operator in enumerate(normalize_observables(observables)):
         if isinstance(operator, _PreparedObservable):
             old = previous[index] if index < len(previous) else None
-            prepared.append(operator.bind(cores, pauli_units=pauli_units, basis=basis, previous=old))
+            prepared.append(operator.bind(
+                cores, pauli_units=pauli_units, basis=basis, previous=old, pauli_weight=pauli_weight))
             continue
         if isinstance(operator, PauliMPO) and pauli_units:
             if operator.nsites != n or operator.boundary != "open":
@@ -237,6 +241,8 @@ def prepare_observables(observables, cores, *, pauli_units, basis=None, previous
         if bool(ar.do("any", ar.do("stack", lost))):
             raise FloatingPointError("Protected observable conversion underflows at this precision.")
         weights, preserved, finite = [], [], []
+        metric = (_array_like([1., pauli_weight, pauli_weight, pauli_weight], sample)
+                  if pauli_weight != 1. else None)
         for a in _balance_channels(native):
             original = a
             a, scale = _normalize(original)
@@ -253,6 +259,12 @@ def prepare_observables(observables, cores, *, pauli_units, basis=None, previous
             else:
                 # Raw Pauli coefficients contract with Tr(P_mu P_nu)=2 delta.
                 logarithm = logarithm + math.log(2.)
+            if metric is not None:
+                # Observables are supplied in physical units. A covector
+                # needs the inverse of the state's Pauli-string weighting.
+                original = a
+                a = a / metric
+                preserved.append(ar.do("all", (original == 0) | (a != 0)))
             original = a
             a, scale = _normalize(original)
             preserved.append(ar.do("all", (original == 0) | (a != 0)))

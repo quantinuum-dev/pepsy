@@ -156,6 +156,8 @@ Start with the [1D and 2D DMT workflow guide](../optimizers/pauli_dmt.md)
 for API selection, complete examples and profiling. Both workflows use
 an open Pauli MPO; 2D regions change the protected data, while gate positions
 and `PauliDMT.evolve` still follow the 1D storage chain.
+Use [`plan_dmt_layout`](../optimizers/pauli_dmt.md#choose-a-2d-storage-order)
+to compare gate spans and protection costs before building the MPO.
 
 `compress_dmt` preserves all partial traces on up to three contiguous sites
 through compression, to numerical precision. For a density matrix these are

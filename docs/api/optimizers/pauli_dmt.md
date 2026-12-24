@@ -273,7 +273,221 @@ regions, and permuted storage via `site_order` are detailed in the
 
 ## Accuracy and performance controls
 
-Set `measure_errors=True` to record physical distances to each immediate
+### Track compression at the canonical center
+
+Set `track_overlap=True` to compare the exact post-gate target with the
+accepted operator at each split. The comparison uses only the active bond
+matrix and the product of its returned factors. It adds no SVD, full-chain
+contraction or RDM scan. Existing trace checks still run independently.
+
+```python
+run = PauliDMT(rho, max_bond=64, regions=regions, track_overlap=True)
+split = run.apply_gate(U, (2, 3))
+print(split.squared_hs_overlap, split.global_hs_error)
+print(run.report.hs_overlap_product, run.report.hs_error_sum)
+```
+
+For unweighted Pauli coefficients on $N$ qubits, let $A$ denote the target
+center and $B$ the compressed center in the same isometric frame.
+The surrounding isometries cancel in the inner products.
+
+$$
+f_j=\frac{|\operatorname{Tr}({\color{blue}A}^\dagger{\color{purple}B})|^2}
+{\|A\|_F^2\|B\|_F^2},
+\qquad
+e_j=2^{N/2}\|{\color{blue}A}-{\color{purple}B}\|_F .
+$$
+
+Each bond report gives `squared_hs_overlap` ($f_j$) and `global_hs_error`
+($e_j$). A DMT correction can change the norm in either direction, so the
+overlap needs the cross term. Both reports expose `hs_overlap_product`
+($\prod_j f_j$, accumulated in log space) and `hs_error_sum` ($\sum_j e_j$)
+since driver construction. New drivers start at one and zero. A zero target
+or result makes the overlap undefined (`None`) and the product stays undefined.
+Tracking defaults to off. The reported scalars are detached from autodiff.
+
+The product measures compression along the chosen sequence. It cannot give
+the exact final-state overlap or mixed-state Uhlmann fidelity. Under unitary
+conjugations the sum bounds the final Hilbert–Schmidt error relative to the
+same uncompressed gate sequence from the same input, up to roundoff.
+External Pauli reweighting changes the metric and generally invalidates this
+physical bound. Undo the weighting for physical checkpoint comparisons.
+
+An adjacent gate has one split. For an interval with several splits, read
+`report.bond_reports` for individual measurements. The interval's aggregate
+`global_hs_error` requires `measure_errors=True`. A one-site interval
+without compression leaves the running totals unchanged. Rejected interval
+updates discard their tentative totals. `evolve` retains just the last
+timestep's split reports while both totals persist across steps and calls.
+
+### Sample physical density matrices
+
+Set `rdm_check_every=k` on a density driver to sample every $k$ successful
+gates. Each `apply_transfer_mpo` counts once, including a one-site interval.
+Each adjacent gate in `evolve` counts once. The count continues across calls.
+The driver retains samples for the latest operation or final timestep. Collect
+`report.rdm_samples` in the gate loop for a longer history.
+
+`diagnostic_regions` uses storage positions independently of protection.
+It defaults to the mandatory regions, or consecutive triples if there are
+none. Use a few small regions, including some outside the protected set.
+For each `pepsy.operators.PauliDMTSample`, zip `regions`, `rdm_errors` and
+`min_eigenvalues` in their returned order. The errors compare trace-normalized
+marginals immediately **before** and **after** compression of that gate.
+They cannot detect errors inherited from earlier gates.
+
+$$
+e_R=\|{\color{blue}\widehat{\rho}_{R,\mathrm{target}}}
+       -{\color{purple}\widehat{\rho}_{R,\mathrm{out}}}\|_F,\qquad
+\widehat{\rho}=\rho/\operatorname{Tr}\rho .
+$$
+
+Each sample also exposes `gate`, `trace`, `purity`, `max_rdm_error` and
+`min_eigenvalue`. Purity is $\|\widehat{\rho}\|_F^2$ for the Hermitian
+density operator. A resolved negative eigenvalue or purity above one
+indicates a physicality problem. Passing both checks cannot certify
+positivity. Only the requested small RDMs are diagonalized on the host.
+
+For ordinary coefficients leave `pauli_weight=1.0`. For a state **already**
+stored as $\widetilde c_P=\alpha^{w(P)}c_P$, with $w(P)$ the number of
+nonidentity factors, set `pauli_weight=alpha`. `state` returns that storage
+representation. `physical_state` undoes the weighting and drops the stored
+gauge certificate when $\alpha\ne1$. Pass ordinary unitaries, Hamiltonians
+and protected observables. For explicit transfer cores supply the transformed
+map $S T S^{-1}$ on each physical leg, $S=\mathrm{diag}(1,\alpha,\alpha,\alpha)$.
+Never apply the weighting twice.
+
+`track_overlap` and `measure_errors` compare operators in the **stored**
+metric. Physical samples undo the weights. At unit weight the center
+gives the norm directly. Otherwise each sampled purity requires one
+rescaled double-layer contraction over the chain. Monitoring defaults to off.
+
+### Protect regions in priority order
+
+Use `regions` for the mandatory group and `region_tiers` for additional
+groups in decreasing priority. Here `rho` has 30 sites in the default
+mapping of a complete open rectangle. For a graph with removed corners,
+pass explicit inventories in its actual storage order.
+
+```python
+from pepsy.operators import square_lattice_dmt_regions
+from pepsy.optimizers import PauliDMT
+
+triples = square_lattice_dmt_regions(5, 6, region_size=3)
+fours = square_lattice_dmt_regions(5, 6, region_size=4)
+run = PauliDMT(
+    rho, max_bond=80, regions=triples, region_tiers=(fours,),
+    region_selection="min_cover", constraint_mode="strict",
+    tier_reserve_fraction=0.20, track_overlap=True,
+    diagnostic_regions=(triples[0], fours[0]), rdm_check_every=10,
+)
+for start, cores in gate_stream:
+    report = run.apply_transfer_mpo(start, cores)
+    levels = [b.protection_tier for b in report.bond_reports]
+    for sample in report.rdm_samples:
+        print(sample.gate, sample.max_rdm_error, sample.min_eigenvalue, sample.purity)
+```
+
+Each cut tries the largest cumulative group first. A protected-rank budget
+failure drops the lowest priority group and retries the same target. Other
+failures propagate. The mandatory group and protected observables remain
+strict. Set `check_regions=True` for explicit split checks and a final
+mandatory-region check on interval transfers.
+
+`protection_tier` is the number of optional groups retained at that split.
+Zero means mandatory only. `None` means hierarchy was disabled. The lowest
+level across a transfer gives the common guarantee. A higher level on one
+cut alone does not protect those additional regions across the transfer.
+
+#### Reserve rank for residual correlations
+
+Set `tier_reserve_fraction` to a fraction $f$ between zero and one. With
+$\chi=80$ and $f=0.20$, an optional tier may use up to 64 directions
+for the protected border. The other 16 remain available to the residual
+SVD. The actual compression still uses `max_bond=80`.
+
+$$
+{\color{blue}r_{\rm reserve}=\lceil f\chi\rceil},\qquad
+{\color{purple}r_{\rm protected}}\le \chi-r_{\rm reserve}.
+$$
+
+The optimized splitter counts the shared pivot once and adds the independent
+off-diagonal ranks for a resolved Schur completion. The protected SVD
+construction charges the sum of the two protected ranks. The test applies
+to the accepted construction, including any protected observables.
+The reserve defaults to zero. A positive value requires `region_tiers`.
+
+Read `protected_rank_cost`, `residual_rank_budget` and `requested_reserve`
+on each bond. The available budget is measured before cutoff. The residual
+can have fewer nonzero directions. Mandatory constraints take priority,
+so inspect `reserve_shortfall` if only the base level fits. Exact passes
+can leave the cost, budget and shortfall as `None`. Each entry in
+`tier_rejections` gives `(level, reason, cost)` in attempted order.
+`"budget"` and `"reserve"` carry rank costs. `"strings"` carries a string count.
+
+The optional `tier_string_limit` skips groups when the planned left and right
+string counts together exceed the limit, including both trace columns.
+It requires preplanned `smallest` or `min_cover` groups. These counts can
+exceed the numerical ranks. The limit leaves mandatory constraints unchanged
+and does not guarantee a particular residual rank. The default `None` uses
+the numerical budget alone. More protected regions can reduce accuracy at
+fixed bond dimension. Check convergence and physicality before relying on them.
+
+The planner groups strings by support for `min_cover`. Each workspace retains
+one structural projection plan per cut, side and level. `rank_aware` also
+retains the candidate indices separately for each level. Every attempt
+projects the current tensors and evaluates the ranks again. Retries share
+the target factorization within a split. Per-split diagnostic QR and
+marginal scans run only after a level fits the rank budget.
+
+### Choose a 2D storage order
+
+Use `plan_dmt_layout` before building the initial MPO. For example, the
+following uses the same logical triples and fours as above and one copy
+of each nearest-neighbor gate on the open rectangle. Here `product_cores`
+contains independent one-site Pauli cores in logical order.
+
+```python
+from pepsy.operators import PauliMPO, plan_dmt_layout
+
+plan = plan_dmt_layout(
+    5, 6, max_bond=80, regions=triples, region_tiers=(fours,),
+    tier_reserve_fraction=0.20,
+)
+for score in plan.scores:
+    print(score.name, score.total_splits, score.peak_strings, score.over_budget_splits)
+
+rho = PauliMPO.from_pauli_cores([product_cores[i] for i in plan.site_order])
+run = PauliDMT(rho, **plan.driver_options)
+```
+
+- The default logical labels follow `square_lattice_dmt_regions`. For
+  holes or another numbering, pass `site_coords[logical] = (x, y)` and
+  matching logical inventories. Supply `gate_supports` in circuit order
+  with repetitions and wraparound edges for the actual schedule.
+- `plan.site_order[position]` gives the logical site. `plan.site_map[logical]`
+  gives its storage position. `plan.gate_supports` preserves operand order.
+  Rebuild interval cores at the mapped endpoints. If a directed two-site
+  gate reverses, permute its input and output legs together before applying
+  it in increasing storage order. Use `plan.map_regions` for diagnostics.
+  An entangled MPO requires a proper physical permutation or a fresh build.
+  Simply reordering its cores breaks the virtual bonds.
+- The planner compares the input, standard `OneDMap` traversals and any
+  `candidate_orders={"custom": site_order}`. Each gate contributes one
+  split per spanned bond. Scores first minimize visits over the nominal
+  string budget, starting with mandatory regions and then each cumulative
+  tier. Ties use total splits, peak string counts, longest span and finally
+  input order. `cut_visits` and `strings_by_tier` expose per-cut details.
+- Both trace strings count. The base threshold is $\chi$. Optional levels
+  use $\chi-r_{\rm reserve}$, capped by `tier_string_limit` if set.
+  Planning defaults to `min_cover` and uses it as a proxy for `rank_aware`.
+  The driver options carry the requested selection. Actual protected ranks
+  depend on the state, observables and solver. Compare a short matched
+  trajectory before drawing conclusions about runtime or accuracy.
+
+### Measure a whole transfer and its protected regions
+
+For unweighted inputs set `measure_errors=True` to record physical distances to each immediate
 pre-truncation target. Inspect `max_local_rdm_error` and `rms_local_rdm_error`
 for the Frobenius errors over the protected regions, and `global_hs_error`
 for the full operator distance $\|\rho'-\rho_{\rm target}\|_F$.

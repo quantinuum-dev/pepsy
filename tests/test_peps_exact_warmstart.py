@@ -4,6 +4,7 @@ import pytest
 
 from pepsy.optimizers.peps import PepsOptimizer
 from pepsy.optimizers.peps._full_update import ReducedPair
+from pepsy.optimizers.peps._su_warmstart import SimpleUpdateWarmStart
 from test_peps_full_update import fixture
 
 
@@ -26,6 +27,7 @@ def test_product_state_exact_gates_skip_fu_and_record_unit_fidelity(monkeypatch,
     for name in ('_full_update_environment', '_full_update_optimize',
                  '_calibrate_sweep_boundaries', 'estimate_infidelity'):
         monkeypatch.setattr(opt, name, forbidden)
+    monkeypatch.setattr(SimpleUpdateWarmStart, 'prepare', forbidden)
     out = opt.run(normalize_final=False)
     tol = 2e-5 if dtype == 'complex64' else 2e-11
     torch.testing.assert_close(out.to_dense(), reference.to_dense(), rtol=tol, atol=tol)

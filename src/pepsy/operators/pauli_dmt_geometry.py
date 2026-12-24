@@ -1,8 +1,48 @@
 """Physical-region inventories for Pauli-MPO DMT."""
 
 from functools import lru_cache
+from itertools import combinations, product
 import json
-from numbers import Integral
+from numbers import Integral, Real
+
+
+def _reserve_rank(max_bond, fraction):
+    """Round a requested fraction up identically in planning and live splits."""
+    from fractions import Fraction
+    import math
+
+    if isinstance(fraction, bool) or not isinstance(fraction, Real) or not 0 <= fraction <= 1:
+        raise ValueError("tier_reserve_fraction must be a real number between 0 and 1.")
+    # Rounding the binary product can turn 0.07 * 100 into 7.000000000000001.
+    return math.ceil(int(max_bond) * Fraction(str(fraction)))
+
+
+def _tier_groups(regions, region_tiers, nsites, constraint_mode):
+    """Keep each optional group distinct for remapping and cumulative protection."""
+    try:
+        groups = iter(region_tiers)
+    except TypeError as exc:
+        raise ValueError("region_tiers must be a sequence of region groups.") from exc
+    for group in groups:
+        if not regions or constraint_mode != "strict":
+            raise ValueError("region_tiers requires explicit mandatory regions and strict constraints.")
+        extra = _normalize_regions(group, nsites)
+        if not extra:
+            raise ValueError("Each entry in region_tiers must contain regions.")
+        yield extra
+
+
+def _tier_limits(max_bond, fraction, string_limit, *, has_tiers, preplanned):
+    reserve = _reserve_rank(max_bond, fraction)
+    if reserve and not has_tiers:
+        raise ValueError("tier_reserve_fraction requires optional region_tiers.")
+    if string_limit is not None:
+        if (not has_tiers or isinstance(string_limit, bool)
+                or not isinstance(string_limit, Integral) or string_limit < 1):
+            raise ValueError("tier_string_limit requires a positive integer and region_tiers.")
+        if not preplanned:
+            raise ValueError("tier_string_limit requires preplanned smallest or min_cover tiers.")
+    return reserve
 
 
 def complete_dmt_regions(nsites, regions, *, required):
@@ -178,6 +218,8 @@ def _normalize_regions(regions, nsites, *, allow_empty=False):
 def _maximal_regions(regions):
     """Remove contained requests: their densities follow by partial tracing."""
     ordered = sorted(set(regions), key=lambda r: (-len(r), r))
+    if not ordered or len(ordered[0]) == len(ordered[-1]):
+        return tuple(ordered)
     kept, sets = [], []
     for region in ordered:
         sites = set(region)
@@ -185,3 +227,113 @@ def _maximal_regions(regions):
             kept.append(region)
             sets.append(sites)
     return tuple(sorted(kept))
+
+
+def _cover_flow(left, right, edges, *, count_only=False):
+    """Solve a weighted bipartite cover, optionally skipping vertex recovery."""
+    import numpy as np
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import breadth_first_order, maximum_flow
+
+    # A crossing edge must cost more than selecting the cheaper entire
+    # side. Larger vertex capacities can be clipped at the same value.
+    inf = 1 + min(sum(left.values()), sum(right.values()))
+    if inf > np.iinfo(np.int32).max:
+        raise OverflowError("DMT string cover exceeds the sparse flow capacity range.")
+    source, sink = 0, len(left) + len(right) + 1
+    li = {s: i for i, s in enumerate(left, 1)}
+    ri = {s: i for i, s in enumerate(right, len(left) + 1)}
+    arcs = [(source, i, min(inf, left[s])) for s, i in li.items()]
+    arcs.extend((i, sink, min(inf, right[s])) for s, i in ri.items())
+    arcs.extend((li[l], ri[r], inf) for l, r in edges)
+    rows, cols, capacities = zip(*arcs)
+    graph = csr_matrix((capacities, (rows, cols)), shape=(sink + 1, sink + 1))
+    flow = maximum_flow(graph, source, sink)
+    if count_only:
+        return int(flow.flow_value)
+    residual = graph - flow.flow
+    residual.eliminate_zeros()
+    reached = set(breadth_first_order(residual, source, return_predecessors=False))
+    return li, ri, reached
+
+
+def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
+    """Choose the fewest string endpoints that cover every crossing product.
+
+    A product is protected if either endpoint is selected. Empty strings
+    represent the two trace directions and are always added separately.
+    Reversing the graph chooses the opposite side on ties.
+    """
+    import numpy as np
+
+    # All nonidentity labelings of one support have identical neighbors.
+    # A minimum cover takes all of them or none. Compile each support only
+    # once and remember its first occurrence for deterministic column order.
+    left, right, edges = {}, {}, set()
+
+    @lru_cache(maxsize=None)
+    def subsets(sites):
+        return tuple(s for k in range(1, len(sites) + 1) for s in combinations(sites, k))
+
+    crossing = []
+    if physical_dim == 1:
+        return ((),), ((),)
+    for region in sorted(regions):
+        ls = tuple(i for i in region if i <= bond)
+        rs = tuple(i for i in region if i > bond)
+        if not ls or not rs:
+            continue
+        # A single complete bipartite component already gives a lower
+        # bound. Check capacity before enumerating exponentially many sets.
+        if physical_dim ** min(len(ls), len(rs)) > np.iinfo(np.int32).max:
+            raise OverflowError("DMT string cover exceeds the sparse flow capacity range.")
+        crossing.append((ls, rs))
+    if not crossing:
+        return ((),), ((),)
+    if len(crossing) == 1:
+        # Near the end of a long interval the larger side can contain
+        # almost the entire chain. Only expand the chosen side.
+        ls, rs = crossing[0]
+        take_left = len(ls) < len(rs) or (len(ls) == len(rs) and not reverse)
+        sites = ls if take_left else rs
+        strings = ((),) + tuple(
+            tuple((s, p) for s, p in zip(sites, digits) if p != identity_label)
+            for digits in product(range(physical_dim), repeat=len(sites))
+            if any(p != identity_label for p in digits))
+        return (strings, ((),)) if take_left else (((),), strings)
+    for row, (ls, rs) in enumerate(crossing):
+        for sites, inventory in ((ls, left), (rs, right)):
+            for support in subsets(sites):
+                inventory.setdefault(support, (row, sites))
+        edges.update(product(subsets(ls), subsets(rs)))
+    if reverse:
+        left, right = right, left
+        edges = {(r, l) for l, r in edges}
+
+    labels = tuple(i for i in range(physical_dim) if i != identity_label)
+
+    li, ri, reached = _cover_flow(
+        {s: len(labels) ** len(s) for s in left},
+        {s: len(labels) ** len(s) for s in right}, edges,
+    )
+
+    # A minimum cut pays for left vertices outside the reachable set
+    # and right vertices inside it. Expanding only those vertices avoids
+    # enumerating the cross product of every pair of labeled strings.
+    def expand(nodes, inventory, keep_reached):
+        ordered = []
+        for support, index in nodes.items():
+            if (index in reached) != keep_reached:
+                continue
+            row, sites = inventory[support]
+            for digits in product(labels, repeat=len(support)):
+                string = tuple(zip(support, digits))
+                lookup = dict(string)
+                # Sort by the full first-occurrence labeling, including
+                # identities, to preserve the ungrouped column order.
+                key = tuple(lookup.get(j, identity_label) for j in sites)
+                ordered.append((row, key, string))
+        return ((),) + tuple(string for _, _, string in sorted(ordered))
+
+    pair = expand(li, left, False), expand(ri, right, True)
+    return pair[::-1] if reverse else pair

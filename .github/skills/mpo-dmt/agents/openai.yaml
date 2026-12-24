@@ -1,4 +1,4 @@
 interface:
   display_name: "Pepsy MPO DMT"
-  short_description: "Maintain protected MPO truncation and fast checks"
-  default_prompt: "Use $mpo-dmt to maintain Pepsy protected MPO compression, select verification controls, and validate accuracy and timing."
+  short_description: "Review MPO truncation, region tiers and DMT diagnostics"
+  default_prompt: "Use $mpo-dmt to review Pepsy MPO compression, check region planning and explain which diagnostics measure physical errors."

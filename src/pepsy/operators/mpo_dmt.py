@@ -414,12 +414,12 @@ def _mpo_gate_transfer(gate, bra_gate, where, workspace):
     return _einsum("ABab,CDcd->ACBDacbd", ket, ar.do("conj", bra))
 
 
-def _diagonal_gate_interval(gate, bra_gate, where, workspace):
-    """Return an exact interval channel for fixed diagonal two-site gates."""
-    like = workspace.cores[0]
-    if ar.infer_backend(like) not in {"numpy", "torch"}:
+def _diagonal_gate_interval(gate, bra_gate, where, mpo):
+    """Identify an exact diagonal channel before preparing a workspace."""
+    like = mpo[0].data
+    if ar.infer_backend(like) not in {"numpy", "torch", "cupy"}:
         return None
-    d = workspace.mpo_dimension
+    d = mpo[0].ind_size(mpo.upper_ind(0))
     p = d * d
     weights = []
     for operator in (gate, bra_gate):

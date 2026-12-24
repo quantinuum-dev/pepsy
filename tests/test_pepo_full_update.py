@@ -726,6 +726,7 @@ def test_default_pepo_update_never_measures_standalone_norm_or_fidelity(
     assert isinstance(output, qtn.PEPO)
     assert not opt.get_normalizations() and not opt.get_evaluation_records()
     record = opt.get_step_records()[0]
+    assert record['warmstart_method'] == (warmstart_method or 'compress')
     assert record['optimizer_attempted']
     assert record['pre_infidelity'] is None and record['post_infidelity'] is None
 
@@ -763,7 +764,8 @@ def test_simple_update_warm_start_reaches_solver_and_preserves_exact_target(
                     else state.gate(gate, where, contract='split', cutoff=0.).to_dense().numpy())
     np.testing.assert_allclose(dense(target), target_dense, rtol=2e-9, atol=2e-9)
     np.testing.assert_allclose(dense(guess), dense(expected), rtol=2e-9, atol=2e-9)
-    output = opt.run(warmstart_method='simple-update', cutoff=0., normalize_final=False)
+    options = {} if kind == 'peps' else {'warmstart_method': 'simple-update'}
+    output = opt.run(cutoff=0., normalize_final=False, **options)
     record = opt.get_step_records()[0]
     assert record['warmstart_method'] == 'simple-update'
     report = record['optimizer_result']

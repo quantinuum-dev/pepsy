@@ -13,6 +13,15 @@ references. On eligible dense JIT layouts, boundary compression now uses
 Set `contraction_opts={"method": "mps"}` to reproduce the earlier Quimb
 boundary method. Check amplitudes and derivatives before comparing trajectories.
 
+## Unreleased DMT interval default
+
+`MpoOptimizer.run` in DMT mode now defaults to `dmt_update="interval"`.
+Supported distant diagonal gates use a joint ket/bra transfer even when
+they open a queue. For the previous SWAP schedule, pass
+`dmt_update="canonical"`. Recheck unprotected correlations before comparing
+finite-bond trajectories across schedules.
+[Gate replay and fallback behavior](../api/optimizers/mpo.md#dmt-gate-stream-replay).
+
 ## Unreleased DMT error measurements
 
 `MpoOptimizer.apply_mpo_sandwich` now defaults to `measure_errors=False`,

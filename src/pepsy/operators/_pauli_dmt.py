@@ -10,7 +10,7 @@ from __future__ import annotations
 import cmath
 from collections import OrderedDict
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 from itertools import product
 import math
@@ -29,6 +29,7 @@ from .pauli_mpo import (
     _core_bond_dimensions,
     _create_like,
     _einsum,
+    _host_array,
     _is_complex_array,
     _left_canonicalize_cores,
     _native_direct_sum,
@@ -37,7 +38,8 @@ from .pauli_mpo import (
     _reshape,
     _transpose,
 )
-from .pauli_dmt_geometry import _maximal_regions, _normalize_regions
+from .pauli_dmt_geometry import _maximal_regions, _normalize_regions, _tier_groups, _tier_limits
+from ._pauli_dmt_sampling import PauliDMTSample, sample_density
 
 __all__ = ["PauliDMTBondReport", "PauliDMTReport"]
 
@@ -77,10 +79,20 @@ class PauliDMTBondReport:
     Optimized splits report residual_rank=None: their factors do not have
     a unique paper residual decomposition. Their discarded_weight measures
     the actual one-cut Frobenius error, not a retained residual SVD tail.
-    ``measure_errors`` reports physical distances to this split's target in
-    the three optional error fields, including the Pauli normalization.
+    ``measure_errors`` includes Pauli normalization in distances to the
+    split's target. Under reweighting these use the stored coefficient metric.
+    ``track_overlap`` records the split's ``global_hs_error`` and
+    ``squared_hs_overlap`` from its canonical center. The running product
+    and error sum cover all accepted splits since driver construction.
     ``protected_observable_errors`` gives absolute expectation defects in
     physical units, with the observable's scale included.
+    ``rdm_sample`` measures physical regions at a sampled adjacent gate.
+    ``protection_tier`` counts retained optional groups, or is None when
+    the caller did not request a hierarchy.
+    ``protected_rank_cost`` is the rank allocated to the accepted fixed
+    border and ``residual_rank_budget`` is the remaining capacity before
+    cutoff. Exact pass-throughs can leave both unmeasured. Each entry of
+    ``tier_rejections`` records (level, reason, cost) in attempted order.
     """
 
     bond: int
@@ -104,6 +116,22 @@ class PauliDMTBondReport:
     global_hs_error: float | None = None
     density_norm_fallback: bool = False
     protected_observable_errors: tuple[float, ...] = ()
+    squared_hs_overlap: float | None = None
+    hs_overlap_product: float | None = None
+    hs_error_sum: float | None = None
+    rdm_sample: PauliDMTSample | None = None
+    protection_tier: int | None = None
+    protected_rank_cost: int | None = None
+    residual_rank_budget: int | None = None
+    requested_reserve: int = 0
+    tier_rejections: tuple[tuple[int, str, int], ...] = ()
+
+    @property
+    def reserve_shortfall(self):
+        """Rank unavailable for the requested reserve, or None for an unmeasured cut."""
+        if self.residual_rank_budget is None:
+            return None
+        return max(0, self.requested_reserve - self.residual_rank_budget)
 
 
 @dataclass(frozen=True)
@@ -113,10 +141,14 @@ class PauliDMTReport:
     ``check_regions`` is the resolved full-verification setting, not a
     certificate that no error occurred. Inspect ``preservation_errors``;
     disabled density-error measurements remain ``None``.
-    The physical error fields describe the complete reported operation.
+    The error fields describe the complete reported operation.
     Pauli TEBD with multiple gates reports errors on the individual bonds.
+    With overlap tracking, ``hs_overlap_product`` and ``hs_error_sum`` span
+    the driver's lifetime, including steps whose reports were discarded.
     ``protected_observable_errors`` compares complete sweep/interval targets,
     or aggregates maximum per-split defects for a multi-gate Pauli report.
+    ``rdm_samples`` contains the physical checkpoints for this operation.
+    The overlap and distance fields use the metric set by ``pauli_weight``.
     """
 
     variant: str
@@ -135,6 +167,10 @@ class PauliDMTReport:
     rms_local_rdm_error: float | None = None
     global_hs_error: float | None = None
     protected_observable_errors: tuple[float, ...] = ()
+    hs_overlap_product: float | None = None
+    hs_error_sum: float | None = None
+    rdm_samples: tuple[PauliDMTSample, ...] = ()
+    pauli_weight: float = 1.
 
     @property
     def preservation_errors(self):
@@ -362,18 +398,44 @@ def _preservation_failure(policy, kind, message, warned=None):
     return message
 
 
+def _schmidt_factors(matrix):
+    u, spectrum, vh, _ = _svd(matrix)
+    return u, spectrum, vh, _array_like(ar.do("diag", spectrum), matrix)
+
+
+class _SplitTarget:
+    """The same canonical matrix and lazy SVD for all tiers of one split."""
+
+    def __init__(self, matrix, bond):
+        # Rescale an exponentially small center before forming connected
+        # correlations, SVD diagnostics and residual projections.
+        scale = ar.do("max", ar.do("abs", matrix))
+        self.safe = ar.do("where", scale > 0, scale, ar.do("ones_like", scale))
+        value = _float(scale)
+        if not np.isfinite(value):
+            raise FloatingPointError(f"DMT bond {bond} has a nonfinite active matrix.")
+        self.value = value if value > 0 else 1.0
+        self.matrix = matrix
+        self.scaled = matrix / self.safe
+
+    @cached_property
+    def factors(self):
+        return _schmidt_factors(self.scaled)
+
+
 class _SchmidtCut:
     """Share projections and bases between attempts on the same bond matrix."""
 
-    def __init__(self, matrix, left_vectors, right_vectors):
+    def __init__(self, matrix, left_vectors, right_vectors, *, target=None):
         self.original = matrix, left_vectors, right_vectors
+        self.target = target
         self._bases = {}
 
     @cached_property
     def projected(self):
         matrix, left_vectors, right_vectors = self.original
-        u, spectrum, vh, _ = _svd(matrix)
-        diagonal = _array_like(ar.do("diag", spectrum), matrix)
+        u, spectrum, vh, diagonal = (_schmidt_factors(matrix) if self.target is None
+                                     else self.target.factors)
         return u, spectrum, vh, diagonal, _dag(u) @ left_vectors, vh @ right_vectors
 
     def bases(self, tolerance):
@@ -387,21 +449,14 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
            variant, absorb, bond, diagnostics, cutoff_mode="rel", nsites=0,
            monitor_trace=False, _fully_protected=False, _strict_basis=False,
            truncation="paper", max_refinement_sweeps=8, constraint_mode="strict",
-           constraint_weight=100., preservation_check="raise", _warned=None, density_norm_limit=None):
+           constraint_weight=100., preservation_check="raise", _warned=None, density_norm_limit=None,
+           reserve_rank=0):
     _preservation_policy(preservation_check)
-    # The canonical centre may be exponentially small for a normalized
-    # density matrix. Scaling is algebraically neutral and avoids underflow
-    # in connected correlations, SVD diagnostics and residual projections.
-    scale = ar.do("max", ar.do("abs", matrix))
-    safe = ar.do("where", scale > 0, scale, ar.do("ones_like", scale))
-    value = _float(scale)
-    if not np.isfinite(value):
-        raise FloatingPointError(f"DMT bond {bond} has a nonfinite active matrix.")
-    value = value if value > 0 else 1.0
-    scaled = matrix / safe
+    cut = matrix if isinstance(matrix, _SplitTarget) else _SplitTarget(matrix, bond)
+    matrix, scaled, safe, value = cut.matrix, cut.scaled, cut.safe, cut.value
     working_cutoff = _scaled_cutoff(cutoff, cutoff_mode, value, nsites)
     norm_limit = None if density_norm_limit is None else density_norm_limit / value
-    schmidt = _SchmidtCut(scaled, left_vectors, right_vectors)
+    schmidt = _SchmidtCut(scaled, left_vectors, right_vectors, target=cut)
 
     def relaxed(norm_fallback=False):
         from ._dmt_relax import relaxed_split
@@ -423,7 +478,7 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             # The final diagnostic is computed below in the original bond basis.
             diagnostics=False, _fully_protected=_fully_protected, _strict_basis=_strict_basis,
             truncation=method, max_refinement_sweeps=max_refinement_sweeps,
-            norm_limit=norm_limit, _schmidt=schmidt,
+            norm_limit=norm_limit, _schmidt=schmidt, reserve_rank=reserve_rank,
         )
         # The factor away from the center is isometric.
         if norm_limit is not None and not _float(_norm(right if absorb == "right" else left)) <= norm_limit:
@@ -569,6 +624,26 @@ def _rescale_norm(value, log_scale):
         # Diagnostics can exceed float range while the stored MPO and the
         # protected construction remain finite. Keep that magnitude explicit.
         return math.inf
+
+
+def _center_distances(target, actual):
+    """Coefficient distance and log squared overlap in a common isometric frame."""
+    # DMT is oblique. Norm survival alone loses the component of the
+    # discarded operator parallel to the retained operator. Resolve small
+    # angles from the orthogonal residual instead of subtracting from one.
+    x, y = _unit(target), _unit(actual)
+    projection = ar.do("sum", ar.do("conj", x) * y)
+    residual = y - projection * x
+    values = ar.do("stack", (_norm(actual - target), ar.do("abs", projection),
+                             _norm(residual), ar.do("max", ar.do("abs", x))))
+    error, parallel, perpendicular, nonzero = map(float, _host_array(values))
+    if not nonzero or not (parallel or perpendicular):
+        return error, None
+    if parallel == 0.:
+        return error, -math.inf
+    if perpendicular <= parallel:
+        return error, -math.log1p((perpendicular / parallel) ** 2)
+    return error, 2 * (math.log(parallel) - math.log(math.hypot(parallel, perpendicular)))
 
 
 def _canonical_difference_norm(target, actual):
@@ -827,54 +902,13 @@ def _region_cover(regions, bond, physical_dim, identity_label, *, reverse=False)
     """Minimum physical-string cover of all requested cross-cut operators.
 
     Each edge is a product of one left and one right string. Protecting
-    either endpoint fixes that expectation. Konig's theorem converts a
-    maximum bipartite matching to a minimum vertex cover. Numerical virtual
-    ranks can be smaller than these physical-string counts.
+    either endpoint fixes that expectation. A weighted minimum cut groups
+    strings with identical support. Numerical virtual ranks can be smaller
+    than these physical-string counts.
     """
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import maximum_bipartite_matching
+    from .pauli_dmt_geometry import _support_cover
 
-    left, right, edges = {}, {}, set()
-
-    def strings(sites):
-        return [tuple((s, p) for s, p in zip(sites, labels) if p != identity_label)
-                for labels in product(range(physical_dim), repeat=len(sites))
-                if any(p != identity_label for p in labels)]
-
-    for region in sorted(regions):
-        ls, rs = tuple(s for s in region if s <= bond), tuple(s for s in region if s > bond)
-        if not ls or not rs:
-            continue
-        li = [left.setdefault(s, len(left)) for s in strings(ls)]
-        ri = [right.setdefault(s, len(right)) for s in strings(rs)]
-        edges.update(product(li, ri))
-    if not edges:
-        return ((),), ((),)
-    rows, cols = zip(*sorted(edges))
-    graph = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)),
-                       shape=(len(left), len(right)))
-    if reverse:
-        graph = graph.T.tocsr()
-        left, right = right, left
-    matching = maximum_bipartite_matching(graph, perm_type="column")
-    inverse = {int(r): l for l, r in enumerate(matching) if r >= 0}
-    # Alternating paths from unmatched left vertices: (L\reachable) union
-    # (R intersect reachable) is the minimum cover, with trace on both sides.
-    reached_l = set(np.flatnonzero(matching < 0))
-    reached_r, pending = set(), list(sorted(reached_l))
-    while pending:
-        l = pending.pop()
-        for r in graph.indices[graph.indptr[l]:graph.indptr[l + 1]]:
-            r = int(r)
-            if matching[l] == r or r in reached_r:
-                continue
-            reached_r.add(r)
-            if r in inverse and inverse[r] not in reached_l:
-                reached_l.add(inverse[r])
-                pending.append(inverse[r])
-    result = (((),) + tuple(s for s, i in left.items() if i not in reached_l),
-              ((),) + tuple(s for s, i in right.items() if i in reached_r))
-    return result[::-1] if reverse else result
+    return _support_cover(regions, bond, physical_dim, identity_label, reverse=reverse)
 
 
 @lru_cache(maxsize=128)
@@ -913,7 +947,7 @@ def _region_vectors(cores, bond, patterns, eye, environments):
             eye[:, 0] if trace_vector is None else trace_vector)
 
     def project(side_patterns, boundary, from_right):
-        layers, columns = _region_projection_plan(side_patterns, boundary, from_right)
+        layers, columns = environments.projection_plan(side_patterns, boundary, from_right)
         seeds = environments.right if from_right else environments.left
         offset = int(from_right)
         previous = {}
@@ -977,7 +1011,7 @@ def _check_local_trace_data(before, after, *, norm, epsilon, n,
 def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
                   variant, absorb, bond, diagnostics, cutoff_mode="rel", _strict_basis=False,
                   _fully_protected=False, truncation="paper",
-                  max_refinement_sweeps=8, norm_limit=None, _schmidt=None):
+                  max_refinement_sweeps=8, norm_limit=None, _schmidt=None, reserve_rank=0):
     # Protect the physical trace directions in the *original* canonical bond
     # basis, before doing any lossy SVD. An initial global-norm support cutoff
     # loses resolved local data on long chains (notably normalized mixtures).
@@ -1040,20 +1074,23 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             pl, pr, _ = _split_scaled(
                 matrix, left_vectors, right_vectors, max_bond=max_bond, cutoff=cutoff,
                 cutoff_mode=cutoff_mode, variant=variant, absorb=absorb, bond=bond,
-                diagnostics=False, _strict_basis=True, _schmidt=schmidt,
+                diagnostics=False, _strict_basis=True, _schmidt=schmidt, reserve_rank=reserve_rank,
             )
             paper = _dag(u) @ pl, pr @ _dag(vh)
         except _ProtectedBudgetError:
             paper = None
-        left, right, discarded, method, sweeps = refine_bond(
+        left, right, discarded, method, sweeps, rank_cost = refine_bond(
             m, lv, rv, ql, qr, paper, max_bond=max_bond, bond=bond, cutoff=cutoff,
             cutoff_mode=cutoff_mode, absorb=absorb, max_sweeps=max_refinement_sweeps, norm_limit=norm_limit,
+            reserve_rank=reserve_rank,
         )
         violation, relative = _constraints(left, right, m, lv, rv) if diagnostics else (None, None)
         report = PauliDMTBondReport(
             bond, k, p, q, None, left.shape[1], discarded,
             support_error, violation if diagnostics else None,
             relative if diagnostics else None, method, sweeps,
+            protected_rank_cost=rank_cost,
+            residual_rank_budget=None if rank_cost is None else max_bond - rank_cost,
         )
         return u @ left, right @ vh, report
     budget = max_bond - p - q
@@ -1074,6 +1111,9 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         # This is a conservative construction bound, not a proof that no
         # lower-rank matrix completion satisfying the constraints exists.
         raise _ProtectedBudgetError(bond, p, q, max_bond)
+    if budget < reserve_rank:
+        # The optimized caller can still try a cheaper Schur completion.
+        raise _ProtectedBudgetError(bond, p, q, max_bond - reserve_rank)
     c = m
     if variant == "density":
         c = m - (m @ b) @ ((_dag(a) @ m) / tau)
@@ -1114,12 +1154,13 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         return _split_scaled(
             matrix, left_vectors, right_vectors, max_bond=max_bond,
             cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant, absorb=absorb, bond=bond,
-            diagnostics=diagnostics, _strict_basis=True, _schmidt=schmidt,
+            diagnostics=diagnostics, _strict_basis=True, _schmidt=schmidt, reserve_rank=reserve_rank,
         )
     report = PauliDMTBondReport(
         bond, k, p, q, residual_rank, left.shape[1], discarded,
         support_error, violation if diagnostics else None,
         relative if diagnostics else None,
+        protected_rank_cost=p + q, residual_rank_budget=budget,
     )
     return u @ left, right @ vh, report
 
@@ -1152,11 +1193,22 @@ class _TraceEnvironments:
     def __init__(self, cores, trace_vector=None):
         self.cores = cores
         self.trace_vector = trace_vector
+        self.projection_plans = {}
         self.left = [None] * (len(cores) + 1)
         self.right = [None] * (len(cores) + 1)
         one = _create_like("ones", 1, cores[0])
         self.left[0], self.right[-1] = one, one
         self.left_valid, self.right_valid = 0, len(cores)
+
+    def projection_plan(self, patterns, boundary, from_right):
+        # Keep only the latest immutable geometry at each cut and side.
+        # Workspace copies may share these plans, never projected vectors.
+        key = boundary, from_right
+        cached = self.projection_plans.get(key)
+        if cached is None or cached[0] != patterns:
+            cached = patterns, _region_projection_plan(patterns, boundary, from_right)
+            self.projection_plans[key] = cached
+        return cached[1]
 
     def invalidate(self, start, stop):
         self.left_valid = min(self.left_valid, start)
@@ -1194,6 +1246,21 @@ def _refinement_options(truncation, max_refinement_sweeps, region_selection,
         raise ValueError("constraint_weight must be a finite nonnegative number.")
 
 
+@dataclass(frozen=True)
+class _RegionTier:
+    """Cumulative protection inventory with its own structural caches.
+
+    A retry changes the strings requested at the same cut. Separate caches
+    keep a fallback from evicting the plans for more extensive protection.
+    Only site and label indices may be shared across tensor updates.
+    """
+
+    regions: tuple
+    patterns: tuple | None
+    projection_plans: dict = field(default_factory=dict, compare=False)
+    candidate_plans: dict = field(default_factory=dict, compare=False)
+
+
 class _PauliDMTWorkspace:
     """Owned cores and persistent canonical/trace state for local sweeps.
 
@@ -1207,6 +1274,8 @@ class _PauliDMTWorkspace:
                  region_selection="smallest", constraint_mode="strict", constraint_weight=100.,
                  check_regions=True, preservation_check="raise", measure_errors=False,
                  _measure_bond_errors=True, protected_observables=(), observable_side="auto",
+                 track_overlap=False, rdm_check_every=None, diagnostic_regions=None,
+                 pauli_weight=1., region_tiers=(), tier_string_limit=None, tier_reserve_fraction=0.,
                  _observable_basis=None):
         from ._dmt_observables import normalize_observables
 
@@ -1218,6 +1287,11 @@ class _PauliDMTWorkspace:
         self.preservation_check = _preservation_policy(preservation_check)
         self.check_regions = check_regions and preservation_check != "off"
         self.measure_errors = measure_errors
+        if not isinstance(track_overlap, bool):
+            raise ValueError("track_overlap must be True or False.")
+        self.track_overlap = track_overlap
+        self._hs_overlap_log = 0. if track_overlap else None
+        self._hs_error_sum = 0. if track_overlap else None
         self._measure_bond_errors = _measure_bond_errors
         self.window_errors = None
         self.warned_checks = set()
@@ -1238,10 +1312,25 @@ class _PauliDMTWorkspace:
         self.physical_dim = self.cores[0].shape[2]
         self.pauli_units = _trace_vector is None
         self.regions = _normalize_regions(regions, len(self.cores), allow_empty=bool(protected_observables))
+        if (isinstance(pauli_weight, bool) or not isinstance(pauli_weight, Real)
+                or not math.isfinite(pauli_weight) or pauli_weight <= 0):
+            raise ValueError("pauli_weight must be a finite positive number.")
+        self.pauli_weight = float(pauli_weight)
+        self.rdm_check_every = rdm_check_every
+        self.gate_count = 0
+        self.window_sample = None
+        self.diagnostic_regions = _normalize_regions(diagnostic_regions, len(self.cores))
+        if rdm_check_every is not None:
+            if (isinstance(rdm_check_every, bool) or not isinstance(rdm_check_every, Integral)
+                    or rdm_check_every <= 0 or variant != "density"):
+                raise ValueError("rdm_check_every requires a positive integer and variant='density'.")
+            if self.diagnostic_regions is None:
+                k = min(3, len(self.cores))
+                self.diagnostic_regions = self.regions or tuple(
+                    tuple(range(j, j+k)) for j in range(len(self.cores)-k+1))
+        elif self.diagnostic_regions is not None:
+            raise ValueError("diagnostic_regions requires rdm_check_every.")
         self.region_candidate_plans = {}
-        self.region_patterns = (_region_patterns(
-            self.regions, len(self.cores), self.physical_dim, selection=region_selection)
-                                if self.regions is not None and region_selection != "rank_aware" else None)
         backends = {ar.infer_backend(a) for a in self.cores}
         if len(backends) != 1 or "symmray" in backends:
             raise TypeError("DMT requires homogeneous dense backend arrays.")
@@ -1254,9 +1343,15 @@ class _PauliDMTWorkspace:
             raise TypeError("DMT requires floating-point or complex coefficient cores.")
         if len({ar.get_dtype_name(a) for a in self.cores}) != 1:
             raise TypeError("DMT requires homogeneous core dtypes.")
+        dtype = ar.get_dtype_name(self.cores[0])
+        real_dtype = np.float32 if dtype in {"float32", "complex64"} else np.float64
+        if self.pauli_weight != 1.:
+            # A two-site similarity transformation can contain both
+            # alpha**2 and its reciprocal on the storage backend.
+            minimum = math.sqrt(np.finfo(real_dtype).tiny)
+            if not minimum <= self.pauli_weight <= 1. / minimum:
+                raise ValueError(f"pauli_weight exceeds the two-site scaling range for {dtype}.")
         if constraint_mode == "relaxed":
-            dtype = ar.get_dtype_name(self.cores[0])
-            real_dtype = np.float32 if dtype in {"float32", "complex64"} else np.float64
             # The relaxed metric and its inverse must both be representable
             # on the native backend; otherwise a finite Python scalar can
             # become zero/infinity after conversion to a lower-precision dtype.
@@ -1268,6 +1363,30 @@ class _PauliDMTWorkspace:
                 )
         self.max_bond, self.cutoff, self.cutoff_mode, self.variant = _options(
             max_bond, cutoff, cutoff_mode, variant, ar.get_dtype_name(self.cores[0]),
+        )
+
+        def plan(inventory):
+            if inventory is None or region_selection == "rank_aware":
+                return None
+            # A balanced cut of a large window can have thousands of strings.
+            # Defer such plans to actual splits. Exact pairs need none, and
+            # a protected-budget failure may stop the sweep at its first cut.
+            if all(self.physical_dim ** (len(r) // 2) <= self.max_bond for r in inventory):
+                return _region_patterns(inventory, len(self.cores), self.physical_dim, selection=region_selection)
+            return None
+
+        self.region_patterns = plan(self.regions)
+        self.tiers = []
+        inventory = self.regions
+        for extra in _tier_groups(self.regions, region_tiers, len(self.cores), constraint_mode):
+            # A larger protected marginal fixes each contained marginal by
+            # partial trace. Keep earlier groups intact for lower-tier retries.
+            inventory = _maximal_regions(inventory + extra)
+            self.tiers.append(_RegionTier(inventory, plan(inventory)))
+        self.tier_string_limit = tier_string_limit
+        self.reserve_rank = _tier_limits(
+            self.max_bond, tier_reserve_fraction, tier_string_limit, has_tiers=bool(self.tiers),
+            preplanned=all(tier.patterns is not None for tier in self.tiers),
         )
         self.original_bonds = _core_bond_dimensions(self.cores)
         self.diagnostics = diagnostics or constraint_mode == "relaxed"
@@ -1329,6 +1448,7 @@ class _PauliDMTWorkspace:
         self.observable_side = side
         self.observable_environments = prepare_observables(
             observables, self.cores, pauli_units=self.pauli_units, basis=basis,
+            pauli_weight=self.pauli_weight,
             previous=getattr(self, "observable_environments", ()))
         self.observable_errors = None
 
@@ -1388,6 +1508,7 @@ class _PauliDMTWorkspace:
         workspace.observable_errors = None
         workspace.relative_density_error = None
         workspace.window_errors = None
+        workspace.window_sample = None
         return workspace
 
     def _marginal_panels(self, cores):
@@ -1400,8 +1521,9 @@ class _PauliDMTWorkspace:
     def _rdm_errors(self, before, after):
         sizes = ((min(3, len(self.cores)),) * len(before) if self.regions is None
                  else tuple(map(len, self.regions)))
-        # Trace out N-k qubits, then convert the k-site Pauli coefficients
-        # to physical Hilbert–Schmidt units.
+        # Restore the 2**(N-k) trace factor and the 2**(k/2) Pauli norm.
+        # These errors retain the storage weights. Only sample_density
+        # removes those weights and normalizes the two traces separately.
         log_scales = ((len(self.cores) - .5 * size) * math.log(2.) if self.pauli_units else 0.
                       for size in sizes)
         errors = _rdm_error_norms(before, after, log_scales)
@@ -1467,7 +1589,11 @@ class _PauliDMTWorkspace:
         target_trace = (_trace_scalar_data(self.cores, self.trace_vector)
                         if self.monitor_trace and (len(operators) > 1 or update == 'full') else None)
         observable_before = tuple(e.read(self.cores) for e in self.observable_environments)
-        target_cores = tuple(self.cores) if self.measure_errors else None
+        # A transfer is one gate even when it crosses several bonds. Each
+        # split replaces cores, so references preserve the exact post-gate
+        # target without copying its expanded tensors for the whole sweep.
+        sample = self._sample_due()
+        target_cores = tuple(self.cores) if self.measure_errors or sample else None
         before = self._marginal_panels(self.cores) if self.check_regions else None
         # Thin QR/LQ limits bonds to the dimensions supported by the cores.
         # Keep the entire represented target for the protected splits below.
@@ -1487,7 +1613,10 @@ class _PauliDMTWorkspace:
         if update == 'full':
             bonds = range(len(self.cores)-1) if absorb == 'right' else range(len(self.cores)-2, -1, -1)
         checks = self.check_regions
-        if self.constraint_mode == 'strict':
+        # With tiers, different bonds can protect different inventories.
+        # The final mandatory-region check cannot verify optional groups
+        # retained only on individual cuts.
+        if self.constraint_mode == 'strict' and not self.tiers:
             self.check_regions = False
         try:
             for i in bonds:
@@ -1532,6 +1661,20 @@ class _PauliDMTWorkspace:
                     after = self._marginal_panels(self.cores)
                 active = slice(start, stop + 1) if update == 'interval' and not cap_spectators else slice(None)
                 self._measure_update(target_cores[active], self.cores[active], before, after)
+        if sample:
+            self.window_sample = sample_density(target_cores, self.cores, self.center,
+                                                self.diagnostic_regions, self.gate_count + 1, self.pauli_weight)
+        self.gate_count += 1
+
+    def _sample_due(self):
+        return self.rdm_check_every is not None and (self.gate_count + 1) % self.rdm_check_every == 0
+
+    def _use_tier(self, tier):
+        """Switch geometry only. Trace environments still describe the same cores."""
+        self.regions = tier.regions
+        self.region_patterns = tier.patterns
+        self.environments.projection_plans = tier.projection_plans
+        self.region_candidate_plans = tier.candidate_plans
 
     def split_pair(self, bond, transfer=None, *, absorb="right", density_norm_limit=None):
         p = self.physical_dim
@@ -1555,6 +1698,50 @@ class _PauliDMTWorkspace:
             theta = _einsum("abp,bcq->apqc", a, b)
             theta = _einsum("PQpq,apqb->aPQb", _reshape(transfer, (p, p, p, p)), theta)
             matrix = _reshape(theta, (p * dl, p * dr))
+        # Every retry sees the same pair. Only the protected vectors and
+        # their projections change. Keep no factorization across writes.
+        target = _SplitTarget(matrix, bond)
+        args = bond, transfer, absorb, density_norm_limit, target, left_map, right_map
+        if not self.tiers:
+            return self._split_pair(*args)
+        # A budget rejection happens before tensor writeback. Retry the
+        # same target with one fewer optional group, never a relaxed SVD.
+        base = _RegionTier(self.regions, self.region_patterns, self.environments.projection_plans,
+                           self.region_candidate_plans)
+        rejected = []
+        try:
+            for level in range(len(self.tiers), -1, -1):
+                group = self.tiers[level-1] if level else base
+                if level and self.tier_string_limit is not None:
+                    # Count both trace columns before projecting. Numerical
+                    # ranks may be smaller. The mandatory tier always runs.
+                    count = sum(map(len, group.patterns[bond]))
+                    if count > self.tier_string_limit:
+                        rejected.append((level, "strings", count))
+                        continue
+                self._use_tier(group)
+                try:
+                    # Mandatory regions take precedence even when the reserve
+                    # cannot be met. Report the shortfall on the accepted cut.
+                    report = self._split_pair(*args, reserve_rank=self.reserve_rank if level else 0)
+                except _ProtectedBudgetError as exc:
+                    if not level:
+                        raise
+                    reason = ("reserve" if self.max_bond - self.reserve_rank < exc.required_bond <= self.max_bond
+                              else "budget")
+                    rejected.append((level, reason, exc.required_bond))
+                    continue
+                self.reports[-1] = replace(report, protection_tier=level, requested_reserve=self.reserve_rank,
+                                           tier_rejections=tuple(rejected))
+                return self.reports[-1]
+        finally:
+            self._use_tier(base)
+
+    def _split_pair(self, bond, transfer, absorb, density_norm_limit, target, left_map, right_map,
+                    *, reserve_rank=0):
+        p = self.physical_dim
+        dl, dr = self.cores[bond].shape[0], self.cores[bond+1].shape[1]
+        matrix = target.matrix
         # An exact zero-cutoff factorization cannot change a requested
         # marginal. Keep its trace/finite guards but avoid constructing the
         # potentially exponential region maps when no diagnostics need them.
@@ -1581,20 +1768,9 @@ class _PauliDMTWorkspace:
                 matrix, left_map, right_map, plan=cached[1],
             )
         else:
-            lv, rv = _region_vectors(self.cores, bond, self.region_patterns[bond], self.eye,
-                                     self.environments)
-        # Full physical verification is explicit for replay. Standalone strict
-        # sweeps defer it to one comparison against their original input.
-        check_regions = self.check_regions
-        measure_errors = self.measure_errors and self._measure_bond_errors
-        if check_regions or measure_errors:
-            target_cores = list(self.cores)
-            if transfer is not None:
-                exact_left, exact_right = _qr(matrix)
-                exact_rank = exact_left.shape[1]
-                target_cores[bond] = _transpose(_reshape(exact_left, (dl, p, exact_rank)), (0, 2, 1))
-                target_cores[bond + 1] = _transpose(_reshape(exact_right, (exact_rank, p, dr)), (0, 2, 1))
-            before_regions = self._marginal_panels(target_cores)
+            patterns = (self.region_patterns[bond] if self.region_patterns is not None else
+                        _region_pattern(self.regions, bond, p, selection=self.region_selection))
+            lv, rv = _region_vectors(self.cores, bond, patterns, self.eye, self.environments)
         if left_map is not None and not rank_aware:
             lv, rv = _dag(left_map) @ lv, right_map @ rv
         observable_vectors = []
@@ -1609,7 +1785,7 @@ class _PauliDMTWorkspace:
                 observable_vectors.append((ol, opr, logarithm))
             lv, rv = augment_vectors(lv, rv, observable_vectors, matrix=matrix, side=self.observable_side)
         left, right, report = _split(
-            matrix, lv, rv, max_bond=self.max_bond, cutoff=self.cutoff,
+            target, lv, rv, max_bond=self.max_bond, cutoff=self.cutoff,
             cutoff_mode=self.cutoff_mode, nsites=len(self.cores) if self.pauli_units else 0,
             variant=self.variant,
             absorb=absorb, bond=bond, diagnostics=self.diagnostics,
@@ -1617,7 +1793,7 @@ class _PauliDMTWorkspace:
             constraint_mode=self.constraint_mode, constraint_weight=self.constraint_weight,
             monitor_trace=self.monitor_trace,
             preservation_check=self.preservation_check, _warned=self.warned_checks,
-            density_norm_limit=density_norm_limit,
+            density_norm_limit=density_norm_limit, reserve_rank=reserve_rank,
             # At an open boundary the corresponding trace environment is
             # scalar, so the four physical directions span that entire side.
             _fully_protected=self.regions is None and transfer is not None and (
@@ -1628,32 +1804,58 @@ class _PauliDMTWorkspace:
 
             before, after, failures = [], [], []
             for index, (ol, opr, logarithm) in enumerate(observable_vectors):
-                target = _einsum("ua,ab,bu->", _dag(ol), _array_like(matrix, ol), opr).item()
+                expected = _einsum("ua,ab,bu->", _dag(ol), _array_like(matrix, ol), opr).item()
                 actual = _einsum("uk,ku->", _dag(ol) @ _array_like(left, ol), _array_like(right, opr) @ opr).item()
-                if not cmath.isfinite(target) or not cmath.isfinite(actual):
+                if not cmath.isfinite(expected) or not cmath.isfinite(actual):
                     raise FloatingPointError("DMT produced nonfinite protected observable data.")
                 logarithm = _float(logarithm)
-                before.append((target, logarithm))
+                before.append((expected, logarithm))
                 after.append((actual, logarithm))
                 bound = _float(_norm(matrix)) * _float(_norm(ol)) * _float(_norm(opr))
-                defect = abs(actual - target) / (bound or 1.)
+                defect = abs(actual - expected) / (bound or 1.)
                 if self.preservation_check != "off" and defect > 128 * len(self.cores) * _epsilon(matrix):
                     failures.append(_preservation_failure(self.preservation_check, "observable",
                         f"DMT cannot preserve observable {index} at bond {bond} (scaled defect {defect:.3g}).", self.warned_checks))
             report = replace(report, protected_observable_errors=observable_errors(
                                  before, after, log_scale=self.observable_log_scale),
                              preservation_errors=report.preservation_errors + tuple(failures))
-        if measure_errors:
+        # The split has passed the rank budget and has not written either
+        # core. Defer diagnostic QR and marginal scans until here so a
+        # rejected tier pays for neither. For an adjacent gate the exact
+        # target is in the matrix. Interval gates already updated the cores.
+        check_regions = self.check_regions
+        measure_errors = self.measure_errors and self._measure_bond_errors
+        sample = transfer is not None and self._sample_due()
+        if check_regions or measure_errors or sample:
+            target_cores = list(self.cores)
+            if transfer is not None:
+                exact_left, exact_right = _qr(matrix)
+                exact_rank = exact_left.shape[1]
+                target_cores[bond] = _transpose(_reshape(exact_left, (dl, p, exact_rank)), (0, 2, 1))
+                target_cores[bond + 1] = _transpose(_reshape(exact_right, (exact_rank, p, dr)), (0, 2, 1))
+            if check_regions or measure_errors:
+                before_regions = self._marginal_panels(target_cores)
+        if self.track_overlap:
+            # The exterior cores and the thin QR/LQ maps are isometries.
+            # Compare the factors before expanding into the site tensors.
+            distance, log_overlap = _center_distances(matrix, left @ right)
+            global_error = self._global_error(distance)
+        elif measure_errors:
             global_error = self._global_error(_float(_norm(left @ right - matrix)))
         if left_map is not None:
             left, right = left_map @ left, right @ right_map
         rank = left.shape[1]
         new_left = _transpose(_reshape(left, (dl, p, rank)), (0, 2, 1))
         new_right = _transpose(_reshape(right, (rank, p, dr)), (0, 2, 1))
-        if check_regions or measure_errors:
+        if check_regions or measure_errors or sample:
             candidate = list(self.cores)
             candidate[bond], candidate[bond + 1] = new_left, new_right
+        if check_regions or measure_errors:
             after_regions = self._marginal_panels(candidate)
+        if sample:
+            checkpoint = sample_density(target_cores, candidate, bond + (absorb == "right"),
+                                        self.diagnostic_regions, self.gate_count + 1, self.pauli_weight)
+            report = replace(report, rdm_sample=checkpoint)
         if measure_errors:
             peak, rms = self._rdm_errors(before_regions, after_regions)
             report = replace(report, max_local_rdm_error=peak, rms_local_rdm_error=rms,
@@ -1674,9 +1876,24 @@ class _PauliDMTWorkspace:
                 "inspect the compression report for density errors.", RuntimeWarning, stacklevel=3,
             )
             self.relaxation_warned = True
+        if self.track_overlap:
+            # Only record accepted splits. A trial interval owns a shallow
+            # workspace copy, so failed intervals cannot advance these scalars.
+            self._hs_error_sum += global_error
+            if log_overlap is None or self._hs_overlap_log is None:
+                self._hs_overlap_log = None
+            else:
+                self._hs_overlap_log += log_overlap
+            report = replace(
+                report, global_hs_error=global_error,
+                squared_hs_overlap=None if log_overlap is None else math.exp(log_overlap),
+                hs_overlap_product=self._overlap_product(), hs_error_sum=self._hs_error_sum,
+            )
         self.cores[bond], self.cores[bond + 1] = new_left, new_right
         self._invalidate(bond, bond + 2)
         self.center = bond + (absorb == "right")
+        if transfer is not None:
+            self.gate_count += 1
         self.reports.append(report)
         return report
 
@@ -1694,6 +1911,9 @@ class _PauliDMTWorkspace:
         finally:
             self.check_regions = check_regions
 
+    def _overlap_product(self):
+        return None if self._hs_overlap_log is None else math.exp(self._hs_overlap_log)
+
     def report(self):
         errors = self.window_errors
         if errors is None and len(self.reports) == 1:
@@ -1706,6 +1926,10 @@ class _PauliDMTWorkspace:
             self.constraint_mode, self.relative_density_error, self.preservation_check, self.check_regions,
             tuple(self.update_errors),
             max_local_rdm_error=peak, rms_local_rdm_error=rms, global_hs_error=global_error,
+            hs_overlap_product=self._overlap_product(), hs_error_sum=self._hs_error_sum,
+            pauli_weight=self.pauli_weight,
+            rdm_samples=((self.window_sample,) if self.window_sample is not None else
+                         tuple(b.rdm_sample for b in self.reports if b.rdm_sample is not None)),
             protected_observable_errors=(self.observable_errors if self.observable_errors is not None else tuple(
                 max((b.protected_observable_errors[i] for b in self.reports if b.protected_observable_errors), default=0.)
                 for i in range(len(self.observable_environments)))),

@@ -30,6 +30,33 @@ def test_crossing_region_index_retains_every_protected_string_and_order(selectio
         regions, 12, physical_dim, selection=selection, identity_label=identity)
 
 
+def test_large_windows_skip_planning_when_the_mpo_fits(monkeypatch):
+    rho, _, _ = _mixture(14, 2, "complex128")
+
+    def unexpected_plan(*args, **kwargs):
+        pytest.fail("An exact split does not need window strings")
+
+    monkeypatch.setattr(dmt, "_region_patterns", unexpected_plan)
+    monkeypatch.setattr(dmt, "_region_pattern", unexpected_plan)
+    out = rho.compress_dmt(max_bond=64, cutoff=0., regions=windows(14, 12), check_regions=False)
+    assert max(a.shape[1] for a in out.to_pauli_cores()) <= 64
+
+
+def test_large_windows_still_enforce_the_active_cut_budget(monkeypatch):
+    rho, _, _ = _mixture(9, 40, "complex128")
+    original = dmt._region_pattern
+    cuts = []
+
+    def record(regions, bond, *args, **kwargs):
+        cuts.append(bond)
+        return original(regions, bond, *args, **kwargs)
+
+    monkeypatch.setattr(dmt, "_region_pattern", record)
+    with pytest.raises(dmt._ProtectedBudgetError, match="protected budget"):
+        rho.compress_dmt(max_bond=16, cutoff=0., regions=windows(9, 7), check_regions=False)
+    assert len(cuts) == 1
+
+
 def test_compression_reuses_region_plan_with_equivalent_region_inputs():
     rho, _, _ = _mixture(6, 20, "complex128")
     regions = windows(6, 4)

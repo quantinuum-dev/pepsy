@@ -26,11 +26,10 @@ queue on that updated MPO. The operator retains its absolute scale.
 
 Use `dmt_protected_observables=[O, ...]` for exact MPO-observable protection
 alongside `dmt_regions`. Manual compression, sandwich and interval methods
-use `protected_observables` without the prefix. For distant fixed diagonal
-gates on NumPy or Torch, opt in to exact interval replay with
-`dmt_update="interval"`. The default replay uses the full target for
-distant gates with protected MPOs.
-[Selected-region and measurement contract](../operators/dmt_protection.md).
+use `protected_observables` without the prefix. By default, distant fixed
+diagonal gates on NumPy, Torch and CuPy use joint interval replay with or without
+protected observables. See the
+[selected-region and measurement contract](../operators/dmt_protection.md).
 For repeated fixed measurements, pass snapshots from
 `pepsy.operators.prepare_dmt_observables` to reuse observable preparation;
 ordinary MPO lists continue to refresh on each call.
@@ -109,30 +108,32 @@ canonical JSON geometry and current layout. `periodic=True` wraps both axes.
 Use the same boundary choice to build the gate queue. The example uses a
 single pass through the lattice edges. The queue defines the gate order.
 
-`run(dmt_update="canonical")` is the default. The first uncached gate uses a
-full target and a protected sweep to cap every bond. Later gates on adjacent
-MPO sites reuse canonical cores and trace environments, splitting only the
-acted-on bond.
-One-site gates move the cached center to that site and act exactly, with no
-DMT split or full-chain compression. With regional protection alone, later
-distant gates use **exact forward SWAPs**, apply the gate, then protect the correspondingly
-permuted regions during return SWAPs. Temporary protected ranks may exceed
-`chi`; any enlarged bonds are capped after restoring the original order.
-Matching replay settings retain the workspace across `run()` and gate-queue
-changes. Cache misses, dtype changes and failed routed checks use the
-full-target route, which refreshes the workspace. Gate-MPO factorization and intermediate target
-construction use zero cutoff. DMT alone applies
-`chi` and the requested residual cutoff. One- and two-site gates accept distant
-or reversed supports, explicit ket/bra pairs and ket-only/bra-only payloads;
-they retain the existing [MPO matrix convention](#gate-conventions).
+`run(dmt_update="interval")` is the default for DMT. A fixed diagonal
+two-site gate on nonadjacent NumPy, Torch or CuPy sites uses one exact transfer
+MPO for both ket and bra. For qubit RZZ gates its internal bond dimension
+is four. DMT then compresses the span between the endpoints while enforcing
+the requested regional and observable constraints. Even the first eligible
+gate uses this path. Replay canonicalizes the input exactly when necessary
+and caps any oversized spectator bonds after applying the gate.
 
-With `dmt_update="interval"`, eligible distant diagonal gates use an exact
-transfer MPO on the span between their endpoints. A warm canonical workspace
-compresses just that span and enforces the requested regional and global
-constraints against the post-gate target. The first uncached gate establishes
-the workspace with a full sweep. Unsupported gates use the ordinary replay
-routes. When an interval split raises a preservation or protected-budget
-error, replay retries the exact full target.
+Matching replay settings retain the workspace across calls and queue changes.
+With a cached workspace, one-site gates act exactly at the moved center
+and adjacent gates split only the acted-on bond. Without a compatible
+workspace, gates outside the interval path use an exact target and full sweep.
+
+Use `run(dmt_update="canonical")` to recover the previous schedule.
+With a cached workspace and regional protection alone, distant gates use
+exact forward SWAPs and protect the permuted regions during return SWAPs.
+Temporary ranks can exceed `chi` until the original order is restored.
+This route also handles gates ineligible for interval replay, including
+trainable Torch gates. Distant gates with protected observables require
+the full target when no interval transfer applies.
+
+Failed preservation or protected-budget checks can trigger a full-target
+retry from the original state. Exact gate construction uses zero cutoff.
+DMT alone applies `chi` and the requested residual cutoff. Reversed supports,
+explicit ket/bra pairs and one-sided payloads follow the
+[MPO matrix convention](#gate-conventions).
 
 Compression order can change unprotected correlations. Each route can
 produce a different trajectory at finite bond dimension.
@@ -404,8 +405,9 @@ Reports include update-level failures even when no bond split occurred.
 Returns the live MPO, or `(MPO, MPODMTReport)` with `return_report=True`.
 State, `info_c` and reports commit together after success. Gate queues are
 unchanged; the operation invalidates norm-survival fidelity estimates.
-This method is separate from `.run()` and does not add an interval option to
-that gate-stream API. The [Pauli counterpart](pauli_dmt.md#exact-interval-transfer-mpos)
+Use this method for explicit transfer cores. Gate-stream `run()` builds
+transfers automatically for eligible diagonal gates.
+The [Pauli counterpart](pauli_dmt.md#exact-interval-transfer-mpos)
 uses coefficient coordinates and the same splitting kernel. The
 [Torch example](../../../examples/dmt_torch_lattice.py) constructs both maps
 for the same physical 2D Hamiltonian.

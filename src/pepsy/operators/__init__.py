@@ -57,6 +57,9 @@ _SYMBOL_MODULES = {name: ".gates" for name in _GATE_EXPORTS}
 _SYMBOL_MODULES["square_lattice_dmt_regions"] = ".pauli_dmt_geometry"
 _SYMBOL_MODULES["complete_dmt_regions"] = ".pauli_dmt_geometry"
 _SYMBOL_MODULES["select_dmt_regions"] = ".pauli_dmt_geometry"
+_SYMBOL_MODULES["plan_dmt_layout"] = ".pauli_dmt_layout"
+_SYMBOL_MODULES["DMTLayoutPlan"] = ".pauli_dmt_layout"
+_SYMBOL_MODULES["DMTLayoutScore"] = ".pauli_dmt_layout"
 _SYMBOL_MODULES["prepare_dmt_observables"] = "._dmt_observables"
 _SYMBOL_MODULES["IsingLightCone"] = ".ising_lightcone"
 _SYMBOL_MODULES["CircuitLightCone"] = ".circuit_lightcone"
@@ -166,6 +169,7 @@ _SYMBOL_MODULES["decompose_pauli"] = ".pauli_mpo"
 _SYMBOL_MODULES["PauliCompressionReport"] = ".pauli_mpo"
 _SYMBOL_MODULES["PauliBondCompressionReport"] = ".pauli_mpo"
 _SYMBOL_MODULES["PauliDMTReport"] = "._pauli_dmt"
+_SYMBOL_MODULES["PauliDMTSample"] = "._pauli_dmt_sampling"
 _SYMBOL_MODULES["PauliDMTBondReport"] = "._pauli_dmt"
 _SYMBOL_MODULES.update({name: ".mpo_dmt" for name in (
     "compress_mpo_dmt", "compress_mpo_dmt_variational", "MPODMTReport", "MPODMTBondReport",
@@ -222,6 +226,7 @@ __all__ = [
     "PauliCompressionReport",
     "PauliBondCompressionReport",
     "PauliDMTReport",
+    "PauliDMTSample",
     "PauliDMTBondReport",
     "compress_mpo_dmt",
     "compress_mpo_dmt_variational",
@@ -229,6 +234,9 @@ __all__ = [
     "MPODMTBondReport",
     "square_lattice_dmt_regions",
     "select_dmt_regions",
+    "plan_dmt_layout",
+    "DMTLayoutPlan",
+    "DMTLayoutScore",
     "CircuitLightCone",
     "IsingLightCone",
     "complete_dmt_regions",

@@ -4522,7 +4522,7 @@ class MpoOptimizer:
         dmt_constraint_weight=100.,
         dmt_check_regions=False,
         dmt_preservation_check="raise",
-        dmt_update="canonical",
+        dmt_update="interval",
         fidelity_samples=10,
         k_2q_batch=1,
         fit_block_size=2,
@@ -4646,11 +4646,12 @@ class MpoOptimizer:
             Record peak and RMS RDM errors and the global Hilbert–Schmidt
             distance to each exact post-gate target in physical units.
             Enables error reports independently of preservation verification.
-        dmt_update : {"canonical", "interval", "full"}, default="canonical"
-            Reuse canonical DMT workspaces across gates and run calls.
-            Interval uses the exact affected span for eligible distant
-            fixed diagonal gates on NumPy and Torch.
-            Full forces a complete post-gate sweep for reference comparisons.
+        dmt_update : {"interval", "canonical", "full"}, default="interval"
+            Interval applies distant fixed diagonal gates on NumPy, Torch
+            and CuPy as a joint ket/bra transfer over the affected span.
+            Canonical keeps the original SWAP routing
+            for regional protection. Both reuse the canonical workspace and
+            can retry with a full target. Full forces a sweep after every gate.
         dmt_truncation : {None, "protected-svd", "optimized"}, default=None
             ``"protected-svd"`` truncates the free residual by SVD.
             ``"optimized"`` also tries Schur completion and optional
@@ -4797,7 +4798,7 @@ class MpoOptimizer:
               or dmt_truncation not in (None, "protected-svd", "paper") or dmt_max_refinement_sweeps != 0
               or dmt_region_selection != "smallest" or dmt_constraint_mode != "strict"
               or dmt_constraint_weight != 100. or dmt_check_regions is not False
-              or dmt_preservation_check != "raise" or dmt_update != "canonical"):
+              or dmt_preservation_check != "raise" or dmt_update != "interval"):
             raise ValueError("dmt_* options require mode='dmt'")
 
         compression_method = self._resolve_mpo_method(submpo_method)
@@ -5235,7 +5236,7 @@ class MpoOptimizer:
         dmt_constraint_mode="strict", dmt_constraint_weight=100.,
         dmt_check_regions=False, dmt_measure_errors=False,
         dmt_preservation_check="raise",
-        dmt_update="canonical",
+        dmt_update="interval",
     ):
         """Execute direct/SVD replay with one success and rollback boundary."""
         # Generic layer compression loses native charge-sector metadata.

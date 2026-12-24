@@ -177,7 +177,8 @@ def test_peps_optimizer_full_update_reports_both_trials_and_preserves_fidelity(o
                         measure_infidelity=False, measure_final_infidelity=False)
     report = optimizer.get_step_records()[0]['optimizer_result']
     trials = report['als_restarts']['trials']
-    assert len(trials) == 2 and trials[0]['initialization'] == 'svd'
+    assert len(trials) == 2
+    assert trials[0]['initialization'] == ('svd' if operator else 'warmstart')
     assert trials[1]['seed'] == 4
     if operator:
         from pepsy.operators import gate as apply_gate
