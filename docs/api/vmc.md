@@ -161,6 +161,9 @@ remain public for custom flows and profiling.
 
 ### Analytical Ising PEPS time evolution
 
+For a first calculation, follow the [tVMC usage guide](../howto/tvmc.md)
+to preview the 10×10 wall, build a driver or check a restart.
+
 Use `AnalyticIsingVMC` for dense spin-½ PEPS on an open square grid with
 nearest-neighbor Ising couplings. The class is an independent opt-in backend.
 The existing NetKet and Torch builders keep their defaults.

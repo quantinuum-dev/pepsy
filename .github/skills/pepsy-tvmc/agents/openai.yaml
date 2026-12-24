@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pepsy tVMC"
+  short_description: "Prepare and validate sampled PEPS time evolution"
+  default_prompt: "Use $pepsy-tvmc to preflight the full 10×10 Ising wall, report the sampling budget and checkpoint settings, and leave the simulation unstarted."

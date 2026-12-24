@@ -53,9 +53,12 @@ the existing router instead of adding a duplicate writing skill.
 - [Direct PEPS sampling](peps-sampler/SKILL.md)
 - [PEPS TDVP](peps-tdvp/SKILL.md) for deterministic real-time evolution,
   frozen-boundary velocity solves, and exact quench comparisons.
+- [Pepsy tVMC](pepsy-tvmc/SKILL.md) for sampled PEPS evolution, analytical
+  Ising fits, adaptive sampling, checkpoints and convergence checks.
+  See the [usage guide](../../docs/howto/tvmc.md) for preflight and restart examples.
 - [Fermion operators](pepsy-fermion-operators/SKILL.md)
-- [Variational Monte Carlo](pepsy-vmc/SKILL.md) for NetKet/JAX PEPS tVMC,
-  configuration-dependent boundary compression, and Torch VMC.
+- [Variational Monte Carlo](pepsy-vmc/SKILL.md) for Torch and NetKet/JAX
+  internals, configuration-dependent compression and energy optimization.
 - [Stabilizer tensor networks](stabilizer-tensor-networks/SKILL.md)
 - [Tree stabilizer optimizer](tree-stabilizer-optimizer/SKILL.md)
 - [SymDMRG2](symdmrg2/SKILL.md)

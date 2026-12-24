@@ -25,6 +25,11 @@ Follow the user's requested scope. These files do not authorize unrelated
 refactors, dependency upgrades, sibling-repository edits, commits, or releases.
 Use existing session authorization; do not add redundant approval steps.
 
+For sampled real-time PEPS evolution, use the
+[`pepsy-tvmc` skill](.github/skills/pepsy-tvmc/SKILL.md) and its
+[usage guide](docs/howto/tvmc.md). For preparation-only requests, stop at
+preflight and leave paused calculations and existing checkpoints untouched.
+
 ## How to interpret repository guidance
 
 Follow the [concise mathematical Markdown policy](docs/development/markdown_policy.md)
@@ -88,7 +93,7 @@ Use the existing responsibility-based namespaces:
 | `pepsy.optimizers` | MPS, MPO, PEPS, tree, qMERA, stabilizer, and trajectory orchestration |
 | `pepsy.sampling` | MPS, PEPS, vector, and tree samplers |
 | `pepsy.bp` | Belief propagation, loop corrections, and PNE |
-| `pepsy.vmc` | Optional Torch and NetKet/JAX VMC integrations |
+| `pepsy.vmc` | Analytical Ising PEPS tVMC and optional Torch and NetKet/JAX integrations |
 | `pepsy.experimental` | Lazy discovery of advanced domains |
 | `pepsy._internal` | Small private utilities, not a home for domain algorithms |
 

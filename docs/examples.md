@@ -11,6 +11,7 @@ Start with a tutorial, or use the repository's MPS magnetization notebook.
 | Combine simple update and belief propagation | [Simple update and Relay-BP](tutorials/bp_simple_update_relay.md) |
 | Set bond dimensions and sweep counts | [Choose parameters](howto/choose_parameters.md) |
 | Configure an optimization solver | [Tune sweep solvers](howto/solver_tuning.md) |
+| Preview and resume sampled PEPS time evolution | [Analytical tVMC](howto/tvmc.md) |
 
 ## Repository example
 

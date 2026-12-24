@@ -1,13 +1,14 @@
 ---
 name: pepsy-vmc
-description: Design, implement, debug, or review Pepsy VMC workflows with NetKet/JAX or PyTorch. Use for PEPS tVMC, configuration-dependent boundary MPS compression, batched amplitudes, local energies, real-time TDVP with Monte Carlo sampling, stochastic reconfiguration, Symmray fermions, and symmetry-constrained Metropolis sampling in src/pepsy/vmc.
+description: Design, implement, debug or review Pepsy VMC with NetKet/JAX or PyTorch. Use for these engines' tVMC internals, configuration-dependent boundary compression, amplitudes, local energies, stochastic reconfiguration, Symmray fermions and symmetry-constrained sampling.
 ---
 
 # Pepsy VMC
 
-Use this skill for Pepsy VMC work. Keep the public workflow small and
-automatic while making the internal state layout, conserved charges, fermionic
-signs, amplitude contraction mode, and numerical scaling explicit.
+Use [Pepsy tVMC](../pepsy-tvmc/SKILL.md) for analytical Ising PEPS and
+sampled evolution planning, preflight, restarts and convergence. This
+skill covers the Torch and NetKet/JAX implementations. Keep state layout,
+conserved charges, fermionic signs, contraction and scaling explicit.
 
 ## Read first
 

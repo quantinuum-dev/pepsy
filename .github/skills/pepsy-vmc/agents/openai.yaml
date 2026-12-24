@@ -1,4 +1,4 @@
 interface:
   display_name: "Pepsy VMC"
   short_description: "Build Pepsy NetKet/JAX tVMC and Torch VMC workflows"
-  default_prompt: "Use $pepsy-vmc to implement and validate a Pepsy VMC or sampled PEPS time-evolution workflow."
+  default_prompt: "Use $pepsy-vmc to implement and validate a Pepsy VMC workflow with Torch or NetKet/JAX."
