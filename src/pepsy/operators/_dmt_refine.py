@@ -45,14 +45,17 @@ def _resolved_rank(spectrum, scale, rtol):
     return rank
 
 
-def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank):
-    """Complete an arbitrary fixed border at the minimum free-block error."""
+def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank,
+                 direct=False):
+    """Return a completion, protected cost and optional direct-solve error certificate."""
     row, col, pivot_svd = border
     if pivot_svd is not None:
         pu, ps, pv, _ = pivot_svd
         pivot_rank = _resolved_rank(ps, norm, rtol)
         if pivot_rank is None:
-            return None, None
+            return None, None, None
+        if direct and (pivot_rank != len(ps) or _float(ps[-1]) <= math.sqrt(rtol) * norm):
+            return None, None, None
         u, v = pu[:, :pivot_rank], _dag(pv[:pivot_rank])
         base_l = (col @ v) / ps[:pivot_rank]
         base_r = _dag(u) @ row
@@ -65,7 +68,7 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
     schur = base_l @ base_r
     schur_norm = _float(_norm(schur))
     if not math.isfinite(schur_norm) or schur_norm > norm / math.sqrt(rtol):
-        return None, None
+        return None, None, None
 
     # These two off-diagonal blocks consume rank even with a singular or
     # rectangular corner. Their spaces can absorb free-block entries.
@@ -76,29 +79,43 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
         l, s, _, _ = _svd(unresolved_col)
         rank = _resolved_rank(s, norm, rtol)
         if rank is None:
-            return None, None
+            return None, None, None
         left = l[:, :rank]
     if _float(_norm(unresolved_row)) > rtol * norm:
         _, s, r, _ = _svd(unresolved_row)
         rank = _resolved_rank(s, norm, rtol)
         if rank is None:
-            return None, None
+            return None, None, None
         right = r[:rank]
     required_bond = pivot_rank + left.shape[1] + right.shape[0]
     budget = max_bond - required_bond
     # Reserve capacity by rejecting an expensive border, never by reducing
     # the SVD cap for the free block. A shared pivot consumes rank only once.
     if budget < reserve_rank:
-        return None, required_bond
+        return None, required_bond, None
+    if direct and (not budget or required_bond != max(ql.shape[1], qr.shape[1])):
+        return None, None, None
 
     remainder = m - schur
     strip_row = _dag(left) @ remainder
     strip_col = remainder @ _dag(right) - left @ (strip_row @ _dag(right))
+    tail = None
     if budget:
         free = remainder - left @ strip_row - strip_col @ right
         free = free - ql @ (_dag(ql) @ free)
         free = free - (free @ qr) @ _dag(qr)
-        u, s, vh, _ = _svd(free, max_bond=budget, cutoff=cutoff, cutoff_mode=cutoff_mode)
+        if direct:
+            # If the cutoff leaves the full residual budget in use, the
+            # Schur tail bounds all feasible completions. Matching it after
+            # QR also certifies that optional refinement can stop at once.
+            u, s, vh, _ = _svd(free)
+            gap = _float(s[budget - 1] - ar.do("maximum", s[budget], cutoff * s[0]))
+            if not gap > rtol * max(norm, schur_norm):
+                return None, None, None
+            tail = _float(_norm(s[budget:]))
+            u, s, vh = u[:, :budget], s[:budget], vh[:budget]
+        else:
+            u, s, vh, _ = _svd(free, max_bond=budget, cutoff=cutoff, cutoff_mode=cutoff_mode)
         u = u - ql @ (_dag(ql) @ u)
         u = u - left @ (_dag(left) @ u)
         vh = vh - (vh @ qr) @ _dag(qr)
@@ -106,7 +123,7 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
         candidate = _cat((base_l, left, strip_col, u * s), 1), _cat((base_r, strip_row, right, vh), 0)
     else:
         candidate = _cat((base_l, left, strip_col), 1), _cat((base_r, strip_row, right), 0)
-    return candidate, required_bond
+    return candidate, required_bond, tail
 
 
 def _border_seeds(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank):
@@ -168,12 +185,14 @@ def _border_seeds(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rto
 
 
 def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
-                cutoff_mode, absorb, max_sweeps, norm_limit=None, reserve_rank=0):
+                cutoff_mode, absorb, max_sweeps, norm_limit=None, reserve_rank=0, direct=False):
     """Return the best validated candidate or raise if no seed is feasible.
 
     A resolved Schur completion solves the fixed-border problem at zero
     cutoff. Alternating updates remain available for unresolved ranks and
     can reuse rank left over by a positive cutoff.
+    A direct trial returns None for a retry in Schmidt coordinates whenever
+    it cannot certify the post-QR result against the unrestricted Schur tail.
     All matrix operations stay on the input backend/device.
     """
     rtol = max(m.shape) * _epsilon(m)
@@ -217,7 +236,24 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
     options = dict(border=(row, col, pivot_svd), max_bond=max_bond, cutoff=cutoff,
                    cutoff_mode=cutoff_mode, norm=norm, rtol=rtol, reserve_rank=reserve_rank)
     method = 'schur'
-    candidate, required_bond = _schur_split(m, ql, qr, **options)
+    candidate, required_bond, tail = _schur_split(m, ql, qr, direct=direct, **options)
+    if direct:
+        if candidate is None or not accept(*candidate):
+            return None
+        if not abs(best_error - tail) <= tolerance * norm:
+            return None
+        left, right = best
+        # An absolute border tolerance alone does not bound relative drift
+        # when the density trace is small in the current storage metric.
+        a, b = _dag(lv[:, :1]), rv[:, :1]
+        target = a @ m @ b
+        if not _float(_norm((a @ left) @ (right @ b) - target)) <= tolerance * _float(_norm(target)):
+            return None
+        # Left absorption returns Q† directly here. In the Schmidt path
+        # the final basis change materializes it for NumPy export.
+        if absorb == "left" and ar.infer_backend(right) == "torch":
+            right = right.resolve_conj()
+        return left, right, best_error, 'schur', 0, required_bond
     seeds = [] if candidate is None else [(candidate, required_bond)]
     if candidate is None and required_bond is None:
         # Unresolved Schur pivot. A valid paper seed is still only one

@@ -250,12 +250,18 @@ def _traced(core, trace_vector=None):
     return _einsum("abp,p->ab", core, trace_vector)
 
 
-def _trace_scalar_data(cores, trace_vector=None):
+def _trace_scalar_data(cores, trace_vector=None, *, implicit_bridge=None):
     """Fresh normalized scalar contraction, independent of cached directions."""
     value = _create_like("ones", 1, cores[0])
     logarithm = ar.do("zeros_like", _norm(value))
-    for core in reversed(cores):
-        value = _traced(core, trace_vector) @ value
+    for i in range(len(cores) - 1, -1, -1):
+        matrix = _traced(cores[i], trace_vector)
+        if implicit_bridge is not None and implicit_bridge[0] < i < implicit_bridge[1]:
+            # Contract each channel independently, preserving the flattened
+            # (state, channel) order at both endpoints of the transfer.
+            value = _reshape(matrix @ _reshape(value, (matrix.shape[1], -1)), (-1,))
+        else:
+            value = matrix @ value
         scale = _norm(value)
         safe = ar.do("where", scale > 0, scale, ar.do("ones_like", scale))
         value = _divide_real(value, safe)
@@ -264,6 +270,27 @@ def _trace_scalar_data(cores, trace_vector=None):
     if not cmath.isfinite(phase) or not math.isfinite(logarithm):
         raise FloatingPointError("DMT produced nonfinite scalar trace data.")
     return phase, logarithm
+
+
+def _has_torch_grad(x):
+    """Detect reverse or forward differentiation without loading Torch for other backends."""
+    if ar.infer_backend(x) != "torch":
+        return False
+    from torch.autograd.forward_ad import unpack_dual
+
+    return x.requires_grad or unpack_dual(x).tangent is not None
+
+
+def _fixed_identity_bridge(op):
+    """Check a shared bridge exactly on device. Differentiable inputs stay explicit."""
+    backend = ar.infer_backend(op)
+    if backend not in {"numpy", "torch", "cupy"} or op.shape[0] != op.shape[1]:
+        return False
+    if _has_torch_grad(op):
+        return False
+    channels = _create_like("eye", op.shape[0], op)
+    physical = channels if op.shape[0] == op.shape[2] else _create_like("eye", op.shape[2], op)
+    return ar.do("all", op == channels[:, :, None, None] * physical[None, None, :, :])
 
 
 def _relative_scalar_defect(target, actual):
@@ -337,7 +364,7 @@ def _epsilon(x):
     return np.finfo(np.float32 if dtype in {"float32", "complex64"} else np.float64).eps
 
 
-def _basis(vectors, rtol):
+def _basis(vectors, rtol, *, require_gap=False):
     """Rank-reveal protected directions, protecting identity first."""
     scale = _float(_norm(vectors))
     if scale == 0:
@@ -353,6 +380,12 @@ def _basis(vectors, rtol):
         rest = rest - q0 @ (_dag(q0) @ rest)
     u, s, _, _ = _svd(rest)
     rank = _rank_above(s, rtol * scale)
+    if require_gap:
+        # A change of coordinates can flip the numerical rank of a nearly
+        # dependent constraint. Defer those decisions to the Schmidt basis.
+        if ((rank and _float(s[rank - 1]) <= 4 * rtol * scale)
+                or (rank < len(s) and _float(s[rank]) >= .25 * rtol * scale)):
+            return None
     q = _cat((q0, u[:, :rank]), axis=1)
     # The retained columns are independent; QR removes projection roundoff
     # without choosing a different protected subspace or a complete basis.
@@ -1019,6 +1052,54 @@ def _check_local_trace_data(before, after, *, norm, epsilon, n,
     return tuple(errors)
 
 
+def _refined_split(m, lv, rv, ql, qr, paper, *, max_bond, bond, diagnostics, **options):
+    """Build the same optimized report in either orthonormal coordinate system."""
+    from ._dmt_refine import refine_bond
+
+    result = refine_bond(m, lv, rv, ql, qr, paper, max_bond=max_bond, bond=bond, **options)
+    if result is None:
+        return None
+    left, right, discarded, method, sweeps, rank_cost = result
+    violation, relative = _constraints(left, right, m, lv, rv) if diagnostics else (None, None)
+    return left, right, PauliDMTBondReport(
+        bond, min(m.shape), ql.shape[1], qr.shape[1], None, left.shape[1], discarded,
+        0., violation, relative, method, sweeps, protected_rank_cost=rank_cost,
+        residual_rank_budget=None if rank_cost is None else max_bond - rank_cost,
+    )
+
+
+def _try_direct_schur(m, lv, rv, rtol, *, variant, schmidt, max_bond, cutoff,
+                      cutoff_mode, reserve_rank, **options):
+    # Only a square cut has the same complete coordinates on both sides
+    # before and after the Schmidt transform. Reuse prior tier work, if any.
+    if not (
+        variant == "density" and m.shape[0] == m.shape[1] > max_bond
+        and (cutoff == 0. or cutoff_mode == "rel")
+        and (schmidt is None or schmidt.target is None or "factors" not in vars(schmidt.target))
+        and ar.infer_backend(m) in {"numpy", "torch"}
+        and ar.get_dtype_name(m) in {"float64", "complex128"}
+        and not any(_has_torch_grad(x) for x in (m, lv, rv))
+    ):
+        return None
+    if ar.infer_backend(m) == "torch":
+        from torch.linalg import LinAlgError
+    else:
+        from numpy.linalg import LinAlgError
+    try:
+        ql, qr = _basis(lv, rtol, require_gap=True), _basis(rv, rtol, require_gap=True)
+        # A failed trial must never reject a protection tier. Leave tight
+        # budgets and rank-sharing decisions to the full solver.
+        if ql is None or qr is None or ql.shape[1] + qr.shape[1] > max_bond - reserve_rank:
+            return None
+        return _refined_split(
+            m, lv, rv, ql, qr, None, direct=True, max_bond=max_bond, cutoff=cutoff,
+            cutoff_mode=cutoff_mode, reserve_rank=reserve_rank, **options,
+        )
+    except LinAlgError:
+        # A decomposition in Schmidt coordinates may still converge.
+        return None
+
+
 def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
                   variant, absorb, bond, diagnostics, cutoff_mode="rel", _strict_basis=False,
                   _fully_protected=False, truncation="paper",
@@ -1047,6 +1128,14 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             bond, k, 0, 0, 0, k, 0.0, support_error,
             violation, relative,
         )
+    if truncation == "optimized":
+        options = dict(max_bond=max_bond, bond=bond, cutoff=cutoff, cutoff_mode=cutoff_mode,
+                       absorb=absorb, max_sweeps=max_refinement_sweeps, diagnostics=diagnostics,
+                       norm_limit=norm_limit, reserve_rank=reserve_rank)
+        direct = _try_direct_schur(m, lv, rv, rtol, variant=variant, schmidt=_schmidt, **options)
+        if direct is not None:
+            return direct
+
     # Identify every protected direction in the full Schmidt support.
     schmidt = _SchmidtCut(matrix, left_vectors, right_vectors) if _schmidt is None else _schmidt
     u, s, vh, m, lv, rv = schmidt.projected
@@ -1079,8 +1168,6 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             violation, relative,
         )
     if truncation == "optimized":
-        from ._dmt_refine import refine_bond
-
         try:
             pl, pr, _ = _split_scaled(
                 matrix, left_vectors, right_vectors, max_bond=max_bond, cutoff=cutoff,
@@ -1090,19 +1177,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             paper = _dag(u) @ pl, pr @ _dag(vh)
         except _ProtectedBudgetError:
             paper = None
-        left, right, discarded, method, sweeps, rank_cost = refine_bond(
-            m, lv, rv, ql, qr, paper, max_bond=max_bond, bond=bond, cutoff=cutoff,
-            cutoff_mode=cutoff_mode, absorb=absorb, max_sweeps=max_refinement_sweeps, norm_limit=norm_limit,
-            reserve_rank=reserve_rank,
-        )
-        violation, relative = _constraints(left, right, m, lv, rv) if diagnostics else (None, None)
-        report = PauliDMTBondReport(
-            bond, k, p, q, None, left.shape[1], discarded,
-            support_error, violation if diagnostics else None,
-            relative if diagnostics else None, method, sweeps,
-            protected_rank_cost=rank_cost,
-            residual_rank_budget=None if rank_cost is None else max_bond - rank_cost,
-        )
+        left, right, report = _refined_split(m, lv, rv, ql, qr, paper, **options)
         return u @ left, right @ vh, report
     budget = max_bond - p - q
     if budget < 0:
@@ -1512,8 +1587,8 @@ class _PauliDMTWorkspace:
             self._factor_interval(self.center, following)
             self.center = following
 
-    def _factor_interval(self, start, target):
-        """Exact QR transport, also usable after expanding a local window."""
+    def _factor_interval(self, start, target, *, bridge_width=1):
+        """Transport the gauge exactly, optionally carrying implicit identity channels."""
         p = self.physical_dim
         for i in range(start, target):
             a = self.cores[i]
@@ -1523,9 +1598,19 @@ class _PauliDMTWorkspace:
             # Fuse spectator legs so the gauge contraction uses backend GEMM
             # rather than a general einsum (costly for long, high-rank chains).
             neighbor = self.cores[i + 1]
-            self.cores[i + 1] = _reshape(
-                r @ _reshape(neighbor, (dr, -1)), (r.shape[0], neighbor.shape[1], p),
-            )
+            if bridge_width > 1 and i + 1 != target:
+                # R[c,a,x] A[a,b,p] -> (c,b*x,p). Fuse channel x into
+                # the rows of R to avoid forming a block-diagonal A.
+                gauge = _reshape(r, (r.shape[0], neighbor.shape[0], bridge_width))
+                matrix = (_reshape(_transpose(gauge, (0, 2, 1)), (-1, neighbor.shape[0]))
+                          @ _reshape(neighbor, (neighbor.shape[0], -1)))
+                # Store physical-before-bond, ready to reshape for the next QR.
+                matrix = _reshape(matrix, (r.shape[0], bridge_width, neighbor.shape[1], p))
+                matrix = _reshape(_transpose(matrix, (0, 3, 2, 1)), (r.shape[0], p, -1))
+                self.cores[i + 1] = _transpose(matrix, (0, 2, 1))
+            else:
+                matrix = r @ _reshape(neighbor, (dr, -1))
+                self.cores[i + 1] = _reshape(matrix, (r.shape[0], neighbor.shape[1], p))
             self._invalidate(i, i + 2)
         for i in range(start, target, -1):
             a = self.cores[i]
@@ -1533,10 +1618,18 @@ class _PauliDMTWorkspace:
             left, right = _lq(_reshape(_transpose(a, (0, 2, 1)), (dl, p * dr)))
             self.cores[i] = _transpose(_reshape(right, (right.shape[0], p, dr)), (0, 2, 1))
             neighbor = self.cores[i - 1]
-            matrix = _reshape(_transpose(neighbor, (0, 2, 1)), (-1, dl)) @ left
-            self.cores[i - 1] = _transpose(
-                _reshape(matrix, (neighbor.shape[0], p, left.shape[1])), (0, 2, 1),
-            )
+            if bridge_width > 1 and i - 1 != target:
+                # A[a,b,p] L[b,x,c] -> (a*x,c,p) with x in the columns of L.
+                matrix = (_reshape(_transpose(neighbor, (0, 2, 1)), (-1, neighbor.shape[1]))
+                          @ _reshape(left, (neighbor.shape[1], -1)))
+                matrix = _reshape(matrix, (neighbor.shape[0], p, bridge_width, left.shape[1]))
+                matrix = _reshape(_transpose(matrix, (0, 2, 1, 3)), (-1, p, left.shape[1]))
+                self.cores[i - 1] = _transpose(matrix, (0, 2, 1))
+            else:
+                matrix = _reshape(_transpose(neighbor, (0, 2, 1)), (-1, dl)) @ left
+                self.cores[i - 1] = _transpose(
+                    _reshape(matrix, (neighbor.shape[0], p, left.shape[1])), (0, 2, 1),
+                )
             self._invalidate(i - 1, i + 1)
 
     def copy(self):
@@ -1613,6 +1706,15 @@ class _PauliDMTWorkspace:
                 or not operators or not 0 <= start <= stop < len(self.cores)
                 or absorb not in {"left", "right"} or update not in {'interval', 'full'}):
             raise ValueError("Invalid DMT window or absorption direction.")
+        sample = self._sample_due()
+        # These diagnostics need all post-transfer cores before QR. Otherwise
+        # compiled two-site gates can transport their shared bridge lazily.
+        capture = self.measure_errors or sample or self.check_regions or self.observable_environments
+        bridge = None
+        if (not capture and len(operators) > 2 and all(op is operators[1] for op in operators[2:-1])
+                and getattr(operators[1], "device", None) == getattr(self.cores[0], "device", None)):
+            bridge = operators[1]
+        bridge_width = None
         bond = 1
         previous = None
         for op in operators:
@@ -1622,8 +1724,12 @@ class _PauliDMTWorkspace:
                 raise ValueError("Transfer cores must have matching bonds, physical shape, backend and dtype.")
             # Repeated identity bridges share storage. Recheck them on each
             # application since callers can mutate externally supplied cores.
-            if op is not previous and not bool(ar.do("all", ar.do("isfinite", op))):
-                raise ValueError("Transfer cores must be finite.")
+            if op is not previous:
+                finite = ar.do("all", ar.do("isfinite", op))
+                if op is bridge and bool(finite & _fixed_identity_bridge(op)):
+                    bridge_width = op.shape[0]
+                elif not bool(finite):
+                    raise ValueError("Transfer cores must be finite.")
             previous = op
             bond = op.shape[1]
         if bond != 1:
@@ -1631,6 +1737,8 @@ class _PauliDMTWorkspace:
         near, far = (start, stop) if absorb == "right" else (stop, start)
         self.move_center(near)
         for i, op in enumerate(operators, start):
+            if bridge_width is not None and start < i < stop:
+                continue
             a = self.cores[i]
             self.cores[i] = _reshape(_einsum("abp,xyqp->axbyq", a, op),
                                      (a.shape[0] * op.shape[0], a.shape[1] * op.shape[1], p))
@@ -1640,18 +1748,21 @@ class _PauliDMTWorkspace:
         # A one-site interval action performs no post-target factorization or
         # truncation. Its finite/resolved-density check below is sufficient;
         # two identical full-chain trace contractions would add no check.
-        target_trace = (_trace_scalar_data(self.cores, self.trace_vector)
+        implicit_bridge = (start, stop) if bridge_width is not None else None
+        target_trace = (_trace_scalar_data(self.cores, self.trace_vector, implicit_bridge=implicit_bridge)
                         if self.monitor_trace and (len(operators) > 1 or update == 'full') else None)
         observable_before = tuple(e.read(self.cores) for e in self.observable_environments)
         # A transfer is one gate even when it crosses several bonds. Each
         # split replaces cores, so references preserve the exact post-gate
         # target without copying its expanded tensors for the whole sweep.
-        sample = self._sample_due()
         target_cores = tuple(self.cores) if self.measure_errors or sample else None
         before = self._marginal_panels(self.cores) if self.check_regions else None
         # Thin QR/LQ limits bonds to the dimensions supported by the cores.
         # Keep the entire represented target for the protected splits below.
-        self._factor_interval(far, near)
+        if bridge_width is None:
+            self._factor_interval(far, near)
+        else:
+            self._factor_interval(far, near, bridge_width=bridge_width)
         self.center = near
         norm = _float(_norm(self.cores[near]))
         if not np.isfinite(norm):

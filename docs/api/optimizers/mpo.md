@@ -50,16 +50,16 @@ gate. To evolve with an explicitly assembled block MPO, call
 | `dmt_truncation` | Bond compression | Automatic selection when omitted |
 | --- | --- | --- |
 | `"protected-svd"` | Keeps the protected components and truncates the free residual by SVD. `"paper"` is an alias. | `dmt_regions=None` with contiguous chain triples |
-| `"optimized"` | Considers the protected SVD split and a Schur completion, with up to `dmt_max_refinement_sweeps` constrained alternating sweeps when useful. It keeps the best feasible split by local Frobenius error. | Explicit `dmt_regions` |
+| `"optimized"` | Tries a direct Schur completion on eligible density cuts. Otherwise compares feasible seeds by local Frobenius error and allows up to `dmt_max_refinement_sweeps` constrained alternating sweeps. | Explicit `dmt_regions` |
 
 Set `dmt_truncation="optimized"` to use it with the default chain triples, or
 `dmt_truncation="protected-svd"` to use the original split with explicit regions.
 Both methods use `dmt_constraint_mode="strict"` by default. Each completed
 update must fit within `chi` and preserve the protected reduced operators to
-numerical tolerance. Gate replay defaults to `dmt_max_refinement_sweeps=0`,
-which tries the protected SVD and Schur candidates. Pass a positive limit to
-enable alternating refinement. See the
-[bond compression details](../operators/mpo_dmt.md#contract).
+numerical tolerance. Gate replay defaults to `dmt_max_refinement_sweeps=0`.
+Pass a positive limit to enable alternating refinement when the solver
+cannot certify the one-cut optimum directly. See the
+[bond compression details](../operators/mpo_dmt.md#optional-improved-bond-truncation).
 
 The region selection default is `"smallest"`. Use
 `dmt_region_selection="min_cover"` to share protection across regions.

@@ -24,8 +24,9 @@ For ordinary MPO gate-stream replay, use
 [`MpoOptimizer(mode="dmt")`](mpo.md#dmt-gate-stream-replay), which applies each
 gate exactly before protected compression.
 
-Explicit regions default to `truncation="optimized"`, which uses guarded
-fixed-border SVD and constrained bond refinement. The implicit chain
+Explicit regions default to `truncation="optimized"`. Eligible density
+cuts automatically use direct Schur completion. Other cuts retain
+guarded fixed-border SVD and constrained bond refinement. The implicit chain
 inventory defaults to `"protected-svd"`. `region_selection="min_cover"` shares
 protection strings across overlapping regions. See the
 [controls and optimality limits](../operators/mpo_dmt.md#optional-improved-bond-truncation).
@@ -247,6 +248,12 @@ state; `update="full"` visits every chain bond. An interval update does not
 cap oversized spectator bonds. `absorb="right"` or `"left"` fixes the sweep
 direction; `"auto"` starts from the endpoint nearest the current center.
 Regions refer to this exact post-action target, not the original trajectory.
+
+For a compiled nonlocal gate, QR/LQ can carry the identity channels through
+interior sites directly. Each application checks the shared bridge for
+exact identity. Trainable bridges and diagnostics that inspect the full
+pre-QR target use explicit transfer cores. Both paths retain the same
+transfer width and state bond budget.
 
 Successful calls update the live state and its stable `info_c`, without
 advancing `run.time`. A failed call leaves state, metadata and reports intact.

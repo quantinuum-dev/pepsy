@@ -287,12 +287,28 @@ $$
 \min_{\operatorname{rank}A(X)\le\chi}\|X-D_0\|_F^2.
 $$
 
-The blue border is fixed. The optimized route keeps the paper candidate,
-then attempts a Schur completion that counts rank in both off-diagonal
-protected blocks. This covers rectangular and singular corners. When the
+The blue border is fixed. Schur completion counts rank in both off-diagonal
+protected blocks, including for rectangular and singular corners. When the
 ranks are numerically resolved and the completion passes the preservation
 check, zero cutoff gives the fixed-border one-cut optimum. A resolved budget
 failure reports the minimum rank of that border.
+
+The optimized solver automatically tries a direct Schur completion on
+eligible square density cuts larger than `max_bond`. Working in canonical
+coordinates saves the initial Schmidt SVD and the paper seed's residual
+SVD. This applies to double-precision NumPy and fixed Torch arrays in
+either MPO basis. It requires zero cutoff or a relative cutoff (including
+`"auto"`) that leaves the full residual rank available.
+
+The solver checks the protected ranks, the gap at the truncation boundary,
+the trace, the constraints and any density norm limit. When the actual
+post-QR error matches the optimal discarded tail norm, the solver can
+finish without alternating sweeps even if the sweep limit is positive.
+The report records `schur` and `refinement_sweeps=0`.
+
+If any check fails, the solver uses the original Schmidt coordinates and
+compares the Schur completion with the paper seed when feasible. This retry
+keeps the same rank reserve and protection tier.
 
 When a pivot is unsafe to invert, the solver counts the ranks of the fixed
 rows and columns and subtracts their shared pivot rank. If that fits, it
