@@ -318,7 +318,17 @@ class PauliDMT:
         """
         ws = self._workspace
         where = _normalize_where(where, len(ws.cores))
-        return _gate_transfer_mpo(gate, where, ws.cores[0], self.mode, ws.pauli_weight, factorization)
+        start, cores = _gate_transfer_mpo(
+            gate, where, ws.cores[0], self.mode, ws.pauli_weight, factorization
+        )
+        # Only endpoints depend on the gate and weights. Check for overflow
+        # before installing a queue and synchronize the backend just once.
+        finite = ar.do("all", ar.do("isfinite", cores[0]))
+        if len(cores) > 1:
+            finite = finite & ar.do("all", ar.do("isfinite", cores[-1]))
+        if not bool(finite):
+            raise FloatingPointError("DMT gate produced a nonfinite transfer.")
+        return start, cores
 
     @_tracks_canonical_info
     def apply_gate(self, gate, where):

@@ -81,6 +81,68 @@ def test_pauli_queue_snapshots_reuses_and_validates_before_replacement(monkeypat
     assert run.summary.gates == 6
 
 
+@pytest.mark.parametrize("bad", [
+    ("X", True), (("rzz", .2), (False, 3)),
+    (np.eye(2), False), (np.eye(4), (0, True)),
+])
+def test_boolean_gate_sites_cannot_replace_an_integer_site_stream(bad):
+    initial = [("Z", np.int64(2))]
+    mps = MpsOptimizer(qtn.MPS_computational_state("0000", dtype="complex128"),
+                       initial, chi=16, mode="svd")
+    mpo = MpoOptimizer(qtn.MPO_identity(4, dtype="complex128"), initial, chi=16, mode="dmt")
+    pauli = pauli_zero(gates=initial)
+    for run in (mps, mpo, pauli):
+        with pytest.raises(TypeError, match="integer"):
+            run.set_gates([("X", 0), bad])
+    assert tuple(mps.where) == tuple(mpo.where) == tuple(w for _, w in pauli.gate_stream) == ((2,),)
+
+
+def test_layout_rejects_boolean_gate_site_before_remapping():
+    with pytest.raises(TypeError, match="integer"):
+        MpsOptimizer.gate_stream_layout([(np.eye(2), True)], L=4)
+
+
+@pytest.mark.parametrize("matrix,where", [(np.eye(2), 0), (rzz(.3), (0, 3))])
+def test_pauli_rejects_overflow_before_replacing_or_extending_queue(matrix, where):
+    run = pauli_zero(native=lambda x: x.astype(np.float32), gates=[("X", 2)])
+    huge = (1e22 * matrix).astype(np.complex64)
+    assert np.isfinite(huge).all()
+    with np.errstate(over="ignore", invalid="ignore"):
+        with pytest.raises(FloatingPointError, match="nonfinite transfer"):
+            run.compile_gate(huge, where)
+        for install in (run.set_gates, run.add_gates):
+            with pytest.raises(FloatingPointError, match="nonfinite transfer"):
+                install([("X", 0), (huge, where)])
+    assert run.summary.gates == 0
+    run.run()
+    assert run.summary.gates == 1
+    np.testing.assert_allclose(run.physical_state.to_dense(), np.diag(np.eye(16)[2]), atol=1e-6)
+
+
+def test_pauli_validates_shared_bridge_once_per_application(monkeypatch):
+    from pepsy.operators import _pauli_dmt
+
+    run = pauli_zero()
+    start, cores = run.compile_gate(rzz(.3), (0, 3))
+    bridge = cores[1]
+    assert bridge is cores[2]
+    dispatch = _pauli_dmt.ar.do
+    checks = []
+
+    def counted(name, *args, **kwargs):
+        if name == "isfinite" and args[0] is bridge:
+            checks.append(1)
+        return dispatch(name, *args, **kwargs)
+
+    monkeypatch.setattr(_pauli_dmt.ar, "do", counted)
+    run.apply_transfer_mpo(start, cores)
+    assert len(checks) == 1
+    bridge[0, 0, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        run.apply_transfer_mpo(start, cores)
+    assert run.summary.gates == 1
+
+
 def test_pauli_queue_respects_picture_and_gate_sequence():
     run = pauli_zero(gates=[("RY", .2, 0), ("RZZ", .7, 0, 3)], variant="operator")
     run.mode = "heisenberg"

@@ -178,6 +178,25 @@ automatic gate versus 7.61 ms with reuse in NumPy. Torch CPU measured
 15.09 ms versus 14.03 ms. Final states agreed entrywise in this test.
 These figures do not predict large-system trajectory timings.
 
+## Queue validation
+
+The [stream tests](../../../tests/test_dmt_gate_stream.py) reproduce
+overflow with a finite gate scaled by $10^{22}$ in single precision.
+Only endpoint maps contain products of gate elements or Pauli weights.
+Checking these endpoints during compilation lets the driver reject
+nonfinite cores before installing any part of the new stream.
+During application, every position still needs a bond check. Consecutive
+references to the same identity tensor share one finiteness check per
+application so a subsequent edit to a supplied core is still detected.
+
+A CPU check reconstructed 224 transfers per dtype against dense Pauli
+conjugation. The sample used ZZ angles $0,\pi,0.37,-0.12$ and 24 random
+two-qubit unitaries from complex Gaussian QR (NumPy seed 7091), both
+endpoint orders across 16 sites, both pictures and weights 0.25 and 1.
+Maximum absolute entry errors were $7.83\times10^{-6}$ for
+float32 and $1.74\times10^{-14}$ for float64, rounded up. This checks the
+transfer before state compression.
+
 ## Compatibility review
 
 **Adopt** existing Quimb `array_split` for SVD and QR with the package

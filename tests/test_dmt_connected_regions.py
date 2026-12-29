@@ -180,7 +180,8 @@ def test_lossy_compression_preserves_every_connected_region(size, cap, method, o
 
 
 @pytest.mark.parametrize("method", ["protected-svd", "optimized"])
-def test_gate_replay_protects_complete_post_gate_connected_inventory(method):
+@pytest.mark.parametrize("update", ["interval", "canonical"])
+def test_gate_replay_protects_complete_post_gate_connected_inventory(method, update):
     from pepsy.operators._pauli_dmt import _region_pattern_cached
 
     rho, _, _ = product_mixture(9, rank=160, strength=.5)
@@ -195,8 +196,9 @@ def test_gate_replay_protects_complete_post_gate_connected_inventory(method):
     supports = ((mapping[(0, 0)], mapping[(0, 1)]), (mapping[(0, 0)], mapping[(1, 0)]))
     assert abs(supports[0][0] - supports[0][1]) == 1
     assert abs(supports[1][0] - supports[1][1]) > 1
-    # Revisit the routed geometry with changed tensors: reuse its plan while
-    # checking every RDM against the new, independently evolved target.
+    # Revisit the same geometry with changed tensors. The interval path keeps
+    # its plan in the workspace, while SWAP routing revisits the pattern cache.
+    patterns = None
     for step, sites in enumerate(supports + (supports[-1],)):
         cache_before = _region_pattern_cached.cache_info()
         before = dense(opt.p)
@@ -207,12 +209,18 @@ def test_gate_replay_protects_complete_post_gate_connected_inventory(method):
         target = full @ before @ full.conj().T
         opt.set_gates([(gate, sites)]).run(
             cutoff=0., dmt_regions=regions, dmt_truncation=method, dmt_region_selection="min_cover",
-            dmt_check_regions=True, dmt_diagnostics=True,
+            dmt_check_regions=True, dmt_diagnostics=True, dmt_update=update,
         )
         after = dense(opt.p)
-        if step == 2:
+        if step == 1:
+            patterns = opt._dmt_canonical_cache.workspace.region_patterns
+        elif step == 2:
             cache_after = _region_pattern_cached.cache_info()
-            assert cache_after.hits > cache_before.hits
+            if update == "interval":
+                assert patterns is not None
+                assert opt._dmt_canonical_cache.workspace.region_patterns is patterns
+            else:
+                assert cache_after.hits > cache_before.hits
             assert cache_after.misses == cache_before.misses
         assert opt.p.max_bond() <= 40
         for region in regions:

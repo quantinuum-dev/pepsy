@@ -13,6 +13,7 @@ import threading
 
 import numpy as np
 
+from ..._internal.validation import is_strict_integer, normalize_integer_tuple
 from ...backends import infer_backend_converter_from_sample
 from ...operators import primitives as _gate_primitives
 from ...operators.gates import _normalize_gate_entries
@@ -148,9 +149,11 @@ _SYMBOLIC_GATE_NAMES = frozenset(
 
 
 def _normalize_gate_where(where):
-    """Return canonical one-/two-site gate locations for MPS replay."""
-    if isinstance(where, Integral):
-        return (int(where),)
+    """Normalize flat gate positions while preserving coordinates and named indices."""
+    if isinstance(where, Integral) or (
+        isinstance(where, (tuple, list)) and all(isinstance(i, Integral) for i in where)
+    ):
+        return normalize_integer_tuple(where, name="gate sites")
     if isinstance(where, list):
         return tuple(where)
     return where
@@ -221,7 +224,7 @@ def _symbolic_targets(values, *, name, arity):
         raise ValueError(
             f"{name!r} gate expects {arity} target sites, got {len(values)}."
         )
-    if len(targets) != arity or not all(isinstance(site, Integral) for site in targets):
+    if len(targets) != arity or not all(is_strict_integer(site) for site in targets):
         raise TypeError(f"{name!r} gate targets must be integer site indices.")
     return tuple(int(site) for site in targets)
 

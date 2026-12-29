@@ -80,7 +80,7 @@ from ...backends import (
 from ...tensors.contractions import tn_norm
 from ...tensors.observables import tn_fidelity
 from ...fitting.local import FIT
-from ..mps._streams import _resolve_symbolic_gate_entry
+from ..mps._streams import _normalize_gate_where, _resolve_symbolic_gate_entry
 from ..mps.diagnostics import _summarize_fit_timing
 from ...operators.gates import _normalize_gate_entries, gate as apply_gate, gate_nonlocal_opt
 
@@ -333,14 +333,7 @@ def _normalize_gate_queue(gates, *, backend_sample=None):
         return [], []
     gate_list, where_list = zip(*entries)
 
-    def normalize_where(where):
-        if isinstance(where, Integral):
-            return (int(where),)
-        if isinstance(where, list):
-            return tuple(where)
-        return where
-
-    return list(gate_list), [normalize_where(where) for where in where_list]
+    return list(gate_list), [_normalize_gate_where(where) for where in where_list]
 
 
 def _prepare_mpo_stream(gates, *, backend_sample=None):

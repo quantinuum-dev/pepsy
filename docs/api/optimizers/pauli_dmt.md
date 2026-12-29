@@ -132,7 +132,13 @@ queue, `add_gates` appends to it and `gate_stream` returns independent
 matrix/support pairs. Installation snapshots the supplied gates. Reinstall
 them after changing parameters or rebuilding a gradient graph. Unsupported
 entries, including measurements, stochastic events and independent ket/bra
-payloads, are rejected before replacing the queue.
+payloads, are rejected before replacing the queue. Use integer site
+positions. All three optimizers reject boolean positions in dense and
+symbolic gate streams.
+
+If a finite gate overflows during conversion to weighted transfer cores,
+`compile_gate` raises `FloatingPointError`. In this case `set_gates` and
+`add_gates` leave the previous queue available for replay.
 
 Each pass preserves the input order, including in Heisenberg mode. To apply
 the adjoint of a complete Schrödinger circuit, supply the reversed event

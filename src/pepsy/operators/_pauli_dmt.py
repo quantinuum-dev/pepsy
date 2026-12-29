@@ -1614,13 +1614,17 @@ class _PauliDMTWorkspace:
                 or absorb not in {"left", "right"} or update not in {'interval', 'full'}):
             raise ValueError("Invalid DMT window or absorption direction.")
         bond = 1
+        previous = None
         for op in operators:
             if (len(op.shape) != 4 or op.shape[0] != bond or tuple(op.shape[2:]) != (p, p)
                     or ar.infer_backend(op) != ar.infer_backend(self.cores[0])
                     or ar.get_dtype_name(op) != ar.get_dtype_name(self.cores[0])):
                 raise ValueError("Transfer cores must have matching bonds, physical shape, backend and dtype.")
-            if not bool(ar.do("all", ar.do("isfinite", op))):
+            # Repeated identity bridges share storage. Recheck them on each
+            # application since callers can mutate externally supplied cores.
+            if op is not previous and not bool(ar.do("all", ar.do("isfinite", op))):
                 raise ValueError("Transfer cores must be finite.")
+            previous = op
             bond = op.shape[1]
         if bond != 1:
             raise ValueError("Transfer MPO must have open boundary bonds of dimension one.")

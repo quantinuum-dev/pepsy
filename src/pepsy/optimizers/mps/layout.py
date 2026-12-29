@@ -30,6 +30,7 @@ from .._layout_visualization import (
 )
 from ...tensors.maps import OneDMap
 from ._modes import EXACT_MODES
+from ._streams import _normalize_gate_where
 
 __all__ = ["MpsGateStreamLayoutFinder", "MpsGateStreamSchedule"]
 
@@ -146,15 +147,6 @@ def _layout_control_event_parts(entry):
             raise ValueError("reset event needs a site, or basis and a site.")
         return name, payload, _normalize_layout_support(where)
     return None
-
-
-def _normalize_gate_where(where):
-    """Return canonical one-/two-site gate locations for layout analysis."""
-    if isinstance(where, Integral):
-        return (int(where),)
-    if isinstance(where, list):
-        return tuple(where)
-    return where
 
 
 def _normalize_layout_gate_queue(gates):
