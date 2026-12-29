@@ -44,6 +44,9 @@ the existing router instead of adding a duplicate writing skill.
 
 ## Domain workflows
 
+- [Coherent cores](ccs-optimizer/SKILL.md) covers OC-CCS gate replay,
+  Ising environments, ZZ reconstruction and backend comparisons.
+
 - [MPO DMT](mpo-dmt/SKILL.md) covers ordinary and Pauli MPO replay, dense gate compilation, protected
   density-matrix truncation, rank reserves, 2D layouts, region caches and tiers, weighted diagnostics,
   verification and independent accuracy and performance checks.

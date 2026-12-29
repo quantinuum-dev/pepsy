@@ -11,6 +11,7 @@ import warnings
 _SYMBOL_MODULES = {
     "BoundaryChiLimitError": "._boundary_control",
     "BudgetedDmtOptimizer": ".dmt",
+    "CoherentCoreSimulator": ".ccs",
     "DmtOptimizer": ".dmt",
     "EnergyEstimate": ".energy",
     "MpsEnergyOptimizer": ".energy",
@@ -141,6 +142,7 @@ _SYMBOL_MODULES = {
 }
 
 _SUBMODULES = (
+    "ccs",
     "dmt",
     "energy",
     "global_opt",

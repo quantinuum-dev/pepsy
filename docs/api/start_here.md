@@ -13,6 +13,7 @@ its options. Import examples use the owning `pepsy` namespace; see the
 | Apply gates or build operators | `pepsy.operators` | [Gates](operators/gates.md), [Hamiltonians](operators/hamiltonians.md) |
 | Replay an MPS circuit | `MpsOptimizer` | [MPS](optimizers/mps.md) |
 | Replay gates with patch density fitting | `DmtOptimizer` | [DMT](optimizers/dmt.md) |
+| Estimate Z and ZZ from a gate stream or Ising schedule | `CoherentCoreSimulator` | [Overlapping cores](optimizers/ccs.md) |
 | Prepare a thermal state | `GibbsMps` | [Gibbs MPS](optimizers/gibbs_mps.md) |
 | Evolve a PEPS | `PepsOptimizer` | [PEPS](optimizers/peps.md) |
 | Optimize PEPS boundaries | `SweepOptimizer` | [Sweeps](optimizers/sweep.md) |

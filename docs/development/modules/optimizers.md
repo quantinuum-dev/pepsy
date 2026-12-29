@@ -7,6 +7,15 @@ important downstream time-compression consumer that depends on Pepsy behavior.
 
 ## Layout
 
+- [CoherentCoreSimulator](../../api/optimizers/ccs.md) lives in
+  `ccs/simulator.py`. It owns the gate queue and live circuit states.
+  `_regions.py` constructs the overlap weights and `_planning.py` groups
+  compatible cores within the forward memory budget. `_replay.py` uses
+  MPS exact batches between boundary operations. Ising schedules use
+  `_evolution.py` for ordered solves and `_batch_schedule.py` for equal-size
+  cores, with optional CUDA fusion in `_cuda.py`. The shared bath model
+  lives in `_bath.py` and `_reconstruction.py` assembles the readouts.
+
 - `dmt/optimizer.py` owns the `DmtOptimizer` state and unitary gate queue.
   `dmt/_fit.py` owns circuit batching, fit targets, and solver orchestration.
   The local surrogate objectives and contraction kernels remain under

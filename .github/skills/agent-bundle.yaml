@@ -42,6 +42,10 @@ skills:
     path: .github/skills/tensor-fitting
     role: core
     upload: [SKILL.md, references/**]
+  - name: ccs-optimizer
+    path: .github/skills/ccs-optimizer
+    role: domain
+    upload: [SKILL.md]
   - name: dmt-optimizer
     path: .github/skills/dmt-optimizer
     role: domain

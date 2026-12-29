@@ -50,6 +50,7 @@ contracts when a domain skill does not repeat them.
 ## Domain routing
 
 - MPS replay, layouts, or canonicalization → [`mps-optimizer`](../mps-optimizer/SKILL.md)
+- OC-CCS replay, Ising baths, or overlapping coherent cores → [`ccs-optimizer`](../ccs-optimizer/SKILL.md)
 - MPO DMT, protected density compression, local marginals, or DMT replay → [`mpo-dmt`](../mpo-dmt/SKILL.md)
 - DMT gate streams, mapped light cones, density fits, or their solvers → [`dmt-optimizer`](../dmt-optimizer/SKILL.md)
 - FIT sweeps, variational compression, active rank growth, or FIT profiling → [`tensor-fitting`](../tensor-fitting/SKILL.md)

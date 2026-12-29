@@ -8,6 +8,20 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [CoherentCoreSimulator](docs/api/optimizers/ccs.md) replays Pepsy's
+  ordered gate queues and simulates Ising schedules on overlapping cores.
+  Both paths support isolated cores and frozen or self-consistent ZZ mean
+  fields. Schedules also support conditional projection. The simulator
+  accepts product MPS inputs and DMT region maps, returns Z and ZZ
+  measurements, and reports positivity failures and overlap diagnostics.
+  [NumPy and Torch backends](docs/api/optimizers/ccs.md#select-a-state-backend)
+  support complex64 and complex128, with CPU and CUDA execution on Torch.
+  Internal circuit segments share MPS exact-batch replay. Torch retains
+  gradients through gates, environments and reconstructed observables.
+  [Execution plans](docs/api/optimizers/ccs.md#plan-memory-and-batch-execution)
+  batch compatible cores within a forward memory budget. An optional
+  CUDA kernel fuses transverse rotations with the diagonal Ising phase.
+
 - [Dense gates in Pauli DMT](docs/api/optimizers/pauli_dmt.md#dense-gates-on-distant-sites)
   support one site or any ordered pair in both `PauliDMT.apply_gate` and
   `PauliMPO.apply_gate_dmt`. Distant gates automatically use interval transfers.

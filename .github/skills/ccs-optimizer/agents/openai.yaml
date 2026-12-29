@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pepsy Coherent Core Simulator"
+  short_description: "Run and validate overlapping coherent cores"
+  default_prompt: "Use $ccs-optimizer to check coherent-core replay, bath dynamics, and backend agreement in Pepsy."
