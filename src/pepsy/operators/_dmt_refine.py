@@ -35,12 +35,18 @@ def _pinv(x, rtol, scale=0.):
     return (_dag(vh[:rank]) / s[:rank]) @ _dag(u[:, :rank])
 
 
-def _resolved_rank(spectrum, scale, rtol):
+def _resolved_rank(spectrum, scale, rtol, *, direct=False):
     """Return a numerical rank only when its nonzero subspace is resolved."""
     if not bool(ar.do("all", ar.do("isfinite", spectrum))):
         return None
     rank = _rank_above(spectrum, rtol * scale)
-    if rank and spectrum[rank - 1] <= math.sqrt(rtol) * spectrum[0]:
+    if not rank:
+        return 0
+    # Subtracting the pivot can leave a tiny strip with a perfectly
+    # conditioned *relative* spectrum. Its singular vectors can still be
+    # dominated by roundoff from the original cut in a different basis.
+    reference = scale if direct else spectrum[0]
+    if spectrum[rank - 1] <= math.sqrt(rtol) * reference:
         return None
     return rank
 
@@ -51,10 +57,8 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
     row, col, pivot_svd = border
     if pivot_svd is not None:
         pu, ps, pv, _ = pivot_svd
-        pivot_rank = _resolved_rank(ps, norm, rtol)
-        if pivot_rank is None:
-            return None, None, None
-        if direct and (pivot_rank != len(ps) or _float(ps[-1]) <= math.sqrt(rtol) * norm):
+        pivot_rank = _resolved_rank(ps, norm, rtol, direct=direct)
+        if pivot_rank is None or (direct and pivot_rank != len(ps)):
             return None, None, None
         u, v = pu[:, :pivot_rank], _dag(pv[:pivot_rank])
         base_l = (col @ v) / ps[:pivot_rank]
@@ -77,13 +81,13 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
     left, right = m[:, :0], m[:0, :]
     if _float(_norm(unresolved_col)) > rtol * norm:
         l, s, _, _ = _svd(unresolved_col)
-        rank = _resolved_rank(s, norm, rtol)
+        rank = _resolved_rank(s, norm, rtol, direct=direct)
         if rank is None:
             return None, None, None
         left = l[:, :rank]
     if _float(_norm(unresolved_row)) > rtol * norm:
         _, s, r, _ = _svd(unresolved_row)
-        rank = _resolved_rank(s, norm, rtol)
+        rank = _resolved_rank(s, norm, rtol, direct=direct)
         if rank is None:
             return None, None, None
         right = r[:rank]
@@ -109,8 +113,12 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
             # Schur tail bounds all feasible completions. Matching it after
             # QR also certifies that optional refinement can stop at once.
             u, s, vh, _ = _svd(free)
-            gap = _float(s[budget - 1] - ar.do("maximum", s[budget], cutoff * s[0]))
-            if not gap > rtol * max(norm, schur_norm):
+            # Near a tie the tail norm may be stable while the retained
+            # subspace rotates. Check relative separation as well as the
+            # absolute noise floor of the Schur subtraction.
+            last = s[budget - 1]
+            gap = last - ar.do("maximum", s[budget], cutoff * s[0])
+            if not _float(gap - math.sqrt(rtol) * last) > rtol * max(norm, schur_norm):
                 return None, None, None
             tail = _float(_norm(s[budget:]))
             u, s, vh = u[:, :budget], s[:budget], vh[:budget]

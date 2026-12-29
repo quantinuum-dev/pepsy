@@ -33,6 +33,31 @@ use the original path. The sweep limit is an upper bound. Once the
 measured error matches the optimal tail norm, further sweeps cannot
 improve the objective beyond the numerical tolerance.
 
+## Stability review after `6d4faa9d`
+
+In a rotated $12\times12$ cut with a $10^{-12}$ perturbation, nearly
+dependent directions or a near tie at the rank boundary changed which
+components survived. The direct and Schmidt solutions could preserve
+the same border and have nearly equal errors while differing by up to
+$9.54\times10^{-5}$ in individual entries across four NumPy examples.
+
+For the direct trial, let $t=\max(m,n)\epsilon$ for an $m\times n$ cut.
+The smallest retained protected direction must clear $\sqrt{t}$ times
+the norm of its original vector panel. The pivot and the two remaining
+off-diagonal blocks use the full cut norm as their reference. This catches
+a tiny rank-one remainder even when its own condition number is one.
+At retained residual rank $k$, the gap above the first discarded value
+and the relative cutoff must also exceed $\sqrt{t}\,\sigma_k$ plus the
+absolute roundoff allowance for the Schur subtraction. These tests
+only decide when to retry with the existing Schmidt solver.
+
+All four [sensitivity regressions](../../../tests/test_dmt_direct_schur.py)
+now agree with the Schmidt solution within $2\times10^{-13}$ entrywise.
+Repeating the four 98-site replays below kept all 44 direct completions.
+The trace, pair and triple panels and per-cut discarded norms matched
+the saved `6d4faa9d` results exactly on the CPU run. The same
+[dependency review](#compatibility-review) applies.
+
 ## Identity transport
 
 For an interior identity transfer, a state bond $a$ and transfer

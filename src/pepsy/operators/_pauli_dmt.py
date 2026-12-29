@@ -381,9 +381,9 @@ def _basis(vectors, rtol, *, require_gap=False):
     u, s, _, _ = _svd(rest)
     rank = _rank_above(s, rtol * scale)
     if require_gap:
-        # A change of coordinates can flip the numerical rank of a nearly
-        # dependent constraint. Defer those decisions to the Schmidt basis.
-        if ((rank and _float(s[rank - 1]) <= 4 * rtol * scale)
+        # A change of coordinates can rotate a nearly dependent direction
+        # even when its numerical rank stays the same.
+        if ((rank and _float(s[rank - 1]) <= math.sqrt(rtol) * scale)
                 or (rank < len(s) and _float(s[rank]) >= .25 * rtol * scale)):
             return None
     q = _cat((q0, u[:, :rank]), axis=1)

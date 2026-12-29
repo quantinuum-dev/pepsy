@@ -41,7 +41,8 @@ patch versions remain compatible.
   Both MPO bases can carry verified identity channels directly through
   QR/LQ. The [optimized density split](docs/api/operators/mpo_dmt.md#optional-improved-bond-truncation)
   skips two large SVDs on eligible cuts and retries in Schmidt coordinates
-  if its numerical checks fail.
+  for nearly dependent protected directions, near ties at the rank cutoff
+  or other failed numerical checks.
 
 - [Pauli DMT trajectory summaries](docs/api/optimizers/pauli_dmt.md#monitor-a-trajectory)
   retain split errors, trace checks, rank use, sampled RDM extrema and

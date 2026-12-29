@@ -308,7 +308,10 @@ The report records `schur` and `refinement_sweeps=0`.
 
 If any check fails, the solver uses the original Schmidt coordinates and
 compares the Schur completion with the paper seed when feasible. This retry
-keeps the same rank reserve and protection tier.
+keeps the same rank reserve and protection tier. Nearly dependent protected
+directions and nearly tied singular values across the rank cutoff trigger
+this retry because two different compressed matrices can have almost
+identical one-cut errors.
 
 When a pivot is unsafe to invert, the solver counts the ranks of the fixed
 rows and columns and subtracts their shared pivot rank. If that fits, it

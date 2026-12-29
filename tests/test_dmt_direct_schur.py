@@ -102,6 +102,36 @@ def test_uncertified_cuts_reuse_established_solver(monkeypatch, case):
     np.testing.assert_allclose(l @ r, a @ b, atol=1e-14)
 
 
+@pytest.mark.parametrize("case", ["basis", "row", "column", "boundary"])
+def test_sensitive_subspaces_keep_the_schmidt_solution(monkeypatch, case):
+    # A tiny but nonzero direction can decide which order-one component
+    # survives. Equal trace and Frobenius errors alone cannot detect that.
+    rng = np.random.default_rng(41)
+    u, v = (np.linalg.qr(rng.normal(size=(12, 12)))[0] for _ in range(2))
+    m = np.diag([1., .97, .95, .85, .75, .65, .55, .45, .35, .25, .15, .05])
+    lv, rv = u[:, :1], v[:, :1]
+    delta = 1e-12
+    if case == "basis":
+        lv = np.column_stack((u[:, 0], u[:, 0] + delta * u[:, 7]))
+    elif case == "boundary":
+        m[5, 5] = m[4, 4] - delta
+    else:
+        m[0, 5] = .3
+        m[1] = .5 * m[0]
+        m[1, 7] = delta
+        lv = u[:, :2]
+        if case == "column":
+            m, u, v, lv, rv = m.T, v, u, rv, lv
+    target = u @ m @ v.T
+    opts = dict(max_bond=5, max_refinement_sweeps=8)
+    l, r, report = _solve(target, lv, rv, **opts)
+    monkeypatch.setattr(kernel, "_try_direct_schur", lambda *a, **kw: None)
+    x, y, reference = _solve(target, lv, rv, **opts)
+    np.testing.assert_allclose(l @ r, x @ y, atol=2e-13, rtol=0)
+    assert report.protected_rank_cost == reference.protected_rank_cost
+    assert report.constraint_error < 2e-13
+
+
 @pytest.mark.parametrize("failure", ["free", "trace", "convergence"])
 def test_retry_after_failed_direct_factorization(monkeypatch, failure):
     refactor = _dmt_refine._refactor
