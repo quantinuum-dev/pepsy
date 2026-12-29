@@ -80,7 +80,7 @@ from ...backends import (
 from ...tensors.contractions import tn_norm
 from ...tensors.observables import tn_fidelity
 from ...fitting.local import FIT
-from ..mps._streams import _normalize_gate_where, _resolve_symbolic_gate_entry
+from ..mps._streams import _normalize_gate_where, _resolve_symbolic_gate_entry, _wrap_single_descriptor
 from ..mps.diagnostics import _summarize_fit_timing
 from ...operators.gates import _normalize_gate_entries, gate as apply_gate, gate_nonlocal_opt
 
@@ -293,6 +293,7 @@ def _normalize_gate_queue(gates, *, backend_sample=None):
         return [gates], [gates.where]
 
     if isinstance(gates, (tuple, list)):
+        gates = _wrap_single_descriptor(gates)
         if gates and isinstance(gates[0], str):
             gates = (gates,)
         convert = infer_backend_converter_from_sample(backend_sample)

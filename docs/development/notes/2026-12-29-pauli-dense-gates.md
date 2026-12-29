@@ -197,6 +197,22 @@ Maximum absolute entry errors were $7.83\times10^{-6}$ for
 float32 and $1.74\times10^{-14}$ for float64, rounded up. This checks the
 transfer before state compression.
 
+## Symbolic rotation gradients
+
+The shared resolver used to convert the angle in a `rot` entry to a Python
+float. That conversion dropped the gradient before transfer compilation.
+The resolver now moves the constant matrices to the angle's backend via
+the existing dense converter and evaluates sine and cosine there.
+
+The [stream regressions](../../../tests/test_dmt_gate_stream.py) compare
+the matrices and projected derivatives on all three optimizers. A separate
+four-site replay checks the derivative of a density matrix entry after a
+distant ZZ rotation. On the CPU, every one-, two- and three-site Pauli
+string at angle $-0.61$ agreed with a dense exponential. Maximum entry
+errors over 84 strings were below $2\times10^{-8}$ in Torch float32 and
+$2\times10^{-16}$ in float64. Traced JAX 0.11.2 derivatives of the gate
+constructor also passed for X, ZZ, XY and XIY.
+
 ## Compatibility review
 
 **Adopt** existing Quimb `array_split` for SVD and QR with the package

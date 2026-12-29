@@ -237,18 +237,23 @@ Torch and Quimb split registrations.
 `[(gate, where), ...]`. It also accepts stabilizer-style symbolic entries
 `("H", site)`, `("CNOT", control, target)`, and
 `("rzz", angle, site_a, site_b)`, along with the matching one- and two-qubit
-rotation forms. Angles can also be embedded in the name for compact streams:
-`("rx-0.41", site)` and `("rzz-0.23", site_a, site_b)` (the suffix must be
-numeric, including a leading minus sign when needed). For a bundled entry, the
-symbolic descriptor can also be kept separate from its targets:
-`(("rx", angle), site)` and `(("rzz", angle), (site_a, site_b))`. A bare
-`("rx", angle)` or
-`("rzz", angle)` is intentionally rejected because it does not specify the
-target qubit(s). Symbolic names are resolved through Pepsy's standard gate
-constructors before replay, so uppercase names are accepted. Pass
-`to_backend=...` to convert those internally generated matrices before the
-strict stream/backend check; if omitted, the converter is inferred from the
-initial MPS. For example:
+rotation forms. A numeric suffix embeds the angle in the name, as in
+`("rx-0.41", site)` or `("rzz-0.23", site_a, site_b)`. Include a leading
+minus sign in the suffix for negative angles, as in `("rx--0.41", site)`.
+Uppercase gate names work too.
+
+You can pass a single bundled gate such as `(("rx", angle), site)` or
+`(("rzz", angle), (site_a, site_b))` directly or in a sequence. For one
+site, `site`, `(site,)` and `[site]` are equivalent. Each descriptor needs
+its targets, so a bare `("rx", angle)` or `("rzz", angle)` raises an error.
+
+For a Pauli string, `("rot", angle, "XY", (3, 0))` applies the rotation
+$\exp(-i\,\mathrm{angle}\,X_3 Y_0 / 2)$. The first letter acts on the first
+supplied site. A Torch angle retains its gradient on a Torch state.
+
+The optimizer infers a converter from the initial MPS and converts generated
+matrices before checking the stream backend. Pass `to_backend=...` to supply
+your own converter.
 
 ```python
 import torch

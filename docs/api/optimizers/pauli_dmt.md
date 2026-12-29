@@ -136,6 +136,12 @@ payloads, are rejected before replacing the queue. Use integer site
 positions. All three optimizers reject boolean positions in dense and
 symbolic gate streams.
 
+For example, `run.set_gates((("ry", theta), (2,)))` installs a single
+rotation. Use `run.add_gates([("rot", phi, "XY", (3, 0))])` to append a
+rotation about $X_3Y_0$. A Torch scalar angle keeps its gradient on a
+Torch state. The [rank assumptions](#dense-gates-on-distant-sites) for
+differentiating a compiled gate still apply.
+
 If a finite gate overflows during conversion to weighted transfer cores,
 `compile_gate` raises `FloatingPointError`. In this case `set_gates` and
 `add_gates` leave the previous queue available for replay.

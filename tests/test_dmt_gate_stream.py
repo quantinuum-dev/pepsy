@@ -154,6 +154,74 @@ def test_pauli_queue_respects_picture_and_gate_sequence():
     np.testing.assert_allclose(run.physical_state.to_dense(), expected, atol=2e-13)
 
 
+def test_standalone_descriptors_and_single_site_tuples_replay_in_order():
+    # A descriptor can be supplied on its own or as one entry in a stream.
+    initial = (("ry", .43), (3,))
+    psi = qtn.MPS_computational_state("0000", dtype="complex128")
+    rho = qtn.MPO_product_operator([np.diag([1., 0.]).astype(complex)] * 4)
+    mps = MpsOptimizer(psi, initial, chi=16, mode="svd", contraction_opt="greedy")
+    mpo = MpoOptimizer(rho, initial, chi=16, mode="dmt", contraction_opt="greedy")
+    pauli = pauli_zero(gates=initial)
+    for opt in (mps, mpo, pauli):
+        opt.add_gates((("rzz", .71), (3, 0)))
+        opt.add_gates((("X", [0]), ("rot", -.15, "Y", (2,))))
+    expected_sites = ((3,), (3, 0), (0,), (2,))
+    assert tuple(mps.where) == tuple(mpo.where) == expected_sites
+    assert tuple(w for _, w in pauli.gate_stream) == expected_sites
+    mps.run(cutoff=0., progbar=False)
+    mpo.run(cutoff=0., progbar=False)
+    pauli.run()
+    state = np.asarray(mps.p.to_dense()).reshape(-1)
+    expected = np.outer(state, state.conj())
+    np.testing.assert_allclose(dense(mpo.p), expected, atol=2e-12, rtol=0)
+    np.testing.assert_allclose(pauli.physical_state.to_dense(), expected, atol=2e-12, rtol=0)
+
+
+@pytest.mark.parametrize("axes,sites", [("ZZ", (3, 0)), ("X Y", (0, 3)), ("Y", 2)])
+def test_symbolic_pauli_rotation_preserves_native_angle_gradient(axes, sites):
+    torch = pytest.importorskip("torch")
+    theta = torch.tensor(.31, dtype=torch.float64, requires_grad=True)
+    psi = qtn.MPS_computational_state("0000", dtype="complex128")
+    rho = qtn.MPO_identity(4, dtype="complex128")
+    for state in (psi, rho):
+        state.apply_to_arrays(torch.as_tensor)
+    mps = MpsOptimizer(psi, [], chi=16, mode="svd")
+    mpo = MpoOptimizer(rho, [], chi=16, mode="dmt")
+    pauli = pauli_zero(torch.as_tensor)
+    x = np.array([[0, 1], [1, 0]])
+    y = np.array([[0, -1j], [1j, 0]])
+    generator = torch.as_tensor({"ZZ": np.diag([1, -1, -1, 1]), "X Y": np.kron(x, y),
+                                 "Y": y}[axes], dtype=torch.complex128)
+    reference = torch.linalg.matrix_exp(-.5j * theta * generator)
+    for run in (mps, mpo, pauli):
+        run.set_gates([("rot", theta, axes, sites)])
+        gate, _ = run.gate_stream[0]
+        torch.testing.assert_close(gate, reference)
+        assert gate.requires_grad
+        # Project onto the generator to check the sine term and its sign.
+        amplitude = (generator.conj() * gate).sum().imag / len(generator)
+        gradient, = torch.autograd.grad(amplitude, theta)
+        torch.testing.assert_close(gradient, -.5 * torch.cos(theta / 2))
+
+
+def test_pauli_rot_gradient_survives_distant_gate_replay():
+    torch = pytest.importorskip("torch")
+    core = torch.tensor([.5, .1, .02, .03], dtype=torch.float64)[None, None]
+    theta = torch.tensor(.43, dtype=torch.float64, requires_grad=True)
+    run = PauliDMT(PauliMPO.from_pauli_cores([core] * 4), max_bond=16, pauli_weight=.25)
+    before = run.physical_state.to_dense()[0, 1]
+    run.set_gates((("rot", theta, "ZZ"), (3, 0)))
+    with pytest.raises(ValueError, match="scalar angle"):
+        run.set_gates([("rot", torch.ones(2), "ZZ", (3, 0))])
+    run.run()
+    # The two basis vectors differ on just one ZZ endpoint.
+    expected = before * torch.exp(-1j * theta)
+    actual = run.physical_state.to_dense()[0, 1]
+    torch.testing.assert_close(actual, expected)
+    gradient, = torch.autograd.grad(actual.real, theta)
+    torch.testing.assert_close(gradient, expected.imag)
+
+
 def test_trainable_symbolic_zz_angle_stays_on_torch():
     torch = pytest.importorskip("torch")
     angle = torch.tensor(.31, dtype=torch.float64, requires_grad=True)

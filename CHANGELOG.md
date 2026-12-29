@@ -17,7 +17,9 @@ patch versions remain compatible.
   as the MPS and MPO optimizers for one- and two-qubit conjugations.
   Bundled symbolic MPS rotations and native Torch MPO angles now
   follow the same backend conversion as positional symbolic gates.
-  All three optimizers reject boolean gate positions. Pauli DMT checks
+  All three optimizers accept a single bundled gate and one-element site
+  tuples, and reject boolean gate positions. Pauli-string `rot` gates
+  preserve trainable Torch angles. Pauli DMT checks
   compiled transfers for overflow before replacing or extending the queue.
   [Ordinary MPO replay](docs/api/optimizers/mpo.md#dmt-gate-stream-replay)
   now defaults to interval transfers for fixed distant two-qubit conjugations

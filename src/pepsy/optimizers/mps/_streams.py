@@ -8,13 +8,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from math import prod
 from numbers import Integral
 import threading
 
+import autoray as ar
 import numpy as np
 
 from ..._internal.validation import is_strict_integer, normalize_integer_tuple
 from ...backends import infer_backend_converter_from_sample
+from ...backends.convert import _dense_backend_arrays
 from ...operators import primitives as _gate_primitives
 from ...operators.gates import _normalize_gate_entries
 from .._stream_events import (
@@ -148,11 +151,16 @@ _SYMBOLIC_GATE_NAMES = frozenset(
 )
 
 
+def _is_flat_gate_where(where):
+    """Recognize the shape of flat site indices before strict validation."""
+    return isinstance(where, Integral) or (
+        isinstance(where, (tuple, list)) and all(isinstance(i, Integral) for i in where)
+    )
+
+
 def _normalize_gate_where(where):
     """Normalize flat gate positions while preserving coordinates and named indices."""
-    if isinstance(where, Integral) or (
-        isinstance(where, (tuple, list)) and all(isinstance(i, Integral) for i in where)
-    ):
+    if _is_flat_gate_where(where):
         return normalize_integer_tuple(where, name="gate sites")
     if isinstance(where, list):
         return tuple(where)
@@ -216,10 +224,10 @@ def _normalize_gate_queue(gates):
 
 def _symbolic_targets(values, *, name, arity):
     """Normalize positional symbolic gate targets."""
-    if len(values) == arity:
-        targets = values
-    elif len(values) == 1 and isinstance(values[0], (tuple, list)):
+    if len(values) == 1 and isinstance(values[0], (tuple, list)):
         targets = values[0]
+    elif len(values) == arity:
+        targets = values
     else:
         raise ValueError(
             f"{name!r} gate expects {arity} target sites, got {len(values)}."
@@ -231,6 +239,10 @@ def _symbolic_targets(values, *, name, arity):
 
 def _symbolic_rotation_gate(theta, paulis):
     """Build ``exp(-i * theta * P / 2)`` for a Pauli string ``P``."""
+    if hasattr(theta, "shape"):
+        if prod(theta.shape) != 1:
+            raise ValueError("A Pauli rotation needs a scalar angle.")
+        theta = theta.reshape(())
     axes = [axis for axis in str(paulis).upper() if not axis.isspace()]
     if not axes or any(axis not in _PAULI_1Q for axis in axes):
         raise ValueError(
@@ -240,12 +252,16 @@ def _symbolic_rotation_gate(theta, paulis):
     pauli = _PAULI_1Q[axes[0]]
     for axis in axes[1:]:
         pauli = np.kron(pauli, _PAULI_1Q[axis])
-    theta = float(theta)
-    dimension = pauli.shape[0]
-    return (
-        np.cos(theta / 2.0) * np.eye(dimension, dtype=complex)
-        - 1j * np.sin(theta / 2.0) * pauli
-    )
+    identity = np.eye(pauli.shape[0], dtype=complex)
+    if not hasattr(theta, "shape") or ar.infer_backend(theta) == "numpy":
+        half = float(theta) / 2
+        return np.cos(half) * identity - 1j * np.sin(half) * pauli
+
+    # Keep the angle on its device and in the gradient graph. Only the
+    # constant Pauli matrices need conversion from NumPy.
+    with _dense_backend_arrays((theta,)) as ((angle,), convert, _):
+        half = angle / 2
+        return ar.do("cos", half) * convert(identity) - ar.do("sin", half) * convert(1j * pauli)
 
 
 def _symbolic_gate_entry(entry):
@@ -317,19 +333,27 @@ def _symbolic_gate_entry(entry):
     return None
 
 
-def _resolve_symbolic_gate_entry(entry, converter):
-    """Resolve one named gate while preserving non-gate stream events."""
-    # Also accept the bundled shorthand ``((name, angle), where)``. This is
-    # useful when callers want the symbolic gate descriptor to remain separate
-    # from its target locations, while the canonical stream still ends up as
-    # ``(matrix, where)``.
-    if (
+def _has_symbolic_descriptor(entry):
+    """Recognize a nested name such as ``(("rx", angle), where)``."""
+    return (
         isinstance(entry, (tuple, list))
         and len(entry) == 2
         and isinstance(entry[0], (tuple, list))
-        and entry[0]
+        and len(entry[0]) > 0
         and isinstance(entry[0][0], str)
-    ):
+    )
+
+
+def _wrap_single_descriptor(gates):
+    """Distinguish one bundled gate from a stream of two named events."""
+    if _has_symbolic_descriptor(gates) and _is_flat_gate_where(gates[1]):
+        return (gates,)
+    return gates
+
+
+def _resolve_symbolic_gate_entry(entry, converter):
+    """Resolve one named gate while preserving non-gate stream events."""
+    if _has_symbolic_descriptor(entry):
         gate_spec = tuple(entry[0]) + (entry[1],)
         symbolic = _symbolic_gate_entry(gate_spec)
         if symbolic is not None:
@@ -373,9 +397,7 @@ def _contains_symbolic_gate(entry):
     """Return whether an entry (including a conditional action) is named."""
     # Bundled descriptors use the same converter as positional names,
     # including when every event in a stream uses the bundled form.
-    if (isinstance(entry, (tuple, list)) and len(entry) == 2
-            and isinstance(entry[0], (tuple, list)) and entry[0]
-            and isinstance(entry[0][0], str)):
+    if _has_symbolic_descriptor(entry):
         return _contains_symbolic_gate(entry[0])
     if isinstance(entry, (tuple, list)) and entry and isinstance(entry[0], str):
         raw_name = entry[0].strip().lower()
@@ -437,7 +459,7 @@ def _prepare_gate_stream(gates, *, to_backend=None, backend_sample=None):
         _leakage_event_parts,
     )
 
-    trajectory_plan = compile_trajectory_stream(gates)
+    trajectory_plan = compile_trajectory_stream(_wrap_single_descriptor(gates))
     entries, changed = _resolve_symbolic_gate_stream(
         trajectory_plan.entries,
         to_backend=to_backend,
