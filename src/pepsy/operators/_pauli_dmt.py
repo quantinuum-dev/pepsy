@@ -217,6 +217,12 @@ def _dag(x):
     return ar.do("conj", _transpose(x, (1, 0)))
 
 
+def _project_vectors(lv, rv, left_map, right_map):
+    """Either isometry can be the identity in the original site coordinates."""
+    return (lv if left_map is None else _dag(left_map) @ lv,
+            rv if right_map is None else right_map @ rv)
+
+
 def _norm(x):
     # A trace-one many-spin density operator has exponentially small Pauli
     # coefficients. Squaring them in an ordinary norm can underflow even
@@ -348,6 +354,16 @@ def _lq(x):
         return _transpose(r, (1, 0)), _transpose(q, (1, 0))
     left, _, right = array_split(x, method="qr", absorb="left", cutoff=0.0)
     return left, right
+
+
+def _identity_product(r, core, width):
+    """Propagate R[c,a,x] across A[a,b,p] in QR row (c,p), column (b,x) order."""
+    n, m, p = core.shape
+    # Fuse the channel x into the rows, avoiding a block-diagonal copy of A.
+    gauge = _reshape(r, (r.shape[0], n, width))
+    matrix = _reshape(_transpose(gauge, (0, 2, 1)), (-1, n)) @ _reshape(core, (n, -1))
+    matrix = _reshape(matrix, (r.shape[0], width, m, p))
+    return _reshape(_transpose(matrix, (0, 3, 2, 1)), (r.shape[0] * p, m * width))
 
 
 def _svd(x, *, cutoff=0.0, cutoff_mode="rel", max_bond=None):
@@ -1599,15 +1615,9 @@ class _PauliDMTWorkspace:
             # rather than a general einsum (costly for long, high-rank chains).
             neighbor = self.cores[i + 1]
             if bridge_width > 1 and i + 1 != target:
-                # R[c,a,x] A[a,b,p] -> (c,b*x,p). Fuse channel x into
-                # the rows of R to avoid forming a block-diagonal A.
-                gauge = _reshape(r, (r.shape[0], neighbor.shape[0], bridge_width))
-                matrix = (_reshape(_transpose(gauge, (0, 2, 1)), (-1, neighbor.shape[0]))
-                          @ _reshape(neighbor, (neighbor.shape[0], -1)))
                 # Store physical-before-bond, ready to reshape for the next QR.
-                matrix = _reshape(matrix, (r.shape[0], bridge_width, neighbor.shape[1], p))
-                matrix = _reshape(_transpose(matrix, (0, 3, 2, 1)), (r.shape[0], p, -1))
-                self.cores[i + 1] = _transpose(matrix, (0, 2, 1))
+                matrix = _identity_product(r, neighbor, bridge_width)
+                self.cores[i + 1] = _transpose(_reshape(matrix, (r.shape[0], p, -1)), (0, 2, 1))
             else:
                 matrix = r @ _reshape(neighbor, (dr, -1))
                 self.cores[i + 1] = _reshape(matrix, (r.shape[0], neighbor.shape[1], p))
@@ -1736,6 +1746,11 @@ class _PauliDMTWorkspace:
             raise ValueError("Transfer MPO must have open boundary bonds of dimension one.")
         near, far = (start, stop) if absorb == "right" else (stop, start)
         self.move_center(near)
+        groups = None
+        if bridge_width == 4 and p == 4 and update == "interval":
+            from ._dmt_zz import prepare_blocks
+
+            groups = prepare_blocks(self, operators, start, stop, far)
         for i, op in enumerate(operators, start):
             if bridge_width is not None and start < i < stop:
                 continue
@@ -1759,7 +1774,12 @@ class _PauliDMTWorkspace:
         before = self._marginal_panels(self.cores) if self.check_regions else None
         # Thin QR/LQ limits bonds to the dimensions supported by the cores.
         # Keep the entire represented target for the protected splits below.
-        if bridge_width is None:
+        if groups is not None:
+            from ._dmt_zz import factor_blocks
+
+            factor_blocks(self.cores, far, near, groups)
+            self._invalidate(start, stop + 1)
+        elif bridge_width is None:
             self._factor_interval(far, near)
         else:
             self._factor_interval(far, near, bridge_width=bridge_width)
@@ -1785,7 +1805,7 @@ class _PauliDMTWorkspace:
             self.check_regions = False
         try:
             for i in bonds:
-                self.split_pair(i, absorb=absorb)
+                self.split_pair(i, absorb=absorb, _reuse_square=groups is not None)
         finally:
             self.check_regions = checks
         if target_trace is not None:
@@ -1842,7 +1862,8 @@ class _PauliDMTWorkspace:
         self.environments.projection_plans = tier.projection_plans
         self.region_candidate_plans = tier.candidate_plans
 
-    def split_pair(self, bond, transfer=None, *, absorb="right", density_norm_limit=None):
+    def split_pair(self, bond, transfer=None, *, absorb="right", density_norm_limit=None,
+                   _reuse_square=False):
         p = self.physical_dim
         if not bond <= self.center <= bond + 1:
             self.move_center(bond if self.center < bond else bond + 1)
@@ -1854,11 +1875,20 @@ class _PauliDMTWorkspace:
             # (4 chi)-square SVD when no physical gate increased its rank.
             am = _reshape(_transpose(a, (0, 2, 1)), (dl * p, a.shape[1]))
             bm = _reshape(_transpose(b, (0, 2, 1)), (b.shape[0], dr * p))
+            # On the fixed block sweep the opposite core is isometric. A
+            # square center already spans the full row/column coordinates,
+            # so its outer map can stay the implicit identity (None).
             if self.center == bond:
-                left_map, matrix = _qr(am)
+                if _reuse_square and am.shape[0] == am.shape[1]:
+                    matrix = am
+                else:
+                    left_map, matrix = _qr(am)
                 right_map = bm
             else:
-                matrix, right_map = _lq(bm)
+                if _reuse_square and bm.shape[0] == bm.shape[1]:
+                    matrix = bm
+                else:
+                    matrix, right_map = _lq(bm)
                 left_map = am
         else:
             theta = _einsum("abp,bcq->apqc", a, b)
@@ -1937,8 +1967,8 @@ class _PauliDMTWorkspace:
             patterns = (self.region_patterns[bond] if self.region_patterns is not None else
                         _region_pattern(self.regions, bond, p, selection=self.region_selection))
             lv, rv = _region_vectors(self.cores, bond, patterns, self.eye, self.environments)
-        if left_map is not None and not rank_aware:
-            lv, rv = _dag(left_map) @ lv, right_map @ rv
+        if not rank_aware:
+            lv, rv = _project_vectors(lv, rv, left_map, right_map)
         observable_vectors = []
         if self.observable_environments and not exact_pair:
             from ._dmt_observables import augment_vectors
@@ -1947,6 +1977,7 @@ class _PauliDMTWorkspace:
                 ol, opr, logarithm = environment.vectors(bond)
                 if left_map is not None:
                     ol = _array_like(_dag(left_map), ol) @ ol
+                if right_map is not None:
                     opr = _array_like(right_map, opr) @ opr
                 observable_vectors.append((ol, opr, logarithm))
             lv, rv = augment_vectors(lv, rv, observable_vectors, matrix=matrix, side=self.observable_side)
@@ -2010,7 +2041,9 @@ class _PauliDMTWorkspace:
         elif measure_errors:
             global_error = self._global_error(_float(_norm(left @ right - matrix)))
         if left_map is not None:
-            left, right = left_map @ left, right @ right_map
+            left = left_map @ left
+        if right_map is not None:
+            right = right @ right_map
         rank = left.shape[1]
         new_left = _transpose(_reshape(left, (dl, p, rank)), (0, 2, 1))
         new_right = _transpose(_reshape(right, (rank, p, dr)), (0, 2, 1))

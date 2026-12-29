@@ -4,7 +4,8 @@ from itertools import product
 from dataclasses import dataclass
 
 from ._pauli_dmt import (
-    _SplitTarget, _basis, _cat, _dag, _epsilon, _float, _norm, _region_cover, _region_pattern, _region_vectors,
+    _SplitTarget, _basis, _cat, _dag, _epsilon, _float, _norm, _project_vectors,
+    _region_cover, _region_pattern, _region_vectors,
 )
 from .pauli_dmt_geometry import _maximal_regions
 
@@ -52,8 +53,7 @@ def rank_aware_vectors(cores, bond, regions, eye, environments, matrix, left_map
     if plan is None:
         plan = rank_aware_plan(regions, bond, cores[0].shape[2])
     lv, rv = _region_vectors(cores, bond, plan.patterns, eye, environments)
-    if left_map is not None:
-        lv, rv = _dag(left_map) @ lv, right_map @ rv
+    lv, rv = _project_vectors(lv, rv, left_map, right_map)
     target = matrix if isinstance(matrix, _SplitTarget) else _SplitTarget(matrix, bond)
     rtol = max(target.matrix.shape) * _epsilon(target.matrix)
     support = None

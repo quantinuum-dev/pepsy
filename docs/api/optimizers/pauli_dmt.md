@@ -215,9 +215,10 @@ bond of 512 before DMT enforces `max_bond`.
 
 With the default settings, fixed gates of the form $\mathrm{diag}(a,b,b,a)$
 use analytic endpoint maps. This includes RZZ. Construction skips the gate
-SVD and folds the Pauli weight into the real factors. The state still uses
-the usual QR and protected splits. For a repeated RZZ layer with a fixed
-angle, the same cores work on other intervals of equal length.
+SVD and folds the Pauli weight into the real factors. For a repeated RZZ
+layer with a fixed angle, the same cores work on other intervals of equal
+length. The [interval sweep](#exact-interval-transfer-mpos) can factor
+the four channels in two independent groups.
 
 For other gates, `factorization="auto"` determines $r$ from the reshaped gate
 at $4\epsilon\sigma_{\max}$, independent of the state compression cutoff.
@@ -254,6 +255,20 @@ interior sites directly. Each application checks the shared bridge for
 exact identity. Trainable bridges and diagnostics that inspect the full
 pre-QR target use explicit transfer cores. Both paths retain the same
 transfer width and state bond budget.
+
+For fixed width-four ZZ transfers, the interval sweep automatically tries
+block QR/LQ on double-precision NumPy and Torch CPU arrays when at least
+one crossed state bond has dimension 32 or larger. The far endpoint
+separates into two channels on $I,Z$ and two on $X,Y$. The shared
+identity preserves those groups. Before using them, Pepsy checks both
+the far endpoint and the complete two-site map for exact equality.
+A mismatch, including a rounding difference, keeps the original transfer.
+
+On the return sweep a square center can use the identity as its outer
+isometry. Rectangular centers retain thin QR/LQ. The protected split
+still sees all channels together. The canonical basis can change, so
+truncation at a degenerate singular value can select a different subspace.
+See the [derivation and CPU measurements](../../development/notes/2026-12-29-dmt-zz-blocks.md).
 
 Successful calls update the live state and its stable `info_c`, without
 advancing `run.time`. A failed call leaves state, metadata and reports intact.

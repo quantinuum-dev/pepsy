@@ -406,6 +406,11 @@ only after the map, including oversized spectator bonds. Matching subsequent
 calls reuse owned canonical cores and environments. `absorb="auto"` starts
 at the nearer endpoint; `"left"` and `"right"` fix the sweep direction.
 
+For eligible fixed ZZ intervals the [block QR/LQ sweep](pauli_dmt.md#exact-interval-transfer-mpos)
+separates the four matrix-unit outputs into four one-channel groups.
+It keeps the ordinary ket/bra coordinates and recombines all channels
+before protected compression. Square centers reuse the identity basis.
+
 With `apply_transfer_mpo`, `check_regions` defaults to `False` and
 `max_refinement_sweeps` defaults to `0`.
 Full strict checks compare post-action and final panels once. Bond and scalar

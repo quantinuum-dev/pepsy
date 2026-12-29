@@ -39,7 +39,9 @@ patch versions remain compatible.
   now defaults to interval transfers for fixed distant two-qubit conjugations
   including nondiagonal gates. Use `dmt_update="canonical"` for SWAP routing.
   Both MPO bases can carry verified identity channels directly through
-  QR/LQ. The [optimized density split](docs/api/operators/mpo_dmt.md#optional-improved-bond-truncation)
+  QR/LQ. Fixed ZZ intervals can use [block QR/LQ](docs/api/optimizers/pauli_dmt.md#exact-interval-transfer-mpos)
+  and skip redundant square center factorizations on double-precision
+  CPUs. The [optimized density split](docs/api/operators/mpo_dmt.md#optional-improved-bond-truncation)
   skips two large SVDs on eligible cuts and retries in Schmidt coordinates
   for nearly dependent protected directions, near ties at the rank cutoff
   or other failed numerical checks.
