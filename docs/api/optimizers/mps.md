@@ -326,7 +326,10 @@ Direct cap events are supported as explicit lifetime barriers; conditional caps
 remain a state-dependent branching choice.
 
 Numeric matrix gates and sub-MPO payloads retain the explicit-preparation
-contract described below. Bare Quimb compression names such as `mode="src"`,
+contract described below. The same ordered one- and two-qubit gate list
+also drives [Pauli DMT](pauli_dmt.md#replay-a-gate-stream) and
+[ordinary MPO DMT](mpo.md#dmt-gate-stream-replay) for conjugation.
+Bare Quimb compression names such as `mode="src"`,
 `mode="zipup"`, and `mode="direct"` are accepted; they normalize internally
 to `quimb-<method>`. The qualified `mode="quimb-<method>"` forms, direct alias
 `mode="quimb"`, and legacy `mode="mpo-<method>"` / `mode="mpo"` spellings

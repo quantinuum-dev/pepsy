@@ -72,11 +72,13 @@ def readout(run, representation, model):
 
 
 def trajectory(shape=(6, 6), *, chi=96, steps=20, dt=.1, representation='pauli',
-               update='interval', dtype='complex128', cpu_svd='scipy_gesvd',
+               update='interval', dtype=None, cpu_svd='scipy_gesvd',
                cpu_qr='torch', max_seconds=600., output=None, sample_every=1,
                hx=1.05, hz=.5, pure_weight=.6):
     if representation not in {'pauli', 'mpo'} or update not in {'interval', 'full'}:
         raise ValueError('Unknown representation or update route')
+    if dtype is None:
+        dtype = 'float64' if representation == 'pauli' else 'complex128'
     if dtype not in {'float64', 'complex128'} or steps < 1 or sample_every < 1:
         raise ValueError('Require double precision and positive step/sample counts')
     torch.set_num_threads(1)
@@ -98,14 +100,19 @@ def trajectory(shape=(6, 6), *, chi=96, steps=20, dt=.1, representation='pauli',
 
     with policy.activated():
         run, options = driver(model, chi, representation, getattr(torch, dtype))
-        field = torch.as_tensor(model_builder.field_transfer(dt, model['hx'], model['hz']),
-                                dtype=getattr(torch, dtype)).reshape(1, 1, 4, 4)
-        field = (field,) if representation == 'pauli' else matrix_unit_transfers((field,))
-        edge_maps = {}
-        for a, b in model['edges']:
-            maps = tuple(torch.as_tensor(op, dtype=getattr(torch, dtype))
-                         for op in model_builder.zz_transfer(b-a+1, dt))
-            edge_maps[a, b] = maps if representation == 'pauli' else matrix_unit_transfers(maps)
+        distances = {b - a for a, b in model['edges']}
+        if representation == 'pauli':
+            rotation, zz = model_builder.ising_gates(dt, model['hx'], model['hz'])
+            _, field = run.compile_gate(rotation, 0)
+            edge_maps = {d: run.compile_gate(zz, (0, d))[1] for d in distances}
+        else:
+            # Keep the independent analytic maps for the matrix-unit comparison.
+            field = torch.as_tensor(model_builder.field_transfer(dt, model['hx'], model['hz']),
+                                    dtype=torch.complex128).reshape(1, 1, 4, 4)
+            field = matrix_unit_transfers((field,))
+            edge_maps = {d: matrix_unit_transfers(tuple(torch.as_tensor(op)
+                                                       for op in model_builder.zz_transfer(d + 1, dt)))
+                         for d in distances}
 
         def sample(step):
             row, panels = readout(run, representation, model)
@@ -120,8 +127,8 @@ def trajectory(shape=(6, 6), *, chi=96, steps=20, dt=.1, representation='pauli',
                     report = apply_transfer(run, options, representation, j, field)
                     if report:
                         result['preservation_errors'].extend(report.preservation_errors)
-                for edge in model['edges']:
-                    report = apply_transfer(run, options, representation, edge[0], edge_maps[edge], update)
+                for a, b in model['edges']:
+                    report = apply_transfer(run, options, representation, a, edge_maps[b - a], update)
                     if report:
                         result['preservation_errors'].extend(report.preservation_errors)
                 for j in range(model['n']):
@@ -193,7 +200,8 @@ def main():
     parser.add_argument('--dt', type=float, default=.1)
     parser.add_argument('--representation', choices=['pauli', 'mpo'], default='pauli')
     parser.add_argument('--update', choices=['interval', 'full'], default='interval')
-    parser.add_argument('--dtype', choices=['float64', 'complex128'], default='complex128')
+    parser.add_argument('--dtype', choices=['float64', 'complex128'],
+                        help='Defaults to float64 for Pauli and complex128 for ordinary MPOs')
     parser.add_argument('--cpu-svd', choices=['torch', 'scipy_gesvd', 'scipy_gesdd'], default='scipy_gesvd')
     parser.add_argument('--cpu-qr', choices=['torch', 'scipy_pivoted'], default='torch')
     parser.add_argument('--hx', type=float, default=1.05)

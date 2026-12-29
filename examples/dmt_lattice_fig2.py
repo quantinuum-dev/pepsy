@@ -19,9 +19,9 @@ from pepsy.optimizers import PauliDMT
 from pepsy.tensors import OneDMap
 
 try:
-    from examples.dmt_2d_window import field_transfer, zz_transfer
+    from examples.dmt_2d_window import ising_gates
 except ModuleNotFoundError:
-    from dmt_2d_window import field_transfer, zz_transfer
+    from dmt_2d_window import ising_gates
 
 
 GX, GZ = 1.4, .9045
@@ -129,9 +129,10 @@ def run_benchmark(*,length=21,width=2,chi=128,dt=.2,time=20.,protection='lattice
                      regions=model['regions'] if protection=='lattice' else None,
                      region_selection='min_cover',check_regions=check_regions,
                      preservation_check='warn')
-        native=lambda a:torch.as_tensor(a,dtype=getattr(torch,dtype))
-        field=(native(field_transfer(-dt,GX,GZ)).reshape(1,1,4,4),)
-        gates=tuple(native(a) for a in zz_transfer(width+1,-dt))
+        # The driver's Heisenberg mode takes the adjoint exactly once.
+        rotation, zz = ising_gates(dt, GX, GZ)
+        _, field = run.compile_gate(rotation, 0)
+        _, gates = run.compile_gate(zz, (0, width))
         result['samples'].append(dict(time=0.,**measure(run,model)))
         checkpoint()
         sample_every=max(1,round(1./dt))

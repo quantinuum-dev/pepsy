@@ -24,10 +24,17 @@ queue on that updated MPO. The operator retains its absolute scale.
 
 ## DMT gate-stream replay
 
+The [Pauli DMT driver](pauli_dmt.md#replay-a-gate-stream) accepts the same
+named rotations and bare dense gates in operand order. Ordinary MPO replay
+also supports separate ket and bra payloads. Repeated fixed two-qubit
+conjugations reuse their interval transfers across calls. The cache checks
+the signed separation, promoted backend, dtype, device and 16 gate entries.
+`clear_gate_cache()` releases the maps. Trainable Torch gates bypass this cache.
+
 Use `dmt_protected_observables=[O, ...]` for exact MPO-observable protection
 alongside `dmt_regions`. Manual compression, sandwich and interval methods
-use `protected_observables` without the prefix. By default, distant fixed
-diagonal gates on NumPy, Torch and CuPy use joint interval replay with or without
+use `protected_observables` without the prefix. By default, fixed distant
+two-qubit conjugations use joint interval replay with or without
 protected observables. See the
 [selected-region and measurement contract](../operators/dmt_protection.md).
 For repeated fixed measurements, pass snapshots from
@@ -108,10 +115,15 @@ canonical JSON geometry and current layout. `periodic=True` wraps both axes.
 Use the same boundary choice to build the gate queue. The example uses a
 single pass through the lattice edges. The queue defines the gate order.
 
-`run(dmt_update="interval")` is the default for DMT. A fixed diagonal
-two-site gate on nonadjacent NumPy, Torch or CuPy sites uses one exact transfer
-MPO for both ket and bra. For qubit RZZ gates its internal bond dimension
-is four. DMT then compresses the span between the endpoints while enforcing
+`run(dmt_update="interval")` is the default for DMT. Supply a fixed
+two-qubit gate as a bare `U` on any ordered pair. On NumPy, Torch, CuPy
+and eager JAX, a distant gate becomes one transfer MPO for both ket and bra.
+The [same gate factorization](pauli_dmt.md#dense-gates-on-distant-sites)
+emits the endpoint maps directly in matrix units for ordinary MPO storage.
+Its bond dimension is the squared numerical operator Schmidt rank of the
+gate, four for a generic RZZ rotation and up to 16 for a general gate.
+Fixed diagonal ket/bra pairs and one-sided diagonal gates also use interval
+replay. DMT then compresses the span between the endpoints while enforcing
 the requested regional and observable constraints. Even the first eligible
 gate uses this path. Replay canonicalizes the input exactly when necessary
 and caps any oversized spectator bonds after applying the gate.
@@ -126,12 +138,13 @@ With a cached workspace and regional protection alone, distant gates use
 exact forward SWAPs and protect the permuted regions during return SWAPs.
 Temporary ranks can exceed `chi` until the original order is restored.
 This route also handles gates ineligible for interval replay, including
-trainable Torch gates. Distant gates with protected observables require
+trainable Torch gates and independent nondiagonal ket/bra payloads.
+Distant gates with protected observables require
 the full target when no interval transfer applies.
 
 Failed preservation or protected-budget checks can trigger a full-target
-retry from the original state. Exact gate construction uses zero cutoff.
-DMT alone applies `chi` and the requested residual cutoff. Reversed supports,
+retry from the original state. Gate factorization resolves numerical rank
+at machine precision. DMT alone applies `chi` and the requested residual cutoff. Reversed supports,
 explicit ket/bra pairs and one-sided payloads follow the
 [MPO matrix convention](#gate-conventions).
 
@@ -406,7 +419,7 @@ Returns the live MPO, or `(MPO, MPODMTReport)` with `return_report=True`.
 State, `info_c` and reports commit together after success. Gate queues are
 unchanged; the operation invalidates norm-survival fidelity estimates.
 Use this method for explicit transfer cores. Gate-stream `run()` builds
-transfers automatically for eligible diagonal gates.
+transfers automatically for eligible distant gates.
 The [Pauli counterpart](pauli_dmt.md#exact-interval-transfer-mpos)
 uses coefficient coordinates and the same splitting kernel. The
 [Torch example](../../../examples/dmt_torch_lattice.py) constructs both maps

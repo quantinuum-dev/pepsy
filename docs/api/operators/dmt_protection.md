@@ -182,7 +182,8 @@ rho = opt.run(
 
 Each ordinary optimizer call refreshes observable inputs, including raw NumPy
 changes. Adjacent gates reuse canonical workspaces. The default
-`dmt_update="interval"` applies supported distant fixed diagonal gates
+`dmt_update="interval"` applies fixed distant two-qubit conjugations
+and supported diagonal gate pairs
 as joint ket/bra transfers in physical storage order, including gates with
 protected MPOs. Other distant gates with protected MPOs use a full sweep.
 The existing `apply_transfer_mpo` method also accepts explicit interval transfers.

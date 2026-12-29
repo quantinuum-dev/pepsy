@@ -13,12 +13,14 @@ from ..operators._pauli_dmt import (
     _dag,
     _epsilon,
     _gate_transfer,
+    _gate_transfer_mpo,
 )
 from ..operators._pauli_dmt_sampling import PauliDMTSummary, initial_trace
 from ..operators.pauli_mpo import (
     PauliMPO,
     _array_like,
     _complexify,
+    _copy_array,
     _core_bond_dimensions,
     _host_array,
     _normalize_where,
@@ -55,8 +57,10 @@ class PauliDMT:
     Storage and gate positions always refer to an open 1D MPO. ``regions``
     can protect physical 2D neighborhoods after mapping them to MPO positions;
     it does not change the gate schedule or interpret lattice coordinates.
-    ``apply_gate`` supports adjacent increasing sites; ``apply_transfer_mpo``
-    accepts an explicitly compiled interval map. An
+    ``apply_gate`` accepts dense one- and two-qubit gates in operand order.
+    Optional ``gates`` accepts the matrix and named gate subset of the
+    MPS stream. Use ``run(steps=k)`` to repeat it in the supplied order.
+    ``compile_gate`` prepares a reusable map for ``apply_transfer_mpo``. An
     adjacent gate caps only its updated bond; compress an oversized input
     before constructing the driver if all bonds must obey ``max_bond``. An
     evolution call commits successful gates as it proceeds, so after a
@@ -127,7 +131,7 @@ class PauliDMT:
     is zero. Mandatory protection takes priority over the requested reserve.
     """
 
-    def __init__(self, operator, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density",
+    def __init__(self, operator, gates=None, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density",
                  mode="conjugate", diagnostics=False, trace_guard="auto", regions=None,
                  truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                  constraint_mode="strict", constraint_weight=100., check_regions=False,
@@ -165,6 +169,7 @@ class PauliDMT:
             initial_trace=initial_trace(workspace.cores, workspace.scale_exponent) if rdm_check_every else None,
             hs_error_sum=0. if track_overlap else None, hs_overlap_product=1. if track_overlap else None,
         )
+        self.set_gates(gates)
 
     @property
     def summary(self):
@@ -200,8 +205,8 @@ class PauliDMT:
         weights = _array_like(np.array([1., alpha, alpha, alpha]), cores[0])
         return PauliMPO.from_pauli_cores([a / weights for a in cores], copy=False)
 
-    def _transfer(self, gate):
-        transfer = _gate_transfer(gate, self._workspace.cores[0], self.mode)
+    def _transfer(self, gate, *, reverse=False):
+        transfer = _gate_transfer(gate, self._workspace.cores[0], self.mode, reverse=reverse)
         alpha = self._workspace.pauli_weight
         if alpha == 1.:
             return transfer
@@ -237,20 +242,110 @@ class PauliDMT:
         self._workspace = candidate
         return self
 
+    @property
+    def gate_stream(self):
+        """Independent matrix/support pairs in replay order."""
+        return tuple((_copy_array(gate), where) for gate, where, _ in self._queue)
+
+    def _prepare_queue(self, gates):
+        if gates is None:
+            return ()
+        from .mps._streams import _prepare_gate_stream
+
+        plan = _prepare_gate_stream(gates, backend_sample=self._workspace.cores[0])
+        queue, snapshots, actions = [], {}, {}
+        for index, (entry, kind) in enumerate(zip(plan.entries, plan.event_types)):
+            if (kind != "gate" or not isinstance(entry, (tuple, list)) or len(entry) != 2
+                    or not hasattr(entry[0], "shape")):
+                raise ValueError(f"PauliDMT entry {index} must be a dense or named one- or two-qubit gate.")
+            source, sites = entry
+            where = _normalize_where(sites, len(self._workspace.cores))
+            # The plan holds the sources alive. Reuse a matrix's map on
+            # translated supports only when operand order also matches.
+            key = id(source)
+            if key not in snapshots:
+                snapshots[key] = _copy_array(source)
+            gate = snapshots[key]
+            signature = (key, tuple(i - where[0] for i in where))
+            if signature not in actions:
+                actions[signature] = self._prepare_action(gate, where)
+            queue.append((gate, where, actions[signature]))
+        return tuple(queue)
+
+    def set_gates(self, gates):
+        """Snapshot and compile a replacement queue before releasing the previous one."""
+        self._queue = self._prepare_queue(gates)
+        self._queue_mode = self.mode
+        return self
+
+    def add_gates(self, gates):
+        """Append a validated stream without applying gates to the state."""
+        if self.mode != self._queue_mode:
+            self.set_gates(self.gate_stream)
+        self._queue += self._prepare_queue(gates)
+        return self
+
+    @_tracks_canonical_info
+    def run(self, *, steps=1):
+        """Replay the queue in order and return an independent state snapshot.
+
+        Each step repeats the entire stream. Successful gates commit individually.
+        The queue stays installed and ``time`` is unchanged. Replace trainable
+        gates with a fresh graph before a new backward pass.
+        """
+        if isinstance(steps, bool) or not isinstance(steps, Integral) or steps < 0:
+            raise ValueError("steps must be a nonnegative integer.")
+        if self.mode != self._queue_mode:
+            self.set_gates(self.gate_stream)
+        for _ in range(steps):
+            for _, where, action in self._queue:
+                self._apply_action(where, action)
+        return self.state
+
+    def compile_gate(self, gate, where, *, factorization="auto"):
+        """Return ``(start, cores)`` for repeated ``apply_transfer_mpo(*prepared)``.
+
+        Supply a 2x2 or 4x4 gate in the order of the given MPO positions.
+        Two-qubit tensors with two output then two input axes also work.
+        This pure operation uses the driver's mode, weight, backend and dtype.
+        Treat the cores as read-only. Intermediate identities share storage.
+        Auto uses the numerical operator Schmidt rank at machine precision.
+        Fixed RZZ rotations use analytical endpoint maps without a gate SVD.
+        Torch gradients assume locally constant rank. Trainable product
+        gates warn because rank-changing derivatives can be lost. Fixed
+        factorization keeps all 16 two-site channels. Redundant channels
+        can make subsequent state QR derivatives singular.
+        """
+        ws = self._workspace
+        where = _normalize_where(where, len(ws.cores))
+        return _gate_transfer_mpo(gate, where, ws.cores[0], self.mode, ws.pauli_weight, factorization)
+
     @_tracks_canonical_info
     def apply_gate(self, gate, where):
-        """Update adjacent MPO positions; return a ``PauliDMTBondReport``.
+        """Apply a dense gate in operand order without advancing :attr:`time`.
 
-        ``where=(j, j+1)`` uses storage indices, even with lattice regions.
-        This mutates the live workspace without advancing :attr:`time`.
-        Read :attr:`state` for an independent PauliMPO snapshot.
+        Adjacent pairs retain the direct split and return a ``PauliDMTBondReport``.
+        Single sites and distant pairs use ``apply_transfer_mpo`` and return
+        a ``PauliDMTReport``. In all cases ``self.report`` is the full report.
         """
         where = _normalize_where(where, len(self._workspace.cores))
-        if len(where) != 2 or where[1] != where[0] + 1:
-            raise ValueError("DMT gates require two adjacent sites in increasing order.")
-        transfer = self._transfer(gate)
+        return self._apply_action(where, self._prepare_action(gate, where))
+
+    def _prepare_action(self, gate, where):
+        if len(where) != 2 or abs(where[1] - where[0]) != 1:
+            return self.compile_gate(gate, where)[1]
+        transfer = self._transfer(gate, reverse=where[0] > where[1])
+        # Catch nonfinite inputs and overflow in the weighted transfer
+        # before clearing diagnostics or transporting the live center.
+        if not bool(ar.do("all", ar.do("isfinite", transfer))):
+            raise FloatingPointError("DMT gate produced a nonfinite transfer.")
+        return transfer
+
+    def _apply_action(self, where, transfer):
+        if isinstance(transfer, tuple):
+            return self.apply_transfer_mpo(min(where), transfer)
         self._begin()
-        return self._split_gate(where[0], transfer)
+        return self._split_gate(min(where), transfer)
 
     def _split_gate(self, bond, transfer, *, absorb="right"):
         split = self._workspace.split_pair(bond, transfer, absorb=absorb)
@@ -273,12 +368,8 @@ class PauliDMT:
         """
         if isinstance(start, bool) or not isinstance(start, Integral):
             raise ValueError('start must be an integer MPO storage position.')
-        operators = tuple(transfer_cores)
-        if absorb == 'auto':
-            stop = start + len(operators) - 1
-            absorb = 'right' if abs(self._workspace.center-start) <= abs(self._workspace.center-stop) else 'left'
         candidate = self._workspace.copy()
-        candidate.apply_window(start, operators, absorb=absorb, update=update)
+        candidate.apply_window(start, transfer_cores, absorb=absorb, update=update)
         self._summary = self._summary._updated(candidate.reports, candidate.window_sample, candidate.update_errors)
         self._workspace = candidate
         return self.report

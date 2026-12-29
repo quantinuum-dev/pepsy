@@ -1943,12 +1943,14 @@ class PauliMPO:
         constraint_mode="strict", constraint_weight=100., check_regions=False,
         preservation_check="raise", protected_observables=(), observable_side="auto",
     ):
-        """Apply a two-qubit gate locally, then DMT-split the acted-on bond.
+        """Apply a dense one- or two-qubit gate in the given operand order.
 
-        Sites must be adjacent and increasing. The target is formed exactly
-        before protected compression; no global gate MPO is constructed.
-        Only the acted-on bond is capped; compress an oversized input first
-        if every bond must satisfy ``max_bond``.
+        A distant pair uses a real Pauli transfer MPO across the interval.
+        Adjacent pairs split directly and a single site needs no split.
+        The full action precedes protected compression. Only crossed bonds
+        are capped. Compress an oversized input first if every bond must
+        satisfy ``max_bond``. For weighted cores, use the persistent driver
+        with the matching ``pauli_weight``.
         For repeated evolution use ``pepsy.optimizers.PauliDMT`` to reuse
         the canonical centre and trace environments between gates.
         ``trace_guard='auto'`` checks resolved nonzero traces; set it to

@@ -1606,6 +1606,8 @@ class _PauliDMTWorkspace:
         """
         operators = list(operator_cores)
         stop = start + len(operators) - 1
+        if absorb == "auto":
+            absorb = "right" if abs(self.center - start) <= abs(self.center - stop) else "left"
         p = self.physical_dim
         if (isinstance(start, bool) or not isinstance(start, Integral)
                 or not operators or not 0 <= start <= stop < len(self.cores)
@@ -2029,21 +2031,30 @@ def _compress_checked(workspace, original, *, density_norm_limit=None):
             log_scale=workspace.observable_log_scale)
 
 
-def _gate_transfer(gate, like, mode):
-    """A local dimension-four superoperator; never embed it along the chain."""
+def _native_gate(gate, like, mode, nsites):
     if mode not in {"conjugate", "heisenberg"}:
         raise ValueError("DMT gates support mode='conjugate' or 'heisenberg'.")
-    shape = ar.shape(gate)
-    if tuple(shape) != (4, 4):
-        raise ValueError("DMT requires a two-qubit gate with shape (4, 4).")
+    if nsites not in (1, 2):
+        raise ValueError("Dense DMT gates require one or two sites.")
+    shape = (2**nsites,) * 2
+    if tuple(ar.shape(gate)) not in {shape, (2,) * (2 * nsites)}:
+        raise ValueError(f"DMT requires a {nsites}-qubit gate with shape {shape} or equivalent qubit axes.")
     # Match precision/device using Pepsy's converter, with a complex sample
     # because Pauli Y and a unitary gate can be complex even for real cores.
     from .pauli_mpo import _complexify
-    sample = _complexify(like)
-    gate = _array_like(gate, sample)
-    if mode == "heisenberg":
-        gate = _dag(gate)
-    basis = _pauli_basis_tensor(like=sample)
+    sample = like[(slice(1),) * like.ndim]
+    gate = _array_like(gate, _complexify(sample))
+    if gate.ndim == 4:
+        gate = _reshape(gate, shape)
+    return _dag(gate) if mode == "heisenberg" else gate
+
+
+def _gate_transfer(gate, like, mode, *, reverse=False):
+    """A local dimension-four superoperator; never embed it along the chain."""
+    gate = _native_gate(gate, like, mode, 2)
+    if reverse:
+        gate = _reshape(_transpose(_reshape(gate, (2,) * 4), (1, 0, 3, 2)), (4, 4))
+    basis = _pauli_basis_tensor(like=gate)
     basis = _reshape(_einsum("aij,bkl->abikjl", basis, basis), (16, 4, 4))
     transformed = _einsum("ij,bjk,lk->bil", gate, basis, ar.do("conj", gate))
     transfer = _einsum("aij,bji->ab", basis, transformed) / 4
@@ -2051,6 +2062,139 @@ def _gate_transfer(gate, like, mode):
     # Hermitian basis are real, including for non-Hermitian input operators.
     transfer = ar.do("real", transfer)
     return _array_like(transfer, like) if _is_complex_array(like) else transfer
+
+
+def _join_transfer_endpoints(left, right, where, like):
+    """Each intermediate site transports the same channel and physical identity."""
+    gap = abs(where[1] - where[0]) - 1
+    bridge = ()
+    if gap:
+        identity = _create_like("eye", left.shape[0], like)
+        physical = identity if left.shape[0] == 4 else _create_like("eye", 4, like)
+        bridge = (identity[:, :, None, None] * physical[None, None, :, :],) * gap
+    return (left[None], *bridge, right[:, None])
+
+
+@lru_cache(maxsize=32)
+def _zz_basis(alpha):
+    """Local maps I, Z(.)Z, {Z,.}/2 and [Z,.]/(2i) in weighted Pauli units."""
+    maps = np.zeros((4, 4, 4))
+    maps[0] = np.eye(4)
+    maps[1] = np.diag([1., -1., -1., 1.])
+    if alpha is None:
+        # Matrix units use the real commutator [Z,.]/2 instead.
+        maps[2] = np.diag([1., 0., 0., -1.])
+        maps[3] = np.diag([0., 1., -1., 0.])
+    else:
+        maps[2, 3, 0], maps[2, 0, 3] = alpha, 1. / alpha
+        maps[3, 2, 1], maps[3, 1, 2] = 1., -1.
+    return maps
+
+
+def _zz_transfer_mpo(gate, where, like, alpha):
+    """Analytic conjugation by diag(a,b,b,a), including scaled ZZ rotations."""
+    # An exact structure check keeps small symmetry-breaking entries. A
+    # trainable dense gate can have derivatives outside this subspace.
+    if getattr(gate, "requires_grad", False):
+        return None
+    diag = ar.do("diag", gate)
+    if not bool((diag[0] == diag[3]) & (diag[1] == diag[2])
+                & ar.do("all", gate == ar.do("diag", diag))):
+        return None
+    # U = u II + v ZZ has Schmidt values 2|u| and 2|v|. Use the same
+    # numerical rank rule as the generic split, before squaring them.
+    u, v = (diag[0] + diag[1]) * .5, (diag[0] - diag[1]) * .5
+    a, b = abs(u), abs(v)
+    eps = 4 * _epsilon(gate)
+    # Own the constant buffer even when a converter can share NumPy memory.
+    left = _array_like(_zz_basis(alpha).copy(), like)
+    if bool(b <= eps * a):
+        return _join_transfer_endpoints(left[:1], a**2 * left[:1], where, like)
+    if bool(a <= eps * b):
+        return _join_transfer_endpoints(left[1:2], b**2 * left[1:2], where, like)
+    ident, parity, d, f = left
+    cross = v * ar.do("conj", u)
+    if alpha is None:
+        t = cross + ar.do("conj", cross)
+        s = cross - ar.do("conj", cross)
+        last = s * d + t * f
+    else:
+        t, s = 2 * ar.do("real", cross), -2 * ar.do("imag", cross)
+        last = s * d - t * f
+    right = ar.do("stack", (a**2 * ident, b**2 * parity, t * d + s * f, last))
+    return _join_transfer_endpoints(left, right, where, like)
+
+
+def _gate_transfer_mpo(gate, where, like, mode, alpha, factorization):
+    """Compile one conjugation in storage units, independent of the state rank."""
+    from ._cluster_factorization import normalize_factorization
+
+    factorization = normalize_factorization(factorization)
+    gate = _native_gate(gate, like, mode, len(where))
+    if not bool(ar.do("all", ar.do("isfinite", gate))):
+        raise ValueError("DMT gate must be finite.")
+    if len(where) == 2 and factorization == "auto":
+        zz = _zz_transfer_mpo(gate, where, like, alpha)
+        if zz is not None:
+            return min(where), zz
+    basis = _pauli_basis_tensor(like=gate)
+    scale = np.array([1., alpha, alpha, alpha])
+    weights = _array_like(scale[:, None] / scale, like)
+
+    def endpoint(factors, sign):
+        # F[kl] represents P -> A_k P A_l†. For each Pauli entry,
+        # F[lk] = conj(F[kl]). The real part is symmetric and the imaginary
+        # part antisymmetric, so the two mixed terms cancel in the sum
+        # over k,l. Opposite signs retain exactly Re(sum F[kl] G[kl]).
+        panel = _einsum("kij,bjt,lst->klbis", factors, basis, ar.do("conj", factors))
+        f = _einsum("asi,klbis->klab", basis, panel) / 2
+        real = ar.do("real", f) + sign * ar.do("imag", f)
+        return _array_like(_reshape(real, (-1, 4, 4)), like) * weights
+
+    if len(where) == 1:
+        return where[0], (endpoint(gate[None], 0)[None],)
+
+    return min(where), _two_site_transfer_mpo(gate, where, like, endpoint, factorization)
+
+
+def _two_site_transfer_mpo(gate, where, like, endpoint, factorization="auto"):
+    """Factor a native two-qubit conjugation and emit its cores in the caller's basis."""
+    # Group output and input at each endpoint. Resolve the rank of the
+    # gate before conjugation squares its smallest Schmidt coefficient.
+    axes = (0, 2, 1, 3) if where[0] < where[1] else (1, 3, 0, 2)
+    matrix = _reshape(_transpose(_reshape(gate, (2,) * 4), axes), (4, 4))
+    if factorization == "fixed":
+        from ._cluster_factorization import fixed_split
+
+        left, right = fixed_split(matrix)
+    else:
+        trainable = getattr(matrix, "requires_grad", False)
+        u, s, vh, _ = _svd(matrix.detach() if trainable else matrix)
+        rank = _rank_above(s, 4 * _epsilon(s) * s[0])
+        if not rank:
+            # The zero map has zero first derivative under conjugation.
+            # Keep a one-channel graph connected to trainable gate entries.
+            left, right = matrix[:, :1], matrix[:1, :]
+        elif trainable:
+            if rank == 1:
+                warnings.warn(
+                    "Trainable product gate detected. Automatic compilation assumes constant "
+                    "operator Schmidt rank and can miss entangling derivatives at rank changes "
+                    "such as a zero-angle ZZ rotation. Use factorization='fixed' to differentiate "
+                    "the transfer itself. Subsequent singular state QR steps may be unstable.",
+                    RuntimeWarning, stacklevel=4,
+                )
+            # M V spans range(M) locally at fixed rank. Keep V constant and
+            # differentiate the full-rank QR instead of singular vectors,
+            # whose derivatives are undefined for repeated Schmidt values.
+            left, _ = _qr(matrix @ _dag(vh[:rank]))
+            right = _dag(left) @ matrix
+        else:
+            root = ar.do("sqrt", s[:rank])
+            left, right = u[:, :rank] * root, root[:, None] * vh[:rank]
+    left = endpoint(_reshape(_transpose(left, (1, 0)), (-1, 2, 2)), 1)
+    right = endpoint(_reshape(right, (-1, 2, 2)), -1)
+    return _join_transfer_endpoints(left, right, where, like)
 
 
 def compress_dmt(operator, *, max_bond, cutoff=0.0, cutoff_mode="rel", variant="density",
@@ -2093,8 +2237,6 @@ def gate_dmt(operator, gate, where, *, max_bond, cutoff=0.0, cutoff_mode="rel", 
              constraint_mode="strict", constraint_weight=100., check_regions=False,
              preservation_check="raise", protected_observables=(), observable_side="auto"):
     where = _normalize_where(where, operator.nsites)
-    if len(where) != 2 or where[1] != where[0] + 1:
-        raise ValueError("DMT gates require two adjacent sites in increasing order.")
     workspace = _PauliDMTWorkspace(
         operator, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,
         diagnostics=return_report, trace_guard=trace_guard, regions=regions,
@@ -2104,6 +2246,11 @@ def gate_dmt(operator, gate, where, *, max_bond, cutoff=0.0, cutoff_mode="rel", 
         check_regions=check_regions, preservation_check=preservation_check,
         protected_observables=protected_observables, observable_side=observable_side,
     )
-    transfer = _gate_transfer(gate, workspace.cores[0], mode)
-    workspace.split_pair(where[0], transfer)
+    like = workspace.cores[0]
+    if len(where) == 2 and abs(where[1] - where[0]) == 1:
+        transfer = _gate_transfer(gate, like, mode, reverse=where[0] > where[1])
+        workspace.split_pair(min(where), transfer)
+    else:
+        start, cores = _gate_transfer_mpo(gate, where, like, mode, 1., "auto")
+        workspace.apply_window(start, cores, absorb="auto")
     return _finish(operator, workspace, inplace, return_report)

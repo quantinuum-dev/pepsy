@@ -49,7 +49,8 @@ For physical trace-one marginals under reweighting, use
 [density samples](../../../../docs/api/optimizers/pauli_dmt.md#sample-physical-density-matrices).
 
 Ordinary replay defaults to `dmt_update="interval"`. Use a joint transfer
-for supported distant fixed diagonal gates, including the first gate.
+for fixed distant two-qubit conjugations and supported diagonal payloads,
+including the first gate. Keep matrix-unit endpoints in ordinary MPOs.
 Keep `dmt_update="canonical"` available for the previous routing schedule.
 Retain the owned workspace across matching calls and handle one-site actions
 at the tracked center without a new sweep. `info_c` is a stable dictionary for

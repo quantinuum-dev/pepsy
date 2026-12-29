@@ -54,11 +54,11 @@ Pass `cutoff="auto", cutoff_mode="auto"` explicitly to the Pauli entry
 points to use the same dtype-aware threshold as the ordinary MPO entry points.
 Explicit `cutoff=0.0` requests zero-cutoff behavior in either basis.
 
-For a single adjacent Pauli gate, `apply_gate_dmt` and `PauliDMT.apply_gate`
-cap only the acted-on bond. First compress the input if every bond must
+For a dense Pauli gate, `apply_gate_dmt` and `PauliDMT.apply_gate`
+cap only the bonds between the operands. First compress the input if every bond must
 already obey `max_bond`. The first gate in `MpoOptimizer(mode="dmt")`
 caps all bonds. With the default [interval update](../optimizers/mpo.md),
-an eligible distant diagonal gate compresses its span first. A full sweep
+a fixed distant two-qubit conjugation compresses its span first. A full sweep
 follows only if spectator bonds still exceed the cap.
 
 ## Variational density-MPO compression

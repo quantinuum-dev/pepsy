@@ -1,7 +1,7 @@
 # Persistent Pauli DMT on an open MPO
 
 Use [`PauliDMT`](../../../../docs/api/optimizers/pauli_dmt.md) for repeated
-adjacent gates or precompiled interval transfers. The options below belong
+one- and two-qubit gates or precompiled transfers. The options below belong
 to this driver. Check the corresponding adapter before proposing them for
 ordinary MPO replay or standalone compression.
 
@@ -15,7 +15,13 @@ ordinary MPO replay or standalone compression.
 | Is the result locally physical? | Inspect `sample.trace`, `sample.purity` and `sample.min_eigenvalues` | A resolved negative eigenvalue or purity above one flags a problem. Passing checks cannot certify positivity |
 | Were protected constraints respected? | `check_regions=True` with `preservation_check="raise"` | Full checks for the selected regions. Keep the fast defaults for a cost comparison unless auditing |
 
-An adjacent `apply_gate` returns a bond report. `apply_transfer_mpo` returns
+An adjacent `apply_gate` returns a bond report. Single-site and distant
+gates automatically compile in operand order and return a full report.
+Reuse `compile_gate` results for repeated fixed maps or pass an ordered
+[gate stream](../../../../docs/api/optimizers/pauli_dmt.md#replay-a-gate-stream)
+to `PauliDMT` and call `run(steps=k)`. Check
+[RZZ and the transfer rank](../../../../docs/api/optimizers/pauli_dmt.md#dense-gates-on-distant-sites)
+separately from the state bond cap. `apply_transfer_mpo` returns
 the full report and counts once, even for a one-site or multi-split transfer.
 `evolve` counts each constituent gate and retains the final timestep.
 Record samples as reports arrive. Pair each error and eigenvalue with

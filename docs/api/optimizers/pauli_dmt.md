@@ -90,6 +90,9 @@ feature; the protected DMT kernel is already shared. See the
 | Compress ordinary MPO tensors | `compress_mpo_dmt(mpo, max_bond=..., regions=...)` | New Quimb MPO; optional transactional `inplace=True` |
 | Apply one adjacent gate | `rho.apply_gate_dmt(U, (j, j+1), max_bond=..., regions=...)` | New `PauliMPO`; optional `inplace=True` |
 | Reuse environments across adjacent gates | `run = PauliDMT(rho, max_bond=..., regions=...)`; `run.apply_gate(U, (j, j+1))` | Updates `run`; returns one `PauliDMTBondReport` |
+| Apply a single-site or distant dense gate | `run.apply_gate(RX, j)` or `run.apply_gate(U, (i, j))` | Updates the interval and returns a `PauliDMTReport` |
+| Repeat an ordered queue | `run.set_gates(gates).run(steps=k)` | Reuses compiled actions, updates the driver and returns a state snapshot |
+| Prepare a gate for reuse | `start, cores = run.compile_gate(U, where)` | Leaves the state, center and reports unchanged |
 | Apply an exact compiled interval map | `run.apply_transfer_mpo(start, cores, update="interval")` | Transactional update; returns a `PauliDMTReport`; time unchanged |
 | Evolve a nearest-neighbor chain | `run.evolve(bond_hamiltonians, dt=..., steps=...)` | Updates `run` and `run.time`; returns an independent `PauliMPO` |
 | Choose physical square-lattice regions | `square_lattice_dmt_regions(lx, ly, mapper=..., region_size=ell)` | MPO-position tuples; no state mutation or gate schedule |
@@ -104,6 +107,118 @@ Replay defaults to `check_regions=False`: bond and resolved trace checks
 remain active, while full-region scans are opt-in. Set `check_regions=True`
 to verify all regions after each gate, including default contiguous triples.
 Standalone `compress_dmt` instead defaults to a full input/output sweep check.
+
+## Replay a gate stream
+
+Pass the same ordered one- and two-qubit gates to `PauliDMT`,
+[`MpsOptimizer`](mps.md) or [`MpoOptimizer`](mpo.md#dmt-gate-stream-replay).
+The following loop compiles its circuit once and applies it ten times.
+
+```python
+import numpy as np
+from pepsy.operators import PauliMPO
+from pepsy.optimizers import PauliDMT
+
+zero = np.array([0.5, 0., 0., 0.5])[None, None, :]
+rho = PauliMPO.from_pauli_cores([zero] * 6)
+gates = [("ry", 0.3, 0), (("rzz", 0.1), (5, 0)), ("CNOT", 0, 1)]
+sim = PauliDMT(rho, gates, max_bond=64)
+state = sim.run(steps=10)
+assert sim.summary.gates == 30
+```
+
+Use `(matrix, where)` entries or symbolic names. `set_gates` replaces the
+queue, `add_gates` appends to it and `gate_stream` returns independent
+matrix/support pairs. Installation snapshots the supplied gates. Reinstall
+them after changing parameters or rebuilding a gradient graph. Unsupported
+entries, including measurements, stochastic events and independent ket/bra
+payloads, are rejected before replacing the queue.
+
+Each pass preserves the input order, including in Heisenberg mode. To apply
+the adjoint of a complete Schrödinger circuit, supply the reversed event
+sequence and use `mode="heisenberg"`. Each gate commits separately. `run`
+leaves `time` unchanged and returns the stored state. Read `physical_state`
+to remove Pauli weights. For per-gate diagnostics use `apply_gate` directly.
+
+## Dense gates on distant sites
+
+Pass the original dense gate and its **ordered MPO positions** to the
+persistent driver. This example acts on sites 1 and 5 in a six-site chain.
+
+```python
+import numpy as np
+from pepsy.operators import PauliMPO, rzz
+from pepsy.optimizers import PauliDMT
+
+alpha = 0.25
+plus = np.array([1., alpha, 0., 0.])[None, None, :] / 2
+rho = PauliMPO.from_pauli_cores([plus] * 6)
+run = PauliDMT(rho, max_bond=128, pauli_weight=alpha)
+zz = rzz(0.1)
+report = run.apply_gate(zz, where=(1, 5))
+assert len(report.bond_reports) == 4
+```
+
+Use a state already stored with the chosen weight. The driver applies
+$U\rho U^\dagger$ in `conjugate` mode and $U^\dagger O U$ in `heisenberg`
+mode. A $2\times2$ gate acts on one site without splitting a bond.
+A $4\times4$ gate or a tensor with axes `(out0, out1, in0, in1)`
+acts on two distinct sites in either order. For example,
+`(5, 1)` places the first operand on site 5, including for directed gates.
+Adjacent pairs retain the direct split and its single bond report.
+`run.report` always gives the complete report. Each call counts as one
+gate and leaves `run.time` unchanged.
+
+For repeated steps, compile each fixed rotation once and replay its map.
+The interval path also accepts adjacent pairs. Its automatic sweep direction
+can differ from the direct adjacent split at finite bond dimension.
+
+```python
+rotations = [(zz, (1, 5)), (zz, (3, 0))]
+steps = 2
+prepared = [run.compile_gate(gate, where) for gate, where in rotations]
+for _ in range(steps):
+    for event in prepared:
+        report = run.apply_transfer_mpo(*event)
+```
+
+Treat the returned arrays as read-only. Interior identities share storage.
+Recompile when the gate, site order, mode, weight, dtype or device changes.
+Rebuild differentiable gates for each backward pass.
+
+For a two-site gate of operator Schmidt rank $r$, the conjugation transfer
+has minimal bond dimension $r^2$ across each intervening cut. The ket and
+bra each contribute $r$ independent factors. For Pepsy's `rzz(theta)`,
+
+$$
+U = \cos(\theta/2) I\otimes I - i\sin(\theta/2) Z\otimes Z,
+\qquad {\color{blue}D_{\rm transfer}} = {\color{purple}2^2=4}.
+$$
+
+At multiples of $\pi$, only one term survives and the transfer has width
+one. For a general two-qubit gate the width can reach 16. Applying a
+width-four transfer to a state bond of 128 can temporarily produce a
+bond of 512 before DMT enforces `max_bond`.
+
+With the default settings, fixed gates of the form $\mathrm{diag}(a,b,b,a)$
+use analytic endpoint maps. This includes RZZ. Construction skips the gate
+SVD and folds the Pauli weight into the real factors. The state still uses
+the usual QR and protected splits. For a repeated RZZ layer with a fixed
+angle, the same cores work on other intervals of equal length.
+
+For other gates, `factorization="auto"` determines $r$ from the reshaped gate
+at $4\epsilon\sigma_{\max}$, independent of the state compression cutoff.
+Use `run.compile_gate(U, where, factorization="fixed")` to keep all 16
+channels without a numerical rank decision.
+
+**Torch gradients** through automatic compilation assume locally constant
+operator Schmidt rank. A trainable product gate triggers a warning because
+an infinitesimal entangling term can change that rank. For example, at zero
+angle the compact ZZ transfer has width one and can miss a nonzero derivative.
+Fixed compilation preserves that derivative in the transfer itself. Redundant
+channels can still make the subsequent state QR singular. Check end-to-end
+gradients independently near rank changes.
+See the [derivation and tests](../../development/notes/2026-12-29-pauli-dense-gates.md).
 
 ## Exact interval transfer MPOs
 
@@ -128,10 +243,11 @@ retain their per-bond measurements. `report.update_errors` records failed
 checks without a bond report, and `report.preservation_errors` includes both
 update and bond failures. Collect this tuple at each call for a trajectory log.
 
-The driver does not compile a dense nonlocal gate or schedule a 2D lattice.
+The caller chooses the 2D lattice gate schedule.
 The public [Torch lattice example](../../../examples/dmt_torch_lattice.py)
-supplies exact rank-four ZZ conjugation maps across distant MPO positions,
-plus one-site field maps. It compares ordinary and Pauli coordinates with
+defaults to real float64 Pauli cores. It compiles the one-site field
+once and each distinct ZZ span once, then reuses those maps. It compares
+ordinary complex128 and Pauli coordinates with
 physical plaquette protection. See the
 [measured scope](../../development/notes/2026-11-20-dmt-torch-interval.md).
 
@@ -255,17 +371,16 @@ rho = rho.compress_dmt(max_bond=32, regions=regions)
 Z = np.diag([1., -1.])
 U = expm(-0.03j * np.kron(Z, Z))
 where = (site[(0, 0)], site[(1, 0)])  # MPO positions (0, 3)
-target = rho.apply_gate(U, where, mode="conjugate", atol=0.0)
-rho, report = target.compress_dmt(
-    max_bond=32, cutoff="auto", regions=regions, return_report=True,
+rho, report = rho.apply_gate_dmt(
+    U, where, max_bond=32, cutoff="auto", regions=regions, return_report=True,
 )
 print(rho.trace(), report.final_bond_dimensions)
 ```
 
-The gate is applied exactly before DMT, then the sweep preserves the selected
-reduced operators of that **gated target**. Nonadjacent gate embedding can
-increase intermediate bonds substantially. For pairs adjacent in MPO storage,
-`apply_gate_dmt` or persistent `PauliDMT.apply_gate` avoids global embedding.
+This standalone call compresses only the interval between the endpoints.
+For repeated updates, [`PauliDMT.apply_gate`](#dense-gates-on-distant-sites)
+also reuses the canonical center and trace environments. Both routes
+preserve the selected reduced operators of the **gated target**.
 `PauliDMT.evolve` still takes `L-1` adjacent chain terms with `regions=...`;
 it does not construct the missing square-lattice edges or a 2D Trotter schedule.
 
@@ -595,7 +710,7 @@ region; it does not eliminate Trotter or accumulated evolution error.
 | 1D protection | At most four protected directions per side; local support/SVD costs grow with bond size |
 | Explicit regions | More protected directions, full `4**k` output panels for `k` sites, and contractions along their MPO spans |
 | Persistent driver | One initial canonicalization; subsequent gates reuse and invalidate environments locally |
-| Nonadjacent lattice gates | Exact embedding followed by a full sweep; often a larger cost than adjacent updates |
+| Nonadjacent lattice gates | The persistent driver splits each crossed bond once after applying the interval transfer |
 
 Keep double precision for difficult long-chain problems. Guards can reject
 unresolved traces or excessive marginal errors. Default 1D standalone sweeps
@@ -630,8 +745,9 @@ and the [full numerical contract](../operators/pauli_mpo.md#protected-density-ma
 For the experimental real-Pauli interval update on mapped 6×6 lattices,
 see [the benchmark](../../../examples/dmt_2d_window.py) and
 [measured limits](../../development/notes/2026-11-19-dmt-2d-window.md).
-It reuses private canonical workspaces and is not a new public nonlocal
-`PauliDMT` gate API. Real coefficients enforce Hermiticity, while positivity,
+That benchmark uses private workspaces. For new code use
+[`PauliDMT.apply_gate`](#dense-gates-on-distant-sites).
+Real coefficients enforce Hermiticity, while positivity,
 chi convergence and large-chi numerical failures require separate checks.
 
 For an accuracy comparison with `MpsOptimizer`, run

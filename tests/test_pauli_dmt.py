@@ -385,9 +385,9 @@ def test_torch_fixed_rank_gate_gradient_matches_finite_difference():
     assert theta.grad.item() == pytest.approx(expected, rel=2e-3, abs=2e-7)
 
 
-def test_rejects_nonlocal_gates_and_periodic_boundary():
-    with pytest.raises(ValueError, match='adjacent'):
-        _density(4).apply_gate_dmt(_local_gate_matrix(), (0, 2), max_bond=16)
+def test_rejects_unsupported_gate_arity_and_periodic_boundary():
+    with pytest.raises(ValueError, match='one or two sites'):
+        _density(4).apply_gate_dmt(np.eye(8), (0, 2, 3), max_bond=16)
     with pytest.raises(NotImplementedError, match='open'):
         PauliMPO.identity(4, boundary='periodic').compress_dmt(max_bond=16)
 

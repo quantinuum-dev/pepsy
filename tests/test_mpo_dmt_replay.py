@@ -327,8 +327,10 @@ def test_2d_replay_checks_every_local_density_of_each_untruncated_target(kind, c
     assert len(opt.get_dmt_reports()[-1].bond_reports) == 1
     assert opt.norm_diagnostics()["cumulative_fidelity"] is None
     assert opt.get_norm_events() == []
-    assert "dmt.target" in opt.get_run_timing()["stages"]
-    assert opt.get_run_timing()["stages"]["dmt.local"]["calls"] == 6
+    stages = opt.get_run_timing()["stages"]
+    assert stages["dmt.interval"]["calls"] == 3
+    assert stages["dmt.local"]["calls"] == 6
+    assert {"dmt.target", "dmt.routed"}.isdisjoint(stages)
     np.testing.assert_array_equal(dense(initial), before)
     for (g, _), saved in zip(gates, saved_gates):
         np.testing.assert_array_equal(g, saved)
@@ -407,7 +409,7 @@ def test_incompatible_controls_fail_before_any_replay(options, error):
         np.testing.assert_array_equal(a, b)
 
 
-def test_target_gate_factorization_has_no_hidden_cutoff(monkeypatch):
+def test_full_target_gate_factorization_has_no_hidden_cutoff(monkeypatch):
     original = qtn.MatrixProductOperator.from_dense.__func__
     cutoffs = []
 
@@ -418,7 +420,7 @@ def test_target_gate_factorization_has_no_hidden_cutoff(monkeypatch):
     monkeypatch.setattr(qtn.MatrixProductOperator, "from_dense", classmethod(checked))
     initial, _, _ = mixture(4, rank=12)
     opt = MpoOptimizer(initial, [(gate(), (0, 3))], chi=16, mode="dmt", contraction_opt="greedy")
-    opt.run(cutoff=0.)
+    opt.run(cutoff=0., dmt_update="full")
     assert cutoffs and all(c == 0. for c in cutoffs)
 
 
@@ -464,9 +466,10 @@ def test_native_backend_replay_and_numpy_gate_constants(backend, dtype, request)
     with pytest.warns(RuntimeWarning, match="finite_check"):
         result = opt.run(finite_check=check, timing=True)
     assert len(checked) == 3
-    assert opt.get_run_timing()["stages"]["dmt.local"]["calls"] == 1
-    assert opt.get_run_timing()["stages"]["dmt.routed"]["calls"] == 1
-    assert opt.get_run_timing()["stages"]["dmt.target"]["calls"] == 1
+    stages = opt.get_run_timing()["stages"]
+    assert stages["dmt.local"]["calls"] == 1
+    assert stages["dmt.interval"]["calls"] == 2
+    assert {"dmt.target", "dmt.routed"}.isdisjoint(stages)
     assert result[0].data.dtype == initial[0].data.dtype
     assert result[0].data.device == initial[0].data.device
 
@@ -672,7 +675,7 @@ def test_routed_failure_preserves_source_for_full_protected_fallback(monkeypatch
         full = embed(payload, where, 5)
         expected = full @ expected @ full.conj().T
     opt = MpoOptimizer(initial, queue, chi=16, mode="dmt", contraction_opt="greedy")
-    result = opt.run(cutoff=0., timing=True)
+    result = opt.run(cutoff=0., timing=True, dmt_update="canonical")
     assert calls == [1]
     assert opt.get_run_timing()["stages"]["dmt.target"]["calls"] == 2
     np.testing.assert_allclose(dense(result), expected, atol=2e-13)
@@ -713,7 +716,8 @@ def test_routing_preserves_regions_with_temporary_budget_above_final_cap(monkeyp
 
     opt = MpoOptimizer(initial, queue, chi=cap, mode="dmt", contraction_opt="greedy")
     with pytest.warns(RuntimeWarning, match="finite_check"):
-        opt.run(cutoff=0., dmt_regions=regions, finite_check=check, dmt_diagnostics=True, timing=True)
+        opt.run(cutoff=0., dmt_regions=regions, finite_check=check, dmt_diagnostics=True,
+                timing=True, dmt_update="canonical")
     assert opt.get_run_timing()["stages"]["dmt.target"]["calls"] == 1
     assert opt.get_run_timing()["stages"]["dmt.routed"]["calls"] == 1
     assert injected == [1]
@@ -745,6 +749,37 @@ def test_benchmark_global_compression_error_matches_dense_difference():
     assert compression_relative_error(result, weights, local) == pytest.approx(expected, rel=2e-10)
 
 
+@pytest.mark.parametrize("g,width", [
+    (np.kron(np.eye(2), np.array([[0., 1.], [1., 0.]])), 1),
+    (np.eye(4)[[0, 1, 3, 2]], 4),
+    (np.diag(np.exp(-1j * 1e-9 * np.array([1, -1, -1, 1]))), 4),
+    (gate(7), 16),
+])
+def test_default_interval_factorizes_ordered_dense_gate_in_native_matrix_units(g, width, monkeypatch):
+    from pepsy.optimizers.mpo import dmt
+
+    initial = qtn.MPO_product_operator([np.diag([.4 + .04*i, .6 - .04*i]) for i in range(5)])
+    where = (4, 0)
+    full = embed(g, where, 5)
+    expected = full @ dense(initial) @ full.conj().T
+    transfer = dmt._transfer_mpo_dmt
+    calls = []
+
+    def checked(mpo, workspace, start, cores, **kwargs):
+        calls.append(start)
+        assert len(cores) == 5 and cores[1] is cores[2] is cores[3]
+        assert cores[0].shape == (1, width, 4, 4)
+        assert cores[-1].shape == (width, 1, 4, 4)
+        assert all(c.dtype == g.dtype for c in cores)
+        return transfer(mpo, workspace, start, cores, **kwargs)
+
+    monkeypatch.setattr(dmt, "_transfer_mpo_dmt", checked)
+    opt = MpoOptimizer(initial, [(g.reshape((2,) * 4), where)], chi=16, mode="dmt", contraction_opt="greedy")
+    actual = opt.run(cutoff=0., timing=True)
+    assert calls == [0] and "dmt.target" not in opt.get_run_timing()["stages"]
+    np.testing.assert_allclose(dense(actual), expected, atol=2e-13, rtol=0.)
+
+
 @pytest.mark.parametrize("backend", ["numpy", "torch", pytest.param("cupy", marks=pytest.mark.optional)])
 def test_default_interval_handles_first_and_repeated_diagonal_gates(backend):
     initial, _, _ = mixture(5, rank=16)
@@ -773,6 +808,27 @@ def test_default_interval_handles_first_and_repeated_diagonal_gates(backend):
         assert {"dmt.target", "dmt.compress", "dmt.routed"}.isdisjoint(stages)
         expected = full @ expected @ full.conj().T
         np.testing.assert_allclose(dense(result), expected, atol=2e-12, rtol=0.)
+
+
+@pytest.mark.parametrize("diagonal", [
+    np.exp(-.17j * np.array([1, -1, -1, 1])),
+    np.array([.4 + .1j, -.1j, -.1j, .4 + .1j]),
+])
+def test_ordinary_zz_conjugation_is_analytic_on_coherent_inputs(monkeypatch, diagonal):
+    from pepsy.operators import mpo_dmt
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Structured ZZ gates should bypass generic factorization.")
+
+    monkeypatch.setattr(mpo_dmt, "_two_site_transfer_mpo", forbidden)
+    initial, _, _ = mixture(4, rank=8)
+    gate = np.diag(diagonal)
+    full = embed(gate, (3, 0), 4)
+    expected = full @ dense(initial) @ full.conj().T
+    opt = MpoOptimizer(initial, [(gate, (3, 0))], chi=16, mode="dmt", contraction_opt="greedy")
+    result = opt.run(timing=True, cutoff=0.)
+    assert "dmt.target" not in opt.get_run_timing()["stages"]
+    np.testing.assert_allclose(dense(result), expected, atol=2e-13, rtol=0)
 
 
 def test_first_interval_caps_oversized_spectators_after_exact_action():
@@ -863,9 +919,10 @@ def test_local_updates_match_dense_ket_bra_and_actual_canonical_gauge(exponent, 
     with pytest.warns(RuntimeWarning, match="finite_check"):
         result = opt.run(cutoff=0., dmt_variant="operator", finite_check=check,
                          dmt_diagnostics=True, timing=True)
-    assert opt.get_run_timing()["stages"]["dmt.local"]["calls"] == 4
-    assert opt.get_run_timing()["stages"]["dmt.target"]["calls"] == 1
-    assert opt.get_run_timing()["stages"]["dmt.routed"]["calls"] == 1
+    stages = opt.get_run_timing()["stages"]
+    assert stages["dmt.local"]["calls"] == 4
+    assert stages["dmt.interval"]["calls"] == 2
+    assert {"dmt.target", "dmt.routed"}.isdisjoint(stages)
     assert (result is initial) == inplace
     center = opt.info_c["cur_orthog"][0]
     assert center == 2

@@ -164,7 +164,7 @@ def test_routed_nonunitary_target_keeps_absolute_scale_for_optional_checks(polic
         full = embed(g, where, 5)
         expected = full @ expected @ full.conj().T
     opt = MpoOptimizer(initial, gates, chi=64, mode="dmt", contraction_opt="greedy")
-    result = opt.run(cutoff=0., dmt_preservation_check=policy,
+    result = opt.run(cutoff=0., dmt_preservation_check=policy, dmt_update="canonical",
                      dmt_diagnostics=True, timing=True, fidelity_samples=0)
     np.testing.assert_allclose(dense(result), expected, atol=3e-12)
     assert abs(np.trace(expected) - 1) > .01

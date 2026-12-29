@@ -19,6 +19,7 @@ import numpy as np
 from scipy.linalg import expm
 from threadpoolctl import threadpool_limits
 
+from pepsy.operators import rzz
 from pepsy.operators._pauli_dmt import _PauliDMTWorkspace
 from pepsy.operators.pauli_mpo import _array_like, _host_array
 from pepsy.tensors import OneDMap
@@ -65,6 +66,12 @@ def problem(lx, ly, dt, *, hx=1.05, hz=.5, weight=.6):
     return dict(n=lx * ly, shape=[lx, ly], edges=edges, vectors=vectors, cores=cores,
                 regions=regions,
                 dt=dt, hx=hx, hz=hz, weight=weight)
+
+
+def ising_gates(dt, hx, hz):
+    """Dense field half step and ZZ step for either DMT evolution mode."""
+    field = expm(-.5j * dt * (hx * ref.X + hz * ref.Z))
+    return field, rzz(2 * dt)
 
 
 def field_transfer(dt, hx, hz):

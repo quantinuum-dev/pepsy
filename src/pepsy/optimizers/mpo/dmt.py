@@ -8,13 +8,13 @@ from quimb.tensor import MatrixProductOperator, Tensor
 
 from ...backends import infer_backend_converter_from_sample, infer_backend_signature
 from ...operators.mpo_dmt import (
-    _compress_mpo_dmt, _diagonal_gate_interval, _gate_mpo_dmt, _gate_mpo_dmt_routed, _gate_mpo_dmt_single,
+    _compress_mpo_dmt, _gate_interval, _gate_mpo_dmt, _gate_mpo_dmt_routed, _gate_mpo_dmt_single,
     _prepare_mpo_dmt, _transfer_mpo_dmt,
 )
 from ...operators._pauli_dmt import _ProtectedBudgetError, _options, _resolve_truncation
 from ...operators._dmt_observables import normalize_observables
 from ...operators.pauli_dmt_geometry import _normalize_regions
-from ...operators.pauli_mpo import _array_state_token
+from ...operators.pauli_mpo import _array_state_token, _copy_array
 
 
 def _state_token(p):
@@ -286,6 +286,29 @@ def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cuto
     return (opt.p, report) if return_report else opt.p
 
 
+def _interval_transfer(plan, original, gate, bra_gate, where, source):
+    """Reuse fixed qubit transfers across repeated calls and translated supports."""
+    if (gate is not bra_gate or gate is None or getattr(gate, "requires_grad", False)
+            or source[0].ind_size(source.upper_ind(0)) != 2
+            or tuple(gate.shape) not in {(4, 4), (2,) * 4}):
+        return _gate_interval(gate, bra_gate, where, source)
+
+    # A layout can reverse the operands or change their separation. The
+    # compiled factors also depend on the promoted precision and device.
+    key = ("dmt.interval", id(original), where[1] - where[0], infer_backend_signature(gate))
+
+    def valid(cached):
+        # Dense inputs can be edited in place, including NumPy buffers
+        # without version counters. Check only the 16 native gate entries.
+        snapshot, _ = cached
+        return snapshot.shape == gate.shape and bool(ar.do("all", snapshot == gate))
+
+    def prepare():
+        return _copy_array(gate), _gate_interval(gate, bra_gate, where, source)
+
+    return plan.get_or_create(key, original, prepare, valid=valid)[1]
+
+
 def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
            fidelity_samples, finite_check, regions, variant, diagnostics,
            truncation=None, max_refinement_sweeps=0, region_selection="smallest",
@@ -315,17 +338,22 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
     with tqdm(total=len(gates), desc="dmt", disable=not progbar, leave=False) as bar:
         for step, (payload, where) in enumerate(zip(gates, wheres), 1):
             gate, bra_gate, where = opt._parse_gate_entry(payload, where)
+            original = gate
             source = opt.p.copy()
-            gate, bra_gate = _promote(source, (gate, bra_gate))
+            if gate is bra_gate:
+                # Preserve conjugation through device/dtype conversion.
+                gate, = _promote(source, (gate,))
+                bra_gate = gate
+            else:
+                gate, bra_gate = _promote(source, (gate, bra_gate))
             next_workspace = None
             if workspace is not None and ar.get_dtype_name(source[0].data) != ar.get_dtype_name(workspace.cores[0]):
                 workspace = None
             transfer = None
             if update == "interval" and len(where) == 2 and abs(where[0] - where[1]) > 1:
-                transfer = _diagonal_gate_interval(gate, bra_gate, where, source)
+                transfer = _interval_transfer(opt._stream_plan, original, gate, bra_gate, where, source)
             if transfer is not None:
-                # A queue can start with an RZZ. Canonicalize the source exactly
-                # so even this first gate is applied before any truncation.
+                # Prepare the source exactly even for a first distant gate.
                 if workspace is None:
                     workspace, _ = _prepare_mpo_dmt(source, max_bond=opt.chi, **split_options)
                 try:

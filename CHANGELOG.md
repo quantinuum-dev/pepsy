@@ -8,6 +8,19 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Dense gates in Pauli DMT](docs/api/optimizers/pauli_dmt.md#dense-gates-on-distant-sites)
+  support one site or any ordered pair in both `PauliDMT.apply_gate` and
+  `PauliMPO.apply_gate_dmt`. Distant gates automatically use interval transfers.
+  `compile_gate` prepares a reusable weighted Pauli transfer MPO. Fixed
+  `rzz(theta)` tensors compile analytically without a gate SVD.
+  `PauliDMT` accepts the [same ordered gate stream](docs/api/optimizers/pauli_dmt.md#replay-a-gate-stream)
+  as the MPS and MPO optimizers for one- and two-qubit conjugations.
+  Bundled symbolic MPS rotations and native Torch MPO angles now
+  follow the same backend conversion as positional symbolic gates.
+  [Ordinary MPO replay](docs/api/optimizers/mpo.md#dmt-gate-stream-replay)
+  now defaults to interval transfers for fixed distant two-qubit conjugations
+  including nondiagonal gates. Use `dmt_update="canonical"` for SWAP routing.
+
 - [Pauli DMT trajectory summaries](docs/api/optimizers/pauli_dmt.md#monitor-a-trajectory)
   retain split errors, trace checks, rank use, sampled RDM extrema and
   positivity loss across timesteps. Loss labels leave the evolution

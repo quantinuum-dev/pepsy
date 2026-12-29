@@ -358,11 +358,10 @@ The full Pauli panel of each region is checked, so its cost grows as `4**k`
 for `k` protected sites. Selected subspaces can require large bonds, and a
 numerically resolved trace and stable precision are still required. Neither
 positivity nor accuracy of the complete time evolution is guaranteed.
-The adjacent-gate methods require MPO-neighboring sites, including for a 2D
-lattice. For a physically local but MPO-nonadjacent pair, one available route
-is `rho.apply_gate(gate, sites, atol=0.0).compress_dmt(..., regions=regions)`;
-the exact gate embedding can substantially increase intermediate bond sizes.
-There is no geometry-aware automatic nonlocal gate scheduler here.
+For a physically local pair separated in MPO storage, use
+[`PauliDMT.apply_gate`](../optimizers/pauli_dmt.md#dense-gates-on-distant-sites).
+Pass the two storage positions in the gate's operand order. The driver
+compiles a transfer MPO on their interval. The caller schedules the gates.
 
 The variants are explicit:
 
@@ -504,19 +503,22 @@ which motivates the additional standalone sweep check. These are separate from o
 diagnostics. With `inplace=True`, a failed standalone call leaves the source
 unchanged.
 
-### Local gates and persistent evolution
+### Dense gates and persistent evolution
 
 ```python
 rho = rho.apply_gate_dmt(
-    two_qubit_gate, (3, 4), max_bond=32, variant="density",
+    two_qubit_gate, (3, 0), max_bond=32, variant="density",
     mode="conjugate",  # U rho U†; use "heisenberg" for U† O U
 )
 ```
 
-Sites must be adjacent and increasing. The two-site target is formed before
-any deliberate truncation, without an embedded global gate MPO. The local
-Pauli transfer matrix is real for conjugation in the Hermitian Pauli basis;
-real coefficient cores remain real.
+The standalone `apply_gate_dmt` accepts one site or two distinct sites in
+operand order. A distant gate automatically becomes a real Pauli transfer
+MPO over the span. The complete conjugation precedes protected compression.
+Only crossed bonds are capped. An adjacent pair splits directly and a
+single site requires no split. Real coefficient cores remain real.
+Use [the persistent driver](../optimizers/pauli_dmt.md#dense-gates-on-distant-sites)
+for weighted storage or repeated use of a compiled gate.
 
 For repeated updates, `pepsy.optimizers.PauliDMT` owns the canonical centre and
 lazily updated identity environments, avoiding whole-chain preparation per

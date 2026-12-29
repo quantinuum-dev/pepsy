@@ -368,6 +368,12 @@ def _resolve_symbolic_gate_entry(entry, converter):
 
 def _contains_symbolic_gate(entry):
     """Return whether an entry (including a conditional action) is named."""
+    # Bundled descriptors use the same converter as positional names,
+    # including when every event in a stream uses the bundled form.
+    if (isinstance(entry, (tuple, list)) and len(entry) == 2
+            and isinstance(entry[0], (tuple, list)) and entry[0]
+            and isinstance(entry[0][0], str)):
+        return _contains_symbolic_gate(entry[0])
     if isinstance(entry, (tuple, list)) and entry and isinstance(entry[0], str):
         raw_name = entry[0].strip().lower()
         name = _normalize_event_name(raw_name)

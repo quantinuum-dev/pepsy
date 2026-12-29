@@ -275,11 +275,12 @@ class _MpoStreamPlan:
         repr=False,
     )
 
-    def get_or_create(self, key, source, factory):
-        """Return a prepared gate payload, invalidating stale source identities."""
+    def get_or_create(self, key, source, factory, *, valid=None):
+        """Check source identity and any additional numerical validity condition."""
         with self._cache_lock:
             cached = self._prepared_cache.get(key)
-            if cached is not None and cached[0] is source:
+            if (cached is not None and cached[0] is source
+                    and (valid is None or valid(cached[1]))):
                 return cached[1]
             value = factory()
             self._prepared_cache[key] = (source, value)
@@ -297,7 +298,9 @@ def _normalize_gate_queue(gates, *, backend_sample=None):
         convert = infer_backend_converter_from_sample(backend_sample)
 
         def mpo_gate(matrix):
-            dimension = math.isqrt(matrix.size)
+            # Torch exposes size as a method. Reading shape works for both
+            # flattened matrices and four-axis native rotations.
+            dimension = math.isqrt(math.prod(matrix.shape))
             matrix = matrix.reshape(dimension, dimension)
             return matrix if convert is None else convert(matrix)
 
@@ -4647,8 +4650,9 @@ class MpoOptimizer:
             distance to each exact post-gate target in physical units.
             Enables error reports independently of preservation verification.
         dmt_update : {"interval", "canonical", "full"}, default="interval"
-            Interval applies distant fixed diagonal gates on NumPy, Torch
-            and CuPy as a joint ket/bra transfer over the affected span.
+            Interval applies fixed distant two-qubit conjugations and
+            supported diagonal gate pairs as joint ket/bra transfers over
+            the affected span on NumPy, Torch, CuPy and eager JAX.
             Canonical keeps the original SWAP routing
             for regional protection. Both reuse the canonical workspace and
             can retry with a full target. Full forces a sweep after every gate.

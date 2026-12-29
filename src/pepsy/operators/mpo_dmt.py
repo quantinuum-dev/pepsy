@@ -28,6 +28,8 @@ from ._pauli_dmt import (
     _region_trace_data,
     _trace_scalar_data,
     _traced,
+    _two_site_transfer_mpo,
+    _zz_transfer_mpo,
 )
 from .pauli_mpo import _copy_array, _create_like, _einsum, _reshape, _transpose, _zeros
 
@@ -333,7 +335,7 @@ def _gate_mpo_dmt(mpo, previous, gate, bra_gate, where):
 
     Only the acted-on bond can grow. A prior full protected sweep guarantees
     all other bonds already obey the cap, so revisiting them is unnecessary.
-    Distant gates have a separate exact-forward/protected-return route.
+    Distant gates use an interval transfer or a separate routing pass.
     """
     workspace = _copy_workspace(previous)
     transfer = _mpo_gate_transfer(gate, bra_gate, where, workspace)
@@ -353,9 +355,6 @@ def _copy_workspace(previous):
 def _transfer_mpo_dmt(mpo, previous, start, operators, *, absorb='auto', update='interval'):
     """Transactional exact interval transfer in matrix-unit coordinates."""
     workspace = previous.copy()
-    if absorb == 'auto':
-        stop = start + len(operators) - 1
-        absorb = 'right' if abs(workspace.center-start) <= abs(workspace.center-stop) else 'left'
     workspace.apply_window(start, operators, absorb=absorb, update=update, _cap_spectators=True)
     report = _physical_report(workspace) if workspace.diagnostics or _retain_report(workspace) else None
     return _write_workspace(mpo, workspace, report), report, workspace
@@ -414,12 +413,31 @@ def _mpo_gate_transfer(gate, bra_gate, where, workspace):
     return _einsum("ABab,CDcd->ACBDacbd", ket, ar.do("conj", bra))
 
 
-def _diagonal_gate_interval(gate, bra_gate, where, mpo):
-    """Identify an exact diagonal channel before preparing a workspace."""
+def _matrix_unit_endpoint(factors, _sign):
+    # In matrix units the k,l channel is A_k ⊗ conj(A_l). Keep this
+    # coordinate system throughout, including for all-real ordinary MPOs.
+    panel = _einsum("kai,lbj->klabij", factors, ar.do("conj", factors))
+    return _reshape(panel, (-1, 4, 4))
+
+
+def _gate_interval(gate, bra_gate, where, mpo):
+    """Compile fixed qubit conjugations and general diagonal gate pairs."""
     like = mpo[0].data
-    if ar.infer_backend(like) not in {"numpy", "torch", "cupy"}:
+    if ar.infer_backend(like) not in {"numpy", "torch", "cupy", "jax"}:
         return None
     d = mpo[0].ind_size(mpo.upper_ind(0))
+    if (d == 2 and gate is bra_gate and gate is not None
+            and not getattr(gate, "requires_grad", False)
+            and tuple(gate.shape) in {(4, 4), (2,) * 4}):
+        if not bool(ar.do("all", ar.do("isfinite", gate))):
+            return None
+        zz = _zz_transfer_mpo(_reshape(gate, (4, 4)), where, like, None)
+        if zz is not None:
+            return zz
+        return _two_site_transfer_mpo(gate, where, like, _matrix_unit_endpoint)
+
+    # Independent ket/bra payloads and higher local dimensions keep their
+    # exact diagonal construction whenever it applies.
     p = d * d
     weights = []
     for operator in (gate, bra_gate):

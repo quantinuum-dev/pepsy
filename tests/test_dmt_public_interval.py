@@ -203,6 +203,7 @@ def test_full_interval_agree_with_exact_circuit_when_no_truncation(representatio
     output = tmp_path/'trajectory.json'
     result = bench.trajectory((2, 2), chi=16, steps=2, representation=representation,
                               max_seconds=60, output=output)
+    assert result['dtype'] == ('float64' if representation == 'pauli' else 'complex128')
     # The interval benchmark uses field/ZZ/field Strang, so use its own exact
     # bit-state schedule rather than the distributed-field edge schedule.
     from examples import dmt_2d_scaling as reference

@@ -103,6 +103,7 @@ def test_traceless_lossy_interval_keeps_all_physical_three_site_panels():
     from pepsy.operators import PauliMPO
     from pepsy.optimizers import PauliDMT
     from examples import dmt_2d_dynamics as exact
+    from examples.dmt_2d_window import zz_transfer
 
     rng=np.random.default_rng(183)
     bonds=[1,4,16,48,16,4,1]
@@ -114,7 +115,7 @@ def test_traceless_lossy_interval_keeps_all_physical_three_site_panels():
     with TorchLinalgConfig(cpu_svd='scipy_gesdd',cpu_qr='scipy_pivoted',quimb_split_drivers=True).activated():
         run=PauliDMT(op,max_bond=32,variant='operator',trace_guard=False,
                      regions=m['regions'],region_selection='min_cover',check_regions=True,diagnostics=True)
-        transfer=[torch.tensor(a) for a in bench.zz_transfer(4,-.12)]
+        transfer=[torch.tensor(a) for a in zz_transfer(4,-.12)]
         report=run.apply_transfer_mpo(1,transfer)
         actual=run.state.to_dense().numpy()
     z=np.diag([1,-1]);u=expm(.12j*np.kron(z,z))
