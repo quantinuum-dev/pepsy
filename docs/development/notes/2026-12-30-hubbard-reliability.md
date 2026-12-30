@@ -194,6 +194,68 @@ between ranks 64 and 128, and 0.00967 on tightening the cutoff at 128.
 Changing either setting affected individual entries more than the
 pooled errors suggest. Quimb retried some SVDs with SciPy `gesvd`.
 
+## How much can the bond represent?
+
+At $Jt=6$ across the central cut of the 16-site chain, the **best**
+possible squared overlap for a rank-128 approximation is **0.23894**.
+This limitation exists even if the preceding evolution is exact.
+An individual observable may be accurate at much smaller rank.
+
+The [spectrum driver](../../../examples/ccs_hubbard_schmidt.py)
+reads the full complex128 state at the same six steps for each
+requested cut. For a cut after $k$ sites, group each spin's
+determinants by its particle count on the left. Within a charge block,
+moving right-up modes past left-down modes introduces a constant sign,
+which cancels in the reduced density matrix. Changing the mode order
+within either side also leaves the Schmidt coefficients invariant.
+Diagonalize the smaller reduced matrix of each block and merge its
+eigenvalues across both charges. The [regressions](../../../tests/test_ccs_hubbard_schmidt.py)
+include an independent SVD in interleaved Fock order with explicit
+fermionic permutation signs.
+
+Let $p_i$ be these squared Schmidt coefficients in decreasing order
+with unit sum. For any normalized approximation with rank at most
+$\chi$ at this boundary, truncating the SVD gives the sharp one-cut
+bound
+
+$$
+|\langle\psi|\phi_\chi\rangle|^2
+\le 1-{\color{purple}\sum_{i>\chi} p_i}.
+$$
+
+The table gives the tail weight at the middle cut and the minimum
+rank to retain 99% or 99.9% of the norm squared there, for $U/J=-2$.
+These are properties of the exact state at each time. Discarded weights
+from separate times should not be added.
+
+| $Jt$ | Tail at 128 | Tail at 512 | Rank for 99% | Rank for 99.9% |
+| ---: | ---: | ---: | ---: | ---: |
+| 1.0 | 1.83e-10 | <1e-12 | 12 | 16 |
+| 1.8 | 0.000197 | 7.36e-9 | 47 | 79 |
+| 2.8 | 0.059015 | 0.001435 | 249 | 555 |
+| 4.0 | 0.458661 | 0.126471 | 1,907 | 3,604 |
+| 5.0 | 0.668693 | 0.374600 | 6,759 | 15,171 |
+| 6.0 | 0.761062 | 0.510114 | 14,071 | 26,461 |
+
+At the final step, cuts after 6 and 7 sites need ranks 2,967 and
+8,597 respectively for 99% retained weight. These are boundaries of
+the center-four and shifted layouts. Moving the cut away from the
+center reduces this requirement substantially. Even the smaller
+requirement exceeds 128. Satisfying one boundary alone does not
+guarantee the same fidelity across a whole MPS.
+
+The rank requirement is sensitive to the interaction. Repeating the
+same 16-site circuit at $U/J=8$ with `--interaction 8`, the central
+rank for 99% at $Jt=6$ drops to 575. A rank-128 cut discards 0.077836
+of the weight. At $Jt=4$ it discards only 0.009005. Both 16-site runs
+used a shared RTX A5000. Each took about 333 seconds including all
+three cuts, six readouts and process startup.
+
+```bash
+python -m examples.ccs_hubbard_schmidt --length 16 --device cuda --cuts 6 7 8 \
+    --ranks 16 64 128 256 512 1024 2048 4096 --steps 5 9 14 20 25 30 > spectrum.csv
+```
+
 ## Reproduction
 
 Use one CPU thread per numerical library. The native MPS uses U1U1 and

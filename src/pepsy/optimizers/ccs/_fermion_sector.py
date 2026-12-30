@@ -254,8 +254,10 @@ def _prepare(circuit, xp, dtype):
     return state, phase, rotations, u, d
 
 
-def evolve_region(circuit, reads, mirrored, *, device="cpu", dtype="complex128"):
-    """Advance one representative of identical restricted circuits."""
+def evolve_region(circuit, reads, mirrored, *, device="cpu", dtype="complex128", readout=None):
+    """Advance one circuit. Private readouts must not modify or retain the live ket."""
+    if readout is None:
+        readout = _moments
     dtype = _precision(dtype)
     xp, context = _backend(device)
     with context:
@@ -278,5 +280,5 @@ def evolve_region(circuit, reads, mirrored, *, device="cpu", dtype="complex128")
                 for view, rotation in last:
                     rotate(view, rotation)
                 depth += 1
-            moments = _moments(state, up, down, xp)
+            moments = readout(state, up, down, xp)
         yield read, moments

@@ -124,6 +124,8 @@ Run `python -m examples.ccs_hubbard_convergence --length 8 > study.csv`
 to compare ranks, layouts, cutoffs and interval widths against full
 sector evolution. The [calibration study](../../development/notes/2026-12-30-hubbard-reliability.md)
 shows when stability can miss a large observable error.
+The [exact Schmidt spectrum check](../../development/notes/2026-12-30-hubbard-reliability.md#how-much-can-the-bond-represent)
+gives an independent one-cut limit on state fidelity for small chains.
 
 ## Combine overlap and MPS correlations
 

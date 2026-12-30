@@ -20,5 +20,10 @@ MPO and DMT work separate. This entry accompanies the Hubbard changes.
   passed 651 with 317 optional skips. Ruff passed for source, tests and
   CCS examples. These were targeted suites.
 
+The first Hubbard changes were pushed as `1b4232ad`. A follow-up
+[Schmidt analysis](../examples/ccs_hubbard_schmidt.py) measures the
+one-cut state fidelity limit for the same circuit. At $Jt=6$ the
+central rank needed for 99% retained weight was 14,071 for $U/J=-2$
+and 575 for $U/J=8$. This is independent of the MPS time evolution.
 The original adaptive hybrid and long-time two-dimensional methods
 remain future work.
