@@ -1,7 +1,7 @@
 """Measure spin and occupation moments for the circuits of arXiv:2612.29058.
 
 Run with python -m examples.ccs_hubbard --case chain60 --core-size 10
-or python -m examples.ccs_hubbard --case square6 --core-size 8.
+or python -m examples.ccs_hubbard --case chain16 --block-size 2 --chi 16.
 """
 
 import argparse
@@ -13,7 +13,7 @@ import sys
 import numpy as np
 
 from pepsy.operators import ClusterLattice
-from pepsy.optimizers import FermionicCoreSimulator
+from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
 
 
 def square_regions(side, family):
@@ -46,9 +46,39 @@ def square_regions(side, family):
     return sorted(tuple(sorted(r)) for r in regions if not any(r < s for s in regions))
 
 
-def quench(case, core_size, max_sector_size, *, family=None):
+def quench(
+    case,
+    core_size,
+    max_sector_size=None,
+    *,
+    family=None,
+    block_size=None,
+    chi=None,
+    symmetry=None,
+    cutoff=None,
+    device=None,
+    dtype=None,
+):
     """Return a digitized quench and the initial sublattice signs."""
-    options = dict(core_size=8 if core_size is None else core_size, max_sector_size=max_sector_size)
+    if block_size is None:
+        if any(v is not None for v in (chi, symmetry, cutoff)):
+            raise ValueError("--chi, --symmetry and --cutoff require --block-size.")
+        options = dict(
+            core_size=8 if core_size is None else core_size,
+            max_sector_size=2**22 if max_sector_size is None else max_sector_size,
+            device="cpu" if device is None else device,
+            dtype="complex128" if dtype is None else dtype,
+        )
+    else:
+        if block_size <= 0 or chi is None:
+            raise ValueError("Choose a positive --block-size and supply --chi.")
+        if any(v is not None for v in (core_size, family, max_sector_size, device, dtype)):
+            raise ValueError("Sector options cannot be combined with --block-size.")
+        options = dict(
+            chi=chi,
+            symmetry="U1U1" if symmetry is None else symmetry,
+            cutoff=0.0 if cutoff is None else cutoff,
+        )
     if family is not None:
         if core_size is not None or case not in ("square4", "square6"):
             raise ValueError("A square family determines the core size and requires a square case.")
@@ -59,7 +89,7 @@ def quench(case, core_size, max_sector_size, *, family=None):
         initial = [(0, 1), (1, 0)] * (length // 2)
         if case == "chain60-hole":
             initial[29] = (0, 0)
-        sim = FermionicCoreSimulator(initial, t=1, U=-2, formula="mirrored", **options)
+        options.update(t=1, U=-2, formula="mirrored")
         signs = np.tile([-1, 1], length // 2)
     else:
         side = 4 if case == "square4" else 6
@@ -69,9 +99,13 @@ def quench(case, core_size, max_sector_size, *, family=None):
         initial[(side // 2 - 1,) * 2] = (0, 0)
         # Vertical hopping alternates by column, giving pi flux per plaquette.
         bonds = [(-1) ** a[0] if a[0] == b[0] else 1 for a, b in graph.edges]
-        sim = FermionicCoreSimulator(
-            initial, lattice=graph, t=bonds, U=8, formula="square", **options
-        )
+        options.update(lattice=graph, t=bonds, U=8, formula="square")
+    if block_size is None:
+        sim = FermionicCoreSimulator(initial, **options)
+    else:
+        sites = range(len(initial))
+        blocks = tuple(sites[i : i + block_size] for i in range(0, len(sites), block_size))
+        sim = FermionicMpsSimulator(initial, blocks=blocks, **options)
     return sim, signs
 
 
@@ -95,9 +129,15 @@ def main():
     cover = parser.add_mutually_exclusive_group()
     cover.add_argument("--core-size", type=int, help="Physical sites per region (default 8)")
     cover.add_argument("--family", choices=("F0", "F1", "F2", "F3", "F4"), help="Square cover")
+    cover.add_argument("--block-size", type=int, help="Sites per disjoint MPS block")
+    parser.add_argument("--chi", type=int, help="Target MPS bond dimension")
+    parser.add_argument("--symmetry", choices=("U1U1", "U1", "Z2Z2", "Z2"), help="MPS symmetry")
+    parser.add_argument("--cutoff", type=float, help="MPS relative discarded weight (default 0)")
+    parser.add_argument("--device", help="Sector device, cpu (default), cuda or cuda:N")
+    parser.add_argument("--dtype", choices=("complex64", "complex128"), help="Sector ket dtype")
     parser.add_argument("--time", type=float, help="Single target Jt for a square circuit")
     parser.add_argument(
-        "--max-sector-size", type=int, default=2**22, help="Complex amplitudes per ket"
+        "--max-sector-size", type=int, help="Complex amplitudes per ket (default 2**22)"
     )
     parser.add_argument("--output", type=Path, help="Optional NPZ archive of all mode moments")
     args = parser.parse_args()
@@ -105,7 +145,21 @@ def main():
         parser.error("--family and --time require a square case")
     if args.time is not None and (args.time < 0 or not np.isfinite(args.time)):
         parser.error("--time must be finite and nonnegative")
-    sim, signs = quench(args.case, args.core_size, args.max_sector_size, family=args.family)
+    try:
+        sim, signs = quench(
+            args.case,
+            args.core_size,
+            args.max_sector_size,
+            family=args.family,
+            block_size=args.block_size,
+            chi=args.chi,
+            symmetry=args.symmetry,
+            cutoff=args.cutoff,
+            device=args.device,
+            dtype=args.dtype,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     results = list(readouts(sim, args.time))
     writer = csv.writer(sys.stdout)
     writer.writerow(
@@ -134,11 +188,30 @@ def main():
             ]
         )
     if args.output:
+        if args.block_size is None:
+            metadata = dict(core_size=sim.core_size, family=args.family or "")
+        else:
+            metadata = dict(
+                block_size=args.block_size,
+                chi=sim.chi,
+                cutoff=sim.cutoff,
+                symmetry=sim.fermion.symmetry,
+                charge=[r.info["charge"] for r in results],
+                norm_squared=[r.info["norm_squared"] for r in results],
+                bond_sizes=[r.info["bond_sizes"] for r in results],
+                peak_step_bond=[r.info["peak_step_bond"] for r in results],
+                compression_survival=[
+                    np.nan
+                    if r.info["compression_survival"] is None
+                    else r.info["compression_survival"]
+                    for r in results
+                ],
+            )
         np.savez_compressed(
             args.output,
             case=args.case,
-            core_size=sim.core_size,
-            family=args.family or "",
+            **sim.backend_info(),
+            **metadata,
             sites=sim.lattice.sites,
             time=[row.info["time"] for row in results],
             occupations=[row.occupations for row in results],

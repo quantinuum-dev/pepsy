@@ -19,6 +19,7 @@ _SYMBOL_MODULES = {
     "blocked_fermion_operator": ".ccs",
     "FermionicCoreResult": ".ccs",
     "FermionicCoreSimulator": ".ccs",
+    "FermionicMpsSimulator": ".ccs",
     "MpsEnergyOptimizer": ".energy",
     "PepsEnergyOptimizer": ".energy",
     "TreeEnergyOptimizer": ".energy",

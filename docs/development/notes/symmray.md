@@ -14,6 +14,32 @@ Phys. Rev. Research 7, 023193 (2025).
 
 ## Upstream audit and current opportunities
 
+### 2026-12-30 · Native Hubbard blocks
+
+Checked the [Symmray guides](https://symmray.readthedocs.io/en/latest/index.html),
+[Abelian arrays](https://symmray.readthedocs.io/en/latest/abelian_arrays.html),
+[local operators](https://symmray.readthedocs.io/en/latest/fermionic_operators.html),
+[linear algebra](https://symmray.readthedocs.io/en/latest/linear_algebra.html)
+and [changelog](https://symmray.readthedocs.io/en/latest/changelog.html)
+against installed Symmray 0.5.0. The online index identifies a 0.5.1
+development build. The [dependency review](2026-12-29-blocked-mps.md#dependency-decisions)
+still applies for Quimb 1.16.0, Autoray 0.11.0 and Cotengra 0.8.4.
+
+**Adopt** native sparse fusion, graded contractions, global SVD truncation
+and charge checks for [fermionic MPS blocks](../../api/optimizers/fermionic_blocks.md).
+The [phase](https://symmray.readthedocs.io/en/latest/fermionic_arrays.html)
+and [dummy-mode](https://symmray.readthedocs.io/en/latest/dummy_modes.html)
+rules apply to both the state and the norm environments. Quimb's
+`make_norm(return_all=True)`, `Tensor.gate` and pairwise `tensor_contract`
+preserve the native arrays. Physical input uses `Fermion.local_fock_state`
+and the total charge uses `spin_occupations=True`.
+
+**Defer** eager per-sector rank allocation, randomized SVD and flat layouts
+for this solver. Global truncation can keep a tied multiplet across the
+requested rank. The [regressions](../../../tests/test_ccs_fermionic_mps.py)
+check measured ranks, the four spinful symmetries and a Hubbard dimer
+after converting the Jordan–Wigner DMRG state with `fermionic_state`.
+
 ### 2026-12-18: native fermionic compatibility
 
 The primary validation stack used Symmray `0.5.0`, Quimb `1.16.0`,

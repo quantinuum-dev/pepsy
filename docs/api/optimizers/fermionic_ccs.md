@@ -4,6 +4,8 @@ Use `pepsy.optimizers.FermionicCoreSimulator` to compute occupations and
 density correlations after a spinful Fermi–Hubbard circuit. Each run starts
 from a Fock product state. The solver implements the overlapping regions
 and fixed-parent expansion of [Bermejo and Cerezo](https://arxiv.org/pdf/2612.29058#page=3).
+For one compressed state with a finite quantum bath between blocks, use
+[FermionicMpsSimulator](fermionic_blocks.md).
 For Ising circuits see [CoherentCoreSimulator](ccs.md).
 
 ## Start with an open chain
@@ -44,16 +46,43 @@ Add `--output moments.npz` to keep the individual and joint occupations.
 python -m examples.ccs_hubbard --case chain60 --core-size 10
 python -m examples.ccs_hubbard --case square6 --core-size 8
 python -m examples.ccs_hubbard --case square4 --family F0 --time 1.2
+python -m examples.ccs_hubbard_loops --side 4 --time 1.2
 ```
 
 The other cases are `chain16` and `chain60-hole`. On either square grid,
 `--family F0` through `--family F4` selects the [Table I covers](https://arxiv.org/pdf/2612.29058#page=7)
 and sets the core size. `--time` requests a single target time.
 For F4 use `--max-sector-size 67108864` if enough memory is available.
-A small
-core can produce negative probabilities, especially at long times. Inspect
+The [loop example](../../../examples/ccs_hubbard_loops.py) computes extra
+rectangular perimeter contributions to staggered spin. On 6×6 it also
+includes eight- and nine-site walk corrections. Use `--plan-only` to count
+regions or `--increments-only` to omit the F4 baseline.
+See the [support definitions and checks](../../development/notes/2026-12-30-hubbard-loops.md).
+
+A small core can produce negative probabilities, especially at long times. Inspect
 `min_pair_probability` and compare several widths before interpreting
 a late-time signal. See the [checks and limits](../../development/notes/2026-12-29-hubbard-ccs.md).
+
+### Score a 60-site quench
+
+Use the original `Archive.zip` from
+[Quantum Advantage Tracker issue 231](https://github.com/quantum-advantage-tracker/quantum-advantage-tracker.github.io/issues/231).
+The [scorer](../../../examples/ccs_hubbard_table.py) verifies the attachment
+digest and reads the numerical buffers without executing pickle instructions.
+It accepts one or more `chain60` archives in the default physical order.
+It checks the initial product, time grid, pair symmetry and consistency
+of the saved occupations with the diagonal. Signed estimates remain intact.
+
+```bash
+python -m examples.ccs_hubbard --case chain60 --core-size 14 --max-sector-size 16777216 --output width14.npz
+python -m examples.ccs_hubbard_table Archive.zip width14.npz
+```
+
+The seven RMSEs use the 26 nonzero times through $Jt=5.2$ as in
+[Table III](https://arxiv.org/pdf/2612.29058#page=20). Each candidate
+uses its own one-mode occupations to form connected covariances.
+The [validation results](../../development/notes/2026-12-30-fermionic-mps.md)
+include the mitigated IBM trajectory and a comparison of two widths.
 
 ## Choose a circuit
 
@@ -175,23 +204,37 @@ vector and `joint_occupations` and `covariance` are square mode matrices.
 contains its unconnected pair moments. `double_occupancy` and `holon_density`
 are the local expectations for doubly occupied and empty sites.
 
-A region of $s$ sites uses a NumPy complex128 matrix with
+A region of $s$ sites uses a determinant matrix with
 $\binom{s}{N_\uparrow}$ rows and $\binom{s}{N_\downarrow}$ columns.
 Hopping rotates pairs of determinants. Its sign depends on the occupied
 same-spin modes strictly between the endpoints in this spin-grouped basis.
 The on-site terms apply diagonal phases. The solver processes one region
-at a time on the CPU. `max_sector_size` defaults to $2^{22}$ complex
+at a time. `max_sector_size` defaults to $2^{22}$ complex
 amplitudes per region and is checked before allocating the state.
 `sector_shapes` and `statevector_bytes` describe the overlap plan.
 In an overlapping run, regions share one solve when their ordered local
 occupations, interactions, hopping layers and phases match exactly up to
 a simultaneous spin exchange. Pepsy undoes the exchange on both axes of
 the joint occupations.
-`result.info["distinct_circuits"]` counts those solves. Large sectors
+`result.info["distinct_circuits"]` counts those solves. Large CPU sectors
 use a paired in-place rotation kernel when Numba is available.
 For either estimator, `result.info["statevector_bytes"]` counts the
 largest ket for that run. Include additional memory for the occupation
 tables, rotation indices, work arrays and a dense pair matrix per readout.
+
+### Device and precision
+
+The sector solver defaults to `device="cpu"` and `dtype="complex128"`.
+`device="cuda"` uses the current CuPy device at construction. Use
+`"cuda:N"` for an explicit visible device. An unavailable device raises
+an error. `backend_info()` and each result's `info` report the selected
+backend, device and ket dtype.
+
+With `dtype="complex64"`, propagation uses single precision. Readout
+squares and normalizes the ket in double precision before combining
+signed region contributions. Both execution paths return NumPy float64
+moments. Use `--device` and `--dtype` in `examples.ccs_hubbard` for these
+options. See the [precision checks](../../development/notes/2026-12-30-fermion-precision.md).
 
 ## Export native fermionic gates
 

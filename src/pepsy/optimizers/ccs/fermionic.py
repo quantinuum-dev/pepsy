@@ -13,7 +13,13 @@ from pepsy.operators import ClusterLattice
 
 from ._fermion_bath import parent_weights
 from ._fermion_circuit import hopping_layers, native_gates, parameters
-from ._fermion_sector import evolve_region, exchange_spins, restrict_circuit, sector_shape
+from ._fermion_sector import (
+    evolve_region,
+    exchange_spins,
+    restrict_circuit,
+    sector_shape,
+    validate_execution,
+)
 from ._model import _mapped_groups, _mapped_lattice
 from ._regions import _region_positions, weighted_regions
 from ._schedule import _read_steps
@@ -102,7 +108,44 @@ def _duration(dt, steps):
     return float(dt), steps
 
 
-class FermionicCoreSimulator:
+class _HubbardCircuit:
+    """Share the physical input and gate order across the two representations."""
+
+    def __init__(self, initial_state, *, t, U, lattice, mapper, peierls_angle, formula):
+        self._lattice, self._coordinates = _mapped_lattice(lattice, mapper, initial_state)
+        self._initial = _occupation_pairs(initial_state, self.lattice.sites)
+        self._formula = formula
+        self._layers = hopping_layers(self.lattice, formula, t, peierls_angle)
+        self._interaction = parameters(self.lattice, U, "U")
+        self.info = {}
+
+    @property
+    def lattice(self):
+        """Physical sites in resolved readout order and original directed bonds."""
+        return self._lattice
+
+    @property
+    def formula(self):
+        """Logical gate ordering, shared with hubbard_gates."""
+        return self._formula
+
+    def hubbard_gates(self, dt, *, steps=1, fermion=None, format="mps"):
+        """Export the full circuit as native Symmray gates for MPS or PEPS.
+
+        The default spinful Fermion uses U1U1. Pass the same Fermion used
+        to construct the tensor network to select another Abelian symmetry
+        or backend. Request all mirrored steps together to preserve order.
+        """
+        dt, steps = _duration(dt, steps)
+        return native_gates(self, dt, steps, fermion, format)
+
+    def run(self, dt, *, steps=1, return_info=False):
+        """Run a fresh digitized circuit and return its final occupation moments."""
+        result = next(iter(self.run_trajectory(dt, steps=steps).values()))
+        return (result, result.info) if return_info else result
+
+
+class FermionicCoreSimulator(_HubbardCircuit):
     """Evolve overlapping Fermi-Hubbard regions in fixed spin-number sectors.
 
     Give one integer (n_up, n_down) pair per site in resolved lattice order
@@ -120,7 +163,9 @@ class FermionicCoreSimulator:
     full hops in edge order followed by the on-site interactions.
 
     Each run starts from the product state. Regions are propagated one at
-    a time on the CPU with NumPy complex128. max_sector_size bounds the
+    a time using NumPy on CPU (default) or CuPy on CUDA. The ket dtype
+    defaults to complex128 and can be complex64. Occupation moments are
+    returned as NumPy float64 arrays. max_sector_size bounds the
     number of amplitudes in any one ket, excluding auxiliary storage.
     Native fermionic tensor-network gates are available via hubbard_gates.
     """
@@ -138,19 +183,26 @@ class FermionicCoreSimulator:
         peierls_angle=0.0,
         formula="symmetric",
         max_sector_size=2**22,
+        device="cpu",
+        dtype="complex128",
     ):
-        lattice, self._coordinates = _mapped_lattice(lattice, mapper, initial_state)
-        self._lattice = lattice
-        self._initial = _occupation_pairs(initial_state, lattice.sites)
+        super().__init__(
+            initial_state,
+            t=t,
+            U=U,
+            lattice=lattice,
+            mapper=mapper,
+            peierls_angle=peierls_angle,
+            formula=formula,
+        )
+        self._device, self._dtype = validate_execution(device, dtype)
+        lattice = self.lattice
         self._core_size = normalize_integer(core_size, name="core_size")
         if not 1 <= self.core_size <= len(lattice.sites):
             raise ValueError("core_size must be between one and the number of sites.")
         self._cap = normalize_integer(max_sector_size, name="max_sector_size")
         if self._cap < 1:
             raise ValueError("max_sector_size must be positive.")
-        self._formula = formula
-        self._layers = hopping_layers(lattice, formula, t, peierls_angle)
-        self._interaction = parameters(lattice, U, "U")
         regions = _mapped_groups(regions, lattice, self._coordinates, "Region")
         # Occupation states factorize and density covariances vanish across
         # disconnected components, even for disconnected intersections.
@@ -158,7 +210,6 @@ class FermionicCoreSimulator:
             lattice, self.core_size, regions, split_components=True, conditional=False
         )
         self._shapes = self._sector_shapes(self._weights)
-        self.info = {}
 
     def _sector_shapes(self, regions):
         shapes = {
@@ -173,19 +224,9 @@ class FermionicCoreSimulator:
         return shapes
 
     @property
-    def lattice(self):
-        """Physical sites in resolved readout order and original directed bonds."""
-        return self._lattice
-
-    @property
     def core_size(self):
         """Maximum sites per overlap region or parent before bath additions."""
         return self._core_size
-
-    @property
-    def formula(self):
-        """Logical gate ordering, shared with hubbard_gates."""
-        return self._formula
 
     @property
     def region_weights(self):
@@ -200,26 +241,18 @@ class FermionicCoreSimulator:
     @property
     def statevector_bytes(self):
         """Size of the largest ket, excluding scratch space and observables."""
-        return np.dtype(complex).itemsize * max(map(prod, self._shapes.values()))
+        return np.dtype(self._dtype).itemsize * max(map(prod, self._shapes.values()))
 
     def backend_info(self):
         """Effective backend of the sector state."""
-        return backend_infer(np.empty(0, dtype=complex))
+        if self._device == "cpu":
+            return backend_infer(np.empty(0, dtype=self._dtype))
+        return dict(backend="cupy", device=self._device, dtype=self._dtype)
 
-    def hubbard_gates(self, dt, *, steps=1, fermion=None, format="mps"):
-        """Export the full circuit as native Symmray gates for MPS or PEPS.
-
-        The default spinful Fermion uses U1U1. Pass the same Fermion used
-        to construct the tensor network to select another Abelian symmetry
-        or backend. Request all mirrored steps together to preserve order.
-        """
-        dt, steps = _duration(dt, steps)
-        return native_gates(self, dt, steps, fermion, format)
-
-    def run(self, dt, *, steps=1, return_info=False):
-        """Run a fresh digitized circuit and return its final occupation moments."""
-        result = next(iter(self.run_trajectory(dt, steps=steps).values()))
-        return (result, result.info) if return_info else result
+    def _evolve(self, circuit, reads):
+        return evolve_region(
+            circuit, reads, self.formula == "mirrored", device=self._device, dtype=self._dtype
+        )
 
     def _circuit(self, dt):
         layers = [
@@ -253,7 +286,7 @@ class FermionicCoreSimulator:
         for region, weight in weights.items():
             modes = [2 * k + s for k, i in enumerate(region) if i in support for s in (0, 1)]
             circuit = restrict_circuit(self._initial, region, layers, interaction)
-            _, (mean, pairs) = next(evolve_region(circuit, (steps,), self.formula == "mirrored"))
+            _, (mean, pairs) = next(self._evolve(circuit, (steps,)))
             occupation += weight * mean[modes]
             joint += weight * pairs[np.ix_(modes, modes)]
         np.fill_diagonal(joint, occupation)
@@ -263,7 +296,8 @@ class FermionicCoreSimulator:
             formula=self.formula,
             bath_order=order,
             regions=len(weights),
-            statevector_bytes=np.dtype(complex).itemsize * max(map(prod, shapes.values())),
+            statevector_bytes=np.dtype(self._dtype).itemsize * max(map(prod, shapes.values())),
+            **self.backend_info(),
         )
         result = FermionicCoreResult(
             tuple(sites[i] for i in sorted(support)), occupation, joint, info
@@ -294,7 +328,7 @@ class FermionicCoreSimulator:
             modes = [2 * i + spin for i in region for spin in spins]
             placements.setdefault(circuit, []).append((weight, modes, np.ix_(modes, modes)))
         for circuit, targets in placements.items():
-            for s, (mean, joint) in evolve_region(circuit, reads, self.formula == "mirrored"):
+            for s, (mean, joint) in self._evolve(circuit, reads):
                 occupation, covariance = moments[s]
                 connected = joint - np.outer(mean, mean)
                 for weight, modes, pairs in targets:
@@ -313,6 +347,7 @@ class FermionicCoreSimulator:
                 regions=len(self._weights),
                 distinct_circuits=len(placements),
                 statevector_bytes=self.statevector_bytes,
+                **self.backend_info(),
             )
             results[s] = FermionicCoreResult(self.lattice.sites, occupation, joint, info)
         self.info = results[reads[-1]].info.copy()

@@ -9,7 +9,12 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import expm_multiply
 
 from pepsy.operators import ClusterLattice
-from pepsy.optimizers import FermionicCoreResult, FermionicCoreSimulator, MpsOptimizer
+from pepsy.optimizers import (
+    FermionicCoreResult,
+    FermionicCoreSimulator,
+    FermionicMpsSimulator,
+    MpsOptimizer,
+)
 from pepsy.tensors import Fermion, OneDMap, SymGateStream, ps_to_mps
 
 
@@ -86,6 +91,32 @@ def test_flux_ring_against_full_jordan_wigner(formula):
         1 - expected.reshape(4, 2).sum(axis=1) + np.diag(joint, 1)[::2],
         atol=1e-13,
     )
+
+
+def test_blocked_odd_particle_flux_ring_against_full_jordan_wigner():
+    pytest.importorskip("symmray")
+    # Cross the middle block with a reversed hop and break time reversal.
+    edges = ((3, 0), (0, 1), (2, 1), (2, 3))
+    angles = (0.2, 0, -0.4, 0.15)
+    interaction = [2, -1, 0.5, 1]
+    hops = [
+        (i, j, spin, 0.5 * np.exp(1j * angle))
+        for (i, j), angle in zip(edges, angles)
+        for spin in (0, 1)
+    ]
+    mean, joint = _jw_reference(_INITIAL, 0.37, 3, (hops, hops[::-1]), interaction)
+    sim = FermionicMpsSimulator(
+        _INITIAL,
+        t=1,
+        U=interaction,
+        lattice=ClusterLattice(4, edges),
+        peierls_angle=angles,
+        blocks=((0,), (1, 2), (3,)),
+        chi=16,
+    )
+    result = sim.run(0.37, steps=3)
+    np.testing.assert_allclose(result.occupations, mean, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(result.joint_occupations, joint, atol=1e-12, rtol=0)
 
 
 def test_mirrored_chain_overlaps_restrict_global_short_long_layers():

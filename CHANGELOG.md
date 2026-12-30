@@ -30,6 +30,12 @@ patch versions remain compatible.
   spinful Hubbard circuits by conserved particle numbers. Overlap and
   fixed-parent bath expansions share one circuit with MPS, [fermionic
   blocks](docs/api/optimizers/fermionic_blocks.md), PEPS and MPO replay.
+  `FermionicMpsSimulator` reads all mode pairs from one charge-resolved MPS.
+  Determinant sectors support optional CuPy CUDA execution and complex64
+  propagation. The [Hubbard loop example](examples/ccs_hubbard_loops.py)
+  computes perimeter and short-walk corrections to staggered spin.
+  The [Table III scorer](examples/ccs_hubbard_table.py) compares 60-site
+  trajectories against the public TDVP reference.
   A [Julia example](docs/api/optimizers/patchwork_hubbard.md) checks
   Patchwork Propagation against exact Fock-space evolution.
 

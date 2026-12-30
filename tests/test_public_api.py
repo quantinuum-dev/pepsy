@@ -33,7 +33,8 @@ def test_coherent_core_optimizers_share_one_public_owner():
 
     for name in (
         "BlockedMpsSimulator", "CoherentCoreSimulator", "FermionicCoreSimulator",
-        "FermionicCoreResult", "blocked_fermion_mps", "blocked_fermion_operator",
+        "FermionicCoreResult", "FermionicMpsSimulator",
+        "blocked_fermion_mps", "blocked_fermion_operator",
     ):
         assert name in optimizers.__all__
         assert getattr(optimizers, name) is getattr(ccs, name)

@@ -25,11 +25,13 @@ important downstream time-compression consumer that depends on Pepsy behavior.
 
 - [FermionicCoreSimulator](../../api/optimizers/fermionic_ccs.md) in
   `ccs/fermionic.py` combines occupation moments from overlapping sectors.
-  `_fermion_sector.py` evolves two spin species in determinant bases.
+  `_fermion_sector.py` evolves two spin species in NumPy or CuPy determinant bases.
   `_fermion_circuit.py` defines hopping order and native gate export.
   `_fermion_bath.py` combines connected corrections on a fixed parent.
-  [Fermionic blocks](../../api/optimizers/fermionic_blocks.md) use
-  `ccs/fermionic_blocks.py` for graded fusion and observable embedding.
+  [FermionicMpsSimulator](../../api/optimizers/fermionic_blocks.md) in
+  `ccs/fermionic_mps.py` shares the Hubbard circuit, uses
+  `ccs/fermionic_blocks.py` for graded fusion and observable embedding,
+  and sweeps the MPS for all occupation pairs.
   [MPO DMT](../../api/optimizers/mpo.md#native-hubbard-replay) replays
   the native gates in `mpo/dmt.py` and uses
   `operators/_symmetric_dmt.py` to distribute one rank budget over charges.
