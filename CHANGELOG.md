@@ -8,6 +8,10 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Protected PEPO updates](docs/api/optimizers/pepo.md#protected-svd)
+  support real `PauliPEPO` and ordinary qubit PEPOs, weighted Pauli
+  coefficients, SU or BP norm environments and frozen pair or trace protection.
+
 - [Simultaneous patch compression](docs/api/optimizers/peps.md#simultaneous-patch-compression)
   adds `PepsOptimizer.run_patch` for an entire PEPO step or an ordered gate
   layer. PEPO steps default to [grouped-site BP](docs/api/bp.md#grouped-site-bp).

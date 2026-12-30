@@ -163,6 +163,7 @@ _DIAGNOSTIC_EXPORTS = ["OperatorReportInfo"]
 _SYMBOL_MODULES.update({name: ".diagnostics" for name in _DIAGNOSTIC_EXPORTS})
 _SYMBOL_MODULES["MPOBraiding"] = ".mpo_space"
 _SYMBOL_MODULES["MPOPhysicalSpace"] = ".mpo_space"
+_SYMBOL_MODULES["PauliPEPO"] = ".pauli_pepo"
 _SYMBOL_MODULES["PauliMPO"] = ".pauli_mpo"
 _SYMBOL_MODULES["PauliDampingMPO"] = ".pauli_damping"
 _SYMBOL_MODULES["decompose_pauli"] = ".pauli_mpo"
@@ -192,6 +193,7 @@ _SUBMODULES = (
     "pepo_geometry",
     "pepo_cluster",
     "diagnostics",
+    "pauli_pepo",
     "pauli_mpo",
     "pauli_damping",
 )
@@ -221,6 +223,7 @@ __all__ = [
     *_MPO_CLUSTER_EXPORTS,
     *_MPO_CLUSTER_COMPATIBILITY_EXPORTS,
     *_DIAGNOSTIC_EXPORTS,
+    "PauliPEPO",
     "PauliMPO",
     "PauliDampingMPO",
     "decompose_pauli",

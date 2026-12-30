@@ -33,13 +33,114 @@ rho_next = opt.run()
 - `mode="dmt"` is a **prototype** using exact or boundary-MPS single-layer
   contractions to construct regional maps. It currently requires dense NumPy
   `complex128` tensors, open boundaries and SciPy.
+- [`mode="protected-svd"`](#protected-svd) uses SU or belief propagation
+  weights and protects a pair or trace in a frozen product environment.
+  This experimental mode also accepts a native real `PauliPEPO`.
 
 `chi` caps bonds being updated, not unrelated pre-existing bonds. `cutoff`
 and `cutoff_mode` default to the existing dtype-aware `"auto"` policy.
-`get_step_records()` exposes full-update or DMT records for the latest run;
-the local SVD and simple-update modes currently return an empty list. Boundary
+`get_step_records()` exposes full-update, DMT or protected split records for the latest run.
+The local SVD and simple-update modes currently return an empty list. Boundary
 caches are reused by the underlying full-update solver within a run, not across
 separate runs.
+
+## Protected SVD
+
+Use this mode to compress an adjacent gate with a small protected SVD.
+The input and output have the same representation. The optimizer copies
+the input and commits the result only after the whole stream succeeds.
+
+```python
+from pepsy.operators import PauliPEPO
+from pepsy.optimizers import PepoOptimizer
+
+pauli = PauliPEPO.from_pepo(rho)
+opt = PepoOptimizer(
+    pauli, gates, chi=8, mode="protected-svd",
+    environment="bp", pauli_weight=0.6,
+    bp_iterations=3, bp_damping=0.2, bp_tol=1e-8,
+    protection="pair", truncation="optimized",
+)
+evolved = opt.run()
+physical = evolved.to_pepo()
+reports = opt.get_step_records()
+```
+
+### Storage and weighting
+
+Open qubit lattices with one dense NumPy tensor per site are supported.
+`PauliPEPO(network)` copies a Quimb PEPS of real `float64` coefficients
+with physical dimension four and local basis $(I,X,Y,Z)/\sqrt{2}$.
+`network` is accessible as `pauli.network`. `to_pepo()` reconstructs
+ordinary `complex128` tensors. `from_pepo()` checks local reality in the
+supplied virtual gauge. A globally Hermitian operator can have complex
+local coefficients. Use `basis="computational"` in that case.
+
+For a Quimb PEPO (`float64` or `complex128`), the default is
+`basis="computational"`. Pass `basis="real-pauli"` to work in real
+coefficients internally and return a Quimb PEPO. Native `PauliPEPO`
+inputs always use the real basis. Real coefficients preserve Hermiticity.
+Neither representation guarantees positivity after truncation.
+
+`pauli_weight` is $\alpha\in(0,1]$, default one. For a Pauli string $P$
+of weight $w(P)$ the temporary coordinates are
+
+$$
+\widetilde c_P={\color{blue}\alpha^{w(P)}}c_P,\qquad
+S=\operatorname{diag}(1,\alpha,\alpha,\alpha).
+$$
+
+Gates act by similarity transformation of their conjugation maps with
+one $S$ per site. The computational route uses the same weight in matrix
+units. Smaller values favor short strings and amplify errors when removing
+the weights. Inputs, outputs and protected coefficients are **unweighted**.
+
+### Environments and constraints
+
+- `environment="su"` (default) starts with unit exterior gauges. Updated
+  bonds carry half the singular spectrum on each endpoint. The extra
+  square roots on exterior legs complete the simple-update metric.
+- `environment="bp"` whitens each exterior leg with the square root of its
+  incoming double-layer norm message. Eigenvalues below $10^{-12}$ times
+  the largest are floored for invertibility. This gives an approximate
+  local canonical gauge on a lattice with loops.
+- Both routes run single-layer trace BP before each two-site gate. Norm
+  and trace messages are warm-started within a run and rebuilt on replay.
+  `bp_iterations` (default 3) bounds each solve. `bp_damping` (default 0)
+  retains a fraction of the old message. Finite unconverged messages can
+  be used. Check `trace_converged`, `trace_residual` and the corresponding
+  `norm_` fields for BP against `bp_tol` (default $10^{-8}$).
+
+QR reduces the dressed pair to a post-gate matrix $M$. Contract the
+undressed outer factors with the frozen trace messages to obtain
+$F_L,F_R$. With `protection="pair"` (default), each map has four rows.
+`protection="trace"` keeps only the identity row. For a compressed matrix
+$A$ of rank at most `chi`, the two-sided constraints are
+
+$$
+{\color{blue}F_L}(A-M)=0,\qquad (A-M){\color{blue}F_R^T}=0 .
+$$
+
+| `truncation` | Compression rule |
+| --- | --- |
+| `"optimized"` (default) | Use the [MPO DMT constrained solver](../operators/mpo_dmt.md#optional-improved-bond-truncation) with both borders fixed. |
+| `"protected-svd"` | Use the original two-sided protected residual SVD. Full pair protection can reserve eight directions. |
+| `"projected"` | Preserve the range of $MF_R^T$ and apply SVD to its orthogonal complement. This one-sided constraint preserves the frozen pair with at most four reserved directions. Gate order selects the right endpoint. |
+
+Targets fitting the cap are kept to numerical rank. Otherwise `cutoff`
+and `cutoff_mode` apply to the free residual in local weighted units
+(automatic defaults $10^{-12}$ and `"rel"`). An insufficient protected
+rank budget or unresolved trace raises. Each two-site record includes
+`target_rank`, `kept_rank`, `weighted_pair_error`, `border_residual`,
+`protected_residual` and `trace_error`. The last three check the selected
+constraints in the frozen environment to relative tolerance $10^{-9}$.
+
+**Scope of protection.** A small residual certifies the chosen factorized
+contraction. Loops and subsequent gates can change the actual reduced
+density and trace. Check independent readouts and convergence with bond
+dimension. See the [4×4 measurements](../../development/notes/2026-12-30-pepo-protected.md)
+and [runnable comparison](../../../examples/pepo_protected_ising_4x4.py).
+Use regional `mode="dmt"` for explicit multi-site maps.
 
 ## Experimental regional DMT
 
@@ -179,5 +280,5 @@ This remains a prototype for modest sizes, not a matrix-free large-lattice
 algorithm. DMT uses an exact gate target and does not currently apply `cutoff`
 to its protected split.
 
-None of the modes guarantees positivity or Hermiticity after a lossy split.
-The non-DMT modes also do not guarantee preservation of trace or local densities.
+No mode guarantees positivity after a lossy split. Real Pauli cores preserve
+Hermiticity by construction. Ordinary complex splits can lose Hermiticity.

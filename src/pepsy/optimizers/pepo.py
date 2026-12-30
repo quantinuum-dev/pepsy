@@ -18,7 +18,8 @@ class PepoOptimizer:
 
     Each entry ``(G, where)`` applies ``G @ rho @ G.conj().T``.  The
     supported modes are local ``svd``, ``simple-update`` and boundary-MPS
-    ``full-update``, and experimental single-layer ``dmt``.
+    ``full-update``, experimental regional ``dmt``, and ``protected-svd``
+    with simple-update or BP norm weights and frozen trace messages.
     """
 
     def __init__(self, state, gates=None, chi=None, *, mode="svd",
@@ -30,15 +31,39 @@ class PepoOptimizer:
                  dmt_cache_max_elements=1000000, dmt_refine=True,
                  dmt_refine_method="slsqp", dmt_refine_sweeps=4,
                  dmt_objective_regions=None, dmt_objective_max_pair_growth=2.,
-                 dmt_svd_mix_seeds=0):
-        if not all(hasattr(state, name) for name in ("upper_ind", "lower_ind", "Lx", "Ly")):
+                 dmt_svd_mix_seeds=0, basis=None, environment="su",
+                 pauli_weight=1., bp_iterations=3, bp_damping=0., bp_tol=1e-8,
+                 protection="pair", truncation="optimized"):
+        from ..operators.pauli_pepo import PauliPEPO
+
+        native = isinstance(state, PauliPEPO)
+        if native and mode != "protected-svd":
+            raise ValueError("PauliPEPO requires mode='protected-svd'")
+        if not native and not all(hasattr(state, name) for name in ("upper_ind", "lower_ind", "Lx", "Ly")):
             raise TypeError("state must be a two-dimensional PEPO")
-        if uses_symmray_arrays(state):
+        if not native and uses_symmray_arrays(state):
             raise NotImplementedError("PepoOptimizer currently requires dense PEPO arrays")
         if isinstance(chi, bool) or not isinstance(chi, Integral) or chi < 1:
             raise ValueError("chi must be a positive integer")
-        if mode not in {"svd", "simple-update", "full-update", "dmt"}:
-            raise ValueError("mode must be 'svd', 'simple-update', 'full-update', or 'dmt'")
+        if mode not in {"svd", "simple-update", "full-update", "dmt", "protected-svd"}:
+            raise ValueError("mode must be 'svd', 'simple-update', 'full-update', 'dmt' or 'protected-svd'")
+        if mode == "protected-svd":
+            from ._pepo_protected import ProtectedOptions
+
+            if basis is None:
+                basis = "real-pauli" if native else "computational"
+            self._protected = ProtectedOptions(
+                basis, environment,
+                pauli_weight, bp_iterations, bp_damping, bp_tol, protection, truncation,
+            )
+            if native and self._protected.basis != "real-pauli":
+                raise ValueError("PauliPEPO input requires basis='real-pauli'")
+            if regions != "L" or boundary_chi is not None or boundary_kwargs or full_update_kwargs:
+                raise ValueError("protected-svd uses protection and environment, not regional or boundary options")
+        elif (basis is not None or environment != "su" or pauli_weight != 1.
+              or bp_iterations != 3 or bp_damping != 0. or bp_tol != 1e-8
+              or protection != "pair" or truncation != "optimized"):
+            raise ValueError("These compression options require mode='protected-svd'")
         if fit_mode not in {"direct", "dmrg"}:
             raise ValueError("fit_mode must be 'direct' or 'dmrg'")
         _patch_backend_string_namespace_key()
@@ -144,6 +169,13 @@ class PepoOptimizer:
         self._records = []
         if not entries:
             return self.state
+        if self.mode == "protected-svd":
+            from ._pepo_protected import replay
+
+            self.state, self._records = replay(
+                self.state, entries, self._protected, self.chi, self.cutoff, self.cutoff_mode
+            )
+            return self.state
         sample = next(iter(self.state)).data
         if ar.infer_backend(sample) == "cupy":
             _patch_unhashable_device_namespace_key()
@@ -238,5 +270,5 @@ class PepoOptimizer:
         return self.state
 
     def get_step_records(self):
-        """Return full-update or DMT records from the most recent run."""
+        """Return full-update, DMT or protected split records for the latest run."""
         return list(self._records)
