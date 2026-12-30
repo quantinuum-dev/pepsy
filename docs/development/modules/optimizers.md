@@ -20,6 +20,16 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   environments and `_cluster_bath.py` evolves coherent bath groups.
   `_reconstruction.py` assembles the readouts.
 
+- [BlockedMpsSimulator](../../api/optimizers/blocked_mps.md) in
+  `ccs/blocked.py` prepares and evolves one MPS through `MpsOptimizer`.
+  `_blocked_gates.py` assigns cross-block edges to stars and builds
+  X-basis gates and MPOs. `mps/_star.py` handles the direct QR and SVD
+  sweeps, shared parity budget, adaptive ranks and split diagnostics
+  inside MPS replay. `mps/_star_batch.py` advances independent optimizer
+  queues together for batched Torch QR and SVD calls.
+  `_blocked_readout.py` contracts longitudinal moments in lattice order.
+  See the [compression comparison](../notes/2026-12-29-star-compression.md).
+
 - `dmt/optimizer.py` owns the `DmtOptimizer` state and unitary gate queue.
   `dmt/_fit.py` owns circuit batching, fit targets, and solver orchestration.
   The local surrogate objectives and contraction kernels remain under

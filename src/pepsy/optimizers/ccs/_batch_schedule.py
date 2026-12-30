@@ -87,6 +87,11 @@ class _Conditional:
         self.rows = indices(energy, len(boundary))
 
     def project(self, gamma, scale, diagonal):
+        if not self.shared:
+            # Each exterior spin sees one core spin. Both conditional angles
+            # coincide and the energy shift is independent of the core bits.
+            factors = ar.do("cos", conditional_angle(gamma, scale * self.plus))
+            return diagonal, ar.do("prod", factors, axis=2)
         plus, minus = scale * self.plus, scale * self.minus
         factors = ar.do(
             "cos", (conditional_angle(gamma, plus) + conditional_angle(gamma, minus)) / 2
@@ -102,17 +107,37 @@ class _Conditional:
 
 
 def _transverse(
-    state, angles, phase, kernel, use_cuda, stats, uniform, spin_flip, fast_phase=False
+    state,
+    angles,
+    phase,
+    kernel,
+    use_cuda,
+    stats,
+    uniform,
+    spin_flip,
+    fast_phase=False,
+    scaled_phase=None,
 ):
     if use_cuda:
         from ._cuda import fused_transverse
 
-        result = fused_transverse(state, angles, phase, spin_flip=spin_flip, fast_phase=fast_phase)
+        result = fused_transverse(
+            state,
+            angles,
+            phase,
+            spin_flip=spin_flip,
+            fast_phase=fast_phase,
+            scaled_phase=scaled_phase,
+        )
         if result is not None:
             stats["fused_layers"] += 1
-            if fast_phase and phase is not None and ar.get_dtype_name(state) == "complex64":
+            has_phase = phase is not None or scaled_phase is not None
+            if fast_phase and has_phase and ar.get_dtype_name(state) == "complex64":
                 stats["fast_phase_layers"] += 1
             return result
+    if scaled_phase is not None:
+        energy, scale, step = scaled_phase
+        phase = ar.astype(step * (scale * energy), ar.get_dtype_name(state.real))
     batch, n = angles.shape
     if spin_flip:
         n -= 1
@@ -174,10 +199,11 @@ def evolve_batch(sim, regions, start, fields, dt, reads, last, stats):
     )
     single = kernels[-1] if kernels is not None else None
     uniform = ar.do("ones", (batch, n), like=energy)
+    fuse_scale = use_cuda and (projection is None or not projection.shared)
     pending = 0
     for step, (gamma, scale) in enumerate(fields, 1):
         if step <= last:
-            diagonal = scale * energy
+            diagonal = None if fuse_scale else scale * energy
             factors = uniform
             if projection is not None:
                 diagonal, factors = projection.project(gamma, scale, diagonal)
@@ -185,10 +211,11 @@ def evolve_batch(sim, regions, start, fields, dt, reads, last, stats):
             angles = half * factors
             # All Z moments commute with the internal phase. The exterior
             # therefore reads the same fields on either side of that phase.
-            phase = (-2 * pi * dt) * diagonal
+            phase = None if fuse_scale else (-2 * pi * dt) * diagonal
             if mixed:
                 angles = ar.astype(angles, "float32")
-                phase = ar.astype(phase, "float32")
+                if phase is not None:
+                    phase = ar.astype(phase, "float32")
             state = _transverse(
                 state,
                 angles + pending,
@@ -199,6 +226,7 @@ def evolve_batch(sim, regions, start, fields, dt, reads, last, stats):
                 projection is None,
                 spin_flip,
                 fast_phase=sim.cuda_fast_phase,
+                scaled_phase=(energy, scale, -2 * pi * dt) if fuse_scale else None,
             )
             if field is not None:
                 state = field.advance(state, half, 2 * pi * dt * scale)

@@ -33,8 +33,9 @@ For Markdown and planning tasks, follow the
 and [plan index](../../docs/development/plans/README.md). Maintain these routes in
 the existing router instead of adding a duplicate writing skill.
 
-- [MPS optimizer](mps-optimizer/SKILL.md): gate replay, `dmrg`
-  one-site refinement, named `dmrg2`/`dmrg3` schedules, and native SRCMPS guesses.
+- [MPS optimizer](mps-optimizer/SKILL.md) covers gate replay, blocked Ising
+  star compression, `dmrg` one-site refinement, named `dmrg2`/`dmrg3`
+  schedules and native SRCMPS guesses.
 - [Tensor fitting](tensor-fitting/SKILL.md)
 - [DmtOptimizer](dmt-optimizer/SKILL.md) for DMT gate streams, mapped RDM
   targets, BCH energy MPOs, and fit solvers.
@@ -45,8 +46,8 @@ the existing router instead of adding a duplicate writing skill.
 ## Domain workflows
 
 - [Coherent cores](ccs-optimizer/SKILL.md) covers `CoherentCoreSimulator`,
-  OC-CCS paper benchmarks, replay, conditional and cluster mean-field
-  baths, ZZ reconstruction, gradients and CPU/GPU placement.
+  `BlockedMpsSimulator`, OC-CCS and MPS-CCS ensembles, batched star MPOs,
+  conditional and cluster mean-field baths, ZZ readouts and CPU/GPU placement.
 
 - [MPO DMT](mpo-dmt/SKILL.md) covers ordinary and Pauli MPO replay, dense gate compilation, protected
   density-matrix truncation, rank reserves, 2D layouts, region caches and tiers, weighted diagnostics,

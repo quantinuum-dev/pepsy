@@ -9,6 +9,128 @@ import pytest
 
 from examples import ccs_annealing as runner
 from examples import ccs_ensemble as ensemble
+from examples import ccs_mps_ensemble as mps
+
+
+def test_mps_table_counts_and_rescoring_are_complete(tmp_path, monkeypatch):
+    assert [mps.TABLE_III_MPS[c][0] for c in runner.CASES] == [5, 5, 20, 20, 20]
+    case = ("cylinder", 2)
+    n = 64
+    refs = np.zeros((20, n * (n - 1) // 2))
+    refs[:, 0] = 0.5
+    source = tmp_path / "instances" / runner.FOLDERS[case[0]]
+    source.mkdir(parents=True)
+    for i in range(20):
+        (source / f"seed{i:02d}.npz").write_bytes(bytes([i]))
+    np.savetxt(tmp_path / "ADV1.csv", [[0, 5.596, 0.113], [1, 0, 1]])
+    output = tmp_path / "saved"
+    computed = []
+
+    def build(data, name, seed, order, **settings):
+        from types import SimpleNamespace
+
+        assert settings["chi"] == 128 and settings["spin_flip_symmetry"]
+        computed.append(seed)
+        matrix = np.eye(n)
+        matrix[0, 1] = matrix[1, 0] = 0.5 if seed < 5 else 0
+        result = SimpleNamespace(
+            info=dict(chi=128, max_bond=2, peak_bond_dimensions=[2], norm_squared=1.0),
+            z=np.zeros(n),
+            correlation_matrix=matrix,
+        )
+        return SimpleNamespace(run=lambda *a, **kw: result)
+
+    monkeypatch.setattr(mps, "solver_for", build)
+    monkeypatch.setattr(mps, "figure7", lambda *a: (2 * refs[0], {"mps": refs[0]}))
+    args = dict(data=tmp_path, output=output, case=case)
+    with pytest.raises(ValueError, match="CUDA"):
+        mps.run_case(**args, svd_driver="gesvd", diagnostics_only=True)
+    diagnostic = mps.run_case(**args, diagnostics_only=True, pdf="paper.pdf")
+    assert computed == list(range(5))
+    assert diagnostic["figure_7_seed_0"]["error_percent"] == pytest.approx(50)
+    assert diagnostic["figure_7_seed_0"]["max_abs_vs_figure"] == 0
+    assert diagnostic["subset_mean_error_percent"] is None
+    with pytest.raises(FileNotFoundError):
+        mps.run_case(**args, score_only=True)
+    monkeypatch.setattr(mps, "references", lambda *a: refs)
+    with pytest.raises(FileNotFoundError):
+        mps.run_case(**args, all_seeds=True, score_only=True)
+    result = mps.run_case(**args, all_seeds=True)
+    assert computed == list(range(20))
+    assert result["subset_mean_error_percent"] == 0
+    assert result["all_20_mean_error_percent"] == 75
+    assert mps.run_case(**args, score_only=True, all_seeds=True) == result
+    assert computed == list(range(20))
+    with pytest.raises(ValueError, match="settings changed"):
+        mps.run_case(**args, block_order="weighted", score_only=True)
+    saved = output / "cylinder-2-128-00.npz"
+    with np.load(saved, allow_pickle=False) as row:
+        meta = json.loads(row["metadata"].item())
+        z, zz = row["z"], row["zz"]
+    zz[0, 1] = zz[1, 0] = 1.1
+    ensemble._write(saved, meta, dict(z=z, zz=zz))
+    with pytest.raises(ValueError, match="Invalid blocked MPS"):
+        mps.run_case(**args, score_only=True)
+    zz[0, 1] = zz[1, 0] = 0.5
+    ensemble._write(saved, meta, dict(z=z, zz=zz))
+    (source / "seed02.npz").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Inputs"):
+        mps.run_case(**args, score_only=True)
+    refs[2, 0] = np.nan
+    with pytest.raises(ValueError, match="20 finite"):
+        mps.run_case(**args, score_only=True)
+
+
+@pytest.mark.optional
+def test_cuda_ensemble_driver_is_scoped_and_part_of_resume_key(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    pytest.importorskip("symmray")
+    from pepsy.backends import TorchLinalgConfig, build_backend, get_torch_linalg_config
+
+    case = ("cylinder", 2)
+    monkeypatch.setitem(mps.TABLE_III_MPS, case, (2, 0.0))
+    monkeypatch.setitem(mps.SPINS, "cylinder", 3)
+    monkeypatch.setattr(mps, "integration_grid", lambda duration: np.array([0, 0.05]))
+    schedule = np.array([[0, 1, 1], [0.05, 1, 1]])
+    monkeypatch.setattr(mps, "anneal_schedule", lambda *args: schedule)
+    folder = tmp_path / "instances" / runner.FOLDERS["cylinder"]
+    folder.mkdir(parents=True)
+    for i in range(2):
+        (folder / f"seed{i:02d}.npz").write_bytes(bytes([i]))
+
+    def build(data, name, seed, order, **settings):
+        return mps.BlockedMpsSimulator(
+            lattice=runner.ClusterLattice(3, [(0, 2)]),
+            blocks=order,
+            hamiltonian=0.3 + seed,
+            chi=settings["chi"],
+            spin_flip_symmetry=True,
+            to_backend=build_backend("cuda", torch.complex64, set_default=False),
+        )
+
+    drivers = []
+    svd = torch.linalg.svd
+
+    def record_driver(*args, **kwargs):
+        drivers.append(kwargs.get("driver"))
+        return svd(*args, **kwargs)
+
+    monkeypatch.setattr(torch.linalg, "svd", record_driver)
+    monkeypatch.setattr(mps, "solver_for", build)
+    opts = dict(
+        data=tmp_path, output=tmp_path / "out", case=case, device="cuda",
+        blocks=[[0], [1], [2]], batch_size=2, diagnostics_only=True,
+    )
+    previous = TorchLinalgConfig(svd_driver="gesvdj")
+    with previous.activated():
+        result = mps.run_case(**opts, svd_driver="gesvd")
+        assert drivers and set(drivers) == {"gesvd"}
+        assert get_torch_linalg_config() == previous
+        assert result["settings"]["svd_driver"] == "gesvd"
+        with pytest.raises(ValueError, match="settings changed"):
+            mps.run_case(**opts, svd_driver="gesvdj", score_only=True)
 
 
 def test_seed_average_is_not_a_pooled_norm():
@@ -105,6 +227,22 @@ def test_rescore_twenty_predictions_from_king_zip(tmp_path, monkeypatch):
     ensemble._write(last, metadata, dict(linear=m, inverse=m, log=m))
     with pytest.raises(ValueError, match="Invalid linear"):
         ensemble._read(last, opts["case"], 19)
+
+
+def test_alternative_data_dwave_bundle_and_ambiguous_entries(tmp_path):
+    relative = "correlations/mps/2d_(8, 8)_precision256/2ns/chi1024/"
+    relative += "correlations_uppertriangular_20_seeds.npz"
+    payload = BytesIO()
+    data = np.arange(20 * 2016, dtype=float).reshape(20, 2016)
+    np.savez(payload, corrs=data)
+    path = tmp_path / "data_dwave.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("data_dwave/" + relative, payload.getvalue())
+    np.testing.assert_array_equal(runner.references(tmp_path, "cylinder", 2, 1024), data)
+    with ZipFile(path, "a") as archive:
+        archive.writestr(relative, payload.getvalue())
+    with pytest.raises(ValueError, match="Expected one"):
+        runner.references(tmp_path, "cylinder", 2, 1024)
 
 
 def test_prediction_resume_checks_inputs_and_backend(tmp_path, monkeypatch):

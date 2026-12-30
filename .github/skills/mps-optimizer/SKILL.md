@@ -24,6 +24,11 @@ in `mps/layout.py`. Do not introduce a second copy of layout or canonical state.
 `mps/_norm.py` owns local normalization, represented scale, and norm diagnostics.
 These helpers likewise receive the live optimizer and dispatch through its
 hooks. The empty `normalization.py` import path remains dependency-free.
+`mps/_star.py` applies only to [blocked Ising stars](../../../docs/api/optimizers/blocked_mps.md).
+Its hard global parity cap and optional target overlaps are scoped to
+simulator replay. Preserve the general Symmray multiplet policy.
+For `mps/_star_batch.py`, group equal shapes within each sweep only.
+Each optimizer must resume with its own sectors, rank budget and norm.
 
 ## Decision guide
 

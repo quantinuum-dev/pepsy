@@ -87,24 +87,9 @@ def simulator(
     mixed_precision_min_size=1,
     spin_flip_symmetry="auto",
 ):
-    """Load each undirected bond exactly once, preserving the paper's spin labels."""
-    path = Path(data) / "instances" / FOLDERS[name] / f"seed{seed:02d}.npz"
-    with np.load(path) as instance:
-        edges = list(zip(instance["i"].astype(int), instance["j"].astype(int), strict=True))
-        bonds = instance["Jij"]
-    regions = None
-    if name == "cylinder":
-        lattice = ClusterLattice.square(8, 8, cyclic=(False, True))
-        lookup = {
-            frozenset((divmod(i, 8), divmod(j, 8))): v
-            for (i, j), v in zip(edges, bonds, strict=True)
-        }
-        if len(edges) != len(lattice.edges) or set(lookup) != set(map(frozenset, lattice.edges)):
-            raise ValueError("Expected the 120 bonds of the 8 by 8 cylinder.")
-        bonds = [lookup[frozenset(e)] for e in lattice.edges]
-    else:
-        lattice = ClusterLattice(50 if name == "diamond" else 54, edges)
-        regions = grouped_boxes(name, cap)
+    """Build the OC-CCS simulator for one benchmark instance."""
+    lattice, bonds = load_instance(data, name, seed)
+    regions = None if name == "cylinder" else grouped_boxes(name, cap)
     return CoherentCoreSimulator(
         lattice=lattice,
         hamiltonian=bonds,
@@ -122,6 +107,26 @@ def simulator(
         mixed_precision_min_size=mixed_precision_min_size,
         spin_flip_symmetry=spin_flip_symmetry,
     )
+
+
+def load_instance(data, name, seed):
+    """Load each undirected bond exactly once, preserving the paper's spin labels."""
+    path = Path(data) / "instances" / FOLDERS[name] / f"seed{seed:02d}.npz"
+    with np.load(path) as instance:
+        edges = list(zip(instance["i"].astype(int), instance["j"].astype(int), strict=True))
+        bonds = instance["Jij"]
+    if name == "cylinder":
+        lattice = ClusterLattice.square(8, 8, cyclic=(False, True))
+        lookup = {
+            frozenset((divmod(i, 8), divmod(j, 8))): v
+            for (i, j), v in zip(edges, bonds, strict=True)
+        }
+        if len(edges) != len(lattice.edges) or set(lookup) != set(map(frozenset, lattice.edges)):
+            raise ValueError("Expected the 120 bonds of the 8 by 8 cylinder.")
+        bonds = [lookup[frozenset(e)] for e in lattice.edges]
+    else:
+        lattice = ClusterLattice(50 if name == "diamond" else 54, edges)
+    return lattice, bonds
 
 
 def figure7(pdf, column):
@@ -153,23 +158,34 @@ def figure7(pdf, column):
     predictions = {"log": log}
     if column < 2:  # The remaining top panels show MPS-CCS.
         predictions["inverse"] = top
+    else:
+        predictions["mps"] = top
     return ref, predictions
 
 
 def references(data, name, duration, chi):
-    """Read one series of King et al. MPS references, extracted or in correlations.zip."""
+    """Read King MPS pairs from extracted files, correlations.zip or data_dwave.zip."""
     folder = FOLDERS[name].replace("3ddimer_", "3d_")
     relative = Path("mps") / folder / f"{duration}ns" / f"chi{chi}"
     relative /= "correlations_uppertriangular_20_seeds.npz"
-    source = Path(data) / "correlations" / relative
-    compressed = Path(data) / "correlations.zip"
-    if not source.is_file() and compressed.is_file():
-        with ZipFile(compressed) as archive:
-            candidates = [f"correlations/{relative.as_posix()}", relative.as_posix()]
-            matches = [key for key in candidates if key in archive.namelist()]
-            if len(matches) != 1:
-                raise ValueError(f"Expected one {relative} in {compressed}.")
-            source = BytesIO(archive.read(matches[0]))
+    root = Path(data)
+    member = Path("correlations") / relative
+    candidates = [member, Path("data_dwave") / member, relative]
+    source = next((root / p for p in candidates if (root / p).is_file()), None)
+    if source is None:
+        for compressed in (root / "correlations.zip", root / "data_dwave.zip"):
+            if not compressed.is_file():
+                continue
+            with ZipFile(compressed) as archive:
+                names = {p.as_posix() for p in candidates}
+                matches = [entry for entry in archive.infolist() if entry.filename in names]
+                if len(matches) > 1:
+                    raise ValueError(f"Expected one {relative} in {compressed}.")
+                if matches:
+                    source = BytesIO(archive.read(matches[0]))
+                    break
+        if source is None:
+            raise FileNotFoundError(f"Missing {member} in {root} or its reference archives.")
     with np.load(source, allow_pickle=False) as archive:
         return archive["corrs"]
 

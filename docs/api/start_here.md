@@ -14,6 +14,7 @@ its options. Import examples use the owning `pepsy` namespace; see the
 | Replay an MPS circuit | `MpsOptimizer` | [MPS](optimizers/mps.md) |
 | Replay gates with patch density fitting | `DmtOptimizer` | [DMT](optimizers/dmt.md) |
 | Estimate Z and ZZ from a gate stream or Ising schedule | `CoherentCoreSimulator` | [Overlapping cores](optimizers/ccs.md) |
+| Anneal one MPS of disjoint spin blocks | `BlockedMpsSimulator` | [Blocked MPS-CCS](optimizers/blocked_mps.md) |
 | Prepare a thermal state | `GibbsMps` | [Gibbs MPS](optimizers/gibbs_mps.md) |
 | Evolve a PEPS | `PepsOptimizer` | [PEPS](optimizers/peps.md) |
 | Optimize PEPS boundaries | `SweepOptimizer` | [Sweeps](optimizers/sweep.md) |

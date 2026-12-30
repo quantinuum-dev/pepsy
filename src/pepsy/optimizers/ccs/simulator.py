@@ -59,7 +59,7 @@ def _neighbors(lattice, bonds):
     )
 
 
-def _schedule_grid(schedule, dt):
+def _schedule_rows(schedule):
     """Validate the supplied rows without expanding the requested time grid."""
     grid = schedule if hasattr(schedule, "shape") else np.asarray(schedule)
     if grid.ndim != 2 or grid.shape[1] != 3 or len(grid) < 2:
@@ -73,19 +73,28 @@ def _schedule_grid(schedule, dt):
     t = t.astype(float)
     if not ar.do("all", ar.do("isfinite", grid)) or t[0] != 0 or np.any(np.diff(t) <= 0):
         raise ValueError("Use finite schedule rows with increasing times from zero.")
+    return grid, t, max(1e-12, 4 * time_eps)
+
+
+def _schedule_grid(schedule, dt):
+    grid, t, rtol = _schedule_rows(schedule)
     if isinstance(dt, bool) or not isinstance(dt, Real) or not np.isfinite(dt) or dt <= 0:
         raise ValueError("dt must be finite and positive.")
     count = round(t[-1] / dt)
-    if count < 1 or not np.isclose(count * dt, t[-1], atol=0, rtol=max(1e-12, 4 * time_eps)):
+    if count < 1 or not np.isclose(count * dt, t[-1], atol=0, rtol=rtol):
         raise ValueError("Schedule duration must be an integer multiple of dt.")
     return grid, t, count
 
 
 def _midpoint_fields(grid, t, dt, arrays, start, stop):
     """Interpolate only the requested half-open range of steps."""
-    if start == stop:
-        return ar.do("zeros", (0, 2), like=arrays.sample.real)
     mid = (np.arange(start, stop) + 0.5) * dt
+    return _interpolate_fields(grid, t, arrays, mid)
+
+
+def _interpolate_fields(grid, t, arrays, mid):
+    if not len(mid):
+        return ar.do("zeros", (0, 2), like=arrays.sample.real)
     left = np.searchsorted(t, mid, side="right") - 1
     np.minimum(left, len(t) - 2, out=left)
     weight = arrays.real(((mid - t[left]) / (t[left + 1] - t[left]))[:, None], "weights")

@@ -12,6 +12,16 @@ patch versions remain compatible.
   U1, U1U1 and Z2Z2 samples in physical `(n_up, n_down)` order while
   preserving the original Symmray tensor indices and raw sample codes.
 
+- [BlockedMpsSimulator](docs/api/optimizers/blocked_mps.md) runs imaginary-time
+  preparation and real-time Ising schedules on one MPS of disjoint blocks.
+  Its direct star compressor shares a strict bond cap across optional
+  Symmray parity sectors, records discarded weight per bond and makes
+  preparation overlaps optional. It supports weighted block ordering,
+  adaptive ranks, batched Torch compression and double-precision readout.
+  The [MPS ensemble runner](examples/ccs_mps_ensemble.py) saves resumable
+  predictions. The OC-CCS CUDA kernel scales diagonal energies during
+  the final rotation pass for eligible batches.
+
 - [CoherentCoreSimulator](docs/api/optimizers/ccs.md) replays Pepsy's
   ordered gate queues and simulates Ising schedules on overlapping cores.
   Both paths support isolated cores and frozen or self-consistent ZZ mean

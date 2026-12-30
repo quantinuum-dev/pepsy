@@ -9,6 +9,7 @@ import warnings
 
 
 _SYMBOL_MODULES = {
+    "BlockedMpsSimulator": ".ccs",
     "BoundaryChiLimitError": "._boundary_control",
     "BudgetedDmtOptimizer": ".dmt",
     "CoherentCoreSimulator": ".ccs",

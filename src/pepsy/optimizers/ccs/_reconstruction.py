@@ -12,7 +12,7 @@ from ._arrays import host_vector, indices, tracks_grad
 
 @dataclass(frozen=True)
 class CoreResult:
-    """Independent readout in chain order. Single-site Z uses linear weights."""
+    """Independent readout in site order. Overlapping cores use linear weights for Z."""
 
     matrices: dict[str, object]
     failures: dict[str, str]
@@ -30,7 +30,7 @@ class CoreResult:
 
     @property
     def z_mag(self):
-        """Spatial mean of the linearly reconstructed Z expectations."""
+        """Spatial mean of the single-spin Z expectations."""
         return self.z.mean()
 
     @property

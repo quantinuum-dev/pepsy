@@ -35,7 +35,7 @@ skills:
     upload: [SKILL.md, references/**]
   - name: mps-optimizer
     path: .github/skills/mps-optimizer
-    # Includes one-site dmrg, named DMRG2/3 schedules, and native SRCMPS guesses.
+    # Includes blocked Ising stars, one-site dmrg, DMRG2/3 schedules and native SRCMPS guesses.
     role: core
     upload: [SKILL.md]
   - name: tensor-fitting
@@ -44,6 +44,7 @@ skills:
     upload: [SKILL.md, references/**]
   - name: ccs-optimizer
     path: .github/skills/ccs-optimizer
+    # Includes blocked ensembles, adaptive bond ranks and batched Torch replay.
     role: domain
     upload: [SKILL.md]
   - name: dmt-optimizer

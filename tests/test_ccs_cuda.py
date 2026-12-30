@@ -65,6 +65,50 @@ def test_fast_phase_only_affects_single_precision_diagonal(cuda, precision):
 
 
 @pytest.mark.optional
+@pytest.mark.parametrize("precision", ["single", "mixed", "double"])
+@pytest.mark.parametrize("width,even", [(3, False), (11, True)])
+@pytest.mark.parametrize("fast", [False, True])
+def test_fused_ising_scale_matches_materialized_phase(cuda, precision, width, even, fast):
+    torch = cuda
+    pytest.importorskip("cupy")
+    dtype = torch.complex128 if precision == "double" else torch.complex64
+    energy_dtype = torch.float32 if precision == "single" else torch.float64
+    generator = torch.Generator(device="cuda").manual_seed(303)
+    x = torch.randn((3, 1 << width), dtype=dtype, device="cuda", generator=generator)
+    angles = torch.randn(
+        (3, width + int(even)), dtype=x.real.dtype, device=x.device, generator=generator
+    )
+    energy = torch.randn(x.shape, dtype=energy_dtype, device=x.device, generator=generator)
+    scale = torch.tensor(1.32, dtype=energy_dtype, device=x.device)
+    step = -2 * np.pi * 0.005
+    opts = dict(spin_flip=even, fast_phase=fast)
+    phase = (step * (scale * energy)).to(x.real.dtype)
+    original = _cuda.fused_transverse(x, angles, phase, **opts)
+    actual = _cuda.fused_transverse(x, angles, scaled_phase=(energy, scale, step), **opts)
+    assert original is not None and actual is not None
+    torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+
+@pytest.mark.optional
+def test_scaled_phase_falls_back_with_gradients(cuda):
+    from pepsy.optimizers.ccs._batch_schedule import _transverse
+
+    torch = cuda
+    x = torch.ones((2, 8), device="cuda", dtype=torch.complex64)
+    angles = torch.zeros((2, 3), device="cuda", dtype=torch.float32)
+    energy = torch.ones(x.shape, device="cuda", dtype=torch.float64, requires_grad=True)
+    scale = torch.tensor(0.81, device="cuda", dtype=torch.float64, requires_grad=True)
+    args = (energy, scale, -0.13)
+    assert _cuda.fused_transverse(x, angles, scaled_phase=args) is None
+    out = _transverse(x, angles, None, None, True, {}, False, False, scaled_phase=args)
+    ref = torch.exp(1j * (-0.13 * (scale * energy)).float())
+    torch.testing.assert_close(out, ref)
+    actual = torch.autograd.grad(out.imag.sum(), (energy, scale))
+    expected = torch.autograd.grad(ref.imag.sum(), (energy, scale))
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.optional
 def test_report_only_executed_fast_layers(cuda, monkeypatch):
     from pepsy.backends import build_backend
     from pepsy.operators import ClusterLattice

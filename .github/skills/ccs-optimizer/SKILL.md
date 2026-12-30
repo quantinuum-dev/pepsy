@@ -1,9 +1,9 @@
 ---
 name: ccs-optimizer
-description: 'Run, review or extend Pepsy CoherentCoreSimulator and OC-CCS. Use for paper comparisons, overlap weights, statevector replay, Ising annealing, cluster mean-field and conditional baths, Z and ZZ reconstruction, gradients, memory planning and CPU/GPU placement.'
+description: 'Run, review or extend Pepsy CoherentCoreSimulator and BlockedMpsSimulator. Use for OC-CCS or MPS-CCS comparisons, star MPOs, overlap weights, statevector replay, Ising annealing, cluster mean-field and conditional baths, Z and ZZ reconstruction, gradients, memory planning and CPU/GPU placement.'
 ---
 
-# Overlapping coherent cores in Pepsy
+# Coherent core simulation in Pepsy
 
 Start with the [CCS guide](../../../docs/api/optimizers/ccs.md) and
 [implementation](../../../src/pepsy/optimizers/ccs/). Use the
@@ -19,8 +19,24 @@ for a comparison involving mapped DMT gate streams.
   interactions. Frozen fields are a baseline.
 - For [OC-CCS](https://arxiv.org/pdf/2612.39709v2#page=3), check
   Eqs. 4–13 for the readout, Appendix B for conditional projection and
-  Appendix D.1 for execution. Each core has an independent ket. Sharing
-  the MPS gate engine does not implement the paper's blocked MPS-CCS.
+  Appendix D.1 for execution. Each core has an independent ket.
+- For [MPS-CCS](../../../docs/api/optimizers/blocked_mps.md), use
+  `BlockedMpsSimulator` and check Eqs. 15–16 and Appendix D.2. One open
+  MPS connects disjoint X-basis blocks. Verify that every edge is internal
+  or in exactly one star. Keep periodic edges and alternate star order.
+  Compare untruncated evolution with a small dense ket before assessing
+  finite-rank error. Check the full physical legs after sector truncation.
+  Check the shared chi cap on tied sectors with `diagnostics=True`.
+  Compare against `compression="quimb"` where the multiplet fits. Request
+  `overlap_diagnostics=True` only to examine preparation overlaps.
+  Record the block order, grouping, parity mode, cutoff, chi and time grid.
+  The [runner](../../../examples/ccs_blocked_mps.py) supplies example
+  orders for cylinder and diamond. Use `--blocks` for a known ordering.
+  Record the input and selected orders for weighted placement. For
+  adaptive runs check expansions and tolerance misses per bond. Compare
+  batched Torch predictions to separate runs and record panel counts.
+  The [blocked ensemble runner](../../../examples/ccs_mps_ensemble.py)
+  uses five seeds on the 2 and 7 ns cylinders and twenty elsewhere.
 
 ## Reproduce the physical problem
 
@@ -100,6 +116,8 @@ Check `gpu_min_size="auto"` against single-device execution. Inspect
 cluster kets in planning, including both generations of persistent replay.
 Keep `cuda_fast_phase` opt-in. Compare the actual `fast_phase_layers`,
 norm drift and pair residuals against the standard and double paths.
+For the scaled CUDA phase, compare with explicit angles at the same
+precision and exercise shared-spin corrections and gradient fallback.
 
 ## Validate a paper comparison
 

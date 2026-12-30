@@ -20,9 +20,9 @@ and auxiliary quantum baths remain outside this class.
 The [annealing paper](https://arxiv.org/pdf/2612.39709v2#page=3)
 combines **independent overlapping cores**. Pepsy implements its isolated
 and conditional baths, intersection weights and linear, inverse and
-logarithmic ZZ reconstructions (Eqs. 4–13 and Appendix B). The paper's
-MPS-CCS instead connects disjoint blocks in a common state. Sharing
-Pepsy's MPS gate engine for replay leaves each OC-CCS ket independent.
+logarithmic ZZ reconstructions (Eqs. 4–13 and Appendix B).
+Use [BlockedMpsSimulator](blocked_mps.md) for MPS-CCS, where disjoint
+blocks share one MPS. Each OC-CCS ket stays independent during replay.
 
 ## Replay the same gates as DMT and MPS
 
@@ -376,7 +376,11 @@ retain individual gate and bath ordering.
 
 With CuPy and a working CUDA compiler, the simulator can apply several
 transverse rotations in shared memory and include the diagonal phase in
-the final pass. Torch owns the output on its current stream. Trainable
+the final pass. When each exterior spin couples to at most one core
+spin, the kernel also scales the internal energies there. Mixed mode
+rounds the angle once, after the two double-precision products.
+Shared exterior spins retain their conditional energy corrections.
+Torch owns the output on its current stream. Trainable
 operands, unsupported layouts or a missing compiler use native array
 operations. `fused_layers` counts fused batch updates across a schedule,
 including transverse half steps. Large updates can span multiple launches.

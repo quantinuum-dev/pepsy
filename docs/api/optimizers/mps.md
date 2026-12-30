@@ -919,7 +919,9 @@ two-site FIT can change it during its ordinary local SVD updates. Neither
 variant guarantees better finite-bond accuracy than direct compression.
 The SRC sketch cap is strict. Subsequent Symmray global SVDs retain whole
 degenerate multiplets and can exceed `chi`; that existing downstream policy
-also applies to native direct compression.
+also applies to native direct compression. During [blocked Ising
+annealing](blocked_mps.md#evolution-and-compression), the specialized
+star compressor enforces a hard global cap across both parity sectors.
 
 Native sketches currently support NumPy and Torch with virtual OBC. GPU
 execution is covered by conditional tests but was unavailable on the validation

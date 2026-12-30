@@ -1136,6 +1136,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         self.mix_history = []
         self.last_mix_summary = None
         self.last_run_timing = None
+        # Set only while a fresh blocked Ising simulator owns replay.
+        self._star_compression = None
         self._timing_state = None
         self._fit_copy_policy_cache = None
         self._replay_rank_cache = None
@@ -8295,7 +8297,12 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
 
         self.p = self._install_represented_norm(p)
 
-    def _run_mpo(  # pylint: disable=too-many-locals
+    def _run_mpo(self, *args, **kwargs):
+        """Execute one stream, consuming each star before advancing the center."""
+        for stars, p, gate, where, chi, cutoff in self._mpo_steps(*args, **kwargs):
+            stars.apply(p, gate, where, chi, cutoff)
+
+    def _mpo_steps(  # pylint: disable=too-many-locals
         self,
         G_seq,
         where_seq,
@@ -8312,8 +8319,11 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         compression_opts=None,
         stabilize_unitary=False,
     ):
-        """Replay gates/sub-MPOs with Quimb compression (direct by default).
+        """Replay gates/sub-MPOs, yielding canonical Ising windows for compression.
 
+        Only the blocked simulator supplies stars. Its batch driver advances
+        independent streams together at these yields. All normalization and
+        canonical metadata updates remain local to this optimizer.
         Uses :meth:`qtn.MatrixProductState.gate_nonlocal_` for two-qubit gates.
         The historical private name describes operator application machinery;
         the public mode names the algorithm, such as ``direct`` or ``src``.
@@ -8339,6 +8349,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         )
         mpo_compress_opts.update(compression_opts or {})
         mpo_optimize = mpo_compress_opts.get("optimize")
+        stars = self._star_compression
+        measure_overlap = stars is None or stars.overlap_diagnostics
         stabilize_unitary = bool(stabilize_unitary) and not non_unitary
         if not non_unitary and self._unitary_previous_norm is None:
             self._start_unitary_norm_tracking(p)
@@ -8373,7 +8385,7 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             gate = G_seq[idx]
             event_type = event_seq[idx]
             diagnostic_target = None
-            if non_unitary and mpo_method == "direct" and len(where) > 1:
+            if measure_overlap and non_unitary and mpo_method == "direct" and len(where) > 1:
                 self.canonize_mps(p, (min(where), max(where)))
                 if event_type == "submpo":
                     diagnostic_target = self._timed_call(
@@ -8386,13 +8398,15 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                         p, gate, where, 0.0, target_strategy="auto",
                     )
             if event_type == "submpo":
-                # The payload is already an exact operator representation.
-                # Apply it through ``gate_with_submpo_`` so the selected
-                # compressor sees the original MPO; do not densify it merely
-                # to reuse the ordinary gate branch.
+                # Both direct star replay and generic Quimb compression
+                # consume the exact MPO without densifying its support.
                 submpo_count += 1
                 xmin, xmax = min(where), max(where)
-                if (
+                if stars is not None and stars.specialized:
+                    self.canonize_mps(p, (xmin, xmax))
+                    yield stars, p, gate, where, self.chi, cutoff
+                    self._record_orthog_span(p, (xmin, xmin))
+                elif (
                     mpo_method in _MPO_METHODS_NEED_INTERIOR_WORKAROUND
                     and _is_interior_submpo_span(p, where)
                 ):
@@ -8427,6 +8441,11 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
                         **mpo_compress_opts,
                     )
 
+                if stars is not None and not stars.specialized and p.max_bond() > self.chi:
+                    raise ValueError(
+                        "Quimb kept a degenerate multiplet beyond chi. "
+                        "Use compression='star' for strict truncation."
+                    )
                 idx += 1
                 advanced = 1
                 last_where = (xmin, xmax)
@@ -8525,6 +8544,8 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
             )
             if event is not None:
                 last_normalized_step = idx
+            if stars is not None and stars.diagnostics and event_type == "submpo":
+                stars.check_center(self, xmin)
 
             self._record_effective_event(where, event_type=event_type)
 
