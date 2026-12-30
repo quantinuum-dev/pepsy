@@ -28,3 +28,15 @@ the unavailable `sdc` method. No full-suite claim.
 Period-five compression still loses fidelity. On the same incoming state,
 independent exact environments improve the simultaneous step fidelity
 from 0.00578 to 0.64891. A reliable joint truncation remains open.
+
+## Sequential benchmark
+
+Commit `ebeecd90` contains the gate-queue fix. The follow-up on the same
+branch adds [reproducible checks](../tools/peps_pbc/README.md) and the
+[recorded comparison](../docs/development/notes/2026-12-29-peps-pbc/README.md).
+Mixed windows improved all eight sampled single-gate fidelities. The
+six-period results still depend strongly on the cover and gauge schedule.
+The benchmark reran the seam check and reproduced the saved exact
+environment for one bond. The summary, clipping table and plot reproduced
+from the underlying trajectories. The analysis uses internal APIs and
+does not change the optimizer defaults.

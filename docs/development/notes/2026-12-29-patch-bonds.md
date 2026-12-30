@@ -196,6 +196,9 @@ nonstationary messages. Only the branch layout survives between calls.
 
 ### Queued gates across a periodic boundary
 
+The [periodic quench comparison](2026-12-29-peps-pbc/README.md) checks
+sequential SU and patch ALS updates against the simultaneous PEPO route.
+
 For a gate between the first and last sites of a periodic axis,
 the coordinate distance test sent the entire queue to the contracted
 target path. Warm starts and retries then raised a layered BP error.
