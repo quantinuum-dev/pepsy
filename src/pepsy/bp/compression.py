@@ -357,6 +357,8 @@ def _bp_message_initial_maps(
     boundary_messages,
     gauges,
     rank: int,
+    *,
+    site_sizes=None,
 ):
     """Build cheap selected-bond maps from BP messages or an SU gauge.
 
@@ -376,7 +378,8 @@ def _bp_message_initial_maps(
     if set(endpoints) != {left_tid, right_tid}:
         return None
 
-    dimension = tn.ind_size(bond_ind)
+    dimension = (tn.ind_size(bond_ind) if site_sizes is None
+                 else boundary_messages[bond_ind, right_tid].shape[0])
     if boundary_messages is not None:
         messages = _normalize_message_pairs(boundary_messages, tn.ind_map)
         left_message = _native(messages[bond_ind, right_tid])
@@ -418,8 +421,10 @@ def _bp_message_initial_maps(
             gauge,
         )
 
-    left_size = tn.tensor_map[left_tid].size // dimension
-    right_size = tn.tensor_map[right_tid].size // dimension
+    # A layered target has a joint virtual edge, but its effective site
+    # sizes are available from the legs without building either site array.
+    left_size = (tn.tensor_map[left_tid].size if site_sizes is None else site_sizes[left_tid]) // dimension
+    right_size = (tn.tensor_map[right_tid].size if site_sizes is None else site_sizes[right_tid]) // dimension
 
     left_factor = qtn.decomp.squared_op_to_reduced_factor(
         left_message,

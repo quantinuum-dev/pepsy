@@ -454,6 +454,7 @@ class PatchContract:
         self._stages = {}
         self._cluster_caches = {}
         self._open_counts = {}
+        self._bond_counts = None
         self._open_layouts = {}
         self._paths = ContractionPlanCache()
         self._mapped = MappedContractions()
@@ -508,17 +509,21 @@ class PatchContract:
         return plan
 
     @classmethod
-    def from_sliding_windows(cls, tn, window_shape, *, stride=None, coordinates=None,
+    def from_sliding_windows(cls, tn, window_shape, *, stride=None, coordinates=None, periodic=False,
                              tensor_order=None, cover_region_size=None, max_regions=None,
                              geometry_cache=None, boundary="bp", **kwargs):
-        """Build an ordered patch cover from translated open-boundary windows.
+        """Build an ordered patch cover from translated lattice windows.
 
         ``window_shape`` is the width in lattice sites along each axis and
         ``stride`` is the spacing between window origins. A scalar repeats
         the same value along each axis. The default stride is one.
+        Pass a sequence such as ``((2, 3), (3, 2))`` to combine orientations
+        in one cover. Coverage checks and inclusion-exclusion use all shapes
+        together, including intersections between different orientations.
         ``coordinates`` maps tensor ids to integer lattice coordinates and
-        defaults to the network's site tags. The last window on each axis is
-        anchored at the far edge, and identical tensor supports are stored
+        defaults to the network's site tags. Set ``periodic=True`` or pass
+        one bool per axis to wrap windows. On open axes the last window
+        is anchored at the far edge. Identical tensor supports are stored
         once. By default the windows seed the BP inclusion-exclusion product.
 
         Frontier bases ``"block_bp"`` and ``"block_gram"`` instead tile the lattice
@@ -550,6 +555,7 @@ class PatchContract:
             stride = 1
         patches = geometry.sliding_windows(
             tn, window_shape, stride=stride, coordinates=coordinates, tensor_order=tensor_order,
+            periodic=periodic,
             cover_region_size=cover_region_size, max_regions=max_regions, **geometry_options,
         )
         plan = cls(patches, boundary=boundary, **kwargs)
@@ -560,10 +566,11 @@ class PatchContract:
     def cache_info(self):
         """Return sweep, region, contraction tree and mapped kernel cache counts."""
         with self._lock:
+            region_plans = len(self._open_counts) + int(self._bond_counts is not None)
+            region_plans += sum(len(cache.counted_regions) for cache in self._cluster_caches.values())
             return {**self._paths.snapshot(), "sweeps": len(self._stages),
                     "mapped_kernels": len(self._mapped.kernels),
-                    "region_plans": len(self._open_counts) + sum(len(cache.counted_regions)
-                                        for cache in self._cluster_caches.values())}
+                    "region_plans": region_plans}
 
     @staticmethod
     def _topology(tn):
@@ -889,6 +896,21 @@ class PatchContract:
             gauges=gauges, messages=messages, psd_project=psd_project,
             return_report=return_report,
         )
+
+    def contract_bonds(self, tn, *, bonds=None, gauges=None, messages=None, psd_project=True,
+                       layers=None):
+        """Return separate four-leg environments for virtual bonds in one snapshot.
+
+        Defaults to all internal bonds. Each value follows the tensor-map
+        endpoint order and normalization of a single virtual `contract_open`.
+        SU needs a core and explicit gauges. BP can solve once or reuse messages.
+        Pass the base PEPS as ``tn`` and a lazy PEPO application as ``layers``
+        to keep site factors separate and use grouped-site L2BP messages.
+        The patch batch size bounds compatible contraction groups.
+        """
+        from ._bond_patches import contract_bonds
+
+        return contract_bonds(self, tn, bonds, gauges, messages, psd_project, layers)
 
     def contract(self, tn, *, output_inds=(), boundary_groups=None, boundary_support=None,
                  messages=None, gauges=None, return_report=False, validate_cmi=True):

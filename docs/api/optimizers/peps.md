@@ -23,12 +23,14 @@ operator bonds. Build it with the existing `build_pepo_from_gates` using
 Hamiltonian and ordering; it does not apply to arbitrary repeated gate products.
 
 The runnable [TFIM PEPO example](../../../examples/tfim_pepo.py) builds this
-operator and selects ALS, column L-BFGS, or global L-BFGS-B:
+operator and selects patch compression, ALS, column L-BFGS or global L-BFGS-B.
 
 ```bash
 python examples/tfim_pepo.py --method als --steps 3
 python examples/tfim_pepo.py --method column-lbfgs --steps 3
 python examples/tfim_pepo.py --method global --steps 3
+python examples/tfim_pepo.py --method patch --initial wall --lx 4 --ly 4 --d 2 --dt .2 --steps 4
+python examples/tfim_pepo.py --method patch --initial wall --lx 4 --ly 4 --steps 3 --window 2 3 --window 3 2
 ```
 
 For an already constructed PEPO:
@@ -100,6 +102,157 @@ metric `chi=None` remains supported. `get_step_records()` returns one record
 per full step with `target_representation="pepo"`, caps, loss, and solver
 summary. Initial normalization follows the constructor setting. Dense arrays
 are supported; native Symmray full-PEPO fitting is explicitly unvalidated.
+
+## Simultaneous patch compression
+
+Use `PepsOptimizer.run_patch` to apply **one layer** and compress every
+virtual bond larger than `chi` from a single frozen BP or SU snapshot.
+Choose one of these calls for each step.
+
+```python
+from pepsy.optimizers import PepsOptimizer
+
+fit = PepsOptimizer(state, chi=D, contraction_opt="greedy")
+out = fit.run_patch(U, boundary="bp", window_shape=(2, 2), steps=5)
+
+# Alternatively, supply the gates of one layer in their original order.
+fit = PepsOptimizer(state, layer, chi=D, contraction_opt="greedy")
+out = fit.run_patch(boundary="bp", bp_options={"max_iterations": 40, "tol": 1e-7})
+record = fit.get_step_records()[-1]
+```
+
+Passing a PEPO applies it to the current PEPS and preserves the queue.
+Omitting the operator applies the entire queue in order, including gates
+sharing a site. An empty queue compresses the current state. A gate queue
+on a PEPO can act on upper and lower legs with the existing native lower
+convention $O G^{\mathsf T}$. Keep middle-out slice boundaries by calling
+`set_gates(layer)` and `run_patch()` once per slice. Each call replaces
+`fit.state` on success. Use `reset_traces=False` to append records.
+
+**A PEPO defaults to grouped-site BP.** The PEPS and PEPO remain separate
+through BP, patch contractions and ALS. Each site contains two factors
+joined on the physical input. Each edge carries a PEPS index $\alpha$
+and a PEPO index $\mu$. One [L2BP solve](../bp.md#grouped-site-bp)
+computes both directions of the joint density
+$M_{\bar\alpha\bar\mu,\alpha\mu}$ on each edge. The patches retain
+the individual indices of both layers in the ket and bra. Only the
+exposed pairs are grouped into a cut index $a=(\alpha,\mu)$ of size
+$d_e=D_e K_e$ for the local fit.
+
+If all bonds fit, the local stacks contract directly into the output
+without BP or ALS. Otherwise
+[open bond contractions](../boundary/sweeps.md#open-peps-environments)
+supply one metric $N_e$ per oversized bond of dimension $d_e$. With
+$L_e$ of shape $d_e\times\chi$ and $R_e$ of shape $\chi\times d_e$,
+each ALS problem minimizes
+
+$$
+{\color{blue}\epsilon_e}
+= \sum_{abAB} (I-L_eR_e)_{ab}\,
+{\color{purple}N_e^{abAB}}\,
+\overline{(I-L_eR_e)_{AB}} .
+$$
+
+Every fit uses the same unprojected state. After all fits finish, the
+driver reshapes each map back onto the separate layer indices. It
+contracts each site with all incident maps to produce the capped PEPS
+without first building an enlarged PEPS. This is a Jacobi update.
+The costs describe individual cuts and give no bound on the combined
+state's infidelity.
+
+To include both rectangle orientations, pass one sequence of shapes.
+
+```python
+out = fit.run_patch(U, window_shape=((2, 3), (3, 2)))
+# For larger patches use window_shape=((4, 3), (3, 4)).
+```
+
+All placements enter [one inclusion–exclusion sum](../boundary/sweeps.md#sliding-windows)
+per cut. Intersections across orientations contribute before the PSD
+projection. Each default step uses one BP solve and one set of fitted maps.
+On an open $4\times4$ lattice the first choice gives 12 windows and the second
+gives four. The optimizer wraps windows along the PEPS's periodic axes.
+On a $4\times4$ torus the first choice gives 32 windows.
+Use `max_region_size=2` in place of `window_shape` to cover connected sets
+of one and two sites. Pinning both endpoints can enlarge a region.
+Inspect `record["num_windows"]` for the number of distinct
+placements. Each requested shape must fit the lattice.
+
+- Defaults are sliding $2\times2$ windows clipped to the lattice extent,
+  five ALS sweeps and `batch_size=32`. For layered windows larger than
+  six sites or connected covers of order at least four, the default
+  path search on a layered target uses 16 seeded Cotengra random
+  greedy trials and caches paths across steps. Smaller windows and
+  contracted targets use greedy. Set `optimize` to override this. Use
+  `bp_options` for the BP solve. Check `record["boundary_info"]`
+  for convergence and `record["layered"]` for the target representation.
+- Gate queues and plain states default to two batched SU sweeps.
+  Set `boundary="bp"` for grouped BP on adjacent physical PEPS gates
+  with standard options. Two sites joined by one virtual bond count as
+  adjacent across a periodic seam. Repeated gates on a bond multiply
+  its dimension.
+  Other gate layouts use a contracted target and D2BP. Explicit
+  `boundary="su"` materializes the target even for a PEPO. Use `su_options`
+  to adjust gauging.
+- SU starts from the leading gauge channels. BP uses oblique projectors
+  from the two messages. The solver keeps the lowest local residual
+  including the initial guess. `record["bond_costs"]` gives initial and
+  retained squared errors. `record["als_batch_sizes"]` reports grouping by
+  dimension, retained rank and dtype. `fit.last_result["bond_maps"]` holds the balanced
+  factors in the frozen target basis, which includes the inserted SU weights.
+- Dense NumPy, Torch and eager JAX arrays are supported. A real ket and
+  complex operator share a common dtype on the layered path. Each metric uses
+  $d_e^4$ entries. `batch_size` limits compatible operations per dispatch,
+  while all metrics remain live during the fit. The method skips global
+  normalization and fidelity checks, including initial normalization.
+  Call `fit.normalize()` explicitly when needed.
+
+### Repeated PEPO steps
+
+For a larger bond cap, start with a small connected cover. The
+[quench example](../../../examples/peps_patch_quench.py) measures
+update time and compares the result with dense circuit evolution.
+
+```python
+fit = PepsOptimizer(state, chi=6, contraction_opt="greedy")
+for U in operators:
+    out = fit.run_patch(
+        U, max_region_size=2, warm_start=True, retry_iterations=200,
+        bp_options={"tol": 1e-10, "max_iterations": 200, "update": "parallel"},
+        bp_convergence="raise", correction=False, timing=True,
+    )
+    print(fit.last_result["boundary_info"], fit.get_timing()["seconds"])
+```
+
+**Warm starts.** With `warm_start=True`, a converged grouped solve supplies
+initial densities for the next step. For a source map $P=L$ or $R^{\mathsf T}$,
+the transported density is
+
+$$
+{\color{blue} M_{\rm next}} \propto
+({\color{purple} P^\dagger M P})\otimes I_{K_{\rm next}} .
+$$
+
+The next solve still updates all messages. A new state via `set_state`
+clears the cache. Incompatible shapes, backend, dtype or device start cold.
+Explicit `bp_options["init_messages"]` takes priority.
+
+**Convergence.** A positive `retry_iterations` allows one damped parallel
+continuation without DIIS if grouped BP misses its tolerance. The smaller
+finite residual wins. Diagnostics give total iterations, `retried`,
+`warm_started` and the selected residual. Choose `bp_convergence="warn"`
+or `"raise"` to flag an unfinished solve before any map is installed.
+The default is `"ignore"`. Set tolerances appropriate to the input precision.
+
+**Optional second sweep.** With `correction=True`, run BP on the provisional
+compressed PEPS. Open each bond in its original joint basis while keeping
+all other projected bonds frozen. Both sides of the local least-squares
+objective contain the projected neighbors. Start ALS at the first maps
+and install the replacements together on the original layers. The PEPO
+acts once. Read the second sweep's diagnostics in `record["correction"]`.
+This conditional fit can reduce local losses while worsening global fidelity.
+Compare against a dense trajectory before enabling it for a new problem.
+Warm starts, retries and correction default to off and require layered BP.
 
 ## Fixed strip targets and global gate batches
 

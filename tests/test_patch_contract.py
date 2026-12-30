@@ -242,6 +242,25 @@ def test_fermionic_exact_patches_and_d2bp_on_pairwise_graphs(geometry, symmetry,
         assert abs(result.estimate - expected_norm) < abs(bp_norm - expected_norm)
 
 
+@pytest.mark.parametrize("wrap", [(True, False), (False, True), (True, True)])
+def test_sliding_windows_wrap_selected_axes_and_cache_separately(wrap):
+    state = qtn.PEPS.rand(4, 5, 1, seed=18)
+    tids = {site: next(iter(state.tag_map[state.site_tag(*site)])) for site in state.gen_site_coos()}
+    shapes = ((2, 3), (3, 2))
+    plan = PatchContract.from_sliding_windows(state, shapes, periodic=wrap)
+    expected = {
+        frozenset(tids[(x + i) % 4, (y + j) % 5] for i in range(h) for j in range(w))
+        for h, w in shapes
+        for x in range(4 if wrap[0] else 5 - h)
+        for y in range(5 if wrap[1] else 6 - w)
+    }
+    assert set(plan.patches) == expected
+    assert len(PatchContract.from_sliding_windows(state, shapes).patches) == 17
+    assert len(PatchContract.from_sliding_windows(state, (4, 5), periodic=True).patches) == 1
+    with pytest.raises(ValueError, match="periodic"):
+        PatchContract.from_sliding_windows(state, shapes, periodic=(True,))
+
+
 def test_overlapping_absorption_preserves_open_indices_and_batches_values():
     tn = qtn.TensorNetwork([
         qtn.Tensor(np.arange(1.0, 5.0).reshape(2, 2), inds=("y", "a")),
@@ -1425,6 +1444,38 @@ def test_sliding_windows_check_site_and_connected_region_coverage():
         PatchContract.from_sliding_windows(tn, (1, 2), stride=(2, 1))
     with pytest.raises(ValueError, match="connected region uncovered"):
         PatchContract.from_sliding_windows(tn, (2, 2), stride=(1, 2), cover_region_size=2)
+
+
+def test_mixed_sliding_windows_share_coverage_and_cross_orientation_counts():
+    tn = qtn.TN2D_with_value(1.0, 4, 4, 1)
+    geometry = PatchGeometryCache()
+    for shape in ((2, 3), (3, 2)):
+        with pytest.raises(ValueError, match="connected region uncovered"):
+            geometry.sliding_windows(tn, shape, cover_region_size=3)
+    # Only the union covers every straight triple. Repeating an orientation
+    # must preserve the order of first occurrences without doubling a weight.
+    shapes = [(2, 3), (3, 2), (2, 3)]
+    plan = PatchContract.from_sliding_windows(
+        tn, shapes, cover_region_size=3, geometry_cache=geometry,
+    )
+    assert plan.patches == (geometry.sliding_windows(tn, (2, 3)) +
+                            geometry.sliding_windows(tn, (3, 2)))
+    assert len(plan.patches) == 12
+    assert geometry.sliding_windows(tn, iter(shapes[:2]), cover_region_size=3) == plan.patches
+    # Enumerate all subsets independently of the region graph recursion.
+    expected = {}
+    for k in range(1, len(plan.patches) + 1):
+        for subset in combinations(plan.patches, k):
+            overlap = frozenset.intersection(*subset)
+            if overlap:
+                expected[overlap] = expected.get(overlap, 0) + (-1)**(k + 1)
+    counts = dict(ScalarClusterCache().regions_for(tn, plan.patches))
+    assert counts == {r: c for r, c in expected.items() if c}
+    assert len(counts) == 45 and min(counts.values()) == -3 and max(counts.values()) == 2
+    with pytest.raises(ValueError, match="single window_shape"):
+        geometry.sliding_windows(tn, shapes, block_shape=(2, 3))
+    with pytest.raises(ValueError, match="lattice extent"):
+        geometry.sliding_windows(tn, ((2, 3), (5, 3)))
 
 
 def test_scalar_patch_counts_include_a_strict_three_way_intersection(monkeypatch):

@@ -7,7 +7,7 @@ This is a small CPU example; no benchmark or checkpoint jobs are launched.
 import argparse
 import math
 
-from pepsy.operators import build_pepo_from_gates, rx, rzz
+from pepsy.operators import build_pepo_from_gates, rx, rzz, x as pauli_x
 from pepsy.optimizers import PepsOptimizer
 from pepsy.tensors import ps_to_peps
 
@@ -38,7 +38,7 @@ def trotter_pepo(lx, ly, dt, *, j=1., h=1., backend='numpy'):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--method', choices=('als', 'column-lbfgs', 'global'), default='als')
+    parser.add_argument('--method', choices=('als', 'column-lbfgs', 'global', 'patch'), default='als')
     parser.add_argument('--steps', type=int, default=1)
     parser.add_argument('--lx', type=int, default=2)
     parser.add_argument('--ly', type=int, default=3)
@@ -46,17 +46,26 @@ def main():
     parser.add_argument('--norm-chi', type=int, default=32)
     parser.add_argument('--overlap-chi', type=int, default=128)
     parser.add_argument('--dt', type=float, default=.1)
-    parser.add_argument('--initial', choices=('zero', 'plus'), default='zero')
+    parser.add_argument('--initial', choices=('zero', 'plus', 'wall'), default='zero')
+    parser.add_argument('--window', nargs=2, type=int, action='append', metavar=('LX', 'LY'),
+                        help='Patch window dimensions. Repeat to combine orientations in a single cover.')
     parser.add_argument('--tvmc-steps', type=int, default=0)
     parser.add_argument('--tvmc-dt', type=float, default=.01)
     parser.add_argument('--tvmc-chi', type=int, default=32)
     parser.add_argument('--tvmc-samples', type=int, default=256)
     parser.add_argument('--tvmc-chains', type=int, default=16)
     args = parser.parse_args()
+    if args.window and args.method != 'patch':
+        parser.error('--window requires --method patch')
     if args.tvmc_steps and args.steps < 1:
         parser.error('Use at least one PEPO startup step before tVMC')
-    backend = 'numpy' if args.method == 'als' else 'torch'
-    state = ps_to_peps(args.lx, args.ly, theta=0. if args.initial == 'zero' else math.pi / 4)
+    backend = 'numpy' if args.method in ('als', 'patch') else 'torch'
+    state = ps_to_peps(args.lx, args.ly, theta=math.pi / 4 if args.initial == 'plus' else 0.)
+    if args.initial == 'wall':
+        flip = pauli_x()
+        for i, j in state.gen_site_coos():
+            if i + j >= (args.lx + args.ly) // 2:
+                state[i, j].gate_(flip, state.site_ind(i, j))
     if backend == 'torch':
         import torch
         torch.set_num_threads(1)
@@ -65,12 +74,20 @@ def main():
     fit = PepsOptimizer(state, [], chi=args.d, mode='global' if args.method == 'global' else 'sweep',
         boundary_chi=(args.norm_chi, args.overlap_chi), normalize_chi=args.norm_chi,
         evaluation_chi=(args.norm_chi, args.overlap_chi), contraction_opt='greedy',
-        optimizer={'global': 'L-BFGS-B', 'als': 'als', 'column-lbfgs': 'scipy'}[args.method],
+        optimizer={'global': 'L-BFGS-B', 'als': 'als', 'column-lbfgs': 'scipy', 'patch': 'als'}[args.method],
         global_optimize_kwargs={'n': 20, 'autodiff_backend': 'torch'},
         sweep_kwargs={'local_contraction_opt': 'greedy'},
         sweep_optimize_kwargs={} if args.method != 'column-lbfgs' else {
             'axes': ('y',), 'optimizer_options': {'n_steps': 20, 'ftol': 1e-12, 'gtol': 1e-10}})
     for step in range(args.steps):
+        if args.method == 'patch':
+            fit.run_patch(operator, window_shape=args.window, bp_options={'tol': 1e-9})
+            record = fit.get_step_records()[0]
+            bp = record['boundary_info']
+            print(f"step={step + 1} PEPO_D={operator.max_bond()} PEPS_D={fit.state.max_bond()} "
+                  f"windows={record['num_windows']} BP_sweeps={bp['iterations'] if bp else 0} "
+                  f"ALS_batches={record['als_batch_sizes']}")
+            continue
         fit.run_pepo(operator, unitary=True)
         record = fit.get_step_records()[0]
         print(f"step={step + 1} PEPO_D={operator.max_bond()} "

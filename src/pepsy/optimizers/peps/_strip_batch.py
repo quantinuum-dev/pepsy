@@ -9,7 +9,7 @@ from ...operators.gates import _is_operator_tensor_network
 from ...backends import infer_backend_signature
 
 
-def layered_target(state, entries, *, gate_bond_factor=None):
+def layered_target(state, entries, *, gate_bond_factor=None, require_strip=True):
     """Attach exact split gates, assigning each factor one lattice endpoint.
 
     Site, row and column tags partition every factor unambiguously for
@@ -22,7 +22,9 @@ def layered_target(state, entries, *, gate_bond_factor=None):
         if which is not None:
             raise ValueError('layered targets require physical PEPS gates')
         single = len(where) == 2 and all(isinstance(v, Integral) for v in where)
-        if not single:
+        # Patch callers already checked direct adjacency on the PEPS graph.
+        # Directional strip sweeps still require adjacent coordinates.
+        if not single and require_strip:
             strip_key(where)
         sites = (where,) if single else where
         inds = tuple(target.site_ind(*site) for site in sites)
