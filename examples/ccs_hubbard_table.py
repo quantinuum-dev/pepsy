@@ -90,12 +90,15 @@ def references(path):
 
 def trajectory(path, *, raw=False):
     """Require the same input, chronological sampling and mode order as Table III."""
+    return _trajectory(path, "raw_" if raw else "")
+
+
+def _trajectory(path, prefix):
     with np.load(path, allow_pickle=False) as data:
         sites = data["sites"]
         time = data["time"]
-        if raw and "raw_joint_occupations" not in data:
+        if prefix == "raw_" and "raw_joint_occupations" not in data:
             raise ValueError("No raw overlap moments saved alongside the projection.")
-        prefix = "raw_" if raw else ""
         joint = data[prefix + "joint_occupations"]
         initial = np.tile([0, 1, 1, 0], 30)
         if (
@@ -155,7 +158,7 @@ def main():
     parser.add_argument(
         "--include-raw",
         action="store_true",
-        help="Also score the original signed moments in each projected archive",
+        help="Also score the input estimators saved in projected or hybrid archives",
     )
     args = parser.parse_args()
     tdvp, ibm = references(args.archive)
@@ -172,8 +175,9 @@ def main():
         score(path.name, trajectory(path))
         if args.include_raw:
             with np.load(path, allow_pickle=False) as data:
-                if "raw_joint_occupations" in data:
-                    score(f"{path.name} (raw)", trajectory(path, raw=True))
+                sources = [s for s in ("raw", "overlap", "mps") if f"{s}_joint_occupations" in data]
+            for source in sources:
+                score(f"{path.name} ({source})", _trajectory(path, f"{source}_"))
 
 
 if __name__ == "__main__":

@@ -136,6 +136,13 @@ def main():
     cover.add_argument("--family", choices=("F0", "F1", "F2", "F3", "F4"), help="Square cover")
     cover.add_argument("--block-size", type=int, help="Sites per disjoint MPS block")
     parser.add_argument("--chi", type=int, help="Target MPS bond dimension")
+    parser.add_argument(
+        "--hybrid",
+        type=int,
+        nargs=2,
+        metavar=("WIDTH", "MPS_FROM"),
+        help="Combine overlapping chain intervals and MPS covariances from this separation",
+    )
     parser.add_argument("--symmetry", choices=("U1U1", "U1", "Z2Z2", "Z2"), help="MPS symmetry")
     parser.add_argument("--cutoff", type=float, help="MPS relative discarded weight (default 0)")
     parser.add_argument("--device", help="Sector device, cpu (default), cuda or cuda:N")
@@ -147,38 +154,64 @@ def main():
         action="store_true",
         help="Report constrained overlap moments and save both estimates in the NPZ",
     )
+    parser.add_argument(
+        "--preserve-doublons",
+        action="store_true",
+        help="Project the overlap covariance while fixing each on-site double occupancy",
+    )
     parser.add_argument("--time", type=float, help="Single target Jt for a square circuit")
     parser.add_argument(
         "--max-sector-size", type=int, help="Complex amplitudes per ket (default 2**22)"
     )
     parser.add_argument("--output", type=Path, help="Optional NPZ archive of all mode moments")
     args = parser.parse_args()
+    project = args.project_covariance or args.preserve_doublons
     if args.case.startswith("chain") and (args.family is not None or args.time is not None):
         parser.error("--family and --time require a square case")
     if args.time is not None and (args.time < 0 or not np.isfinite(args.time)):
         parser.error("--time must be finite and nonnegative")
-    if args.block_size is not None and args.project_covariance:
-        parser.error("--project-covariance requires overlapping sectors")
+    if args.hybrid and (args.block_size is None or not args.case.startswith("chain")):
+        parser.error("--hybrid requires a chain and --block-size")
+    if args.block_size is not None and project and not args.hybrid:
+        parser.error("Covariance projection requires overlapping sectors")
+    sector = dict(
+        max_sector_size=args.max_sector_size,
+        device=args.device,
+        dtype=args.dtype,
+        storage=args.storage,
+        scale_block=args.scale_block,
+    )
     try:
+        if args.hybrid:
+            width, distance = args.hybrid
+            overlap, _ = quench(args.case, width, **sector)
+            sector = {}
         sim, signs = quench(
             args.case,
             args.core_size,
-            args.max_sector_size,
             family=args.family,
             block_size=args.block_size,
             chi=args.chi,
             symmetry=args.symmetry,
             cutoff=args.cutoff,
-            device=args.device,
-            dtype=args.dtype,
-            storage=args.storage,
-            scale_block=args.scale_block,
+            **sector,
         )
-    except ValueError as exc:
-        parser.error(str(exc))
-    raw = list(readouts(sim, args.time))
-    try:
-        results = [r.project_covariance() for r in raw] if args.project_covariance else raw
+        if args.hybrid:
+            rows, report = sim.run_hybrid(
+                0.2,
+                steps=30,
+                read_steps=range(31),
+                overlap=overlap,
+                mps_from=distance,
+            )
+            results = list(rows.values())
+        else:
+            raw = list(readouts(sim, args.time))
+            results = (
+                [r.project_covariance(preserve_doublons=args.preserve_doublons) for r in raw]
+                if project
+                else raw
+            )
     except (ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     writer = csv.writer(sys.stdout)
@@ -215,8 +248,9 @@ def main():
                 estimator=results[0].info["estimator"],
                 statevector_bytes=sim.statevector_bytes,
             )
-            if args.project_covariance:
+            if project:
                 metadata.update(
+                    preserve_doublons=args.preserve_doublons,
                     raw_joint_occupations=[r.joint_occupations for r in raw],
                     raw_occupations=[r.occupations for r in raw],
                     correction_frobenius=[
@@ -240,6 +274,22 @@ def main():
                     for r in results
                 ],
             )
+        if args.hybrid:
+            metadata.update(
+                estimator="hybrid",
+                core_size=width,
+                mps_from=distance,
+                preserve_doublons=True,
+                statevector_bytes=overlap.statevector_bytes,
+                correction_frobenius=[
+                    r.info["projection"]["correction_frobenius"] for r in results
+                ],
+                **{f"overlap_{k}": v for k, v in overlap.backend_info().items()},
+            )
+            for source in ("overlap", "mps"):
+                series = list(report[source].values())
+                metadata[f"{source}_occupations"] = [r.occupations for r in series]
+                metadata[f"{source}_joint_occupations"] = [r.joint_occupations for r in series]
         np.savez_compressed(
             args.output,
             case=args.case,

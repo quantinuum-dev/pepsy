@@ -192,13 +192,27 @@ with each total spin population, the Bernoulli diagonal and nonnegative
 probabilities for every pair outcome. These are necessary conditions.
 An underlying many-body state need not exist for the corrected moments.
 
-`tol=1e-11` bounds the Frobenius residual between the two projections
-and the change per iteration. The method raises on nonconvergence after
+`tol=1e-11` bounds the Frobenius residual between the two projections,
+the change per iteration and both absolute spin-number variances.
+The method raises on nonconvergence after
 `max_iterations=10000`, or if any occupation falls outside [0, 1] by
 more than $10^{-12}$. Increase the core size in the latter case.
 The result records the raw minimum eigenvalue, correction norm, residual
 and iteration count. Projection uses dense host eigensolves and applies
-only to full overlap readouts. It can change the mean double occupancy.
+only to full overlap readouts. The default projection can change the
+mean double occupancy.
+
+Use `result.project_covariance(preserve_doublons=True)` to hold every
+site's double occupancy fixed as well. Together with the two means,
+this fixes all four on-site probabilities. The CLI flag
+`--preserve-doublons` includes projection. Invalid local probabilities
+beyond roundoff raise a `ValueError`. Even locally valid values may
+be incompatible with fixed total numbers. The solver raises a
+`RuntimeError` if it cannot satisfy the constraints within the iteration
+limit. It never silently drops a constraint.
+
+To supply long-range correlations from a second calculation, see
+[hybrid chain readout](fermionic_blocks.md#combine-overlap-and-mps-correlations).
 
 ### Fixed parents
 

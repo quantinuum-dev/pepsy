@@ -41,6 +41,10 @@ patch versions remain compatible.
   and width-18 scaled FP16 and INT12 sector storage on CUDA. The 6×6
   [perimeter rule](docs/development/notes/2026-12-30-hubbard-perimeters.md)
   now reproduces the three Appendix D values at printed precision.
+  The [hybrid chain readout](docs/api/optimizers/fermionic_blocks.md#combine-overlap-and-mps-correlations)
+  combines short-range sector moments with MPS covariances at larger
+  separations. Overlap projection can now preserve every site's double
+  occupancy. The scorer compares both inputs with the combined result.
   A [Julia example](docs/api/optimizers/patchwork_hubbard.md) checks
   Patchwork Propagation against exact Fock-space evolution.
 

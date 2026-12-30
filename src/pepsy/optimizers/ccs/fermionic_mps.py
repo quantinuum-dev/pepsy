@@ -11,8 +11,9 @@ from pepsy._internal.validation import normalize_integer, normalize_integer_tupl
 from pepsy.backends import backend_infer
 from pepsy.tensors import Fermion, ps_to_mps
 
+from ._fermion_covariance import fixed_sites, project_moments
 from ._schedule import _read_steps
-from .fermionic import FermionicCoreResult, _duration, _HubbardCircuit
+from .fermionic import FermionicCoreResult, FermionicCoreSimulator, _duration, _HubbardCircuit
 from .fermionic_blocks import (
     _DEFAULT_ELEMENTS,
     _check_size,
@@ -120,7 +121,87 @@ def _estimate(rows):
         k: a.info[k] for k in ("step", "time", "chi", "cutoff", "charge", "formula", "symmetry")
     }
     info.update(estimator="layout-mixture", components=(a.info, b.info))
+    if a.info.get("estimator") == "hybrid":
+        info.update(
+            estimator="hybrid-mixture", core_size=a.info["core_size"], mps_from=a.info["mps_from"]
+        )
     return FermionicCoreResult(a.sites, joint.diagonal().copy(), joint, info)
+
+
+def _hybrid_mask(sim, overlap, mps_from):
+    """Validate the physical circuit and select long-distance mode pairs."""
+    if not isinstance(overlap, FermionicCoreSimulator):
+        raise TypeError("overlap must be a FermionicCoreSimulator.")
+    sites = sim.lattice.sites
+    if (
+        sites != overlap.lattice.sites
+        or sim._initial != overlap._initial
+        or sim.formula != overlap.formula
+        or sim._layers != overlap._layers
+        or not np.array_equal(sim._interaction, overlap._interaction)
+    ):
+        raise ValueError("MPS and overlap require the same ordered circuit and initial state.")
+    width = overlap.core_size
+    if {frozenset(e) for e in sim.lattice.edges} != {frozenset(e) for e in zip(sites, sites[1:])}:
+        raise ValueError("Hybrid readout requires an open chain in site order.")
+    if width == len(sites):
+        raise ValueError("Use the full-sector result directly when core_size covers the chain.")
+    if not all(
+        tuple(range(i, i + width)) in overlap._weights for i in range(len(sites) - width + 1)
+    ):
+        raise ValueError("Hybrid readout requires the complete interval cover.")
+    distance = normalize_integer(mps_from, name="mps_from")
+    if not 1 <= distance <= width:
+        raise ValueError("mps_from must lie between 1 and core_size.")
+    positions = np.arange(2 * len(sites)) // 2
+    return np.abs(positions[:, None] - positions) >= distance
+
+
+def _hybrid_row(core, mps, mask, width, mps_from):
+    """Switch connected moments, then enforce joint constraints on the whole chain."""
+    n = core.occupations
+    joint = core.joint_occupations.copy()
+    joint[mask] = (mps.covariance + np.outer(n, n))[mask]
+    n, joint, projection = project_moments(n, joint, preserve_doublons=True)
+    info = dict(
+        mps.info,
+        estimator="hybrid",
+        core_size=width,
+        mps_from=mps_from,
+        overlap=core.info,
+        projection=projection,
+    )
+    return FermionicCoreResult(core.sites, n, joint, info)
+
+
+def _rank_changes(current, previous):
+    record = {}
+    for s, rows in current.items():
+        changes = [_change(a, b) for a, b in zip(rows, previous.get(s, ()))]
+        record[s] = dict(
+            peak_bonds=tuple(r.info["peak_step_bond"] for r in rows),
+            max_change=max((d[0] for d in changes), default=None),
+            pair_rms_change=max((d[1] for d in changes), default=None),
+            layout_spread=_change(*rows)[0] if len(rows) == 2 else None,
+        )
+    return record
+
+
+def _rank_report(history, atol):
+    chis = tuple(history)
+    if len(chis) < 3:
+        return None
+    stable_by_step = {
+        s: all(history[chi][s]["max_change"] <= atol for chi in chis[-2:])
+        and (last["layout_spread"] or 0) <= atol
+        for s, last in history[chis[-1]].items()
+    }
+    return dict(
+        stable=all(stable_by_step.values()),
+        stable_by_step=stable_by_step,
+        atol=atol,
+        history=history,
+    )
 
 
 class FermionicMpsSimulator(_HubbardCircuit):
@@ -214,16 +295,57 @@ class FermionicMpsSimulator(_HubbardCircuit):
         strictly increasing lower_chis. With alternate_blocks, run both layouts
         and return an equal mixture of their raw moments. Stability requires
         each layout's last two changes and the final layout spread to be within
-        atol at every selected step. This is a sensitivity test, not an error
-        bound. The simulator's saved state and diagnostics are unchanged.
+        atol at every selected step. This tests sensitivity. The simulator's
+        saved state and diagnostics are unchanged.
         """
+        return self._sweep(dt, steps, read_steps, lower_chis, alternate_blocks, atol)
+
+    def run_hybrid(
+        self,
+        dt,
+        *,
+        overlap,
+        mps_from,
+        steps=1,
+        read_steps=None,
+        lower_chis=None,
+        alternate_blocks=None,
+        atol=1e-3,
+    ):
+        """Combine overlap moments and long-range MPS covariances on an open chain.
+
+        Use the same circuit and state in both solvers. At site separations
+        >= mps_from, replace the connected covariance by the MPS estimate.
+        Project the combined moments while preserving all on-site probabilities.
+        With two layouts each is projected separately before averaging.
+
+        Return (hybrid estimates, report). The report retains the MPS and
+        overlap results. Supply lower_chis as in run_convergence to measure
+        rank sensitivity separately for both the MPS and hybrid estimates.
+        Neither simulator's saved state or diagnostics are changed.
+        """
+        mask = _hybrid_mask(self, overlap, mps_from)
+        return self._sweep(
+            dt,
+            steps,
+            read_steps,
+            lower_chis,
+            alternate_blocks,
+            atol,
+            hybrid=(overlap, mask, int(mps_from)),
+        )
+
+    def _sweep(self, dt, steps, read_steps, lower_chis, alternate_blocks, atol, hybrid=None):
         dt, steps = _duration(dt, steps)
         reads = _read_steps(read_steps, steps)
-        chis = normalize_integer_tuple(lower_chis, name="lower_chis", allow_scalar=False) + (
-            self.chi,
-        )
-        if len(chis) < 3 or chis[0] < 1 or any(a >= b for a, b in zip(chis, chis[1:])):
-            raise ValueError("Supply at least two increasing positive lower_chis below chi.")
+        if hybrid is not None and lower_chis is None:
+            chis = (self.chi,)
+        else:
+            chis = normalize_integer_tuple(lower_chis, name="lower_chis", allow_scalar=False) + (
+                self.chi,
+            )
+            if len(chis) < 3 or chis[0] < 1 or any(a >= b for a, b in zip(chis, chis[1:])):
+                raise ValueError("Supply at least two increasing positive lower_chis below chi.")
         if (
             isinstance(atol, bool)
             or not isinstance(atol, Real)
@@ -242,32 +364,39 @@ class FermionicMpsSimulator(_HubbardCircuit):
             sim.chi, sim.blocks = chi, blocks
             return sim.run_trajectory(dt, steps=steps, read_steps=reads)
 
-        previous = {}
-        history = {}
+        previous, history = {}, {}
+        if hybrid is not None:
+            overlap, mask, distance = hybrid
+            cores = copy(overlap).run_trajectory(dt, steps=steps, read_steps=reads)
+            for step, r in cores.items():
+                try:
+                    fixed_sites(r.occupations, r.joint_occupations, preserve_doublons=True)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid overlap at step {step}. {exc}") from exc
+            prev_hybrid, hybrid_history = {}, {}
         for chi in chis:
             series = [trial(chi, blocks) for blocks in layouts]
             current = {s: tuple(rows[s] for rows in series) for s in reads}
-            history[chi] = {}
-            for s, rows in current.items():
-                changes = [_change(a, b) for a, b in zip(rows, previous.get(s, ()))]
-                history[chi][s] = dict(
-                    peak_bonds=tuple(r.info["peak_step_bond"] for r in rows),
-                    max_change=max((d[0] for d in changes), default=None),
-                    pair_rms_change=max((d[1] for d in changes), default=None),
-                    layout_spread=_change(*rows)[0] if len(rows) == 2 else None,
-                )
+            history[chi] = _rank_changes(current, previous)
             previous = current
+            if hybrid is not None:
+                combined = {
+                    s: tuple(
+                        _hybrid_row(cores[s], r, mask, overlap.core_size, distance) for r in rows
+                    )
+                    for s, rows in current.items()
+                }
+                hybrid_history[chi] = _rank_changes(combined, prev_hybrid)
+                prev_hybrid = combined
         estimates = {s: _estimate(rows) for s, rows in previous.items()}
-        stable_by_step = {
-            s: all(history[chi][s]["max_change"] <= atol for chi in chis[-2:])
-            and (history[self.chi][s]["layout_spread"] or 0) <= atol
-            for s in reads
-        }
-        return estimates, dict(
-            stable=all(stable_by_step.values()),
-            stable_by_step=stable_by_step,
-            atol=atol,
-            history=history,
+        report = _rank_report(history, atol)
+        if hybrid is None:
+            return estimates, report
+        return {s: _estimate(rows) for s, rows in prev_hybrid.items()}, dict(
+            mps=estimates,
+            overlap=cores,
+            mps_convergence=report,
+            hybrid_convergence=_rank_report(hybrid_history, atol),
         )
 
     def run_trajectory(self, dt, *, steps=1, read_steps=None):

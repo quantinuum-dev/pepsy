@@ -1,0 +1,219 @@
+"""Independent checks for the optional hybrid of two Hubbard estimators."""
+
+import sys
+
+import numpy as np
+import pytest
+
+from pepsy.operators import ClusterLattice
+from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
+
+pytest.importorskip("symmray")
+
+
+_CHAIN = dict(initial_state=[(0, 1), (1, 0)] * 3, t=1, U=-2, formula="mirrored")
+_A = ((0, 1), (2, 3), (4, 5))
+_B = ((0,), (1, 2), (3, 4), (5,))
+
+
+def _mps(blocks=_A, chi=8, **changes):
+    return FermionicMpsSimulator(**{**_CHAIN, **changes}, blocks=blocks, chi=chi, cutoff=1e-14)
+
+
+def _overlap(width=4, **changes):
+    return FermionicCoreSimulator(**{**_CHAIN, **changes}, core_size=width)
+
+
+def test_connected_tail_and_on_site_constraints():
+    model, core = _mps(), _overlap()
+    raw = model.run(0.2, steps=5)
+    overlap_row = core.run(0.2, steps=5)
+    saved = model.optimizer
+    results, report = model.run_hybrid(0.2, steps=5, overlap=core, mps_from=2)
+    assert model.optimizer is saved and model.info == raw.info
+    assert core.info == overlap_row.info
+    assert report["mps_convergence"] is report["hybrid_convergence"] is None
+    np.testing.assert_array_equal(report["mps"][5].joint_occupations, raw.joint_occupations)
+    np.testing.assert_array_equal(
+        report["overlap"][5].joint_occupations, overlap_row.joint_occupations
+    )
+    r = results[5]
+    assert r.info["estimator"] == "hybrid"
+    assert r.info["core_size"] == 4 and r.info["mps_from"] == 2
+    assert r.info["projection"]["preserve_doublons"]
+    np.testing.assert_array_equal(r.occupations, overlap_row.occupations)
+    np.testing.assert_array_equal(r.double_occupancy, overlap_row.double_occupancy)
+    assert r.diagnostics()["min_covariance_eigenvalue"] > -1e-11
+    assert r.diagnostics()["min_pair_probability"] > -1e-14
+    # Form the unprojected correlations independently, by site pair.
+    n = overlap_row.occupations
+    expected = overlap_row.joint_occupations.copy()
+    for i, j in np.ndindex(expected.shape):
+        if abs(i // 2 - j // 2) >= 2:
+            expected[i, j] = (
+                raw.joint_occupations[i, j] - raw.occupations[i] * raw.occupations[j] + n[i] * n[j]
+            )
+    np.testing.assert_allclose(
+        np.linalg.norm(r.joint_occupations - expected),
+        r.info["projection"]["correction_frobenius"],
+        atol=1e-14,
+    )
+    assert not np.allclose(
+        r.joint_occupations,
+        overlap_row.project_covariance(preserve_doublons=True).joint_occupations,
+    )
+
+
+def test_hybrid_rank_sweep_runs_core_once_and_reports_each_estimator(monkeypatch):
+    model, core = _mps(), _overlap()
+    calls = []
+    run = FermionicCoreSimulator.run_trajectory
+
+    def count(self, *args, **kwargs):
+        calls.append(self)
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(FermionicCoreSimulator, "run_trajectory", count)
+    rows, report = model.run_hybrid(
+        0.2,
+        steps=5,
+        read_steps=iter([5, 0]),
+        overlap=core,
+        mps_from=2,
+        lower_chis=(4, 6),
+        alternate_blocks=_B,
+        atol=1e-7,
+    )
+    assert list(rows) == [0, 5] and len(calls) == 1
+    assert model.optimizer is None and core.info == {}
+    assert rows[5].info["estimator"] == "hybrid-mixture"
+    assert report["mps"][5].info["estimator"] == "layout-mixture"
+    for name in ["mps_convergence", "hybrid_convergence"]:
+        stats = report[name]
+        assert stats["stable_by_step"] == {0: True, 5: False}
+        assert stats["history"][8][5]["layout_spread"] > 0
+    first, _ = model.run_hybrid(0.2, steps=5, overlap=core, mps_from=2)
+    second, _ = _mps(_B).run_hybrid(0.2, steps=5, overlap=core, mps_from=2)
+    np.testing.assert_allclose(
+        rows[5].joint_occupations, (first[5].joint_occupations + second[5].joint_occupations) / 2
+    )
+    err = abs(first[5].spin_correlations - second[5].spin_correlations).max()
+    assert report["hybrid_convergence"]["history"][8][5]["layout_spread"] >= err - 1e-14
+    np.testing.assert_array_equal(rows[0].occupations, np.ravel(_CHAIN["initial_state"]))
+
+
+def test_exact_short_time_and_frozen_sites():
+    opts = dict(t=[1, 0, -0.7, 0, 1.3], peierls_angle=0.61)
+    # No hop crosses a pair boundary, so both approximations are exact.
+    model = _mps(**opts)
+    core = _overlap(**opts)
+    expected = _overlap(6, **opts).run(0.2, steps=3)
+    rows, _ = model.run_hybrid(0.2, steps=3, overlap=core, mps_from=1)
+    np.testing.assert_allclose(
+        rows[3].joint_occupations, expected.joint_occupations, atol=5e-14, rtol=0
+    )
+
+
+def test_ten_site_mirrored_quench_against_full_sector():
+    # A finite-rank control with a known full-sector reference. This
+    # comparison is specific to this time, width and distance.
+    args = dict(initial_state=[(0, 1), (1, 0)] * 5)
+    blocks = [(i, i + 1) for i in range(0, 10, 2)]
+    exact = _overlap(10, **args).run(0.2, steps=12)
+    model = _mps(blocks=blocks, chi=16, **args)
+    rows, report = model.run_hybrid(0.2, steps=12, overlap=_overlap(8, **args), mps_from=4)
+    pairs = np.triu_indices(20, 1)
+
+    def error(row):
+        diff = row.joint_occupations - exact.joint_occupations
+        return np.sqrt(np.mean(diff[pairs] ** 2))
+
+    assert error(rows[12]) < 0.01
+    assert error(rows[12]) < error(report["mps"][12])
+    assert error(rows[12]) < error(report["overlap"][12])
+
+
+def test_bad_on_site_moments_fail_before_mps_replay(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("an impossible local constraint should fail before the MPS sweep")
+
+    monkeypatch.setattr(FermionicMpsSimulator, "run_trajectory", unexpected)
+    with pytest.raises(ValueError, match="Invalid overlap at step 5"):
+        _mps().run_hybrid(0.2, steps=5, read_steps=[0, 5], overlap=_overlap(2), mps_from=1)
+
+
+def test_reject_mismatched_circuits_and_missing_intervals_before_replay(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("should reject before evolution")
+
+    monkeypatch.setattr(FermionicCoreSimulator, "run_trajectory", unexpected)
+    monkeypatch.setattr(FermionicMpsSimulator, "run_trajectory", unexpected)
+    model = _mps()
+    for options in [
+        dict(t=2),
+        dict(U=3),
+        dict(peierls_angle=0.5),
+        dict(formula="symmetric"),
+        dict(initial_state=_CHAIN["initial_state"][::-1]),
+    ]:
+        with pytest.raises(ValueError, match="same ordered circuit"):
+            model.run_hybrid(0.2, overlap=_overlap(**options), mps_from=2)
+    for distance in [0, 5]:
+        with pytest.raises(ValueError, match="mps_from"):
+            model.run_hybrid(0.2, overlap=_overlap(), mps_from=distance)
+    with pytest.raises(TypeError, match="mps_from"):
+        model.run_hybrid(0.2, overlap=_overlap(), mps_from=True)
+    with pytest.raises(TypeError, match="FermionicCoreSimulator"):
+        model.run_hybrid(0.2, overlap=model, mps_from=2)
+    with pytest.raises(ValueError, match="full-sector"):
+        model.run_hybrid(0.2, overlap=_overlap(6), mps_from=2)
+    incomplete = _overlap(regions=[(0, 1, 2, 3), (2, 3, 4, 5)])
+    with pytest.raises(ValueError, match="interval cover"):
+        model.run_hybrid(0.2, overlap=incomplete, mps_from=2)
+    opts = dict(lattice=ClusterLattice.square(2, 3), formula="square")
+    with pytest.raises(ValueError, match="open chain"):
+        _mps(**opts).run_hybrid(0.2, overlap=_overlap(**opts), mps_from=2)
+
+
+def test_cli_records_both_estimators_and_sector_backend(tmp_path, monkeypatch):
+    from examples.ccs_hubbard import main
+
+    path = tmp_path / "hybrid.npz"
+    run = FermionicMpsSimulator.run_hybrid
+
+    def short_run(self, dt, **kwargs):
+        assert kwargs["steps"] == 30 and tuple(kwargs["read_steps"]) == tuple(range(31))
+        kwargs.update(steps=2, read_steps=[0, 2])
+        return run(self, dt, **kwargs)
+
+    monkeypatch.setattr(FermionicMpsSimulator, "run_hybrid", short_run)
+    args = [
+        "ccs_hubbard",
+        "--case",
+        "chain16",
+        "--hybrid",
+        "4",
+        "2",
+        "--storage",
+        "int12",
+        "--scale-block",
+        "32",
+        "--output",
+        str(path),
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit):
+        main()
+    monkeypatch.setattr(sys, "argv", args + ["--block-size", "2", "--chi", "8"])
+    main()
+    with np.load(path, allow_pickle=False) as data:
+        assert data["estimator"] == "hybrid"
+        assert data["core_size"] == 4 and data["mps_from"] == 2
+        assert data["overlap_storage"] == "int12" and data["overlap_block_size"] == 32
+        assert data["backend"] == "symmray" and data["block_size"] == 2
+        np.testing.assert_array_equal(data["occupations"], data["overlap_occupations"])
+        for prefix in ("", "overlap_", "mps_"):
+            z = data[prefix + "joint_occupations"]
+            np.testing.assert_array_equal(
+                z.diagonal(axis1=1, axis2=2), data[prefix + "occupations"]
+            )

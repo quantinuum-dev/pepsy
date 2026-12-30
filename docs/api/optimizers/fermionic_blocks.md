@@ -112,6 +112,61 @@ maximum difference to meet `atol`. This checks sensitivity. Compare
 with an independent reference to establish accuracy. See the
 [long-time tests](../../development/notes/2026-12-30-fermionic-convergence.md).
 
+## Combine overlap and MPS correlations
+
+For an open chain, `run_hybrid` uses occupations and short-range
+correlations from a [sector calculation](fermionic_ccs.md). At site
+separations of `mps_from` or more it uses **connected** MPS covariances.
+It then [projects](fermionic_ccs.md#constrain-the-overlap-covariance)
+the combined moments with all on-site probabilities fixed. Projection
+can adjust off-site entries on either side of the chosen distance.
+The result is an estimate of moments. Only its MPS input represents
+a single quantum state.
+
+```python
+from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
+
+args = dict(initial_state=[(0, 1), (1, 0)] * 8, t=1, U=-2, formula="mirrored")
+core = FermionicCoreSimulator(**args, core_size=12)
+mps = FermionicMpsSimulator(
+    **args, blocks=[(i, i + 1) for i in range(0, 16, 2)], chi=64, cutoff=1e-14
+)
+rows, report = mps.run_hybrid(
+    0.2, steps=30, read_steps=[0, 26, 30], overlap=core, mps_from=6,
+    lower_chis=[16, 32],
+)
+print(rows[30].diagnostics())
+print(report["mps_convergence"]["stable_by_step"])
+print(report["hybrid_convergence"]["stable_by_step"])
+```
+
+Use identical initial states, site order, couplings, phases and gate
+order in both solvers. The overlap must contain every open interval
+of the specified width. For a full-chain core use its results directly.
+Choose `1 <= mps_from <= core_size`. A distance of half the width
+worked well in the [Hubbard checks](../../development/notes/2026-12-30-fermionic-hybrid.md).
+Vary both width and distance to assess sensitivity on a new problem.
+Invalid on-site probabilities stop the calculation before MPS evolution.
+
+`report["mps"]` and `report["overlap"]` retain both input trajectories.
+Omit `lower_chis` to run just the requested rank. In that case both
+convergence reports are `None`. Otherwise the sweep reuses one overlap
+calculation for all ranks. Optional `alternate_blocks` projects the two
+layouts separately and averages their joint moments. The hybrid report
+measures rank sensitivity at fixed width and distance. It cannot establish
+convergence of the underlying MPS. Neither solver's saved state changes.
+
+```bash
+python -m examples.ccs_hubbard --case chain16 --block-size 2 --chi 64 --cutoff 1e-14 --hybrid 12 6 --output hybrid.npz
+```
+
+The two numbers after `--hybrid` give the core width and first MPS
+separation. The CLI runs one layout. Sector options such as `--storage`
+and `--device` apply to the overlap calculation. The archive keeps both
+input estimates under `overlap_` and `mps_` prefixes. For a 60-site run
+the [Table III scorer](fermionic_ccs.md#score-a-60-site-quench) with
+`--include-raw` scores all three estimates.
+
 ## Replay a Hubbard circuit
 
 This example uses the spinful

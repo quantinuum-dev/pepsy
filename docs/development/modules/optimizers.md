@@ -28,14 +28,17 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   `_fermion_sector.py` evolves two spin species in NumPy or CuPy determinant bases.
   `_fermion_packed.py` and `_fermion_packed_cuda.py` evolve scaled FP16
   and INT12 kets. `_fermion_covariance.py` projects full overlap moments
-  onto fixed-number covariance and pair constraints on request.
+  onto fixed-number covariance and pair constraints on request, optionally
+  holding the full on-site distribution fixed.
   `_fermion_circuit.py` defines hopping order and native gate export.
   `_fermion_bath.py` combines connected corrections on a fixed parent.
   [FermionicMpsSimulator](../../api/optimizers/fermionic_blocks.md) in
   `ccs/fermionic_mps.py` shares the Hubbard circuit, uses
   `ccs/fermionic_blocks.py` for graded fusion and observable embedding,
   and sweeps the MPS for all occupation pairs. Its `run_convergence`
-  compares ranks and optionally two layouts.
+  compares ranks and optionally two layouts. `run_hybrid` replaces
+  long-range connected correlations of chain intervals with MPS values
+  before projection and tracks both convergence reports.
   [MPO DMT](../../api/optimizers/mpo.md#native-hubbard-replay) replays
   the native gates in `mpo/dmt.py` and uses
   `operators/_symmetric_dmt.py` to distribute one rank budget over charges.

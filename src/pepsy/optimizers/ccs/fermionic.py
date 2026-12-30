@@ -85,20 +85,26 @@ class FermionicCoreResult:
             "min_covariance_eigenvalue": float(np.linalg.eigvalsh(covariance)[0]),
         }
 
-    def project_covariance(self, *, tol=1e-11, max_iterations=10000):
+    def project_covariance(self, *, tol=1e-11, max_iterations=10000, preserve_doublons=False):
         """Return a separate constrained estimate for a full overlap readout.
 
         Keep valid means, enforce the Bernoulli diagonal, all pair bounds,
         positive semidefiniteness and fixed spin totals to tolerance. The
         constraints are necessary for a physical state but not sufficient.
-        Fixed parents exchange particles with their exterior and are excluded.
+        Set preserve_doublons=True to also hold each on-site joint occupation
+        fixed. Incompatible constraints can prevent convergence. Fixed parents
+        exchange particles with their exterior and are excluded.
         """
         from ._fermion_covariance import project_moments
 
         if self.info.get("estimator") != "overlap":
             raise ValueError("Projection requires a full overlap readout.")
         n, joint, changes = project_moments(
-            self.occupations, self.joint_occupations, tol=tol, max_iterations=max_iterations
+            self.occupations,
+            self.joint_occupations,
+            tol=tol,
+            max_iterations=max_iterations,
+            preserve_doublons=preserve_doublons,
         )
         info = dict(self.info, estimator="projected-overlap", projection=changes)
         return FermionicCoreResult(self.sites, n, joint, info)

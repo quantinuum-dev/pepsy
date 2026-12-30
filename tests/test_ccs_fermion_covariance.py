@@ -49,6 +49,47 @@ def test_full_sector_and_fock_product_are_fixed_points():
         assert projected.info["projection"]["iterations"] == 1
 
 
+def test_preserve_all_on_site_probabilities_while_correcting_cross_site_pairs():
+    raw = _chain(3).run(0.2, steps=5)
+    free = raw.project_covariance()
+    fixed = raw.project_covariance(preserve_doublons=True)
+    assert not free.info["projection"]["preserve_doublons"]
+    assert fixed.info["projection"]["preserve_doublons"]
+    assert np.max(abs(free.double_occupancy - raw.double_occupancy)) > 1e-3
+    np.testing.assert_array_equal(fixed.occupations, raw.occupations)
+    np.testing.assert_array_equal(fixed.double_occupancy, raw.double_occupancy)
+    np.testing.assert_array_equal(fixed.holon_density, raw.holon_density)
+    np.testing.assert_array_equal(fixed.joint_occupations, fixed.joint_occupations.T)
+    assert fixed.diagnostics()["min_covariance_eigenvalue"] > -1e-11
+    assert fixed.diagnostics()["min_pair_probability"] > -1e-14
+    assert max(map(abs, fixed.diagnostics()["number_variances"])) <= 1e-11
+    for spin in (0, 1):
+        np.testing.assert_allclose(fixed.covariance[:, spin::2].sum(1), 0, atol=2e-11)
+    # A smaller feasible set cannot decrease the minimum distance.
+    assert (
+        fixed.info["projection"]["correction_frobenius"]
+        >= free.info["projection"]["correction_frobenius"]
+    )
+
+
+def test_invalid_or_incompatible_fixed_doublons_are_never_silently_relaxed():
+    n = np.full(4, 0.5)
+    raw = np.diag(n)
+    r = FermionicCoreResult((0, 1), n, raw, {"estimator": "overlap"})
+    with pytest.raises(TypeError, match="preserve_doublons"):
+        r.project_covariance(preserve_doublons="false")
+    for d in [-0.1, 0.55]:
+        raw[2, 3] = raw[3, 2] = d
+        with pytest.raises(ValueError, match="site index 1"):
+            r.project_covariance(preserve_doublons=True)
+    # With one particle of each spin on two half-filled sites, their
+    # double occupancies must agree. Both individual bounds still hold.
+    raw[2, 3] = raw[3, 2] = 0.2
+    with pytest.raises(RuntimeError, match="incompatible"):
+        r.project_covariance(preserve_doublons=True, max_iterations=50)
+    assert r.project_covariance().diagnostics()["min_covariance_eigenvalue"] > -1e-11
+
+
 def test_two_site_fixed_number_projection_has_analytic_solution():
     # One particle per spin and half-filled modes leave a single free
     # covariance c. Least squares averages the four signed cross terms,
@@ -78,7 +119,8 @@ def test_reject_impossible_means_baths_and_unfinished_projections():
             r.project_covariance(**kwargs)
 
 
-def test_hubbard_archive_keeps_raw_and_reconstructed_moments(monkeypatch, tmp_path):
+@pytest.mark.parametrize("flag", ["--project-covariance", "--preserve-doublons"])
+def test_hubbard_archive_keeps_raw_and_reconstructed_moments(monkeypatch, tmp_path, flag):
     name = tmp_path / "square.npz"
     monkeypatch.setattr(
         sys,
@@ -91,7 +133,7 @@ def test_hubbard_archive_keeps_raw_and_reconstructed_moments(monkeypatch, tmp_pa
             "0.3",
             "--core-size",
             "4",
-            "--project-covariance",
+            flag,
             "--storage",
             "int12",
             "--scale-block",
@@ -106,5 +148,8 @@ def test_hubbard_archive_keeps_raw_and_reconstructed_moments(monkeypatch, tmp_pa
         assert data["storage"] == "int12" and data["block_size"] == 32
         np.testing.assert_array_equal(data["raw_occupations"], data["occupations"])
         change = data["joint_occupations"] - data["raw_joint_occupations"]
+        assert data["preserve_doublons"] == (flag == "--preserve-doublons")
+        if data["preserve_doublons"]:
+            np.testing.assert_array_equal(change[:, ::2, 1::2].diagonal(axis1=1, axis2=2), 0)
         assert np.linalg.norm(change) > 1e-6
         np.testing.assert_allclose(data["correction_frobenius"], np.linalg.norm(change))

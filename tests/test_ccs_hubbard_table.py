@@ -1,10 +1,12 @@
 """Offline tests for the fixed 60-site TDVP comparison."""
 
 import pickle
+import sys
 
 import numpy as np
 import pytest
 
+from examples import ccs_hubbard_table
 from examples.ccs_hubbard_table import _series, observables, references, trajectory
 
 
@@ -90,3 +92,31 @@ def test_score_projection_and_raw_archive_independently(tmp_path):
     np.savez(path, raw_joint_occupations=raw, raw_occupations=1 - n, **args)
     with pytest.raises(ValueError, match="diagonal"):
         trajectory(path, raw=True)
+
+
+def test_include_raw_scores_both_hybrid_inputs(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "hybrid.npz"
+    n = np.tile([0, 1, 1, 0], (27, 30))
+    joint = n[:, :, None] * n[:, None, :].astype(float)
+    mps = joint.copy()
+    mps[1, 0, 1] = mps[1, 1, 0] = 0.012
+    np.savez(
+        path,
+        case="chain60",
+        sites=np.arange(60),
+        time=0.2 * np.arange(27),
+        joint_occupations=joint,
+        overlap_joint_occupations=joint,
+        mps_joint_occupations=mps,
+    )
+    monkeypatch.setattr(ccs_hubbard_table, "references", lambda p: (joint[1:], joint[1:]))
+    monkeypatch.setattr(sys, "argv", ["score", "Archive.zip", str(path), "--include-raw"])
+    ccs_hubbard_table.main()
+    rows = capsys.readouterr().out.splitlines()
+    assert [row.split(",")[0] for row in rows[-3:]] == [
+        "hybrid.npz",
+        "hybrid.npz (overlap)",
+        "hybrid.npz (mps)",
+    ]
+    assert float(rows[-2].split(",")[-1]) == 0
+    assert float(rows[-1].split(",")[-1]) > 0
