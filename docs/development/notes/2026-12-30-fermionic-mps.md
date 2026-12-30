@@ -1,12 +1,17 @@
 # Charge-resolved Hubbard blocks, 2026-12-30
 
+For the subsequent rank, covariance and width-18 results see the
+[long-time study](2026-12-30-fermionic-convergence.md). The
+[perimeter comparison](2026-12-30-hubbard-perimeters.md) resolves
+the Appendix D discrepancy recorded below.
+
 On 16 sites, grouping sites in pairs lowered occupation-pair error at
 $\chi=16$. Overlapping sectors of width 14 were more accurate than any
 of the MPS runs below. The [blocked MPS](../../api/optimizers/fermionic_blocks.md)
 gave consistent number variances and covariance spectra even at small
 bond dimension.
 
-## Maturity by workflow
+## Maturity before the follow-up study
 
 | Workflow | Verified scope | Remaining gap |
 | --- | --- | --- |

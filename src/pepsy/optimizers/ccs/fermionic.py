@@ -13,6 +13,7 @@ from pepsy.operators import ClusterLattice
 
 from ._fermion_bath import parent_weights
 from ._fermion_circuit import hopping_layers, native_gates, parameters
+from ._fermion_packed import evolve_packed, packed_bytes, validate_packing
 from ._fermion_sector import (
     evolve_region,
     exchange_spins,
@@ -83,6 +84,24 @@ class FermionicCoreResult:
             "min_pair_probability": float(minimum),
             "min_covariance_eigenvalue": float(np.linalg.eigvalsh(covariance)[0]),
         }
+
+    def project_covariance(self, *, tol=1e-11, max_iterations=10000):
+        """Return a separate constrained estimate for a full overlap readout.
+
+        Keep valid means, enforce the Bernoulli diagonal, all pair bounds,
+        positive semidefiniteness and fixed spin totals to tolerance. The
+        constraints are necessary for a physical state but not sufficient.
+        Fixed parents exchange particles with their exterior and are excluded.
+        """
+        from ._fermion_covariance import project_moments
+
+        if self.info.get("estimator") != "overlap":
+            raise ValueError("Projection requires a full overlap readout.")
+        n, joint, changes = project_moments(
+            self.occupations, self.joint_occupations, tol=tol, max_iterations=max_iterations
+        )
+        info = dict(self.info, estimator="projected-overlap", projection=changes)
+        return FermionicCoreResult(self.sites, n, joint, info)
 
 
 def _occupation_pairs(initial, sites):
@@ -163,8 +182,10 @@ class FermionicCoreSimulator(_HubbardCircuit):
     full hops in edge order followed by the on-site interactions.
 
     Each run starts from the product state. Regions are propagated one at
-    a time using NumPy on CPU (default) or CuPy on CUDA. The ket dtype
-    defaults to complex128 and can be complex64. Occupation moments are
+    a time using NumPy on CPU (default) or CuPy on CUDA. Native storage
+    defaults to complex128 and can use complex64. Scaled-fp16 and int12
+    store real and imaginary parts with a shared float32 scale per block
+    of 32 or 256 amplitudes, using complex64 arithmetic. Occupation moments are
     returned as NumPy float64 arrays. max_sector_size bounds the
     number of amplitudes in any one ket, excluding auxiliary storage.
     Native fermionic tensor-network gates are available via hubbard_gates.
@@ -184,7 +205,9 @@ class FermionicCoreSimulator(_HubbardCircuit):
         formula="symmetric",
         max_sector_size=2**22,
         device="cpu",
-        dtype="complex128",
+        dtype="auto",
+        storage="native",
+        block_size=None,
     ):
         super().__init__(
             initial_state,
@@ -195,7 +218,21 @@ class FermionicCoreSimulator(_HubbardCircuit):
             peierls_angle=peierls_angle,
             formula=formula,
         )
+        self._storage = storage
+        if storage == "native":
+            if block_size is not None:
+                raise ValueError("block_size requires scaled-fp16 or int12 storage.")
+            self._block_size = None
+        else:
+            self._block_size = (
+                256 if block_size is None else normalize_integer(block_size, name="block_size")
+            )
+            validate_packing(storage, self._block_size)
+        if isinstance(dtype, str) and dtype == "auto":
+            dtype = "complex128" if storage == "native" else "complex64"
         self._device, self._dtype = validate_execution(device, dtype)
+        if storage != "native" and self._dtype != "complex64":
+            raise ValueError("Packed storage requires complex64 arithmetic.")
         lattice = self.lattice
         self._core_size = normalize_integer(core_size, name="core_size")
         if not 1 <= self.core_size <= len(lattice.sites):
@@ -238,21 +275,59 @@ class FermionicCoreSimulator(_HubbardCircuit):
         """Numbers of up and down determinants by physical region."""
         return {tuple(self.lattice.sites[i] for i in r): s for r, s in self._shapes.items()}
 
+    def _ket_bytes(self, shapes):
+        if self._storage == "native":
+            return np.dtype(self._dtype).itemsize * max(map(prod, shapes.values()))
+        largest = 0
+        for sites, shape in shapes.items():
+            # The first singly occupied site sets the canonical row species.
+            # Exchanging equal occupations leaves the determinant counts equal.
+            initial = tuple(self._initial[i] for i in sites)
+            if initial > tuple(pair[::-1] for pair in initial):
+                shape = shape[::-1]
+            largest = max(largest, packed_bytes(shape, self._storage, self._block_size))
+        return largest
+
     @property
     def statevector_bytes(self):
-        """Size of the largest ket, excluding scratch space and observables."""
-        return np.dtype(self._dtype).itemsize * max(map(prod, self._shapes.values()))
+        """Largest ket including scales, excluding scratch space and observables."""
+        return self._ket_bytes(self._shapes)
 
     def backend_info(self):
         """Effective backend of the sector state."""
         if self._device == "cpu":
-            return backend_infer(np.empty(0, dtype=self._dtype))
-        return dict(backend="cupy", device=self._device, dtype=self._dtype)
+            info = backend_infer(np.empty(0, dtype=self._dtype))
+        else:
+            info = dict(backend="cupy", device=self._device, dtype=self._dtype)
+        if self._storage != "native":
+            info.update(storage=self._storage, block_size=self._block_size)
+        return info
 
     def _evolve(self, circuit, reads):
-        return evolve_region(
-            circuit, reads, self.formula == "mirrored", device=self._device, dtype=self._dtype
-        )
+        mirrored = self.formula == "mirrored"
+        if self._storage == "native":
+            yield from evolve_region(
+                circuit, reads, mirrored, device=self._device, dtype=self._dtype
+            )
+            return
+        # Row blocking breaks transposition symmetry at finite precision.
+        # Pick one spin orientation independent of the cover and traversal
+        # order, including for standalone fixed-parent calculations.
+        other = exchange_spins(circuit)
+        swap = other < circuit
+        args = (other if swap else circuit, reads, mirrored)
+        opts = dict(storage=self._storage, block_size=self._block_size)
+        if self._device == "cpu":
+            evolution = evolve_packed(*args, **opts)
+        else:
+            from ._fermion_packed_cuda import evolve_cuda
+
+            evolution = evolve_cuda(*args, device=self._device, **opts)
+        for step, (n, joint) in evolution:
+            if swap:
+                order = np.arange(n.size) ^ 1
+                n, joint = n[order], joint[np.ix_(order, order)]
+            yield step, (n, joint)
 
     def _circuit(self, dt):
         layers = [
@@ -296,7 +371,7 @@ class FermionicCoreSimulator(_HubbardCircuit):
             formula=self.formula,
             bath_order=order,
             regions=len(weights),
-            statevector_bytes=np.dtype(self._dtype).itemsize * max(map(prod, shapes.values())),
+            statevector_bytes=self._ket_bytes(shapes),
             **self.backend_info(),
         )
         result = FermionicCoreResult(
@@ -335,18 +410,20 @@ class FermionicCoreSimulator(_HubbardCircuit):
                     occupation[modes] += weight * mean
                     covariance[pairs] += weight * connected
         results = {}
+        ket_bytes = self.statevector_bytes
         for s, (occupation, joint) in moments.items():
             # Eqs. 16-21 reconstruct distinct pairs from the signed sum of
             # covariances. Impose n_p^2=n_p separately without clipping.
             joint += np.outer(occupation, occupation)
             np.fill_diagonal(joint, occupation)
             info = dict(
+                estimator="overlap",
                 step=s,
                 time=s * dt,
                 formula=self.formula,
                 regions=len(self._weights),
                 distinct_circuits=len(placements),
-                statevector_bytes=self.statevector_bytes,
+                statevector_bytes=ket_bytes,
                 **self.backend_info(),
             )
             results[s] = FermionicCoreResult(self.lattice.sites, occupation, joint, info)

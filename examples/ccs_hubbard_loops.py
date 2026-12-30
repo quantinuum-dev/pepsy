@@ -62,7 +62,7 @@ def _perimeter_changes(base, perimeters, neighbors):
 
 
 def _walk_supports(neighbors):
-    """Enumerate the eight- and nine-site supports reachable in ≤14 closed hops."""
+    """Enumerate supports of two to nine sites reachable in ≤14 closed hops."""
     # A doubled spanning tree takes 14 hops for eight sites. Nine sites need
     # a cycle: traverse it once and visit attached trees out and back.
     # A grid cycle has length >= 4, so this also suffices (18 - 4 = 14).
@@ -78,8 +78,7 @@ def _walk_supports(neighbors):
                         edges + (neighbors[site] & mask).bit_count(),
                     )
         current = following
-        if size >= 8:
-            yield size, [r for r, (_, edges) in current.items() if size == 8 or edges >= 9]
+        yield size, [r for r, (_, edges) in current.items() if size <= 8 or edges >= 9]
 
 
 def _connected_changes(supports, neighbors):
@@ -99,9 +98,18 @@ def _connected_changes(supports, neighbors):
     return {r: w for r, w in changes.items() if w}
 
 
-def loop_plan(side, *, max_sector_size=2**26):
-    """Return the F4 simulator, sublattice signs and incremental observable weights."""
+def loop_plan(side, *, max_sector_size=2**26, perimeter_rule=None):
+    """Return the F4 simulator, sublattice signs and incremental observable weights.
+
+    To reproduce Table I (4×4), add full regions. For Appendix D (6×6),
+    retain only supports of closed walks of at most fourteen hops, even on a ring.
+    Override perimeter_rule with "cover" or "walks" to compare the conventions.
+    """
     cover = square_regions(side, "F4")
+    if perimeter_rule is None:
+        perimeter_rule = "cover" if side == 4 else "walks"
+    if perimeter_rule not in ("cover", "walks"):
+        raise ValueError("perimeter_rule must be 'cover' or 'walks'.")
     sim, signs = quench(f"square{side}", None, max_sector_size, family="F4")
     bits = {p: 1 << i for i, p in enumerate(sim.lattice.sites)}
     neighbors = dict.fromkeys(bits.values(), 0)
@@ -115,14 +123,30 @@ def loop_plan(side, *, max_sector_size=2**26):
     covered = [mask(region) for region in cover]
     rings = map(mask, _perimeters(side))
     perimeters = [p for p in rings if not any(p & ~r == 0 for r in covered)]
-    base = {mask(r): w for r, w in sim.region_weights.items()}
-    changes = _perimeter_changes(base, perimeters, neighbors)
-    plan = [("perimeters", len(perimeters), changes)]
-    if side == 6:
-        covered.extend(perimeters)
+    plan = []
+    perimeter_supports = perimeters.copy()
+    if side == 6 or perimeter_rule == "walks":
         for size, supports in _walk_supports(neighbors):
-            missing = [s for s in supports if not any(s & ~r == 0 for r in covered)]
-            plan.append((f"walks{size}", len(missing), _connected_changes(missing, neighbors)))
+            missing = []
+            for s in supports:
+                if any(s & ~r == 0 for r in covered):
+                    continue
+                if any(s & ~r == 0 for r in perimeters):
+                    perimeter_supports.append(s)
+                else:
+                    missing.append(s)
+            if side == 6 and size >= 8:
+                plan.append((f"walks{size}", len(missing), _connected_changes(missing, neighbors)))
+    if perimeter_rule == "cover":
+        base = {mask(r): w for r, w in sim.region_weights.items()}
+        changes = _perimeter_changes(base, perimeters, neighbors)
+        plan.insert(0, ("perimeters", len(perimeters), changes))
+    else:
+        # Each new perimeter is a chordless cycle. Its proper connected
+        # subsets are paths. Beyond eight sites retracing a path takes
+        # more than fourteen hops, so the enumeration above is complete.
+        changes = _connected_changes(perimeter_supports, neighbors)
+        plan.insert(0, ("perimeters", len(perimeter_supports), changes))
     return sim, signs, plan
 
 
@@ -145,13 +169,20 @@ def main():
     parser.add_argument("--side", type=int, default=4, choices=(4, 6))
     parser.add_argument("--time", type=float, default=1.2, help="Target Jt")
     parser.add_argument("--max-sector-size", type=int, default=2**26)
+    parser.add_argument(
+        "--perimeter-rule",
+        choices=("cover", "walks"),
+        help="Include every subset (4×4 default) or only closed walks ≤14 hops (6×6 default)",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--plan-only", action="store_true", help="Count regions without evolution")
     group.add_argument("--increments-only", action="store_true", help="Skip the F4 baseline")
     args = parser.parse_args()
     if not isfinite(args.time) or args.time < 0:
         parser.error("--time must be finite and nonnegative")
-    sim, signs, plan = loop_plan(args.side, max_sector_size=args.max_sector_size)
+    sim, signs, plan = loop_plan(
+        args.side, max_sector_size=args.max_sector_size, perimeter_rule=args.perimeter_rule
+    )
     writer = csv.writer(sys.stdout)
     if args.plan_only:
         writer.writerow(["stage", "additional_supports", "weighted_regions", "max_sites"])

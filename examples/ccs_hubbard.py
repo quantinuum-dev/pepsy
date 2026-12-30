@@ -58,6 +58,8 @@ def quench(
     cutoff=None,
     device=None,
     dtype=None,
+    storage=None,
+    scale_block=None,
 ):
     """Return a digitized quench and the initial sublattice signs."""
     if block_size is None:
@@ -67,12 +69,15 @@ def quench(
             core_size=8 if core_size is None else core_size,
             max_sector_size=2**22 if max_sector_size is None else max_sector_size,
             device="cpu" if device is None else device,
-            dtype="complex128" if dtype is None else dtype,
+            dtype="auto" if dtype is None else dtype,
+            storage="native" if storage is None else storage,
+            block_size=scale_block,
         )
     else:
         if block_size <= 0 or chi is None:
             raise ValueError("Choose a positive --block-size and supply --chi.")
-        if any(v is not None for v in (core_size, family, max_sector_size, device, dtype)):
+        sector_options = (core_size, family, max_sector_size, device, dtype, storage, scale_block)
+        if any(v is not None for v in sector_options):
             raise ValueError("Sector options cannot be combined with --block-size.")
         options = dict(
             chi=chi,
@@ -134,7 +139,14 @@ def main():
     parser.add_argument("--symmetry", choices=("U1U1", "U1", "Z2Z2", "Z2"), help="MPS symmetry")
     parser.add_argument("--cutoff", type=float, help="MPS relative discarded weight (default 0)")
     parser.add_argument("--device", help="Sector device, cpu (default), cuda or cuda:N")
-    parser.add_argument("--dtype", choices=("complex64", "complex128"), help="Sector ket dtype")
+    parser.add_argument("--dtype", choices=("complex64", "complex128"), help="Sector arithmetic")
+    parser.add_argument("--storage", choices=("native", "scaled-fp16", "int12"))
+    parser.add_argument("--scale-block", type=int, choices=(32, 256), help="Amplitudes per scale")
+    parser.add_argument(
+        "--project-covariance",
+        action="store_true",
+        help="Report constrained overlap moments and save both estimates in the NPZ",
+    )
     parser.add_argument("--time", type=float, help="Single target Jt for a square circuit")
     parser.add_argument(
         "--max-sector-size", type=int, help="Complex amplitudes per ket (default 2**22)"
@@ -145,6 +157,8 @@ def main():
         parser.error("--family and --time require a square case")
     if args.time is not None and (args.time < 0 or not np.isfinite(args.time)):
         parser.error("--time must be finite and nonnegative")
+    if args.block_size is not None and args.project_covariance:
+        parser.error("--project-covariance requires overlapping sectors")
     try:
         sim, signs = quench(
             args.case,
@@ -157,10 +171,16 @@ def main():
             cutoff=args.cutoff,
             device=args.device,
             dtype=args.dtype,
+            storage=args.storage,
+            scale_block=args.scale_block,
         )
     except ValueError as exc:
         parser.error(str(exc))
-    results = list(readouts(sim, args.time))
+    raw = list(readouts(sim, args.time))
+    try:
+        results = [r.project_covariance() for r in raw] if args.project_covariance else raw
+    except (ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
     writer = csv.writer(sys.stdout)
     writer.writerow(
         [
@@ -189,7 +209,20 @@ def main():
         )
     if args.output:
         if args.block_size is None:
-            metadata = dict(core_size=sim.core_size, family=args.family or "")
+            metadata = dict(
+                core_size=sim.core_size,
+                family=args.family or "",
+                estimator=results[0].info["estimator"],
+                statevector_bytes=sim.statevector_bytes,
+            )
+            if args.project_covariance:
+                metadata.update(
+                    raw_joint_occupations=[r.joint_occupations for r in raw],
+                    raw_occupations=[r.occupations for r in raw],
+                    correction_frobenius=[
+                        r.info["projection"]["correction_frobenius"] for r in results
+                    ],
+                )
         else:
             metadata = dict(
                 block_size=args.block_size,

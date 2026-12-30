@@ -36,6 +36,11 @@ patch versions remain compatible.
   computes perimeter and short-walk corrections to staggered spin.
   The [Table III scorer](examples/ccs_hubbard_table.py) compares 60-site
   trajectories against the public TDVP reference.
+  [Long-time checks](docs/development/notes/2026-12-30-fermionic-convergence.md)
+  cover MPS rank and layout sensitivity, optional covariance reconstruction,
+  and width-18 scaled FP16 and INT12 sector storage on CUDA. The 6×6
+  [perimeter rule](docs/development/notes/2026-12-30-hubbard-perimeters.md)
+  now reproduces the three Appendix D values at printed precision.
   A [Julia example](docs/api/optimizers/patchwork_hubbard.md) checks
   Patchwork Propagation against exact Fock-space evolution.
 

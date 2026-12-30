@@ -1,5 +1,10 @@
 # Hubbard CCS beyond F4, 2026-12-30
 
+This first calculation used full perimeter regions on both grids.
+The [closed-walk check](2026-12-30-hubbard-perimeters.md) accounts
+for the 6×6 discrepancy below. Use `--perimeter-rule cover` to repeat
+the original 6×6 calculation.
+
 The [loop example](../../../examples/ccs_hubbard_loops.py) gives a **4×4
 staggered magnetization error of 1.66632e−7** at $Jt=1.2$, consistent
 with [Table I](https://arxiv.org/pdf/2612.29058#page=7). It uses the

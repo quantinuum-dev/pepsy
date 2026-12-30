@@ -66,3 +66,27 @@ def test_score_rejects_corrupted_inputs_but_keeps_signed_moments(tmp_path):
     np.savez(path, joint_occupations=joint, **args)
     with pytest.raises(ValueError, match="chain60"):
         trajectory(path)
+
+
+def test_score_projection_and_raw_archive_independently(tmp_path):
+    path = tmp_path / "reconstructed.npz"
+    n = np.tile([0, 1, 1, 0], (27, 30))
+    joint = n[:, :, None] * n[:, None, :].astype(float)
+    args = dict(
+        case="chain60",
+        sites=np.arange(60),
+        time=0.2 * np.arange(27),
+        occupations=n,
+        joint_occupations=joint,
+    )
+    np.savez(path, **args)
+    with pytest.raises(ValueError, match="No raw"):
+        trajectory(path, raw=True)
+    raw = joint.copy()
+    raw[1, 1, 0] = raw[1, 0, 1] = -0.02
+    np.savez(path, raw_joint_occupations=raw, raw_occupations=n, **args)
+    assert trajectory(path)[0, 0, 1] == 0
+    assert trajectory(path, raw=True)[0, 0, 1] == -0.02
+    np.savez(path, raw_joint_occupations=raw, raw_occupations=1 - n, **args)
+    with pytest.raises(ValueError, match="diagonal"):
+        trajectory(path, raw=True)

@@ -57,7 +57,10 @@ The [loop example](../../../examples/ccs_hubbard_loops.py) computes extra
 rectangular perimeter contributions to staggered spin. On 6×6 it also
 includes eight- and nine-site walk corrections. Use `--plan-only` to count
 regions or `--increments-only` to omit the F4 baseline.
-See the [support definitions and checks](../../development/notes/2026-12-30-hubbard-loops.md).
+The 6×6 default (`--perimeter-rule walks`) keeps new supports reachable
+in fourteen closed hops. The 4×4 default (`--perimeter-rule cover`)
+includes all subsets of the perimeter. Both choices are available on
+either grid. See the [Appendix D comparison](../../development/notes/2026-12-30-hubbard-perimeters.md).
 
 A small core can produce negative probabilities, especially at long times. Inspect
 `min_pair_probability` and compare several widths before interpreting
@@ -81,8 +84,8 @@ python -m examples.ccs_hubbard_table Archive.zip width14.npz
 The seven RMSEs use the 26 nonzero times through $Jt=5.2$ as in
 [Table III](https://arxiv.org/pdf/2612.29058#page=20). Each candidate
 uses its own one-mode occupations to form connected covariances.
-The [validation results](../../development/notes/2026-12-30-fermionic-mps.md)
-include the mitigated IBM trajectory and a comparison of two widths.
+See the [mitigated IBM comparison](../../development/notes/2026-12-30-fermionic-mps.md)
+and the [width-18 and covariance checks](../../development/notes/2026-12-30-fermionic-convergence.md).
 
 ## Choose a circuit
 
@@ -175,6 +178,30 @@ checks cannot establish accuracy. The eigenvalue check uses a dense
 eigendecomposition and runs only on request. For a parent, the particle
 numbers cover only its sites, so number fluctuations can be physical.
 
+### Constrain the overlap covariance
+
+```python
+corrected = reads[4].project_covariance()
+print(corrected.info["projection"], corrected.diagnostics())
+```
+
+This optional reconstruction returns a separate `FermionicCoreResult`.
+It minimizes the Frobenius change to the covariance while holding the
+occupations fixed. It imposes a nonnegative spectrum, zero covariance
+with each total spin population, the Bernoulli diagonal and nonnegative
+probabilities for every pair outcome. These are necessary conditions.
+An underlying many-body state need not exist for the corrected moments.
+
+`tol=1e-11` bounds the Frobenius residual between the two projections
+and the change per iteration. The method raises on nonconvergence after
+`max_iterations=10000`, or if any occupation falls outside [0, 1] by
+more than $10^{-12}$. Increase the core size in the latter case.
+The result records the raw minimum eigenvalue, correction norm, residual
+and iteration count. Projection uses dense host eigensolves and applies
+only to full overlap readouts. It can change the mean double occupancy.
+
+### Fixed parents
+
 For a **fixed parent**, call `run_parent` with a nonempty group of at most
 `core_size` sites. The result includes only these sites, in lattice order.
 `bath_order=h` adds at most $h$ sites to that parent. It measures the
@@ -224,7 +251,8 @@ tables, rotation indices, work arrays and a dense pair matrix per readout.
 
 ### Device and precision
 
-The sector solver defaults to `device="cpu"` and `dtype="complex128"`.
+The sector solver defaults to `device="cpu"`, `storage="native"` and
+`dtype="auto"`, which selects complex128 for native storage.
 `device="cuda"` uses the current CuPy device at construction. Use
 `"cuda:N"` for an explicit visible device. An unavailable device raises
 an error. `backend_info()` and each result's `info` report the selected
@@ -235,6 +263,26 @@ squares and normalizes the ket in double precision before combining
 signed region contributions. Both execution paths return NumPy float64
 moments. Use `--device` and `--dtype` in `examples.ccs_hubbard` for these
 options. See the [precision checks](../../development/notes/2026-12-30-fermion-precision.md).
+
+Choose `storage="scaled-fp16"` or `"int12"` on CPU or CUDA to compress
+the ket between gates. Each group of `block_size` amplitudes (32 or 256,
+default 256) in one determinant row shares a float32 scale. Both formats
+require complex64 arithmetic, selected automatically. `statevector_bytes`
+includes scales. Packed CUDA supports up to 32 sites per region and
+requires CuPy with CUDA headers for runtime kernel compilation.
+See the [storage conventions and memory estimates](../../development/notes/2026-12-30-packed-sectors.md).
+
+```bash
+python -m examples.ccs_hubbard --case chain60 --core-size 18 --max-sector-size 2500000000 --device cuda --storage scaled-fp16 --scale-block 256 --project-covariance --output width18.npz
+```
+
+Allow more than 9.49 GB for the scaled FP16 run above. INT12 with the
+same block size needs 7.13 GB plus workspace. The CLI uses `--scale-block`
+for ket compression and reserves `--block-size` for MPS grouping.
+`--project-covariance` writes corrected moments to the usual keys and
+keeps `raw_occupations`, `raw_joint_occupations` and `correction_frobenius`.
+Score both sets of moments without repeating the evolution with
+`python -m examples.ccs_hubbard_table Archive.zip width18.npz --include-raw`.
 
 ## Export native fermionic gates
 

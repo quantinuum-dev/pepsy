@@ -88,12 +88,15 @@ def references(path):
         return _reference(archive, "tdvp", 30), _reference(archive, "mm_and_dr", 31)
 
 
-def trajectory(path):
+def trajectory(path, *, raw=False):
     """Require the same input, chronological sampling and mode order as Table III."""
     with np.load(path, allow_pickle=False) as data:
         sites = data["sites"]
         time = data["time"]
-        joint = data["joint_occupations"]
+        if raw and "raw_joint_occupations" not in data:
+            raise ValueError("No raw overlap moments saved alongside the projection.")
+        prefix = "raw_" if raw else ""
+        joint = data[prefix + "joint_occupations"]
         initial = np.tile([0, 1, 1, 0], 30)
         if (
             not np.array_equal(data["case"], "chain60")
@@ -114,8 +117,8 @@ def trajectory(path):
         scored = joint[_READS].astype(np.float64, copy=False)
         if not np.allclose(scored, scored.transpose(0, 2, 1), rtol=0, atol=1e-12):
             raise ValueError("Expected symmetric joint occupations.")
-        if "occupations" in data:
-            n = data["occupations"]
+        if prefix + "occupations" in data:
+            n = data[prefix + "occupations"]
             if (
                 n.shape != (len(time), 120)
                 or n.dtype.kind not in "iuf"
@@ -149,6 +152,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("moments", type=Path, nargs="+")
+    parser.add_argument(
+        "--include-raw",
+        action="store_true",
+        help="Also score the original signed moments in each projected archive",
+    )
     args = parser.parse_args()
     tdvp, ibm = references(args.archive)
     target = observables(tdvp)
@@ -162,6 +170,10 @@ def main():
     score("IBM mm+dr", ibm)
     for path in args.moments:
         score(path.name, trajectory(path))
+        if args.include_raw:
+            with np.load(path, allow_pickle=False) as data:
+                if "raw_joint_occupations" in data:
+                    score(f"{path.name} (raw)", trajectory(path, raw=True))
 
 
 if __name__ == "__main__":

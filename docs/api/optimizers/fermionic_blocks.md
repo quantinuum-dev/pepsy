@@ -75,6 +75,43 @@ For a ground state from `SymDMRG2`, restore native grading with
 [`MpsOptimizer`](mps.md). The [dimer test](../../../tests/test_ccs_fermionic_mps.py)
 checks this separate entangled-state workflow.
 
+## Check bond convergence
+
+```python
+from pepsy.optimizers import FermionicMpsSimulator
+
+sim = FermionicMpsSimulator(
+    [(0, 1), (1, 0)] * 8,
+    blocks=[(i, i + 1) for i in range(0, 16, 2)],
+    chi=128, cutoff=1e-14, t=1, U=-2, formula="mirrored",
+)
+rows, report = sim.run_convergence(
+    0.2, steps=30, read_steps=[5, 26, 30], lower_chis=[16, 64],
+    alternate_blocks=[(0,), *((i, i + 1) for i in range(1, 15, 2)), (15,)],
+    atol=1e-3,
+)
+print(report["stable_by_step"], report["history"][128][30])
+```
+
+Supply at least two increasing positive ranks below `sim.chi`. Each run
+starts from the original product state and leaves `sim.optimizer` and
+`sim.info` untouched. The report tracks actual peak bonds, the largest
+absolute change across occupations, joint moments, covariances, spin
+densities and spin correlations, and the RMS change over distinct mode
+pairs. Changes compare successive requested ranks. The first has no
+predecessor. A step passes when both final changes meet `atol`.
+`report["stable"]` requires every selected step to pass.
+
+Without `alternate_blocks`, the returned trajectory uses the largest
+requested rank. With an alternate partition, the returned estimate
+averages the two largest-rank **raw** moment matrices. The covariance
+therefore includes the variation between layouts. Inspect
+`row.info["components"]` for both states' diagnostics. The report uses
+the larger change across the layouts and also requires their final
+maximum difference to meet `atol`. This checks sensitivity. Compare
+with an independent reference to establish accuracy. See the
+[long-time tests](../../development/notes/2026-12-30-fermionic-convergence.md).
+
 ## Replay a Hubbard circuit
 
 This example uses the spinful

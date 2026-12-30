@@ -23,6 +23,59 @@ _CHAIN = dict(
 _BLOCKS = ((0, 1), (2, 3), (4, 5))
 
 
+def test_convergence_checks_each_read_and_leaves_saved_mps_unchanged():
+    sim = FermionicMpsSimulator(**_CHAIN, blocks=_BLOCKS, chi=64)
+    saved = sim.run(0.1)
+    previous = sim.optimizer
+    estimates, report = sim.run_convergence(
+        0.2, lower_chis=(16, 32), steps=3, read_steps=iter([3, 0, 1]), atol=1e-11
+    )
+    assert sim.optimizer is previous and sim.info == saved.info
+    assert report["stable"] and list(estimates) == [0, 1, 3]
+    assert report["history"][16][0]["max_change"] is None
+    assert report["history"][64][3]["peak_bonds"] == (estimates[3].info["peak_step_bond"],)
+    exact = FermionicCoreSimulator(**_CHAIN, core_size=6).run(0.2, steps=3)
+    np.testing.assert_allclose(estimates[3].joint_occupations, exact.joint_occupations, atol=1e-12)
+
+
+def test_layout_mixture_and_rank_sensitivity():
+    alt = ((0,), (1, 2), (3, 4), (5,))
+    sim = FermionicMpsSimulator(**_CHAIN, blocks=_BLOCKS, chi=8, cutoff=1e-14)
+    estimates, report = sim.run_convergence(
+        0.2, lower_chis=[4, 6], steps=3, read_steps=[0, 3], atol=1e-10, alternate_blocks=alt
+    )
+    assert sim.optimizer is None and not report["stable"]
+    assert report["stable_by_step"] == {0: True, 3: False}
+    assert report["history"][8][0]["max_change"] == 0
+    last = report["history"][8][3]
+    assert last["layout_spread"] > 1e-6
+    assert last["max_change"] >= last["pair_rms_change"] > 1e-6
+    a = sim.run(0.2, steps=3)
+    b = FermionicMpsSimulator(**_CHAIN, blocks=alt, chi=8, cutoff=1e-14).run(0.2, steps=3)
+    est = estimates[3]
+    assert est.info["estimator"] == "layout-mixture"
+    assert [r["blocks"] for r in est.info["components"]] == [_BLOCKS, alt]
+    np.testing.assert_allclose(
+        est.joint_occupations, (a.joint_occupations + b.joint_occupations) / 2
+    )
+    diff = a.occupations - b.occupations
+    np.testing.assert_allclose(
+        est.covariance, (a.covariance + b.covariance) / 2 + np.outer(diff, diff) / 4, atol=1e-14
+    )
+    assert est.diagnostics()["min_covariance_eigenvalue"] > -1e-12
+
+
+def test_convergence_rejects_invalid_ladders_and_layouts():
+    sim = FermionicMpsSimulator(**_CHAIN, blocks=_BLOCKS, chi=16)
+    for ranks in [(4,), (4, 4), (8, 4), (0, 4), (4, 16)]:
+        with pytest.raises(ValueError, match="lower_chis"):
+            sim.run_convergence(0.2, lower_chis=ranks)
+    with pytest.raises(ValueError, match="atol"):
+        sim.run_convergence(0.2, lower_chis=(4, 8), atol=np.inf)
+    with pytest.raises(ValueError, match="alternate_blocks"):
+        sim.run_convergence(0.2, lower_chis=(4, 8), alternate_blocks=_BLOCKS)
+
+
 @pytest.mark.parametrize(
     "symmetry, charge", [("U1U1", (3, 2)), ("U1", 5), ("Z2Z2", (1, 0)), ("Z2", 1)]
 )
