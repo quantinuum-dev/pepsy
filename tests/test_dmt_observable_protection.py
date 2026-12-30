@@ -106,7 +106,7 @@ def test_different_support_selections_share_candidate_inventory(monkeypatch, war
         cache.cache_clear()
 
 
-@pytest.mark.parametrize("side", ["auto", "left", "right", "both"])
+@pytest.mark.parametrize("side", ["auto", "left", "right", "both", "scalar"])
 @pytest.mark.parametrize("method", ["protected-svd", "optimized"])
 @pytest.mark.parametrize("ordinary", [False, True])
 def test_lossy_observable_and_region_protection(side, method, ordinary):
@@ -134,7 +134,8 @@ def test_lossy_observable_and_region_protection(side, method, ordinary):
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 @pytest.mark.parametrize("ordinary", [False, True])
-def test_native_backend_observable_only_compression(backend, ordinary):
+@pytest.mark.parametrize("side", ["auto", "scalar"])
+def test_native_backend_observable_only_compression(backend, ordinary, side):
     initial, _, _ = product_mixture(6, rank=24, strength=.5)
     z2 = collective_z2(6)
     expected = expectation(z2, initial)
@@ -157,7 +158,7 @@ def test_native_backend_observable_only_compression(backend, ordinary):
         initial = PauliMPO.from_pauli_cores([convert(a) for a in initial.to_pauli_cores()])
     sample = initial[0].data if ordinary else initial.to_pauli_cores()[0]
     native_observable = PauliMPO.collective_z_squared(6, normalized=False, like=sample)
-    options = dict(max_bond=8, cutoff=0., regions=(), protected_observables=native_observable,
+    options = dict(max_bond=8, cutoff=0., regions=(), protected_observables=native_observable, observable_side=side,
                    truncation="optimized", max_refinement_sweeps=0, return_report=True)
     result, report = compress_mpo_dmt(initial, **options) if ordinary else initial.compress_dmt(**options)
     np.testing.assert_allclose(expectation(z2, result), expected, atol=2e-11, rtol=2e-12)
@@ -167,7 +168,8 @@ def test_native_backend_observable_only_compression(backend, ordinary):
 
 @pytest.mark.parametrize("method", ["protected-svd", "optimized"])
 @pytest.mark.parametrize("update", ["canonical", "interval"])
-def test_replay_refreshes_current_targets_and_observable_payloads(method, update):
+@pytest.mark.parametrize("side", ["auto", "scalar"])
+def test_replay_refreshes_current_targets_and_observable_payloads(method, update, side):
     initial, _, _ = product_mixture(6, rank=24, strength=.7)
     opt = MpoOptimizer(initial.to_mpo(), chi=8, mode="dmt", contraction_opt="greedy")
     observable = collective_z2(6).to_mpo()
@@ -182,7 +184,7 @@ def test_replay_refreshes_current_targets_and_observable_payloads(method, update
         target = full @ before @ full.conj().T
         opt.set_gates([(gate, sites)]).run(
             dmt_regions=(), dmt_protected_observables=[observable], dmt_truncation=method,
-            dmt_update=update, dmt_diagnostics=True, cutoff=0., fidelity_samples=0,
+            dmt_update=update, dmt_observable_side=side, dmt_diagnostics=True, cutoff=0., fidelity_samples=0,
         )
         np.testing.assert_allclose(expectation(observable, opt.p), np.trace(dense(observable) @ target), atol=2e-11, rtol=2e-12)
         assert opt.p.max_bond() <= 8
@@ -266,6 +268,68 @@ def test_pauli_persistent_gate_and_interval_keep_post_action_observables():
     target = full @ before @ full.conj().T
     run.apply_gate(gate, (1, 2))
     np.testing.assert_allclose(expectation(replacement, run.state), np.trace(dense(replacement) @ target), atol=2e-11, rtol=2e-12)
+
+
+@pytest.mark.parametrize("absorb", ["left", "right"])
+def test_scalar_weighted_interval_protects_large_observable_and_dependent_rows(absorb):
+    initial, _, _ = product_mixture(6, rank=24, strength=.7)
+    rng = np.random.default_rng(190)
+    # This sum has 16 independent channels across the middle cut. Its
+    # complex expectation supplies two real equations on the weighted state.
+    terms = [(rng.normal() + 1j*rng.normal(), a+b+"II"+a+b) for a in "IXYZ" for b in "IXYZ"]
+    energy = PauliMPO.from_terms(6, terms)
+    zz = collective_z2(6)
+    metric = np.array([1., .375, .375, .375])
+    state = PauliMPO.from_pauli_cores([a * metric for a in initial.to_pauli_cores()])
+    opts = dict(max_bond=8, pauli_weight=.375, regions=(), max_refinement_sweeps=0,
+                protected_observables=(energy, zz, zz, PauliMPO.from_terms(6, [(0., "IIIIII")])))
+    # One real X rotation commutes with the weighting. Expand the interval
+    # with identities to force lossy cuts in both sweep directions.
+    c, s = np.cos(.31), np.sin(.31)
+    transfer = np.eye(4)
+    transfer[2:, 2:] = [[c, -s], [s, c]]
+    ops = [np.eye(4).reshape(1, 1, 4, 4)] * 6
+    ops[0] = transfer.reshape(1, 1, 4, 4)
+    unitary = np.kron(expm(-.155j * np.fliplr(np.eye(2))), np.eye(32))
+    target = unitary @ dense(initial) @ unitary.conj().T
+    with pytest.raises(ValueError, match="protected budget"):
+        PauliDMT(state, **opts).apply_transfer_mpo(0, ops, absorb=absorb)
+    driver = PauliDMT(state, observable_side="scalar", **opts)
+    report = driver.apply_transfer_mpo(0, ops, absorb=absorb)
+    actual = dense(driver.physical_state)
+    assert max(report.final_bond_dimensions) <= 8
+    assert any(b.truncation_method.endswith("+scalar") for b in report.bond_reports)
+    assert np.linalg.norm(actual-target) > 1e-6
+    assert max(report.protected_observable_errors) < 1e-11
+    assert all(a.dtype == np.float64 for a in driver.state.to_pauli_cores())
+    for op in (energy, zz):
+        np.testing.assert_allclose(np.trace(dense(op) @ (actual-target)), 0., atol=1e-11)
+    np.testing.assert_allclose(np.trace(actual), 1., atol=1e-12)
+
+
+def test_scalar_positive_cutoff_corrects_loss_even_at_unchanged_factor_width():
+    rho, _, _ = product_mixture(2, rank=9, strength=.8)
+    zz = collective_z2(2)
+    result, report = rho.compress_dmt(
+        max_bond=4, regions=(), protected_observables=zz, observable_side="scalar",
+        truncation="protected-svd", cutoff=.01, return_report=True)
+    cut, = report.bond_reports
+    assert cut.final_bond == cut.input_rank == 4
+    assert cut.discarded_weight > 1e-4
+    np.testing.assert_allclose(expectation(zz, result), expectation(zz, rho), atol=1e-13)
+    np.testing.assert_allclose(cut.discarded_weight, np.linalg.norm(dense(result)-dense(rho))/2, atol=1e-13)
+
+
+def test_unresolved_scalar_constraints_roll_back_instead_of_relaxing():
+    rho = PauliMPO.from_terms(2, [(.25, "II"), (.1, "ZZ")])
+    driver = PauliDMT(rho, regions=(), max_bond=1, observable_side="scalar",
+                      protected_observables=collective_z2(2))
+    before = dense(driver.state)
+    identity = np.eye(4, dtype=complex).reshape(1, 1, 4, 4)
+    with pytest.raises(FloatingPointError, match="scalar observable"):
+        driver.apply_transfer_mpo(0, (identity, identity))
+    np.testing.assert_array_equal(dense(driver.state), before)
+    assert driver.summary.splits == 0
 
 
 def test_invalid_protection_rejects_before_inplace_write():

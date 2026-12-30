@@ -89,7 +89,7 @@ and trace-only protection. Both `protected-svd` and `optimized` support it.
 Exact observables require `constraint_mode="strict"`; an insufficient
 protected budget raises rather than silently relaxing the measurements.
 
-For an observable bond decomposition `O=sum_mu O_L[mu] tensor O_R[mu]`, the
+For an observable bond decomposition `O=sum_mu O_L[mu] tensor O_R[mu]`, the default
 compressor protects the contracted endpoint directions for each bond channel.
 `observable_side="left"`, `"right"`, or `"both"` fixes the side; `"auto"`
 greedily chooses the smaller added numerical rank for each observable.
@@ -108,7 +108,7 @@ The same guard applies when aligning an observable to a lower-precision state.
 Complex normalization divides real and imaginary components separately, so
 nonzero subnormal cores do not overflow an intermediate complex reciprocal.
 
-The existing protected-rank reports include these extra directions. Absolute
+The protected-rank reports include these extra channel directions. Absolute
 `protected_observable_errors` use physical unnormalized expectation units,
 including observable and ordinary-state exponents. Sweep/interval reports
 compare their complete input/output targets; persistent multi-gate Pauli
@@ -124,8 +124,62 @@ Preservation checks still use the scaled constraints and their existing policy.
 Region inventories, covers and string plans are geometry caches. Observable
 environments are separately invalidated by changed tensor ranges. Numerical
 directions and rank decisions refresh after writes and gauge moves.
-Observable environment updates use native matrix products; automatic side
-selection reuses ranks only within the current cut, preserving its choices.
+Observable contractions use native matrix products. Automatic side
+selection reuses ranks only within the current cut.
+Interval measurements reuse valid prefixes and suffixes. A one-site
+interval with no compression has zero observable defect. Standalone
+comparisons contract the full chain independently.
+
+## Scalar observable protection
+
+Use `observable_side="scalar"` with a short list of measurements when their
+MPO bond dimensions would consume too much of the available rank. The
+default remains `"auto"`. For example, with an energy density and a list
+of physical correlator MPOs in the state's storage order, use
+
+```python
+from pepsy.optimizers import PauliDMT
+
+driver = PauliDMT(
+    rho, max_bond=64, regions=(), constraint_mode="strict",
+    protected_observables=[energy_density, *correlators],
+    observable_side="scalar", truncation="optimized", cutoff=0.,
+)
+```
+
+For an orbit average, include **every** image with the correct multiplicity.
+Protecting an average does not preserve each member when a gate or the
+compressed state breaks the symmetry. A sum of Pauli strings represents
+one measurement. Supply separate MPOs to protect the terms independently.
+With weighted state storage supply physical observables and pass the same
+`pauli_weight` used to prepare the state.
+
+First apply the requested regional split. Write the result as $UC$ for
+right absorption, with $U$ isometric. Let $M$ be the current canonical
+target and $f_j$ the contracted measurement at the cut. The correction
+keeps $U$ fixed and solves
+
+$$
+\min_D \|D\|_F
+\quad\text{with}\quad
+{\color{blue}F_L U D=0},\quad
+{\color{blue}D F_R^T=0},\quad
+{\color{purple}f_j(U D)=f_j(M-U C)}.
+$$
+
+The implementation projects the measurement rows onto both null spaces
+and applies a numerical pseudoinverse. Left absorption uses the adjoint
+problem. A complex measurement on real state cores gives two real equations.
+The solve uses a matrix with one row per equation and one column per
+center entry. It preserves the rank cap and regional constraints but can
+increase the approximation error. It gives no positivity guarantee.
+
+If the retained space cannot resolve a measurement, the solve raises
+`FloatingPointError` before writing the pair. A larger cap or channel
+protection can change that space. The rank budget describes the regional
+split alone. A corrected split reports a `+scalar` method suffix, the actual
+one-cut error in `discarded_weight` and `residual_rank=None`. Use
+`dmt_observable_side="scalar"` with ordinary `MpoOptimizer.run`.
 
 ## Prepared fixed measurements
 

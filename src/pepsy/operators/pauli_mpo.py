@@ -1898,7 +1898,8 @@ class PauliMPO:
         all contiguous three-site partial traces, as in the original 1D DMT.
         ``protected_observables`` adds exact MPO measurements; ``regions=()``
         with nonempty observables protects only these and the trace.
-        ``observable_side`` selects auto/left/right/both channel subspaces.
+        ``observable_side`` selects auto/left/right/both channel subspaces
+        or ``'scalar'`` for a constrained correction at fixed bond dimension.
         Exact observable protection requires ``constraint_mode='strict'``.
 
         ``truncation=None`` selects ``'optimized'`` for explicit regions and

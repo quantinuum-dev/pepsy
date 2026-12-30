@@ -4785,8 +4785,8 @@ class MpoOptimizer:
             from ...operators._pauli_dmt import _preservation_policy, _refinement_options, _resolve_truncation
 
             dmt_protected_observables = normalize_observables(dmt_protected_observables)
-            if dmt_observable_side not in {"auto", "left", "right", "both"}:
-                raise ValueError("dmt_observable_side must be 'auto', 'left', 'right' or 'both'.")
+            if dmt_observable_side not in {"auto", "left", "right", "both", "scalar"}:
+                raise ValueError("dmt_observable_side must be 'auto', 'left', 'right', 'both' or 'scalar'.")
             if dmt_protected_observables and dmt_constraint_mode != "strict":
                 raise ValueError("Exact protected observables require dmt_constraint_mode='strict'.")
             dmt_truncation = _resolve_truncation(dmt_truncation, dmt_regions)
@@ -5552,7 +5552,8 @@ class MpoOptimizer:
         ``max_refinement_sweeps=0`` tries only SVD seeds.
         ``region_selection='min_cover'`` shares strings across regions.
         ``protected_observables`` adds exact MPO expectations in strict mode;
-        ``observable_side`` chooses auto/left/right/both channel subspaces.
+        ``observable_side`` chooses auto/left/right/both channel subspaces
+        or ``'scalar'`` for an expectation solve in the retained center.
         ``regions=()`` then selects observable and trace protection only.
         Auto cutoff uses the state dtype; auto mode thresholds the free
         residual spectrum relatively, leaving protected directions intact.

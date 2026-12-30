@@ -311,14 +311,24 @@ class _ObservableEnvironments:
         right = _reshape(right, (-1, right.shape[-1]))
         return left, right, self.logarithm + self.left_log[bond] + self.right_log[bond + 2]
 
-    def read(self, cores):
+    def read(self, cores, *, reuse=False):
         from ._pauli_dmt import _float
 
-        value = _create_like("ones", (1, 1), self.weights[0])
-        logarithm = self.logarithm
-        for a, w in zip(cores, self.weights):
-            value, scale = _normalize(_contract_left(value, self._core(a), w))
+        # Only interval replay owns and invalidates these exteriors. Keep
+        # standalone comparisons (including saved input cores) independent.
+        cached = reuse and cores is self.cores
+        start = self.left_valid if cached else 0
+        stop = max(start, self.right_valid) if cached else len(cores)
+        value = self.left[start]
+        logarithm = self.logarithm + self.left_log[start]
+        for i in range(start, stop):
+            value, scale = _normalize(_contract_left(value, self._core(cores[i]), self.weights[i]))
             logarithm = logarithm + scale
+        if stop < len(cores):
+            # Both environments already contain the observable covectors.
+            # Close bilinearly, including for non-Hermitian measurements.
+            value, scale = _normalize(ar.do("sum", value * self.right[stop]))
+            logarithm = logarithm + self.right_log[stop] + scale
         return value.item(), _float(logarithm)
 
 
@@ -364,6 +374,59 @@ def augment_vectors(left, right, observable_vectors, *, matrix, side):
         if chosen in {"right", "both"}:
             right = _cat((right, opr), 1)
     return left, right
+
+
+def correct_observables(matrix, left, right, lv, rv, vectors, *, absorb, bond):
+    """Restore scalar expectations in the free part of the canonical center."""
+    from ._dmt_refine import _pinv
+    from ._pauli_dmt import _basis, _dag, _epsilon, _float, _norm
+
+    # Write the candidate as U C with U isometric. Taking the adjoint
+    # exchanges the two protected maps and conjugates each equation.
+    if absorb == "left":
+        matrix, left, right = _dag(matrix), _dag(right), _dag(left)
+        lv, rv = rv, lv
+        vectors = [(r, l, scale) for l, r, scale in vectors]
+    rtol = max(matrix.shape) * _epsilon(matrix)
+    ql = _basis(_dag(left) @ lv, rtol)
+    qr = _basis(rv, rtol)
+    residual = matrix - left @ right
+    rows, targets = [], []
+    for ol, opr, _ in vectors:
+        # tr(ol^H M opr) is linear in M. Project its gradient onto
+        # corrections D with lv^H U D = 0 and D rv = 0. Equilibrate
+        # before projecting so redundant measurements stay at roundoff.
+        l, r = _normalize(ol)[0], _normalize(opr)[0]
+        u = _array_like(left, l)
+        g = _dag(u) @ l
+        a = _array_like(ql, l)
+        b = _array_like(qr, r)
+        g = g - a @ (_dag(a) @ g)
+        h = r - b @ (_dag(b) @ r)
+        row = _reshape(ar.do("conj", g @ _dag(h)), (-1,))
+        target = ar.do("sum", ar.do("conj", l) * (_array_like(residual, l) @ r))
+        if not _is_complex_array(matrix) and _is_complex_array(row):
+            rows.extend((row.real, row.imag))
+            targets.extend((target.real, target.imag))
+        else:
+            rows.append(row)
+            targets.append(target)
+    # Thin SVD handles duplicate observables without squaring the condition
+    # number. A missing direction can make this fixed-isometry solve infeasible.
+    design = ar.do("stack", rows)
+    rhs = ar.do("stack", targets)
+    change = _pinv(design, 8 * rtol, scale=1.) @ rhs
+    # Remove roundoff amplified by small singular values before writeback.
+    delta = _reshape(change, right.shape)
+    delta = delta - ql @ (_dag(ql) @ delta)
+    delta = delta - (delta @ qr) @ _dag(qr)
+    error = _float(_norm(design @ _reshape(delta, (-1,)) - rhs))
+    if not error <= 32 * rtol * _float(_norm(matrix)):
+        raise FloatingPointError(
+            f"DMT bond {bond} cannot resolve scalar observable constraints in the "
+            "retained space. Increase max_bond or use observable_side='auto'.")
+    right = right + delta
+    return (_dag(right), _dag(left)) if absorb == "left" else (left, right)
 
 
 def observable_errors(before, after, *, log_scale=0.):

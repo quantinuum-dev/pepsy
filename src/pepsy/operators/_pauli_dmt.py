@@ -506,7 +506,7 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
            monitor_trace=False, _fully_protected=False, _strict_basis=False,
            truncation="paper", max_refinement_sweeps=8, constraint_mode="strict",
            constraint_weight=100., preservation_check="raise", _warned=None, density_norm_limit=None,
-           reserve_rank=0, log_scale=0.):
+           reserve_rank=0, log_scale=0., scalar_observables=()):
     _preservation_policy(preservation_check)
     cut = matrix if isinstance(matrix, _SplitTarget) else _SplitTarget(matrix, bond)
     matrix, scaled, safe, value = cut.matrix, cut.scaled, cut.safe, cut.value
@@ -536,6 +536,16 @@ def _split(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             truncation=method, max_refinement_sweeps=max_refinement_sweeps,
             norm_limit=norm_limit, _schmidt=schmidt, reserve_rank=reserve_rank,
         )
+        # A positive cutoff can discard residual directions even if the
+        # fixed border brings the final factor width back to the input rank.
+        if scalar_observables and (report.discarded_weight or report.final_bond < report.input_rank):
+            from ._dmt_observables import correct_observables
+
+            left, right = correct_observables(
+                scaled, left, right, left_vectors, right_vectors, scalar_observables,
+                absorb=absorb, bond=bond)
+            report = replace(report, discarded_weight=_float(_norm(scaled - left @ right)),
+                             residual_rank=None, truncation_method=report.truncation_method + "+scalar")
         # The factor away from the center is isometric.
         if norm_limit is not None and not _float(_norm(right if absorb == "right" else left)) <= norm_limit:
             raise _DensityNormError(bond)
@@ -1584,8 +1594,8 @@ class _PauliDMTWorkspace:
         from ._dmt_observables import normalize_observables, prepare_observables
 
         observables = normalize_observables(observables)
-        if side not in {"auto", "left", "right", "both"}:
-            raise ValueError("observable_side must be 'auto', 'left', 'right' or 'both'.")
+        if side not in {"auto", "left", "right", "both", "scalar"}:
+            raise ValueError("observable_side must be 'auto', 'left', 'right', 'both' or 'scalar'.")
         if observables and self.constraint_mode != "strict":
             raise ValueError("Exact protected_observables require constraint_mode='strict'.")
         self.observable_side = side
@@ -1770,7 +1780,10 @@ class _PauliDMTWorkspace:
         implicit_bridge = (start, stop) if bridge_width is not None else None
         target_trace = (_trace_scalar_data(self.cores, self.trace_vector, implicit_bridge=implicit_bridge)
                         if self.monitor_trace and (len(operators) > 1 or update == 'full') else None)
-        observable_before = tuple(e.read(self.cores) for e in self.observable_environments)
+        # A one-site interval with no spectator sweep leaves the exact
+        # post-transfer cores untouched. Both expectation reads are identical.
+        observable_before = (tuple(e.read(self.cores, reuse=True) for e in self.observable_environments)
+                             if len(operators) > 1 or update == 'full' or _cap_spectators else ())
         # A transfer is one gate even when it crosses several bonds. Each
         # split replaces cores, so references preserve the exact post-gate
         # target without copying its expanded tensors for the whole sweep.
@@ -1839,7 +1852,7 @@ class _PauliDMTWorkspace:
             from ._dmt_observables import observable_errors
 
             self.observable_errors = observable_errors(
-                observable_before, tuple(e.read(self.cores) for e in self.observable_environments),
+                observable_before, tuple(e.read(self.cores, reuse=True) for e in self.observable_environments),
                 log_scale=self.observable_log_scale)
         if self.measure_errors:
             if all(a is b for a, b in zip(target_cores, self.cores)):
@@ -1984,7 +1997,8 @@ class _PauliDMTWorkspace:
                 if right_map is not None:
                     opr = _array_like(right_map, opr) @ opr
                 observable_vectors.append((ol, opr, logarithm))
-            lv, rv = augment_vectors(lv, rv, observable_vectors, matrix=matrix, side=self.observable_side)
+            if self.observable_side != "scalar":
+                lv, rv = augment_vectors(lv, rv, observable_vectors, matrix=matrix, side=self.observable_side)
         left, right, report = _split(
             target, lv, rv, max_bond=self.max_bond, cutoff=self.cutoff,
             cutoff_mode=self.cutoff_mode, nsites=len(self.cores) if self.pauli_units else 0,
@@ -1995,6 +2009,7 @@ class _PauliDMTWorkspace:
             monitor_trace=self.monitor_trace,
             preservation_check=self.preservation_check, _warned=self.warned_checks,
             density_norm_limit=density_norm_limit, reserve_rank=reserve_rank,
+            scalar_observables=observable_vectors if self.observable_side == "scalar" else (),
             log_scale=self.scale_exponent * math.log(2.),
             # At an open boundary the corresponding trace environment is
             # scalar, so the four physical directions span that entire side.
@@ -2006,7 +2021,7 @@ class _PauliDMTWorkspace:
 
             before, after, failures = [], [], []
             for index, (ol, opr, logarithm) in enumerate(observable_vectors):
-                expected = _einsum("ua,ab,bu->", _dag(ol), _array_like(matrix, ol), opr).item()
+                expected = _einsum("au,au->", ar.do("conj", ol), _array_like(matrix, ol) @ opr).item()
                 actual = _einsum("uk,ku->", _dag(ol) @ _array_like(left, ol), _array_like(right, opr) @ opr).item()
                 if not cmath.isfinite(expected) or not cmath.isfinite(actual):
                     raise FloatingPointError("DMT produced nonfinite protected observable data.")

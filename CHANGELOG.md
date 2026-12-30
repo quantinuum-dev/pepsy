@@ -110,6 +110,11 @@ patch versions remain compatible.
   for nearly dependent protected directions, near ties at the rank cutoff
   or other failed numerical checks.
 
+- [Scalar observable protection](docs/api/operators/dmt_protection.md#scalar-observable-protection)
+  preserves selected MPO expectations by correcting the retained DMT
+  center. Ordinary and Pauli replay accept this opt-in method. Interval
+  checks reuse valid observable environments.
+
 - [Pauli DMT trajectory summaries](docs/api/optimizers/pauli_dmt.md#monitor-a-trajectory)
   retain split errors, trace checks, rank use, sampled RDM extrema and
   positivity loss across timesteps. Loss labels leave the evolution

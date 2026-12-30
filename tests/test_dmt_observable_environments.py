@@ -58,6 +58,33 @@ def test_observable_covectors_and_refresh_match_independent_chain(backend, dtype
             actual = np.einsum("ua,ab,bu->", _host_array(left).conj().T, matrix, _host_array(right))
             actual *= math.exp(float(logarithm))
             np.testing.assert_allclose(actual, expected, rtol=tolerance)
+            phase, logarithm = environment.read(native, reuse=True)
+            np.testing.assert_allclose(phase * math.exp(logarithm), expected, rtol=tolerance)
+
+
+def test_interval_read_only_visits_dirty_cores_and_keeps_snapshots_independent(monkeypatch):
+    from pepsy.operators import _dmt_observables as obs
+
+    cores = [np.full((1, 1, 4), .25) for _ in range(8)]
+    env = _ObservableEnvironments(cores, [np.ones_like(a) for a in cores], 0.)
+    env.vectors(3)
+    original = list(cores)
+    cores[2] = 7 * cores[2]
+    env.invalidate(2, 3)
+    calls = []
+    contract = obs._contract_left
+
+    def counted(*args):
+        calls.append(1)
+        return contract(*args)
+
+    monkeypatch.setattr(obs, "_contract_left", counted)
+    value, log = env.read(cores, reuse=True)
+    assert value * math.exp(log) == pytest.approx(7.)
+    assert len(calls) == 3
+    value, log = env.read(original, reuse=True)
+    assert value * math.exp(log) == pytest.approx(1.)
+    assert len(calls) == 11
 
 
 def test_auto_side_selection_tracks_changes_and_dependent_observables():

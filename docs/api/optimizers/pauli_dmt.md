@@ -384,6 +384,9 @@ larger chains/bonds. See the [measured tradeoffs](../../development/notes/2026-1
 compression as well as selected regions. Use `set_protected_observables`
 to replace the snapshot; each accepted split uses current state environments.
 [Exact measurement-protection contract](../operators/dmt_protection.md).
+For a high-bond Hamiltonian and a few correlators, try
+[`observable_side="scalar"`](../operators/dmt_protection.md#scalar-observable-protection)
+to impose the expectations directly at the retained bond dimension.
 
 Use the same mapping to construct the operator and its protected regions:
 

@@ -95,7 +95,9 @@ class PauliDMT:
     ``protected_observables`` snapshots ordinary or Pauli MPO measurements.
     Their expectations are protected against compression of each current
     post-gate target. ``observable_side`` selects auto/left/right/both endpoint
-    subspaces. Exact observables require strict mode; ``regions=()`` then
+    subspaces or ``'scalar'`` to correct the retained center directly.
+    Unresolved scalar constraints raise. Exact observables require strict mode.
+    With nonempty observables, ``regions=()``
     selects observable/trace-only protection. Use ``set_protected_observables``
     to replace the snapshot without discarding canonical state.
 

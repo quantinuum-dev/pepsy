@@ -121,6 +121,8 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
     expectation must survive compression. Their contracted channels augment
     the protected subspaces; ``observable_side='auto'`` chooses the smaller
     added numerical rank. Explicit left/right/both choices are supported.
+    ``observable_side='scalar'`` instead solves for the expectations in
+    the retained center. An unresolved constraint raises before writeback.
     ``regions=()`` with nonempty observables protects only them and the trace.
     These exact constraints require strict mode, not finite penalty weights.
     For Torch autodiff through projected SVDs, use Pepsy's explicit
