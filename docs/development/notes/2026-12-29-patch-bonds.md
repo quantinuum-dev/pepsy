@@ -194,6 +194,29 @@ The moment and fidelity agreed within $10^{-9}$. The unprojected
 tree contractions also agree with independent fused cuts for arbitrary
 nonstationary messages. Only the branch layout survives between calls.
 
+### Queued gates across a periodic boundary
+
+For a gate between the first and last sites of a periodic axis,
+the coordinate distance test sent the entire queue to the contracted
+target path. Warm starts and retries then raised a layered BP error.
+The patch path now checks the shared PEPS bond. Directional strip
+sweeps retain their coordinate check. The PEPO route is unchanged.
+
+The [seam regression](../../../tests/test_peps_patch_update.py)
+checks both axes on a 3×3 torus. It compares an untruncated ZZ and
+one-site rotation with direct gating, checks the selected bond after
+truncation and verifies message transport. Open lattices still reject
+layered warm starts for the same distant coordinates.
+
+Adopt Quimb's tensor bond query for the dense patch path. The check
+used Quimb 1.16.0, NumPy 2.5.5, Autoray 0.11.0 and Cotengra 0.8.4.
+The [lazy BP](https://github.com/jcmgray/quimb/blob/main/quimb/tensor/belief_propagation/l2bp.py)
+and [dense BP](https://github.com/jcmgray/quimb/blob/main/quimb/tensor/belief_propagation/d2bp.py)
+compressors produced relative state errors below $6\times 10^{-15}$
+against simultaneous BP projection with identical messages on the
+period-five torus input. This comparison checks map insertion.
+The local truncation error remains a separate issue.
+
 ## Backend audit
 
 Adopt the public [Quimb](https://quimb.readthedocs.io/en/latest/changelog.html)

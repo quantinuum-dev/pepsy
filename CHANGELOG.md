@@ -18,7 +18,8 @@ patch versions remain compatible.
   multiple shapes in one cover, including cross-orientation intersections
   and periodic axes. Layered BP supports transported warm starts, bounded
   retries, connected regions, shared tree contractions and an optional
-  second fit with frozen projected neighbors.
+  second fit with frozen projected neighbors. Queued gates on a direct
+  periodic bond now retain grouped BP and its warm starts and retries.
 
 - [CoherentCoreSimulator](docs/api/optimizers/ccs.md) replays Pepsy's
   ordered gate queues and simulates Ising schedules on overlapping cores.

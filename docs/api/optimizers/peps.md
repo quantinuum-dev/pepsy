@@ -188,7 +188,9 @@ placements. Each requested shape must fit the lattice.
   for convergence and `record["layered"]` for the target representation.
 - Gate queues and plain states default to two batched SU sweeps.
   Set `boundary="bp"` for grouped BP on adjacent physical PEPS gates
-  with standard options. Repeated gates on a bond multiply its dimension.
+  with standard options. Two sites joined by one virtual bond count as
+  adjacent across a periodic seam. Repeated gates on a bond multiply
+  its dimension.
   Other gate layouts use a contracted target and D2BP. Explicit
   `boundary="su"` materializes the target even for a PEPO. Use `su_options`
   to adjust gauging.

@@ -471,6 +471,33 @@ def test_correction_reopens_each_cut_against_the_same_projected_neighbors(monkey
     assert all(end <= start for start, end in info["bond_costs"].values())
 
 
+@pytest.mark.parametrize("other", [(0, 2), (2, 0)])
+def test_periodic_gate_queue_uses_the_physical_seam(other):
+    state = qtn.PEPS.rand(3, 3, bond_dim=1, cyclic=True, dtype="complex128", seed=13)
+    pair = ((0, 0), other)
+    zz = np.diag(np.exp(.25j * np.array([1, -1, -1, 1])))
+    rx = np.cos(.25) * np.eye(2) - 1j * np.sin(.25) * np.eye(2)[::-1]
+    fit = PepsOptimizer(state, [(zz, pair), (rx, other)], chi=2, contraction_opt="greedy")
+    opts = dict(boundary="bp", max_region_size=2, warm_start=True, retry_iterations=20,
+                bp_options=dict(update="parallel", diis=True, tol=1e-10), bp_convergence="raise")
+    out = fit.run_patch(**opts)
+    assert fit.last_result["layered"] and out.bond_size(*pair) == 2
+    ref = state.gate(zz, pair, contract="split", cutoff=0., max_bond=2)
+    ref.gate_(rx, other, contract=True)
+    np.testing.assert_allclose(out.to_dense(), ref.to_dense(), atol=1e-11)
+    fit.run_patch(**opts)
+    assert tuple(fit.last_result["bond_maps"]) == (state.bond(*pair),)
+    assert fit.last_result["boundary_info"]["source"] == "l2bp"
+    fit.run_patch(**opts)
+    assert fit.last_result["boundary_info"]["warm_started"]
+
+    # Identical coordinates on an open lattice have no direct edge.
+    opened = _state(3, 3, 1)
+    distant = PepsOptimizer(opened, [(zz, pair)], chi=2, contraction_opt="greedy")
+    with pytest.raises(ValueError, match="layered BP"):
+        distant.run_patch(**opts)
+
+
 def test_patch_optimizer_wraps_torus_and_can_choose_connected_regions():
     state = qtn.PEPS.rand(4, 4, bond_dim=1, cyclic=True, seed=8)
     fit = PepsOptimizer(state, chi=1, contraction_opt="greedy")

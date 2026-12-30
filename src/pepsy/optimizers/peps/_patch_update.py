@@ -42,10 +42,15 @@ class PatchUpdateMixin:
                 if which is not None or _is_explicit_index_where(where):
                     return None
                 sites = _normalize_where_arg_2d(where)
-                if len(sites) == 2 and sum(abs(a - b) for a, b in zip(*sites)) != 1:
-                    return None
+                if len(sites) == 2:
+                    # A periodic seam is a direct virtual edge even though
+                    # the coordinate distance is larger than one.
+                    a, b = sites
+                    if a == b or len(self.state[a].bonds(self.state[b])) != 1:
+                        return None
                 entries.append((gate, sites[0] if len(sites) == 1 else sites, None))
-            network = layered_target(self.state, entries, gate_bond_factor=self._gate_bond_factor)
+            network = layered_target(self.state, entries, gate_bond_factor=self._gate_bond_factor,
+                                     require_strip=False)
         return LayeredBonds(self.state, network)
 
     @timed_phase("patch_boundary")
