@@ -91,11 +91,18 @@ def run_case(
     diagnostics_only=False,
     score_only=False,
     pdf=None,
+    predict_seed=None,
 ):
     """Compute all missing members, then report only complete arithmetic means."""
     name, duration = case
     count, target = TABLE_III_MPS[case]
     total = 20 if all_seeds else count
+    if predict_seed is not None:
+        if not 0 <= predict_seed < total:
+            raise ValueError(f"Expected a seed from 0 through {total - 1}.")
+        if score_only or batch_size != 1 or pdf is not None:
+            raise ValueError("Single-seed prediction requires batch size one and no scoring.")
+        diagnostics_only = True
     if batch_size < 1 or (batch_size > 1 and device == "numpy"):
         raise ValueError("Use a positive batch size and a Torch device for batches above one.")
     validate_svd(device, svd_driver, svd_device)
@@ -138,7 +145,10 @@ def run_case(
     grid = integration_grid(duration)
     schedule = anneal_schedule(data, duration)
     paths, inputs = [], []
-    for seed in range(total):
+    # Give separate workers disjoint output files. Only the subsequent
+    # full-case pass may score the ensemble or write its summary.
+    seeds = range(total) if predict_seed is None else (predict_seed,)
+    for seed in seeds:
         path = output / f"{prefix}-{seed:02d}.npz"
         instance = data / "instances" / FOLDERS[name] / f"seed{seed:02d}.npz"
         digest = sha256(instance.read_bytes() + schedule.tobytes() + grid.tobytes()).hexdigest()
@@ -162,7 +172,10 @@ def run_case(
         if score_only:
             raise FileNotFoundError(paths[group[0]])
         start = perf_counter()
-        sims = [solver_for(data, name, i, inputs[i]["blocks"], **solver_options) for i in group]
+        sims = [
+            solver_for(data, name, inputs[i]["seed"], inputs[i]["blocks"], **solver_options)
+            for i in group
+        ]
         with svd_policy(device, svd_driver):
             if len(sims) == 1:
                 rows = [
@@ -176,11 +189,15 @@ def run_case(
                 )
         arrays = [dict(z=ar.to_numpy(r.z), zz=ar.to_numpy(r.correlation_matrix)) for r in rows]
         seconds = perf_counter() - start
+        members = tuple(inputs[i]["seed"] for i in group)
         for i, row, values in zip(group, rows, arrays, strict=True):
-            meta = dict(inputs=inputs[i], info=row.info, group=group, group_seconds=seconds)
+            meta = dict(inputs=inputs[i], info=row.info, group=members, group_seconds=seconds)
             _write(paths[i], meta, values)
-        print(f"{prefix} seeds {group} completed in {seconds:.2f} s", flush=True)
+        print(f"{prefix} seeds {members} completed in {seconds:.2f} s", flush=True)
 
+    if predict_seed is not None:
+        _read_result(paths[0], inputs[0])
+        return None
     rows = []
     plotted = None
     for i, (path, expected) in enumerate(zip(paths, inputs, strict=True)):
@@ -202,6 +219,7 @@ def run_case(
         duration_ns=duration,
         settings=settings,
         reference_chi=ref_chi,
+        reference_sha256=None if refs is None else sha256(refs.tobytes()).hexdigest(),
         table_iii_count=count,
         table_iii_chi=128,
         table_iii_error_percent=target,
@@ -228,9 +246,14 @@ def main():
     parser.add_argument("--all-seeds", action="store_true")
     parser.add_argument("--diagnostics-only", action="store_true")
     parser.add_argument("--score-only", action="store_true")
+    parser.add_argument(
+        "--predict-seed", type=int, help="Save one seed for a later complete --score-only pass"
+    )
     parser.add_argument("--pdf", type=Path)
     options = vars(parser.parse_args())
     selected = options.pop("case")
+    if options["predict_seed"] is not None and selected is None:
+        parser.error("--predict-seed requires --case.")
     if options["block_order"] == "ring-search" and (
         selected is None or cases[selected][0] != "cylinder"
     ):
@@ -241,7 +264,8 @@ def main():
         options["blocks"] = json.loads(options["blocks"].read_text())
     for case in [cases[selected]] if selected else cases.values():
         result = run_case(case=case, **options)
-        print(case, "mean error (%)", result["subset_mean_error_percent"])
+        if result is not None:
+            print(case, "mean error (%)", result["subset_mean_error_percent"])
 
 
 if __name__ == "__main__":

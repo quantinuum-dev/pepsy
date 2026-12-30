@@ -1,4 +1,4 @@
-"""Run or rescore the five OC-CCS ensembles in Table III of arXiv:2612.39709v2.
+"""Run or rescore the OC-CCS ensembles in Tables II and III of arXiv:2612.39709v2.
 
 Run as python -m examples.ccs_ensemble DATA OUTPUT. Each case has 20 seeds.
 Use --diagnostics-only without the MPS archive and --score-only to add errors
@@ -33,6 +33,14 @@ TABLE_III = {
     ("cylinder", 20): (20, 0, 28.2200, None, 7.9186),
     ("diamond", 20): (5, 0, 28.8083, None, 9.1018),
     ("dimer", 20): (20, 1, 52.4076, None, 33.2371),
+}
+# Cylinder controls that require different evolutions from Table III.
+# A missing inverse on any seed makes the entire inverse mean unavailable.
+BATH_CONTROLS = {
+    (2, 16, "conditional"): (0.3995, 0.3122, 0.3268),
+    (2, 20, "conditional"): (0.3126, 0.3102, 0.3116),
+    (7, 20, "isolated"): (15.5793, None, 3.4171),
+    (20, 20, "isolated"): (84.3262, None, 36.9020),
 }
 METHODS = ("linear", "inverse", "log")
 SPINS = {"cylinder": 64, "diamond": 50, "dimer": 54}
@@ -81,6 +89,11 @@ def _write(path, metadata, matrices):
     temporary.replace(path)
 
 
+def _digest(data, name, seed, schedule):
+    instance = data / "instances" / FOLDERS[name] / f"seed{seed:02d}.npz"
+    return sha256(instance.read_bytes() + schedule.tobytes()).hexdigest()
+
+
 def _read(path, case, seed):
     with np.load(path, allow_pickle=False) as saved:
         metadata = json.loads(saved["metadata"].item())
@@ -107,14 +120,18 @@ def _read(path, case, seed):
     return metadata, matrices
 
 
-def _predict(data, path, case, seed, backend, gpu_min_size, memory_budget, cuda_fast_phase=False):
+def _predict(
+    data, path, case, seed, backend, gpu_min_size, memory_budget, cuda_fast_phase=False,
+    control=None,
+):
     name, duration = case
     q, bath, dt = CASES[case][:3]
+    if control is not None:
+        q, bath = control
     threshold = paper_threshold(name, duration)
     schedule = anneal_schedule(data, duration)
-    instance = data / "instances" / FOLDERS[name] / f"seed{seed:02d}.npz"
     settings = dict(
-        inputs_sha256=sha256(instance.read_bytes() + schedule.tobytes()).hexdigest(),
+        inputs_sha256=_digest(data, name, seed, schedule),
         core_size=q,
         bath=bath,
         dt=dt,
@@ -180,30 +197,55 @@ def run_case(
     diagnostics_only=False,
     cuda_fast_phase=False,
     pdf=None,
+    control=None,
 ):
     """Compute missing predictions, or score a saved ensemble without running a simulator."""
     name, duration = case
+    if control is not None:
+        if name != "cylinder" or (duration, *control) not in BATH_CONTROLS:
+            raise ValueError("Expected a Table II cylinder control.")
+        if pdf is not None:
+            raise ValueError("Figure 7 uses the Table III settings.")
     data, output = Path(data), Path(output)
     chi, column = CASES[case][3:]
     refs = None if diagnostics_only else references(data, name, duration, chi)
     n = SPINS[name]
     if refs is not None and (
         refs.shape != (20, n * (n - 1) // 2)
+        or not np.isrealobj(refs)
         or not np.isfinite(refs).all()
         or not np.all(np.linalg.norm(refs, axis=1) > 0)
     ):
         raise ValueError("Expected 20 finite, nonzero upper-triangle MPS references.")
     output.mkdir(parents=True, exist_ok=True)
     prefix = f"{name}-{duration}"
+    if control is not None:
+        prefix += f"-{control[0]}-{control[1]}"
     rows = []
     settings = None
     plotted = None
+    # Retain references-only scoring, but verify provenance when the
+    # acquisition inputs are present alongside the King correlations.
+    schedule = None
+    if score_only and (data / "ADV1.csv").is_file() and (data / "instances").is_dir():
+        schedule = anneal_schedule(data, duration)
     for seed in range(20):
         path = output / f"{prefix}-{seed:02d}.npz"
         if not score_only:
-            _predict(data, path, case, seed, backend, gpu_min_size, memory_budget, cuda_fast_phase)
+            _predict(
+                data, path, case, seed, backend, gpu_min_size, memory_budget,
+                cuda_fast_phase, control,
+            )
         meta, matrices = _read(path, case, seed)
+        if schedule is not None and meta["settings"].get("inputs_sha256") != _digest(
+            data, name, seed, schedule
+        ):
+            raise ValueError(f"Inputs changed for {path}.")
         common = {k: v for k, v in meta["settings"].items() if k != "inputs_sha256"}
+        expected = (*control, CASES[case][2]) if control else CASES[case][:3]
+        actual = tuple(common.get(k) for k in ("core_size", "bath", "dt"))
+        if (control or any(v is not None for v in actual)) and actual != expected:
+            raise ValueError(f"Wrong bath control for {path}.")
         if settings is not None and settings != common:
             raise ValueError(f"Inconsistent execution settings in {path}.")
         settings = common
@@ -222,12 +264,24 @@ def run_case(
             )
         )
         print(f"{prefix} seed {seed:02d} completed", flush=True)
-    summary = summarize(case, rows)
+    if control is None:
+        summary = summarize(case, rows)
+    else:
+        stats = aggregate(rows)
+        for method, target in zip(METHODS, BATH_CONTROLS[(duration, *control)], strict=True):
+            actual = stats[method]["mean_error_percent"]
+            stats[method].update(
+                paper_error_percent=target,
+                difference_pp=None if actual is None or target is None else actual - target,
+            )
+        summary = dict(all_20=stats, instances=rows)
     summary.update(
         name=name,
         duration_ns=duration,
         settings=settings,
         reference_chi=None if refs is None else chi,
+        reference_sha256=None if refs is None else sha256(refs.tobytes()).hexdigest(),
+        inputs_verified=not score_only or schedule is not None,
         figure_7_seed_0=plotted,
     )
     suffix = "diagnostics" if diagnostics_only else "scores"
@@ -243,6 +297,10 @@ def main():
     parser.add_argument("output", type=Path)
     cases = {f"{name}-{duration}": (name, duration) for name, duration in CASES}
     parser.add_argument("--case", choices=cases, action="append", help="Repeat to select cases")
+    parser.add_argument(
+        "--bath-controls", action="store_true",
+        help="Run the four additional Table II cylinder rows, separately from Table III",
+    )
     parser.add_argument("--backend", choices=("numpy", "torch-cpu", "torch-cuda"), default="numpy")
     parser.add_argument("--gpu-min-size", type=gpu_threshold, metavar="N|auto|paper")
     parser.add_argument("--cuda-fast-phase", action="store_true")
@@ -251,7 +309,16 @@ def main():
     parser.add_argument("--diagnostics-only", action="store_true", help="Skip MPS scoring")
     parser.add_argument("--score-only", action="store_true", help="Only read existing predictions")
     opts = vars(parser.parse_args())
-    for key in opts.pop("case") or cases:
+    chosen = opts.pop("case")
+    if opts.pop("bath_controls"):
+        if opts["pdf"] is not None or any(cases[k][0] != "cylinder" for k in chosen or ()):
+            parser.error("--bath-controls requires cylinder cases and no --pdf.")
+        for duration, q, bath in BATH_CONTROLS:
+            if chosen is None or f"cylinder-{duration}" in chosen:
+                summary = run_case(case=("cylinder", duration), control=(q, bath), **opts)
+                print(duration, q, bath, "Table II", summary["all_20"])
+        return
+    for key in chosen or cases:
         summary = run_case(case=cases[key], **opts)
         print(key, "Table III subset", summary["table_iii_subset"])
         print(key, "all 20", summary["all_20"])

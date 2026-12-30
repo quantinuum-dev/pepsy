@@ -1,5 +1,6 @@
 """Offline checks for the paper scoring workflow. No benchmark downloads."""
 
+from hashlib import sha256
 from io import BytesIO
 import json
 import sys
@@ -45,6 +46,19 @@ def test_mps_table_counts_and_rescoring_are_complete(tmp_path, monkeypatch):
     monkeypatch.setattr(mps, "solver_for", build)
     monkeypatch.setattr(mps, "figure7", lambda *a: (2 * refs[0], {"mps": refs[0]}))
     args = dict(data=tmp_path, output=output, case=case)
+    worker = {**args, "output": tmp_path / "worker"}
+    with pytest.raises(ValueError, match="seed"):
+        mps.run_case(**worker, predict_seed=5)
+    with pytest.raises(ValueError, match="no scoring"):
+        mps.run_case(**worker, predict_seed=2, score_only=True)
+    for _ in range(2):
+        assert mps.run_case(**worker, predict_seed=3) is None
+    assert computed == [3]
+    assert not list(worker["output"].glob("*.json"))
+    with np.load(worker["output"] / "cylinder-2-128-03.npz") as row:
+        meta = json.loads(row["metadata"].item())
+        assert meta["inputs"]["seed"] == 3 and meta["group"] == [3]
+    computed.clear()
     with pytest.raises(ValueError, match="CUDA"):
         mps.run_case(**args, svd_driver="gesvd", diagnostics_only=True)
     with pytest.raises(ValueError, match="Torch device"):
@@ -71,6 +85,7 @@ def test_mps_table_counts_and_rescoring_are_complete(tmp_path, monkeypatch):
     result = mps.run_case(**args, all_seeds=True)
     assert computed == list(range(20))
     assert result["subset_mean_error_percent"] == 0
+    assert result["reference_sha256"] == sha256(refs.tobytes()).hexdigest()
     assert result["all_20_mean_error_percent"] == 75
     assert mps.run_case(**args, score_only=True, all_seeds=True) == result
     assert computed == list(range(20))
@@ -228,6 +243,39 @@ def test_table_iii_uses_the_first_five_diamond_seeds():
         ensemble.summarize(("diamond", 20), rows[1:] + rows[-1:])
 
 
+def test_bath_controls_use_separate_predictions_and_targets(tmp_path, monkeypatch):
+    case = ("cylinder", 7)
+    assert len(ensemble.BATH_CONTROLS) == 4
+    args = dict(data=tmp_path, output=tmp_path, case=case, score_only=True)
+    with pytest.raises(ValueError, match="Table II cylinder"):
+        ensemble.run_case(**args, control=(20, "conditional"))
+    with pytest.raises(ValueError, match="Figure 7"):
+        ensemble.run_case(**args, control=(20, "isolated"), pdf="v2.pdf")
+    monkeypatch.setitem(ensemble.SPINS, "cylinder", 3)
+    monkeypatch.setattr(ensemble, "references", lambda *args: np.ones((20, 3)))
+    for i in range(20):
+        path = tmp_path / f"cylinder-7-20-isolated-{i:02d}.npz"
+        meta = dict(
+            name="cylinder", duration=7, seed=i, failures={"inverse": "indefinite"},
+            inverse_min_eigenvalue=-0.1,
+            settings=dict(core_size=20, bath="isolated", dt=0.005),
+        )
+        ensemble._write(path, meta, dict(linear=np.eye(3), log=np.eye(3)))
+    result = ensemble.run_case(**args, control=(20, "isolated"))
+    assert "table_iii_subset" not in result
+    assert result["all_20"]["linear"]["paper_error_percent"] == 15.5793
+    assert result["all_20"]["linear"]["mean_error_percent"] == 100
+    assert result["all_20"]["linear"]["difference_pp"] == pytest.approx(100 - 15.5793)
+    assert result["all_20"]["inverse"]["mean_error_percent"] is None
+    assert result["all_20"]["inverse"]["difference_pp"] is None
+    with pytest.raises(FileNotFoundError):
+        ensemble.run_case(**args)
+    meta["settings"]["bath"] = "conditional"
+    ensemble._write(path, meta, dict(linear=np.eye(3), log=np.eye(3)))
+    with pytest.raises(ValueError, match="Wrong bath"):
+        ensemble.run_case(**args, control=(20, "isolated"))
+
+
 def test_rescore_twenty_predictions_from_king_zip(tmp_path, monkeypatch):
     path = tmp_path / "predictions"
     path.mkdir()
@@ -273,12 +321,22 @@ def test_rescore_twenty_predictions_from_king_zip(tmp_path, monkeypatch):
         )
     result = ensemble.run_case(**opts)
     assert result["reference_chi"] == 724
+    assert result["reference_sha256"] == sha256(reference.tobytes()).hexdigest()
+    assert not result["inputs_verified"]
     assert result["settings"] == {"backend": "numpy"}
     assert result["all_20"]["linear"]["mean_error_percent"] == 0
     assert json.loads((path / "dimer-20-scores.json").read_text()) == result
     assert (path / "dimer-20-diagnostics.json").exists()
     with pytest.raises(ValueError, match="Wrong benchmark"):
         ensemble._read(path / "dimer-20-00.npz", opts["case"], 1)
+    source = tmp_path / "instances" / runner.FOLDERS["dimer"]
+    source.mkdir(parents=True)
+    (source / "seed00.npz").write_bytes(b"different")
+    schedule = tmp_path / "ADV1.csv"
+    np.savetxt(schedule, [[0, 5.596, 0.113], [1, 0, 1]])
+    with pytest.raises(ValueError, match="Inputs changed"):
+        ensemble.run_case(**opts)
+    schedule.unlink()
     last = path / "dimer-20-19.npz"
     metadata["settings"]["backend"] = "torch-cuda"
     ensemble._write(last, metadata, dict(linear=m, inverse=m, log=m))

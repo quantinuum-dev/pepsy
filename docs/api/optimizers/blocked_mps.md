@@ -294,6 +294,12 @@ for the hybrid path, including the last group if it contains one seed.
 Omit `--svd-driver` in this mode. Choose separate output directories
 when changing the layout, tolerance, SVD placement or backend.
 
+For independent workers, assign disjoint seeds with `--case cylinder-7
+--predict-seed 3` and batch size one. Each worker saves one prediction.
+Run the complete case with `--score-only` after all workers finish.
+The scorer verifies the input digests, settings and block orders.
+See the [ensemble measurements](../../development/notes/2026-12-30-ccs-ensembles.md).
+
 See the [7 ns and full-anneal measurements](../../development/notes/2026-12-29-ccs-anneals.md),
 [layout and CUDA measurements](../../development/notes/2026-12-29-blocked-layout.md),
 [five-case review](../../development/notes/2026-12-29-blocked-review.md),

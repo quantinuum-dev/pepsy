@@ -606,3 +606,13 @@ for measured errors and limitations. The
 [ensemble runner](../../../examples/ccs_ensemble.py) saves each disorder
 seed and computes Table III means only when every required seed has a
 prediction and reference. It reports the first five diamond seeds separately.
+
+Run the additional cylinder controls from Table II with
+`python -m examples.ccs_ensemble "$DATA" "$OUTPUT" --bath-controls --backend torch-cuda`.
+These four cases use separate prediction files. The other three rows
+reuse the ordinary cylinder runs. Use `--score-only` on each group to
+rescore saved predictions. When both `instances/` and `ADV1.csv` are
+present, rescoring verifies the input digests. With correlations alone
+the report marks `inputs_verified` false. Both ensemble runners record
+`reference_sha256` over the reference array in C order. See the
+[ensemble comparison](../../development/notes/2026-12-30-ccs-ensembles.md).

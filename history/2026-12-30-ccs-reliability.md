@@ -27,3 +27,14 @@ central rank needed for 99% retained weight was 14,071 for $U/J=-2$
 and 575 for $U/J=8$. This is independent of the MPS time evolution.
 The original adaptive hybrid and long-time two-dimensional methods
 remain future work.
+
+The spectrum update was pushed as `f2dca43f`. The
+[annealing comparison](../docs/development/notes/2026-12-30-ccs-ensembles.md)
+used the supplied extracted King data. Scored 100 OC-CCS predictions
+and 80 controls, 70 ordinary rank-128 MPS predictions and a separate
+20-seed balanced diamond run. Balanced placement improved 19 of 20
+diamond results. The authors' exact cylinder and diamond orders were
+unavailable. Reference arrays and generated data stay outside Git.
+The final isolated selection passed 971 tests with CPU and CUDA,
+including the three additional Schmidt checks. Ruff and local link
+checks passed.
