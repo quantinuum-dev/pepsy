@@ -260,3 +260,11 @@ the [archived ledger](notes/2026-10-12-cluster-status-archive.md).
 <a id="working-tree-joint-mpopepo-cluster-audit-2026-09-28"></a>
 <a id="working-tree-spatial-reuse-2026-09-28"></a>
 <a id="working-tree-trace-only-cluster-evaluation-2026-09-28"></a>
+
+## Native full-update ALS
+
+The [original χ=6 check](../../history/2026-11-03-fu-native-dense-als.md)
+found that SciPy's LinearOperator could not handle the native Torch dtype.
+Commit `9e57d5e5` already selected dense local ALS for Torch and CuPy.
+The 29 December integration of `codex/fu-native-dense-als` retains that
+implementation and adds the [large-pair regression](../../tests/test_pepo_dense_als_dispatch.py).
