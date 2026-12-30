@@ -42,6 +42,39 @@ consuming a random generator. This also avoids shared-generator races during
 parallel trajectory initialization. Its `seed` argument still controls the
 separate Fermion-aware construction.
 
+## Fermionic density operators
+
+Use the same `Fermion` and physical occupations to initialize an MPS
+and its bond-one density operator. Spinful pairs are always `(n_up, n_down)`.
+A sequence follows chain order. Integer mappings are read by site index.
+The optional `site_charge` uses native Symmray charge order.
+
+```python
+from pepsy.tensors import Fermion, ps_to_mps, ps_to_mpo, trace_mpo
+
+f = Fermion(spinful=True, symmetry="U1U1")
+initial = [(1, 0), (0, 1), (1, 0)]
+ket = ps_to_mps(3, fermion=f, occupations=initial)
+rho = ps_to_mpo(3, fermion=f, occupations=initial)
+print(trace_mpo(rho))  # 1 even for an odd particle number
+print(trace_mpo(rho, f.observable("number_down"), 1, normalize=True))
+```
+
+The native projector requires an open chain, `chi=1`, zero noise and
+`theta=0`. Every local ket and bra leg retains the full charge map.
+The default preparation follows `f.half_filled_occupations(L)`.
+An explicit `to_backend` takes priority over the model's converter.
+
+`trace_mpo(mpo, operator=None, where=None, *, normalize=False)` contracts
+an open MPO with one tensor per site. Supply a one- or two-site operator
+with its outputs first and sites in operand order to obtain
+$\mathrm{Tr}(\rho O)$. For a dense MPO a matrix is also accepted.
+Spectators are traced locally. For fermions the parity correction on
+the outgoing legs gives the physical trace, including in odd sectors.
+Normalization divides by $\mathrm{Tr}(\rho)$ and cancels the network
+exponent before rescaling. See [Hubbard replay](../optimizers/mpo.md#native-hubbard-replay)
+for protected evolution with `MpoOptimizer`.
+
 ## Lazy operator alignment
 
 `tns_align(state, operator)` joins labelled tensor networks without flattening

@@ -13,6 +13,25 @@ patch versions remain compatible.
   The King benchmark runners add `--balanced-blocks` to choose a layout
   for each instance from the couplings alone.
 
+- [Fermionic coherent cores](docs/api/optimizers/fermionic_ccs.md) simulate
+  spinful Hubbard circuits by conserved particle numbers. Overlap and
+  fixed-parent bath expansions share one circuit with MPS, [fermionic
+  blocks](docs/api/optimizers/fermionic_blocks.md), PEPS and MPO replay.
+  A [Julia example](docs/api/optimizers/patchwork_hubbard.md) checks
+  Patchwork Propagation against exact Fock-space evolution.
+
+- [MPO DMT](docs/api/optimizers/mpo.md#native-hubbard-replay) protects
+  local reduced operators on neutral Abelian and fermionic Symmray MPOs
+  with NumPy blocks and one bond cap across sectors. Use
+  [`ps_to_mpo` and `trace_mpo`](docs/api/tensors/constructors.md#fermionic-density-operators)
+  for native Fock projectors and physical traces, including odd occupations.
+
+- [Ising simulators](docs/api/optimizers/ccs.md#share-one-anneal-with-mps-mpo-and-peps)
+  share product PEPS inputs, nonuniform grids and gate export.
+  [Blocked annealing](docs/api/optimizers/blocked_mps.md#continue-as-a-qubit-mps)
+  can resume as a qubit MPS with logical site labels. Both King runners
+  expose the cutoff, single-instance CPU SVD and cylinder ring search.
+
 - [MPS and tree sampling](docs/api/sampling/samplers.md) decode spinful
   U1, U1U1 and Z2Z2 samples in physical `(n_up, n_down)` order while
   preserving the original Symmray tensor indices and raw sample codes.

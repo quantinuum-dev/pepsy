@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from numbers import Integral
 from string import Formatter
 from typing import Any
@@ -13,7 +14,94 @@ from ..backends import get_torch_linalg_config, to_float
 from ..backends.convert import _check_backend_condition
 from .contractions import build_optimizer, tn_norm
 
-__all__ = ["measure_obs", "mps_entanglement_entropy", "tn_fidelity"]
+__all__ = ["measure_obs", "mps_entanglement_entropy", "tn_fidelity", "trace_mpo"]
+
+
+def _physical_trace_tensor(site, outputs):
+    """Undo the grading phase from closing each output against its dual."""
+    if not getattr(site.data, "fermionic", False):
+        return site
+    data = site.data
+    for output in outputs:
+        data = data.phase_flip(site.inds.index(output))
+    result = site.copy()
+    result.modify(data=data)
+    return result
+
+
+def _trace_mpo_site(mpo, i):
+    """Trace an operator locally, avoiding a supertrace for odd occupations."""
+    ket, bra = mpo.upper_ind(i), mpo.lower_ind(i)
+    return _physical_trace_tensor(mpo[i], (ket,)).trace(ket, bra)
+
+
+def _contract_mpo_trace(mpo, sites=(), operator=None):
+    """Contract the unscaled tensors, leaving the exponent to the caller."""
+    from quimb.tensor import Tensor
+
+    value = None
+    for i in range(mpo.L):
+        term = mpo[i] if i in sites else _trace_mpo_site(mpo, i)
+        value = term if value is None else value @ term
+    if operator is None:
+        return value
+    outputs = tuple(mpo.upper_ind(i) for i in sites)
+    inputs = tuple(mpo.lower_ind(i) for i in sites)
+    return _physical_trace_tensor(value, outputs) @ Tensor(operator, inds=inputs + outputs)
+
+
+def trace_mpo(mpo, operator=None, where=None, *, normalize=False):
+    """Return the physical trace or Tr(mpo @ operator) on one or two sites.
+
+    Supply ordered chain positions and an operator with output legs first.
+    For a native Symmray MPO supply an operator in the same symmetry and
+    grading. With normalize=True divide by the physical trace. Spectator
+    sites are traced locally, retaining the MPO's backend and grading.
+    """
+    from quimb.tensor import MatrixProductOperator
+
+    from .._internal.validation import normalize_integer_tuple
+
+    if not isinstance(mpo, MatrixProductOperator) or mpo.cyclic:
+        raise TypeError("trace_mpo requires an open MatrixProductOperator.")
+    if mpo.num_tensors != mpo.L or any(
+        len(mpo.ind_map.get(mpo.upper_ind(i), ())) != 1
+        or mpo.ind_map[mpo.upper_ind(i)] != mpo.ind_map.get(mpo.lower_ind(i))
+        for i in range(mpo.L)
+    ):
+        raise ValueError("trace_mpo requires one tensor per site with both physical indices.")
+    if (operator is None) != (where is None):
+        raise ValueError("Supply operator and where together.")
+    sites = () if where is None else normalize_integer_tuple(where, name="where")
+    if operator is not None:
+        if not 1 <= len(sites) <= 2 or len(set(sites)) != len(sites) or not all(
+            0 <= i < mpo.L for i in sites
+        ):
+            raise ValueError("where must name one or two distinct sites in the MPO.")
+        sample = mpo[sites[0]].data
+        native = _is_symmray_array(sample)
+        if native != _is_symmray_array(operator) or (
+            native and (sample.fermionic != operator.fermionic or sample.symmetry != operator.symmetry)
+        ):
+            raise TypeError("MPO and operator must have matching symmetry and grading.")
+        outputs = tuple(mpo.upper_ind(i) for i in sites)
+        inputs = tuple(mpo.lower_ind(i) for i in sites)
+        shape = tuple(mpo.ind_size(i) for i in inputs + outputs)
+        matrix_shape = (math.prod(shape[:len(sites)]), math.prod(shape[len(sites):]))
+        if not hasattr(operator, "shape"):
+            raise TypeError("operator must be an array.")
+        if not native and operator.shape == matrix_shape:
+            operator = ar.do("reshape", operator, shape)
+        if operator.shape != shape:
+            raise ValueError("Operator physical dimensions must match the MPO sites.")
+
+    value = _contract_mpo_trace(mpo, sites, operator)
+    if normalize:
+        trace = _contract_mpo_trace(mpo) if sites else value
+        if abs(trace) == 0:
+            raise ValueError("Cannot normalize an MPO with zero trace.")
+        return value / trace
+    return value * 10.0**mpo.exponent
 
 
 def _is_symmray_array(value):

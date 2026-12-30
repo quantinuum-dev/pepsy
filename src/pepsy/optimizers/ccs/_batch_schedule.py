@@ -163,7 +163,7 @@ def _transverse(
     return state
 
 
-def evolve_batch(sim, regions, start, fields, dt, reads, last, stats):
+def evolve_batch(sim, regions, start, fields, schedule, reads, last, stats):
     """Yield one batched moment block at each requested time."""
     n, batch = len(regions[0]), len(regions)
     bath, arrays, initial = sim._bath, sim._arrays, sim._initial
@@ -203,6 +203,7 @@ def evolve_batch(sim, regions, start, fields, dt, reads, last, stats):
     pending = 0
     for step, (gamma, scale) in enumerate(fields, 1):
         if step <= last:
+            dt = schedule.width(step)
             diagonal = None if fuse_scale else scale * energy
             factors = uniform
             if projection is not None:

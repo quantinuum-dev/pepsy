@@ -618,6 +618,12 @@ def _fermionic_site_charge_from_fock(fermion, occupations):
 
 def _fermionic_product_fock_specs(fermion, n, occupations, site_charge):
     """Resolve charge labels to definite local Fermion Fock basis states."""
+    if isinstance(occupations, Mapping):
+        from .._internal.validation import is_strict_integer
+
+        if not all(map(is_strict_integer, occupations)) or occupations.keys() != set(range(n)):
+            raise ValueError("occupations must map every site 0 .. n - 1.")
+        occupations = tuple(occupations[i] for i in range(n))
     requested_charges = (
         None
         if site_charge is None
@@ -1339,6 +1345,33 @@ def ps_to_pepo(
     return pepo
 
 
+def _fermionic_product_mpo(length, fermion, occupations, site_charge, dtype, to_backend):
+    """Build neutral projectors with the same sector ordering as native gates."""
+    from .symmetric import Fermion, _apply_to_tensor_network_arrays
+
+    if not isinstance(fermion, Fermion):
+        raise TypeError("fermion must be a pepsy.tensors.Fermion instance.")
+    if isinstance(length, bool) or not isinstance(length, Integral) or length < 1:
+        raise ValueError("L must be a positive integer.")
+    specs, _ = _fermionic_product_fock_specs(fermion, length, occupations, site_charge)
+    identity = fermion.observable("identity")
+    arrays = []
+    for i, (charge, offset) in specs.items():
+        # Keep the unoccupied physical sectors available to subsequent gates.
+        # The cached identity belongs to the caller and must stay unchanged.
+        blocks = {key: np.zeros(block.shape, dtype=dtype) for key, block in identity.blocks.items()}
+        blocks[charge, charge][offset, offset] = 1
+        data = identity.copy_with(blocks=blocks)
+        if i + 1 < length:
+            data = data.expand_dims(0, dual=False)
+        if i:
+            data = data.expand_dims(0, dual=True)
+        arrays.append(data)
+    result = qtn.MatrixProductOperator(arrays, shape="lrud")
+    converter = to_backend if to_backend is not None else fermion.to_backend
+    return _apply_to_tensor_network_arrays(result, converter)
+
+
 def ps_to_mpo(
     L: int,
     dtype: str = "complex128",
@@ -1346,11 +1379,16 @@ def ps_to_mpo(
     cyclic: bool = False,
     chi: int = 1,
     rand_strength: float = 0.0,
+    *,
+    fermion=None,
+    occupations=None,
+    site_charge=None,
+    to_backend=None,
 ):
-    """Create an MPO of local projectors ``|v><v|`` parameterized by ``theta``.
+    """Create an MPO of local projectors ``|v><v|`` for qubits or fermions.
 
-    Each site tensor is the rank-1 operator
-    ``|v><v|`` where ``v = [cos(theta), sin(theta)]``.
+    For qubits, ``v = [cos(theta), sin(theta)]``. With a Fermion, use
+    the same Fock labels as ``ps_to_mps`` on an open, bond-one chain.
 
     Parameters
     ----------
@@ -1367,12 +1405,21 @@ def ps_to_mpo(
         expanded via ``expand_bond_dimension`` after initialization.
     rand_strength : float, optional
         Random noise strength passed to ``expand_bond_dimension``.
+    fermion, occupations, site_charge, to_backend
+        Native Symmray product state options matching ``ps_to_mps``.
+        The converter defaults to the Fermion's own block converter.
 
     Returns
     -------
     quimb.tensor.MatrixProductOperator
         MPO with local projectors and bond dimension ``chi``.
     """
+    if fermion is not None:
+        if cyclic or chi != 1 or rand_strength != 0 or theta != 0:
+            raise ValueError("Fermion projectors require an open bond-one MPO without noise or theta.")
+        return _fermionic_product_mpo(L, fermion, occupations, site_charge, dtype, to_backend)
+    if occupations is not None or site_charge is not None or to_backend is not None:
+        raise ValueError("occupations, site_charge and to_backend require fermion=...")
     mpo = qtn.MPO_rand(L, bond_dim=1, phys_dim=2, cyclic=cyclic, seed=666, dtype=dtype)
     local_vec = np.array([math.cos(theta), math.sin(theta)], dtype=dtype)
     proj = np.outer(local_vec, np.conj(local_vec))

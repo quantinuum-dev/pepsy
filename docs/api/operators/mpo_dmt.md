@@ -90,6 +90,29 @@ Both bases span the same operator space. Degenerate residual singular values
 can select different equally good bond approximations, so complete sweeps
 need not produce identical tensors across bases.
 
+## Symmray charge sectors
+
+`compress_mpo_dmt` and [native Hubbard replay](../optimizers/mpo.md#native-hubbard-replay)
+accept open Symmray MPOs with neutral site tensors and NumPy blocks.
+This includes graded spinless and spinful fermions as well as ordinary
+Abelian tensors. The physical legs must have matching charge maps with
+a ket and a dual bra. The graded trace includes a parity correction on
+the contracted ket so an occupied Fock projector has physical trace one.
+
+The canonical sweep projects the requested regions in each charge sector.
+Only the neutral sector has the disconnected density term. The sweep
+reserves the protected ranks and compares remaining singular values across
+all sectors under **one global bond cap per cut**. Optimized refinement
+runs within each sector's allocation. A conservative protected budget can
+exceed the cap even when a different allocation might work.
+
+Use `constraint_mode="strict"` and `region_selection="smallest"`.
+The native path supports both truncation methods and explicit noncontiguous
+regions. Additional protected MPO observables and relaxed constraints are
+unsupported. With `measure_errors=True` the global Hilbert–Schmidt distance
+comes from a charge-resolved difference MPO. The computation keeps the
+physical and virtual sectors separate throughout.
+
 ## Contract
 
 - `protected_observables=[O, ...]` adds exact MPO-observable constraints to
@@ -99,8 +122,9 @@ need not produce identical tensors across bases.
   Use `prepare_dmt_observables` for reusable snapshots of fixed measurements.
 - Accepts dense NumPy, Torch or JAX `MatrixProductOperator` tensors on an
   **open chain**, with one tensor per site and uniform square local dimension
-  $d$. Float32/64 and complex64/128 are supported. Native Symmray arrays and
-  cyclic MPOs are explicitly rejected.
+  $d$. Float32/64 and complex64/128 are supported. The
+  [Symmray path](#symmray-charge-sectors) has separate backend requirements.
+  Cyclic MPOs are explicitly rejected.
 - The sweep and optional alternating least-squares refinement keep their
   numerical arrays on the input backend with a native linear algebra policy.
   Rank decisions and reports read scalar values. For Torch,

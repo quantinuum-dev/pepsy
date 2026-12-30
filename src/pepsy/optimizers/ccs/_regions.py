@@ -19,6 +19,10 @@ def _intervals(n, width, cyclic):
 
 def _automatic_cover(lattice, cap):
     """Generate only maximal intervals or boxes, adding their overlaps below."""
+    # A full-system reference has a unique maximal cover on any graph.
+    if cap == len(lattice.sites):
+        yield lattice.sites
+        return
     if lattice.name != "square":
         sites = lattice.sites
         path = {frozenset(edge) for edge in zip(sites, sites[1:])}

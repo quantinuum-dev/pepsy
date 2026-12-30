@@ -26,7 +26,7 @@ def _restore_physical_spaces(state, blocks):
             tensor.modify(data=tensor.data.copy_with(indices=tuple(legs)))
 
 
-def _z_tensors(state, blocks, symmetry):
+def _z_tensors(state, blocks, symmetry, *, double=True):
     """Unpack one site at a time. Only the physical leg changes basis."""
     for i, block in enumerate(blocks):
         left = [state.bond(i - 1, i)] if i else []
@@ -39,7 +39,8 @@ def _z_tensors(state, blocks, symmetry):
             data = data.to_dense()
             order = np.argsort(_parities(data.shape[-1]), kind="stable")
             data = data[..., indices(data, np.argsort(order))]
-        data = ar.astype(data, "complex128")
+        if double:
+            data = ar.astype(data, "complex128")
         size = data.shape[-1]
         ket = _walsh(data, block.n) / sqrt(size)
         yield ket.reshape(data.shape[0] if left else 1, -1, size)
@@ -91,3 +92,39 @@ def measure_blocks(state, model):
         start = stop
     perm = indices(result, np.argsort(order))
     return ar.do("concatenate", z)[perm], result[perm][:, perm], norm
+
+
+def _split_qubits(ket, n):
+    """Unfuse a Z-basis block exactly with identity maps on the smaller cut spaces."""
+    left, right, _ = ket.shape
+    # Carry prefix bits from the left and suffix bits from the right. Put the
+    # original coefficients at their meeting site. This needs no singular-vector
+    # derivatives at a degenerate split and never combines neighboring blocks.
+    pivot = sum(left * 2**i <= right * 2 ** (n - i) for i in range(1, n))
+    for i in range(pivot):
+        size = left * 2**i
+        eye = ar.do("eye", 2 * size, like=ket)
+        yield ar.do("transpose", eye.reshape(size, 2, 2 * size), (0, 2, 1))
+    prefix, suffix = 2**pivot, 2 ** (n - pivot - 1)
+    center = ket.reshape(left, right, prefix, 2, suffix)
+    yield ar.do("transpose", center, (0, 2, 4, 1, 3)).reshape(left * prefix, right * suffix, 2)
+    for i in reversed(range(n - pivot - 1)):
+        size = right * 2**i
+        eye = ar.do("eye", 2 * size, like=ket)
+        yield ar.do("transpose", eye.reshape(2 * size, 2, size), (0, 2, 1))
+
+
+def qubit_mps(state, model):
+    """Return a new open MPS in block order and the position-to-logical permutation."""
+    import quimb.tensor as qtn
+
+    tensors = _z_tensors(state, model.blocks, model.symmetry, double=False)
+    cores, order = [], []
+    for ket, block in zip(tensors, model.blocks, strict=True):
+        cores.extend(_split_qubits(ket, block.n))
+        order.extend(block.positions)
+    cores[0] = cores[0][0]
+    cores[-1] = cores[-1][..., 0, :]
+    result = qtn.MatrixProductState(cores, shape="lrp")
+    result.exponent = state.exponent
+    return result, tuple(order)

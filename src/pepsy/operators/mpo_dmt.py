@@ -80,7 +80,7 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
                      truncation=None, max_refinement_sweeps=8, region_selection="smallest",
                      constraint_mode="strict", constraint_weight=100., check_regions=True,
                      preservation_check="raise", measure_errors=False, protected_observables=(), observable_side="auto"):
-    """Compress a dense, ordinary MPO while preserving local partial traces.
+    """Compress an open MPO while preserving local partial traces.
 
     The default protects every contiguous window of up to three sites.
     ``regions`` instead protects explicit sets of MPO positions (including
@@ -95,8 +95,12 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
     to seeds; refinement may reuse rank up to the cap. ``region_selection``
     can be ``'min_cover'`` to share physical protection across regions.
 
-    Uniform square local dimensions, NumPy, Torch and JAX floating/complex
-    arrays are supported. Cutoffs and discarded norms use physical
+    Dense arrays support NumPy, Torch and JAX. Neutral Symmray MPOs with
+    NumPy blocks use sectorwise protected splits under one shared cap,
+    including the physical trace for graded fermion tensors. This route
+    requires strict, smallest-side region protection without extra MPO
+    observables.
+    Cutoffs and discarded norms use physical
     Hilbert-Schmidt units. Density DMT requires resolved nonzero trace;
     ``variant='operator'`` also handles traceless operators. Positivity and
     global Hermiticity are not guaranteed (complex degenerate cuts can break
@@ -205,6 +209,19 @@ def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
         raise ValueError("density_norm_guard must be True, False, or None.")
     if density_norm_guard is True and variant != "density":
         raise ValueError("density_norm_guard requires variant='density'.")
+    if (isinstance(mpo, MatrixProductOperator) and mpo.L and isinstance(mpo[0], Tensor)
+            and ar.infer_backend(mpo[0].data) == "symmray"):
+        from ._symmetric_dmt import compress_symmetric
+
+        return compress_symmetric(
+            mpo, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode,
+            variant=variant, regions=regions, inplace=inplace, return_report=return_report,
+            truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
+            region_selection=region_selection, constraint_mode=constraint_mode,
+            constraint_weight=constraint_weight, check_regions=check_regions,
+            preservation_check=preservation_check, measure_errors=measure_errors,
+            protected_observables=protected_observables, density_norm_guard=density_norm_guard,
+        )
     workspace, cores = _prepare_mpo_dmt(
         mpo, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,
         regions=regions, diagnostics=return_report, truncation=truncation,

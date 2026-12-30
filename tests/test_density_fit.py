@@ -13,15 +13,22 @@ from pepsy.operators import ClusterLattice, FirstDegreeMPO, MPOProductTerm
 pytestmark = [pytest.mark.optional, pytest.mark.integration, pytest.mark.mps]
 
 
-def test_density_fit_default_contraction_planner_uses_parallel_disk_cache(tmp_path, monkeypatch):
+@pytest.mark.parametrize("options,optlib,profile", [
+    ({}, "cmaes", "parallel-256"),
+    ({"contraction_opt": "optuna"}, "optuna", "optuna-parallel-256"),
+])
+def test_density_fit_contraction_planner_uses_parallel_disk_cache(
+    tmp_path, monkeypatch, options, optlib, profile
+):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     build = Mock()
     monkeypatch.setattr("pepsy.fitting.density.build_optimizer", build)
 
-    assert DensityFit(2).contraction_opt is build.return_value
+    assert DensityFit(2, **options).contraction_opt is build.return_value
     assert DensityFit(2, contraction_opt="greedy").contraction_opt == "greedy"
     build.assert_called_once_with(
-        directory=str(tmp_path / "pepsy" / "cotengra" / "density-fit" / "parallel-256"),
+        directory=str(tmp_path / "pepsy" / "cotengra" / "density-fit" / profile),
+        optlib=optlib,
         parallel=True,
         max_repeats=256,
         max_time=None,

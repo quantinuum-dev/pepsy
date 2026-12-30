@@ -14,10 +14,10 @@ import quimb.tensor as qtn
 
 from ..._internal.validation import is_strict_integer, normalize_integer
 from ...operators.circuit_lightcone import _qubit_support
+from .._chain_geometry import _chain_support
 from ..mps._streams import _prepare_gate_stream
 from ._fit import (
     _DmtFit,
-    _chain_support,
     _gate_peak_limit,
     _mps_replay_thresholds,
     _nonnegative,

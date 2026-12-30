@@ -208,7 +208,7 @@ def evolve(
     initial,
     start,
     fields,
-    dt,
+    schedule,
     read_steps,
     arrays,
     last,
@@ -251,6 +251,7 @@ def evolve(
     # Trailing purely diagonal steps leave all measured moments unchanged.
     for step, (gamma, scale) in enumerate(fields, 1):
         if step <= last:
+            dt = schedule.width(step)
             diagonal, overlap = environment.project(gamma, scale)
             angles = [pi * dt * gamma * x for x in overlap]
             if mixed:

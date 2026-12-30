@@ -12,7 +12,11 @@ from ._arrays import host_vector, indices, tracks_grad
 
 @dataclass(frozen=True)
 class CoreResult:
-    """Independent readout in site order. Overlapping cores use linear weights for Z."""
+    """Longitudinal moments with axes labeled by sites in physical readout order.
+
+    Overlapping cores use linear weights for Z. A blocked MPS supplies its
+    full pair matrix directly under the "mps" key.
+    """
 
     matrices: dict[str, object]
     failures: dict[str, str]
@@ -20,6 +24,7 @@ class CoreResult:
     reconstruction: str
     z: object
     info: dict
+    sites: tuple = ()
 
     @property
     def correlation_matrix(self):
@@ -245,7 +250,7 @@ class Reconstruction:
                 self.inverse[ix] += weight * inverse[k]
                 self.log[ix] += weight * log[k]
 
-    def finish(self, selection, **info):
+    def finish(self, selection, *, sites=(), **info):
         matrices = {"linear": self.linear}
         minimum = None
         if not self.failures:
@@ -274,4 +279,4 @@ class Reconstruction:
         )
         if self.diagnostics:
             info["max_overlap_disagreement"] = to_float(ar.do("max", self.high - self.low))
-        return CoreResult(matrices, self.failures, minimum, selection, self.z, info)
+        return CoreResult(matrices, self.failures, minimum, selection, self.z, info, sites)

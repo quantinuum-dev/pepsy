@@ -4,7 +4,6 @@ import autoray as ar
 import numpy as np
 import pytest
 import quimb.tensor as qtn
-from cotengra.contract import default_implementation
 
 from pepsy.bp import LoopClusterUpdateTracker, PreparedLoopClusterUpdate, ReducedEnvironmentUpdateProblem
 from pepsy.bp import prepare_reduced_bond_pair, solve_reduced_als
@@ -15,17 +14,16 @@ from pepsy.operators import gate_loop_cluster
 
 
 @pytest.fixture(autouse=True)
-def contraction_implementation():
-    # Match production replay and avoid old Autoray's backend-mixed cache
-    # dispatch when NumPy and Torch exercise identical contraction layouts.
+def backend_dispatch():
+    # Keep the production backend dispatch. Cotengra caches expressions past
+    # a default_implementation context, so forcing its dense matmul path here
+    # also affects later Symmray contractions with the same index shapes.
     from pepsy.backends.config import (
         _patch_backend_string_namespace_key, _patch_unhashable_device_namespace_key,
     )
 
     _patch_unhashable_device_namespace_key()
     _patch_backend_string_namespace_key()
-    with default_implementation('cotengra'):
-        yield
 
 
 def problem(backend='numpy', dtype='complex128', device='cpu'):

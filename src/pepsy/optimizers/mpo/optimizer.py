@@ -407,8 +407,9 @@ class MpoOptimizer:
         for ``"quimb-src"``. The dense Quimb path supports arbitrary
         one-dimensional gate supports; ``"svd"`` and ``"dmrg"`` retain
         their one- and two-site update paths.
-        ``"dmt"`` applies dense one-/two-site gates without truncation and
-        compresses each target while protecting selected reduced operators.
+        ``"dmt"`` applies dense or neutral Symmray one-/two-site gates
+        without truncation and compresses each target while protecting
+        selected reduced operators.
     ind_id_k : str, optional
         Format of the ket indices. Defaults to the input MPO's upper format.
     ind_id_b : str, optional
@@ -996,7 +997,10 @@ class MpoOptimizer:
 
             _patch_unhashable_device_namespace_key()
         with self._dmt_backend_context():
-            self.p.canonicalize_([center], cur_orthog="calc", info=self.info_c)
+            # Quimb's identity test during center discovery can materialize
+            # an entire dense virtual matrix for a Symmray bond.
+            span = (0, self.p.L - 1) if self._has_symmray_data(self.p) else "calc"
+            self.p.canonicalize_([center], cur_orthog=span, info=self.info_c)
         self._current_orthog(self.p)
 
     def _prepare_dmrg_state(self, fit_block_size=1):
@@ -1897,6 +1901,10 @@ class MpoOptimizer:
     ):
         """Apply and compress both physical MPO layers in a chosen order."""
         method = self._normalize_submpo_method(method)
+        if info is None and self._has_symmray_data(p):
+            # Start with a conservative span and reuse its updated location
+            # across both layers, avoiding dense center-discovery checks.
+            info = {"cur_orthog": (0, p.L - 1)}
         g_k, g_b = self._prepare_nonlocal_gate_pair(
             gate,
             len(where),
@@ -3038,6 +3046,11 @@ class MpoOptimizer:
     def _measure_trace(self, p):
         """Trace physical legs locally before contracting the virtual network."""
         if self._has_symmray_data(p):
+            if (not p.cyclic and p.num_tensors == p.L
+                    and self._is_fermionic_array(getattr(p[0], "data", None))):
+                from ...tensors import trace_mpo
+
+                return float(np.real(ar.to_numpy(trace_mpo(p))))
             return float(np.real(ar.to_numpy(p.trace())))
         traced = p.copy()
         for site in p.gen_sites_present():

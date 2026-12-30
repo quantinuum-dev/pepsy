@@ -76,14 +76,20 @@ def _neighbors(name, layout, moves, rings, n):
     return np.concatenate(candidates)
 
 
-def balanced_blocks(data, name, seed):
-    """Search for less congested cuts using absolute couplings alone."""
+def balanced_blocks(data, name, seed, *, ring_search=False):
+    """Reduce crossing weight, optionally refining all eight cylinder offsets."""
+    if ring_search and name != "cylinder":
+        raise ValueError("Ring search requires a cylinder.")
     blocks = default_blocks(name)
     lattice, bonds = load_instance(data, name, seed)
     index = {site: i for i, site in enumerate(lattice.sites)}
     edges = [(index[a], index[b]) for a, b in lattice.edges]
     weights = np.asarray(bonds)
-    if weights.shape != (len(edges),) or not np.isrealobj(weights) or not np.isfinite(weights).all():
+    if (
+        weights.shape != (len(edges),)
+        or not np.isrealobj(weights)
+        or not np.isfinite(weights).all()
+    ):
         raise ValueError("Expected a finite real coupling for each edge.")
     if not edges:
         return list(map(list, blocks))
@@ -94,6 +100,14 @@ def balanced_blocks(data, name, seed):
     for i, group in enumerate(blocks):
         initial[i, : len(group)] = group
     starts = [initial]
+    if ring_search:
+        # Moving one ring at a time can miss joint improvements on adjacent
+        # rings. Include the original start first so ties keep its layout.
+        spins = initial != n
+        for shift in range(1, 8):
+            rotated = initial.copy()
+            rotated[spins] = initial[spins] // 8 * 8 + (initial[spins] + shift) % 8
+            starts.append(rotated)
     if name == "diamond":
         graph = np.zeros((n, n))
         graph[source, target] = graph[target, source] = weights

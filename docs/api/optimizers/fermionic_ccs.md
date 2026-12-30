@@ -1,0 +1,224 @@
+# Fermionic coherent cores
+
+Use `pepsy.optimizers.FermionicCoreSimulator` to compute occupations and
+density correlations after a spinful Fermi–Hubbard circuit. Each run starts
+from a Fock product state. The solver implements the overlapping regions
+and fixed-parent expansion of [Bermejo and Cerezo](https://arxiv.org/pdf/2612.29058#page=3).
+For Ising circuits see [CoherentCoreSimulator](ccs.md).
+
+## Start with an open chain
+
+```python
+import numpy as np
+from pepsy.optimizers import FermionicCoreSimulator
+
+initial = [(i % 2, 1 - i % 2) for i in range(8)]
+chain = FermionicCoreSimulator(
+    initial, core_size=6, t=1.0, U=-2.0, formula="mirrored",
+)
+reads = chain.run_trajectory(0.2, steps=4, read_steps=[0, 2, 4])
+result = reads[4]
+eta = (-1.0) ** (np.arange(len(initial)) + 1)
+print(eta @ result.spin_density / len(initial), result.double_occupancy.mean())
+np.testing.assert_allclose(result.occupations.reshape(-1, 2).sum(axis=0), [4, 4])
+```
+
+Each input pair gives the physical occupations `(n_up, n_down)` of one
+site. A sequence follows `sim.lattice.sites` in the resolved chain order.
+A mapping uses the physical site labels. Optional `mapper=OneDMap(...)`
+reorders sites and leaves the original edge order intact. Supply the
+same mapping when preparing an [MPS](mps.md) comparison.
+
+`run(dt, steps=...)` reads the final step. `run_trajectory` returns a
+dictionary keyed by sorted, distinct step indices. It reads only the final
+step by default. Step zero gives the input. The default step count is one.
+`run` and `run_parent` accept `return_info=True` to return `(result, result.info)`.
+
+### Run the benchmark circuits
+
+The [Hubbard example](../../../examples/ccs_hubbard.py) writes CSV rows
+of staggered spin, double occupancy, spin second moment and diagnostics.
+Add `--output moments.npz` to keep the individual and joint occupations.
+
+```bash
+python -m examples.ccs_hubbard --case chain60 --core-size 10
+python -m examples.ccs_hubbard --case square6 --core-size 8
+python -m examples.ccs_hubbard --case square4 --family F0 --time 1.2
+```
+
+The other cases are `chain16` and `chain60-hole`. On either square grid,
+`--family F0` through `--family F4` selects the [Table I covers](https://arxiv.org/pdf/2612.29058#page=7)
+and sets the core size. `--time` requests a single target time.
+For F4 use `--max-sector-size 67108864` if enough memory is available.
+A small
+core can produce negative probabilities, especially at long times. Inspect
+`min_pair_probability` and compare several widths before interpreting
+a late-time signal. See the [checks and limits](../../development/notes/2026-12-29-hubbard-ccs.md).
+
+## Choose a circuit
+
+With $\hbar=1$, the Hamiltonian convention for an oriented edge $(i,j)$ is
+
+$$
+H = {\color{blue}-\sum_{(i,j),\sigma} t_{ij}
+(e^{i\phi_{ij}}c^\dagger_{i\sigma}c_{j\sigma}
++ e^{-i\phi_{ij}}c^\dagger_{j\sigma}c_{i\sigma})}
++ {\color{purple}\sum_i U_i n_{i\uparrow} n_{i\downarrow}}.
+$$
+
+Pass real hopping strengths `t` and phases `peierls_angle` in radians. Each may be
+a scalar, a vector in `lattice.edges` order, a mapping keyed by bonds or
+a callable taking both endpoints. A reversed mapping lookup negates the
+angle. `U` accepts the same forms with one site argument. The constructor
+resolves parameters once. Hopping strengths apply equally to both spins.
+
+| `formula` | Chronological order per step |
+| --- | --- |
+| `"symmetric"` (default) | Half hops in edge order, full on-site terms, reversed half hops |
+| `"first-order"` | Full hops in edge order, then full on-site terms |
+| `"mirrored"` | Open chain only. Hop up on even bonds and down on odd bonds, apply on-site terms, then hop the other spin on each bond. Swap the two hopping layers on the next step. |
+| `"square"` | Symmetric step on an open square grid with the logical bond sequence from the swap network |
+
+The mirrored formula follows [Hartnett et al., Eqs. S.3–S.13](https://arxiv.org/pdf/2605.04025#page=14).
+A pair of steps is second order. The square formula tracks column
+permutations in [Alam et al., Appendix D.2](https://arxiv.org/pdf/2510.26845#page=47).
+It evolves the corresponding logical modes directly. A reduced region
+retains the original order, phase and spin of every internal hop. This
+matters even for a translated interval on the mirrored chain.
+
+## Use a square lattice with a vacancy and π flux
+
+```python
+from pepsy.operators import ClusterLattice
+from pepsy.optimizers import FermionicCoreSimulator
+
+lattice = ClusterLattice.square(4, 4)
+fock = {p: (1, 0) if sum(p) % 2 == 0 else (0, 1) for p in lattice.sites}
+fock[1, 1] = (0, 0)
+
+def hopping(a, b):
+    return (-1) ** a[0] if a[0] == b[0] else 1
+
+square = FermionicCoreSimulator(
+    fock, lattice=lattice, core_size=6, t=hopping, U=8, formula="square",
+)
+for time in (0.3, 0.6):
+    result = square.run(time / 3, steps=3)
+    print(time, result.holon_density, result.double_occupancy.mean())
+```
+
+Each target time in [Appendix A](https://arxiv.org/pdf/2612.29058#page=18)
+uses three steps from the same preparation. Use a fresh `run` for each time.
+
+## Compare the two expansions
+
+`core_size` counts physical sites. Each retains both spins. The default
+cover uses maximal intervals on a chain or ring and maximal rectangles
+on a square grid. For another geometry, supply `regions` as an iterable
+of groups covering the lattice, or use a single full-system core.
+For example, `regions=[(0, 1, 2), (1, 2, 3)]` on four sites adds both
+predictions and subtracts the intersection `(1, 2)` once.
+
+For the overlap method, `region_weights` gives the signed counts after
+combining intersections and splitting disconnected components.
+The solver first combines each occupation and each connected covariance.
+For distinct modes $p,q$, [Eqs. 16–21](https://arxiv.org/pdf/2612.29058#page=5)
+then give
+
+$$
+\langle n_p n_q\rangle =
+{\color{blue}\sum_R a_R\,\mathrm{Cov}_R(n_p,n_q)}
++ {\color{purple}\langle n_p\rangle \langle n_q\rangle}.
+$$
+
+Absent supports contribute zero. The diagonal is exactly the occupation.
+The overlap result preserves both mean spin totals. At finite width, a
+signed estimate can leave the physical interval and its covariance can
+fail to be positive semidefinite. Pepsy returns the raw values. Check
+convergence across covers and a small full-system circuit before inferring
+accuracy from number conservation.
+
+Use `result.diagnostics()` to inspect the two particle numbers and their
+variances, the least probability among all four outcomes of every mode
+pair, and the lowest covariance eigenvalue. Values below zero beyond
+roundoff in either minimum signal a consistency failure. Passing both
+checks cannot establish accuracy. The eigenvalue check uses a dense
+eigendecomposition and runs only on request. For a parent, the particle
+numbers cover only its sites, so number fluctuations can be physical.
+
+For a **fixed parent**, call `run_parent` with a nonempty group of at most
+`core_size` sites. The result includes only these sites, in lattice order.
+`bath_order=h` adds at most $h$ sites to that parent. It measures the
+actual observables, including joint occupations, and takes the signed
+sum directly, as in [Eqs. 8–11](https://arxiv.org/pdf/2612.29058#page=4).
+For a parent with two exterior neighbors, order one adds each neighbor
+separately and subtracts the bare parent. The expansion skips bath
+components disconnected from the parent and limits the search to
+`max_regions=10000` candidate regions by default. Full bath order reduces
+to one exact calculation on all sites reachable from the parent.
+
+```python
+from pepsy.optimizers import FermionicCoreSimulator
+
+sim = FermionicCoreSimulator([(1, 0), (0, 1), (1, 0), (0, 0)], core_size=2, t=1, U=2)
+for h in (0, 1, 2):
+    local = sim.run_parent(0.2, (1, 2), bath_order=h, steps=3)
+    print(h, local.sites, local.double_occupancy, local.info["regions"])
+```
+
+## Readouts and cost
+
+`FermionicCoreResult.sites` labels the readout axes. For the $i$th listed
+site, modes $2i$ and $2i+1$ denote up and down. `occupations` is a flat
+vector and `joint_occupations` and `covariance` are square mode matrices.
+`spin_density` is the up density minus the down density. `spin_correlations`
+contains its unconnected pair moments. `double_occupancy` and `holon_density`
+are the local expectations for doubly occupied and empty sites.
+
+A region of $s$ sites uses a NumPy complex128 matrix with
+$\binom{s}{N_\uparrow}$ rows and $\binom{s}{N_\downarrow}$ columns.
+Hopping rotates pairs of determinants. Its sign depends on the occupied
+same-spin modes strictly between the endpoints in this spin-grouped basis.
+The on-site terms apply diagonal phases. The solver processes one region
+at a time on the CPU. `max_sector_size` defaults to $2^{22}$ complex
+amplitudes per region and is checked before allocating the state.
+`sector_shapes` and `statevector_bytes` describe the overlap plan.
+In an overlapping run, regions share one solve when their ordered local
+occupations, interactions, hopping layers and phases match exactly up to
+a simultaneous spin exchange. Pepsy undoes the exchange on both axes of
+the joint occupations.
+`result.info["distinct_circuits"]` counts those solves. Large sectors
+use a paired in-place rotation kernel when Numba is available.
+For either estimator, `result.info["statevector_bytes"]` counts the
+largest ket for that run. Include additional memory for the occupation
+tables, rotation indices, work arrays and a dense pair matrix per readout.
+
+## Export native fermionic gates
+
+`hubbard_gates` exports the full circuit as a `SymGateStream`.
+Supply the same spinful [Fermion](../tensors/symmetric.md) used to
+prepare the native state. The default symmetry is `U1U1`. Other supported
+choices are `U1`, `Z2Z2` and `Z2`. User-facing Fock occupations always
+have up first, including when native charge labels store down first.
+Symmray handles fermionic signs in this stream. Request all mirrored
+steps together to keep the alternating order.
+
+```python
+from pepsy.optimizers import FermionicCoreSimulator, MpsOptimizer
+from pepsy.tensors import Fermion, ps_to_mps
+
+initial = [(1, 0), (0, 1), (1, 0), (0, 0)]
+model = Fermion(spinful=True, symmetry="U1U1")
+sim = FermionicCoreSimulator(initial, core_size=4, t=1, U=-2, formula="mirrored")
+state = ps_to_mps(4, fermion=model, occupations=initial, dtype="complex128")
+stream = sim.hubbard_gates(0.2, steps=2, fermion=model)
+out = MpsOptimizer(state, stream, chi=16, mode="swap").run(progbar=False, cutoff=1e-13)
+reference = sim.run(0.2, steps=2)
+```
+
+The default `format="mps"` uses chain positions. For [PEPS](peps.md)
+on a two-dimensional lattice, `format="peps"` uses coordinate supports.
+The MPS stream can also drive [fermionic blocks](fermionic_blocks.md)
+and [native MPO DMT](mpo.md#native-hubbard-replay). For the latter,
+prepare the density operator with `ps_to_mpo` and the same occupations.
+See also the [Patchwork Propagation comparison](patchwork_hubbard.md).

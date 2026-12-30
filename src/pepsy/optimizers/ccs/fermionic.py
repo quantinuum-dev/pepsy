@@ -1,0 +1,319 @@
+"""Fermi-Hubbard coherent regions following Bermejo and Cerezo, arXiv:2612.29058."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from math import prod
+from numbers import Real
+
+import numpy as np
+
+from pepsy._internal.validation import normalize_integer, normalize_integer_tuple
+from pepsy.backends import backend_infer
+from pepsy.operators import ClusterLattice
+
+from ._fermion_bath import parent_weights
+from ._fermion_circuit import hopping_layers, native_gates, parameters
+from ._fermion_sector import evolve_region, exchange_spins, restrict_circuit, sector_shape
+from ._model import _mapped_groups, _mapped_lattice
+from ._regions import _region_positions, weighted_regions
+from ._schedule import _read_steps
+
+
+@dataclass(frozen=True)
+class FermionicCoreResult:
+    """Mode moments in site order, with up and down interleaved at each site."""
+
+    sites: tuple
+    occupations: np.ndarray
+    joint_occupations: np.ndarray
+    info: dict
+
+    @property
+    def covariance(self):
+        """Connected occupations, including the exact Bernoulli diagonal."""
+        return self.joint_occupations - np.outer(self.occupations, self.occupations)
+
+    @property
+    def spin_density(self):
+        """Sitewise up minus down density, with no factor of one half."""
+        return self.occupations[::2] - self.occupations[1::2]
+
+    @property
+    def double_occupancy(self):
+        """Probability of simultaneous up and down occupation at each site."""
+        return self.joint_occupations[::2, 1::2].diagonal()
+
+    @property
+    def holon_density(self):
+        """Expectation of the empty-site projector."""
+        return 1 - self.occupations[::2] - self.occupations[1::2] + self.double_occupancy
+
+    @property
+    def spin_correlations(self):
+        """Joint spin densities including the on-site second moment."""
+        difference = self.joint_occupations[::2] - self.joint_occupations[1::2]
+        return difference[:, ::2] - difference[:, 1::2]
+
+    def diagnostics(self):
+        """Check pair probabilities and covariance constraints without repairing them.
+
+        Particle numbers and variances refer to the returned sites, in up,
+        down order. A parent can exchange particles with its bath. The
+        minimum covariance eigenvalue costs a dense eigendecomposition.
+        """
+        n = self.occupations
+        joint = self.joint_occupations
+        # Include all four outcomes (11, 10, 01, 00) for every mode pair.
+        minimum = min(
+            joint.min(),
+            (n[:, None] - joint).min(),
+            (n[None, :] - joint).min(),
+            (1 - n[:, None] - n[None, :] + joint).min(),
+        )
+        covariance = self.covariance
+        return {
+            "particle_numbers": tuple(n[s::2].sum() for s in (0, 1)),
+            "number_variances": tuple(covariance[s::2, s::2].sum() for s in (0, 1)),
+            "min_pair_probability": float(minimum),
+            "min_covariance_eigenvalue": float(np.linalg.eigvalsh(covariance)[0]),
+        }
+
+
+def _occupation_pairs(initial, sites):
+    if isinstance(initial, Mapping):
+        if set(initial) != set(sites):
+            raise ValueError("Occupation keys must match lattice.sites.")
+        _region_positions(sites, {s: i for i, s in enumerate(sites)}, initial, "initial_state")
+        initial = tuple(initial[i] for i in sites)
+    pairs = tuple(
+        normalize_integer_tuple(pair, name="occupation", allow_scalar=False) for pair in initial
+    )
+    if len(pairs) != len(sites) or any(len(pair) != 2 or not set(pair) <= {0, 1} for pair in pairs):
+        raise ValueError("Provide one binary (n_up, n_down) pair per site.")
+    return pairs
+
+
+def _duration(dt, steps):
+    if isinstance(dt, bool) or not isinstance(dt, Real) or not np.isfinite(dt):
+        raise ValueError("dt must be a finite real time increment.")
+    steps = normalize_integer(steps, name="steps")
+    if steps < 0:
+        raise ValueError("steps must be nonnegative.")
+    return float(dt), steps
+
+
+class FermionicCoreSimulator:
+    """Evolve overlapping Fermi-Hubbard regions in fixed spin-number sectors.
+
+    Give one integer (n_up, n_down) pair per site in resolved lattice order
+    or a mapping keyed by site. The default lattice is an open chain. Both
+    spins are retained on every site. core_size counts sites. regions may
+    supply a custom cover instead of maximal intervals or rectangles.
+
+    t and peierls_angle are real scalars or arrays in edge order. The
+    coefficient of c_i^dagger c_j is -t exp(i peierls_angle). U is a real
+    scalar or a vector in resolved site order. Mappings and callables use
+    physical edge or site labels as for Fermion. formula='symmetric' applies
+    half hops in edge order, full interactions, then reversed half hops.
+    'square' uses the open square swap-network order and 'mirrored' uses
+    the alternating, spin-dependent chain schedule. 'first-order' applies
+    full hops in edge order followed by the on-site interactions.
+
+    Each run starts from the product state. Regions are propagated one at
+    a time on the CPU with NumPy complex128. max_sector_size bounds the
+    number of amplitudes in any one ket, excluding auxiliary storage.
+    Native fermionic tensor-network gates are available via hubbard_gates.
+    """
+
+    def __init__(
+        self,
+        initial_state,
+        *,
+        core_size: int,
+        t,
+        U,
+        lattice: ClusterLattice | None = None,
+        mapper=None,
+        regions=None,
+        peierls_angle=0.0,
+        formula="symmetric",
+        max_sector_size=2**22,
+    ):
+        lattice, self._coordinates = _mapped_lattice(lattice, mapper, initial_state)
+        self._lattice = lattice
+        self._initial = _occupation_pairs(initial_state, lattice.sites)
+        self._core_size = normalize_integer(core_size, name="core_size")
+        if not 1 <= self.core_size <= len(lattice.sites):
+            raise ValueError("core_size must be between one and the number of sites.")
+        self._cap = normalize_integer(max_sector_size, name="max_sector_size")
+        if self._cap < 1:
+            raise ValueError("max_sector_size must be positive.")
+        self._formula = formula
+        self._layers = hopping_layers(lattice, formula, t, peierls_angle)
+        self._interaction = parameters(lattice, U, "U")
+        regions = _mapped_groups(regions, lattice, self._coordinates, "Region")
+        # Occupation states factorize and density covariances vanish across
+        # disconnected components, even for disconnected intersections.
+        self._weights = weighted_regions(
+            lattice, self.core_size, regions, split_components=True, conditional=False
+        )
+        self._shapes = self._sector_shapes(self._weights)
+        self.info = {}
+
+    def _sector_shapes(self, regions):
+        shapes = {
+            region: sector_shape(tuple(self._initial[i] for i in region)) for region in regions
+        }
+        largest = max(map(prod, shapes.values()))
+        if largest > self._cap:
+            raise ValueError(
+                f"Largest spin sector needs {largest} amplitudes, "
+                f"exceeding max_sector_size={self._cap}."
+            )
+        return shapes
+
+    @property
+    def lattice(self):
+        """Physical sites in resolved readout order and original directed bonds."""
+        return self._lattice
+
+    @property
+    def core_size(self):
+        """Maximum sites per overlap region or parent before bath additions."""
+        return self._core_size
+
+    @property
+    def formula(self):
+        """Logical gate ordering, shared with hubbard_gates."""
+        return self._formula
+
+    @property
+    def region_weights(self):
+        """Inclusion-exclusion counts keyed by physical sites."""
+        return {tuple(self.lattice.sites[i] for i in r): w for r, w in self._weights.items()}
+
+    @property
+    def sector_shapes(self):
+        """Numbers of up and down determinants by physical region."""
+        return {tuple(self.lattice.sites[i] for i in r): s for r, s in self._shapes.items()}
+
+    @property
+    def statevector_bytes(self):
+        """Size of the largest ket, excluding scratch space and observables."""
+        return np.dtype(complex).itemsize * max(map(prod, self._shapes.values()))
+
+    def backend_info(self):
+        """Effective backend of the sector state."""
+        return backend_infer(np.empty(0, dtype=complex))
+
+    def hubbard_gates(self, dt, *, steps=1, fermion=None, format="mps"):
+        """Export the full circuit as native Symmray gates for MPS or PEPS.
+
+        The default spinful Fermion uses U1U1. Pass the same Fermion used
+        to construct the tensor network to select another Abelian symmetry
+        or backend. Request all mirrored steps together to preserve order.
+        """
+        dt, steps = _duration(dt, steps)
+        return native_gates(self, dt, steps, fermion, format)
+
+    def run(self, dt, *, steps=1, return_info=False):
+        """Run a fresh digitized circuit and return its final occupation moments."""
+        result = next(iter(self.run_trajectory(dt, steps=steps).values()))
+        return (result, result.info) if return_info else result
+
+    def _circuit(self, dt):
+        layers = [
+            [(i, j, (dt * a, dt * b), phi) for i, j, (a, b), phi in layer] for layer in self._layers
+        ]
+        return layers, dt * self._interaction
+
+    def run_parent(
+        self, dt, parent, *, steps=1, bath_order=0, max_regions=10000, return_info=False
+    ):
+        """Measure one parent with the direct observable expansion of Eqs. 8-11.
+
+        Include up to bath_order sites beyond the supplied parent. Bound the
+        number of candidate regions by max_regions and each propagated ket
+        by max_sector_size. Full order collapses to one exact calculation.
+        The output follows lattice order restricted to the parent sites.
+        """
+        dt, steps = _duration(dt, steps)
+        order = normalize_integer(bath_order, name="bath_order")
+        sites = self.lattice.sites
+        index = {site: i for i, site in enumerate(sites)}
+        (group,) = _mapped_groups((parent,), self.lattice, self._coordinates, "parent")
+        support = _region_positions(sites, index, group, "parent")
+        if not 1 <= len(support) <= self.core_size:
+            raise ValueError("parent must include between one and core_size distinct sites.")
+        weights = parent_weights(self.lattice, support, order, max_regions)
+        shapes = self._sector_shapes(weights)
+        layers, interaction = self._circuit(dt)
+        n = 2 * len(support)
+        occupation, joint = np.zeros(n), np.zeros((n, n))
+        for region, weight in weights.items():
+            modes = [2 * k + s for k, i in enumerate(region) if i in support for s in (0, 1)]
+            circuit = restrict_circuit(self._initial, region, layers, interaction)
+            _, (mean, pairs) = next(evolve_region(circuit, (steps,), self.formula == "mirrored"))
+            occupation += weight * mean[modes]
+            joint += weight * pairs[np.ix_(modes, modes)]
+        np.fill_diagonal(joint, occupation)
+        info = dict(
+            step=steps,
+            time=steps * dt,
+            formula=self.formula,
+            bath_order=order,
+            regions=len(weights),
+            statevector_bytes=np.dtype(complex).itemsize * max(map(prod, shapes.values())),
+        )
+        result = FermionicCoreResult(
+            tuple(sites[i] for i in sorted(support)), occupation, joint, info
+        )
+        self.info = info.copy()
+        return (result, info) if return_info else result
+
+    def run_trajectory(self, dt, *, steps=1, read_steps=None):
+        """Read requested depths, including zero if given. Default to the final step."""
+        dt, steps = _duration(dt, steps)
+        reads = _read_steps(read_steps, steps)
+        n = 2 * len(self.lattice.sites)
+        moments = {s: (np.zeros(n), np.zeros((n, n))) for s in reads}
+        layers, interaction = self._circuit(dt)
+        # Translated regions often share a circuit. Match the occupations,
+        # directed phases and every gate in order, including mirrored spin
+        # assignments. Only one ket is live even for a long uniform chain.
+        placements = {}
+        for region, weight in self._weights.items():
+            circuit = restrict_circuit(self._initial, region, layers, interaction)
+            spins = (0, 1)
+            if circuit not in placements:
+                # A global spin exchange leaves U n_up n_down invariant.
+                # Undo it on both readout axes via the destination indices.
+                exchanged = exchange_spins(circuit)
+                if exchanged in placements:
+                    circuit, spins = exchanged, (1, 0)
+            modes = [2 * i + spin for i in region for spin in spins]
+            placements.setdefault(circuit, []).append((weight, modes, np.ix_(modes, modes)))
+        for circuit, targets in placements.items():
+            for s, (mean, joint) in evolve_region(circuit, reads, self.formula == "mirrored"):
+                occupation, covariance = moments[s]
+                connected = joint - np.outer(mean, mean)
+                for weight, modes, pairs in targets:
+                    occupation[modes] += weight * mean
+                    covariance[pairs] += weight * connected
+        results = {}
+        for s, (occupation, joint) in moments.items():
+            # Eqs. 16-21 reconstruct distinct pairs from the signed sum of
+            # covariances. Impose n_p^2=n_p separately without clipping.
+            joint += np.outer(occupation, occupation)
+            np.fill_diagonal(joint, occupation)
+            info = dict(
+                step=s,
+                time=s * dt,
+                formula=self.formula,
+                regions=len(self._weights),
+                distinct_circuits=len(placements),
+                statevector_bytes=self.statevector_bytes,
+            )
+            results[s] = FermionicCoreResult(self.lattice.sites, occupation, joint, info)
+        self.info = results[reads[-1]].info.copy()
+        return results

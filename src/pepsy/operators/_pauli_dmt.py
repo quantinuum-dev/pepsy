@@ -1116,6 +1116,13 @@ def _try_direct_schur(m, lv, rv, rtol, *, variant, schmidt, max_bond, cutoff,
         return None
 
 
+def _protected_residual(m, ql, qr, a=None, b=None, tau=None):
+    """Free block of the operator or connected density, in Schmidt coordinates."""
+    c = m if tau is None else m - (m @ b) @ ((_dag(a) @ m) / tau)
+    residual = c - ql @ (_dag(ql) @ c)
+    return residual - (residual @ qr) @ _dag(qr)
+
+
 def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
                   variant, absorb, bond, diagnostics, cutoff_mode="rel", _strict_basis=False,
                   _fully_protected=False, truncation="paper",
@@ -1216,11 +1223,8 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
     if budget < reserve_rank:
         # The optimized caller can still try a cheaper Schur completion.
         raise _ProtectedBudgetError(bond, p, q, max_bond - reserve_rank)
-    c = m
-    if variant == "density":
-        c = m - (m @ b) @ ((_dag(a) @ m) / tau)
-    residual = c - ql @ (_dag(ql) @ c)
-    residual = residual - (residual @ qr) @ _dag(qr)
+    residual = (_protected_residual(m, ql, qr, a, b, tau) if variant == "density"
+                else _protected_residual(m, ql, qr))
     if budget:
         ur, sr, vr, discarded = _svd(residual, max_bond=budget, cutoff=cutoff,
                                      cutoff_mode=cutoff_mode)

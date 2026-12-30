@@ -7,6 +7,15 @@ from examples.ccs_annealing import FOLDERS
 from examples.ccs_layout import balanced_blocks, default_blocks
 
 
+def _check_rings(layout):
+    assert sorted(sum(layout, [])) == list(range(64))
+    for row in range(8):
+        groups = [b for b in layout if b[0] // 8 == row]
+        assert sorted(map(len, groups)) == [2, 3, 3]
+        for group in groups:
+            assert group == [8 * row + (group[0] + k) % 8 for k in range(len(group))]
+
+
 def _cost(blocks, edges, weights):
     # Independent enumeration of the cuts crossed by each interaction.
     location = {spin: i for i, block in enumerate(blocks) for spin in block}
@@ -38,12 +47,12 @@ def test_balanced_layout_reduces_crossing_weight_and_preserves_structure(tmp_pat
     assert sorted(map(len, result)) == sorted(map(len, initial))
     assert _cost(result, edges, weights) < _cost(initial, edges, weights)
     if name == "cylinder":
-        for row in range(8):
-            groups = [b for b in result if b[0] // 8 == row]
-            assert sorted(map(len, groups)) == [2, 3, 3]
-            for group in groups:
-                assert group == [8 * row + (group[0] + k) % 8 for k in range(len(group))]
+        _check_rings(result)
         assert any(56 in group and 63 in group for group in result)
+        searched = balanced_blocks(tmp_path, name, 3, ring_search=True)
+        assert searched == balanced_blocks(tmp_path, name, 3, ring_search=True)
+        assert _cost(searched, edges, weights) <= _cost(result, edges, weights)
+        _check_rings(searched)
     elif name == "dimer":
         assert sorted(map(tuple, result)) == sorted(initial)
 

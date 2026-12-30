@@ -168,7 +168,7 @@ def test_absolute_cutoffs_saturate_for_tiny_external_scales(mode, exponent):
         np.testing.assert_allclose(_marginal(result, region), _marginal(mpo, region), atol=2e-13)
 
 
-def test_native_symmray_rejected_without_densification():
+def test_abelian_symmray_compresses_without_densification(monkeypatch):
     pytest.importorskip("symmray")
     from pepsy.operators import MPOClusterProductExpansion, MPOProductTerm
 
@@ -177,8 +177,16 @@ def test_native_symmray_rejected_without_densification():
         factorization="fixed", cutoff=0., symmetry="U1", physical_charges=(0, 1),
     )
     mpo = owner.exp(-.1j).to_mpo()
-    with pytest.raises(TypeError, match="dense"):
-        compress_mpo_dmt(mpo, max_bond=4)
+    inds = (*mpo.upper_inds_present, *mpo.lower_inds_present)
+    expected = mpo.contract(all, output_inds=inds).data.to_dense()
+    with monkeypatch.context() as guard:
+        guard.setattr(type(mpo[0].data), "to_dense", lambda *_: pytest.fail("densified a sector tensor"))
+        result, report = compress_mpo_dmt(mpo, max_bond=2, return_report=True)
+    assert result.max_bond() <= 2 < mpo.max_bond()
+    assert report.relative_density_error < 1e-12
+    assert all(type(t.data) is type(mpo[0].data) for t in result)
+    actual = result.contract(all, output_inds=inds).data.to_dense()
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
 
 
 def test_no_pauli_conversion_or_global_dense_in_production(monkeypatch):

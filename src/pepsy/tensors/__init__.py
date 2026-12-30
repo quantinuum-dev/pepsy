@@ -100,6 +100,7 @@ _register(
 _register(
     ".observables",
     "measure_obs",
+    "trace_mpo",
     "mps_entanglement_entropy",
     "tn_fidelity",
 )

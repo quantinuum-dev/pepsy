@@ -16,7 +16,9 @@ import numpy as np
 
 from examples.ccs_annealing import CASES, FOLDERS, anneal_schedule, figure7, references, score
 from examples.ccs_blocked_mps import (
-    CUDA_DRIVERS,
+    add_solver_options,
+    layout_options,
+    validate_svd,
     integration_grid,
     solver_for,
     svd_policy,
@@ -48,6 +50,7 @@ def _read_result(path, expected):
     chi = expected["settings"]["chi"]
     if (
         info["chi"] != chi
+        or info.get("cutoff", 1e-7) != expected["settings"].get("cutoff", 1e-7)
         or not 1 <= info["max_bond"] <= chi
         or any(not 0 <= rank <= chi for rank in info["peak_bond_dimensions"])
         or not np.isfinite(info["norm_squared"])
@@ -73,6 +76,7 @@ def run_case(
     case,
     *,
     chi=128,
+    cutoff=1e-7,
     device="numpy",
     svd_driver=None,
     svd_device="same",
@@ -94,14 +98,8 @@ def run_case(
     total = 20 if all_seeds else count
     if batch_size < 1 or (batch_size > 1 and device == "numpy"):
         raise ValueError("Use a positive batch size and a Torch device for batches above one.")
-    if svd_driver is not None and (device != "cuda" or svd_driver not in CUDA_DRIVERS):
-        raise ValueError("Select a CUDA device and an exact driver (gesvd or gesvdj).")
-    if svd_device not in ("same", "cpu") or (
-        svd_device == "cpu" and (device == "numpy" or svd_driver is not None)
-    ):
-        raise ValueError("Use --svd-device cpu with a Torch device and no CUDA SVD driver.")
-    if balanced_blocks and (blocks is not None or block_order != "input"):
-        raise ValueError("--balanced-blocks selects both the partition and the order.")
+    validate_svd(device, svd_driver, svd_device)
+    search, block_order = layout_options(name, blocks, block_order, balanced_blocks)
     data, output = Path(data), Path(output)
     ref_chi, column = CASES[case][3:]
     refs = None if diagnostics_only else references(data, name, duration, ref_chi)
@@ -123,13 +121,18 @@ def run_case(
         adaptive_chi=adaptive_chi,
         adaptive_tolerance=adaptive_tolerance,
     )
+    # Older files already imply the default cutoff. Preserve their resume key.
+    if cutoff != 1e-7:
+        solver_options["cutoff"] = cutoff
     settings = solver_options.copy()
     if svd_driver is not None:
         settings["svd_driver"] = svd_driver
     if svd_device != "same":
         settings["svd_device"] = svd_device
-    if balanced_blocks:
+    if search == "balanced":
         settings["balanced_blocks"] = True
+    elif search:
+        settings["layout"] = search
     output.mkdir(parents=True, exist_ok=True)
     prefix = f"{name}-{duration}-{chi}"
     grid = integration_grid(duration)
@@ -139,12 +142,14 @@ def run_case(
         path = output / f"{prefix}-{seed:02d}.npz"
         instance = data / "instances" / FOLDERS[name] / f"seed{seed:02d}.npz"
         digest = sha256(instance.read_bytes() + schedule.tobytes() + grid.tobytes()).hexdigest()
+        if search:
+            order = find_balanced_blocks(data, name, seed, ring_search=search == "ring-search")
         expected = dict(
             name=name,
             duration=duration,
             seed=seed,
             settings=settings,
-            blocks=find_balanced_blocks(data, name, seed) if balanced_blocks else order,
+            blocks=order,
             batch_size=batch_size,
             inputs_sha256=digest,
         )
@@ -159,8 +164,12 @@ def run_case(
         start = perf_counter()
         sims = [solver_for(data, name, i, inputs[i]["blocks"], **solver_options) for i in group]
         with svd_policy(device, svd_driver):
-            if len(sims) == 1 and svd_device == "same":
-                rows = [sims[0].run(schedule, time_grid=grid, skip_diagonal_tail=True)]
+            if len(sims) == 1:
+                rows = [
+                    sims[0].run(
+                        schedule, time_grid=grid, skip_diagonal_tail=True, svd_device=svd_device
+                    )
+                ]
             else:
                 rows = BlockedMpsSimulator.run_batch(
                     sims, schedule, time_grid=grid, skip_diagonal_tail=True, svd_device=svd_device
@@ -214,23 +223,18 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--case", choices=cases)
-    parser.add_argument("--chi", type=int, default=128)
-    parser.add_argument("--device", choices=("numpy", "cpu", "cuda"), default="numpy")
-    parser.add_argument("--svd-driver", choices=CUDA_DRIVERS)
-    parser.add_argument("--svd-device", choices=("same", "cpu"), default="same")
-    parser.add_argument("--dtype", choices=("complex64", "complex128"), default="complex64")
+    add_solver_options(parser, chi=128)
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--blocks", type=Path)
-    parser.add_argument("--balanced-blocks", action="store_true")
-    parser.add_argument("--block-order", choices=("input", "weighted"), default="input")
-    parser.add_argument("--adaptive-chi", type=int)
-    parser.add_argument("--adaptive-tolerance", type=float, default=1e-5)
     parser.add_argument("--all-seeds", action="store_true")
     parser.add_argument("--diagnostics-only", action="store_true")
     parser.add_argument("--score-only", action="store_true")
     parser.add_argument("--pdf", type=Path)
     options = vars(parser.parse_args())
     selected = options.pop("case")
+    if options["block_order"] == "ring-search" and (
+        selected is None or cases[selected][0] != "cylinder"
+    ):
+        parser.error("Ring search requires a cylinder --case.")
     if options["blocks"] is not None:
         if selected is None:
             parser.error("A custom block order requires --case.")

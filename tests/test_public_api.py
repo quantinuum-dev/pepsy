@@ -27,6 +27,19 @@ def test_package_version_available():
     assert pepsy.__version__
 
 
+def test_coherent_core_optimizers_share_one_public_owner():
+    from pepsy import optimizers
+    from pepsy.optimizers import ccs
+
+    for name in (
+        "BlockedMpsSimulator", "CoherentCoreSimulator", "FermionicCoreSimulator",
+        "FermionicCoreResult", "blocked_fermion_mps", "blocked_fermion_operator",
+    ):
+        assert name in optimizers.__all__
+        assert getattr(optimizers, name) is getattr(ccs, name)
+        assert name not in pepsy.__all__
+
+
 def test_mps_transfer_diagnostics_have_tensor_namespace_exports():
     from pepsy.tensors import MpsTransferSpectrum, mps_correlation_length, mps_transfer_spectrum
     from pepsy.tensors import mps_transfer

@@ -8,6 +8,9 @@ statevectors. Choose the interface by the information available at the boundary.
 | Product state and unitary gates | Isolated, frozen or self-consistent mean field | Replay on live core and bath states |
 | Ising couplings and field schedule | All three, plus conditional projection | Start each anneal from the supplied preparation |
 
+For spinful Fermi–Hubbard circuits, use [fermionic coherent cores](fermionic_ccs.md).
+For a separate check using Dirac moments see [Patchwork Propagation](patchwork_hubbard.md).
+
 ## What the papers cover
 
 The [original CCS framework](https://arxiv.org/pdf/2612.17309#page=3)
@@ -52,9 +55,11 @@ sim.set_gates([("H", 1)]).add_gates([("CNOT", 1, 0)])
 next_result = sim.run()
 ```
 
-This interface accepts NumPy or Torch bond-one open qubit MPS inputs, product kets
-or `"plus"`. A product MPS is normalized site by site to remove scalar
-bond gauges. Queue entries are ordered one- or two-qubit unitaries in the
+Both Ising simulators accept dense NumPy or Torch qubit product states
+as an open bond-one MPS, a bond-one PEPS, normalized local kets or
+`"plus"`. The tensor-network inputs are normalized site by site to remove
+scalar bond gauges. A PEPS supplies its coordinates and boundary conditions
+when the graph is omitted. Queue entries are ordered one- or two-qubit unitaries in the
 [shared symbolic syntax](pauli_dmt.md#replay-a-gate-stream) or dense
 `(matrix, where)` pairs, including four-axis two-qubit tensors. The simulator
 copies the input and snapshots each validated queue. The
@@ -177,7 +182,10 @@ This short schedule illustrates the interface. For the paper, use the corrected
 ADV1 samples and multiply reduced time by the anneal duration in ns.
 
 Each schedule row is `(time_ns, Gamma_GHz, B_GHz)`. Times increase from zero
-and the duration is an integer multiple of `dt`. Each bond appears once.
+to the final time. Choose either a uniform `dt` that divides the duration
+or `time_grid` with strictly increasing interval boundaries from zero
+through the final time. The solver interpolates fields at each midpoint.
+Each bond appears once.
 `hamiltonian` is either a uniform real $J$ or a vector in `lattice.edges`
 order. The transverse term uses a minus sign,
 
@@ -209,6 +217,36 @@ state separately. The export represents the full physical Hamiltonian
 before any boundary approximation. Set the same bath and reconstruction
 on both simulators to compare a product-state run.
 The original schedule is required for a conditional bath.
+
+### Share one anneal with MPS, MPO and PEPS
+
+```python
+from pepsy.optimizers import BlockedMpsSimulator, CoherentCoreSimulator
+from pepsy.tensors import OneDMap, ps_to_peps
+
+mapper = OneDMap(2, 2)
+peps = ps_to_peps(2, 2, theta=0.4)
+args = dict(mapper=mapper, hamiltonian=[-0.4, 0.2, -0.8, 0.9])
+core = CoherentCoreSimulator(peps, core_size=4, reconstruction="linear", **args)
+blocked = BlockedMpsSimulator(
+    peps, blocks=[(3, 1), (2, 0)], chi=16, cutoff=0, **args
+)
+schedule = [(0, 1.1, 0.6), (0.05, 0.3, 1.1)]
+grid = [0, 0.015, 0.05]
+gates = list(core.ising_gates(schedule, time_grid=grid))
+matrices = list(core.ising_gates(schedule, time_grid=grid, format="dense"))
+local = list(core.ising_gates(schedule, time_grid=grid, format="peps"))
+for sim in (core, blocked):
+    result, info = sim.run(schedule, time_grid=grid, return_info=True)
+    print(result.sites, result.z, info["time"], sim.backend_info())
+```
+
+Both simulators export the same full RX/RZZ stream. Use `gates` for
+[MPS](mps.md) or [DMT](dmt.md) replay, `matrices` for an [MPO](mpo.md)
+density operator in chain order, and `local` for a [PEPS](peps.md) with
+2D supports. Pass the matching initial state to each optimizer. The
+[interoperability test](../../../tests/test_ccs_interop.py) compares these
+paths on asymmetric complex kets and continues the blocked run as a qubit MPS.
 
 ## Which statevectors are evolved?
 

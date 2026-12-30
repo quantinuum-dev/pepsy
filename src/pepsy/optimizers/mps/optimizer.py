@@ -1161,6 +1161,23 @@ class MpsOptimizer:  # pylint: disable=too-many-instance-attributes
         self.backend_info()
         self._init_canonicalization()
 
+    @classmethod
+    def from_ordered_mps(cls, p, site_order, *, chi, gates=None, **options):
+        """Wrap an MPS whose tensors already follow a physical site permutation.
+
+        ``site_order[position]`` gives the logical site at that position in
+        ``p``. Gates use logical sites. This constructor preserves the input
+        order and bond dimensions. The usual persistent layout
+        rules apply to replay, sampling and logical dense readout.
+        """
+        from pepsy._internal.validation import normalize_integer_tuple
+
+        order = normalize_integer_tuple(site_order, name="site_order", allow_scalar=False)
+        opt = cls(p, gates=gates, chi=chi, **options)
+        return _layout_execution.apply_layout(
+            opt, order, layout_report=False, already_ordered=True
+        )
+
     def _info_for_state(self, p, info=None):
         """Return canonical metadata owned by ``p``.
 

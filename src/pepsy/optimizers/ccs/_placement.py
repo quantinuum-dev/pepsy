@@ -30,7 +30,7 @@ def _cpu_inputs(sim, start, fields):
     return host, start.cpu(), fields.cpu()
 
 
-def _solve(inputs, regions, ordered, dt, reads, last, stats):
+def _solve(inputs, regions, ordered, schedule, reads, last, stats):
     sim, start, fields = inputs
     region = regions[0]
     if region in ordered or (
@@ -43,21 +43,21 @@ def _solve(inputs, regions, ordered, dt, reads, last, stats):
             sim._initial,
             start,
             fields,
-            dt,
+            schedule,
             reads,
             sim._arrays,
             last,
             spin_flip=sim.spin_flip_symmetry,
         )
-    return evolve_batch(sim, regions, start, fields, dt, reads, last, stats)
+    return evolve_batch(sim, regions, start, fields, schedule, reads, last, stats)
 
 
-def _prefetch(inputs, regions, ordered, dt, reads, last):
+def _prefetch(inputs, regions, ordered, schedule, reads, last):
     """The worker has no CUDA operations, mutable accumulators or autograd tape."""
     import torch
 
     with torch.inference_mode():
-        return tuple(_solve(inputs, regions, ordered, dt, reads, last, {}))
+        return tuple(_solve(inputs, regions, ordered, schedule, reads, last, {}))
 
 
 def _accumulate(sim, accum, regions, samples, offloaded):
@@ -72,7 +72,7 @@ def _accumulate(sim, accum, regions, samples, offloaded):
             result.add_batch(regions, weights, *sample)
 
 
-def run_schedule(sim, plan, start, fields, dt, accum, last, stats):
+def run_schedule(sim, plan, start, fields, schedule, accum, last, stats):
     """Stream batches on their assigned devices. At most one CPU batch runs ahead."""
     devices = plan.summary["devices_by_size"]
     inputs = {sim.backend_device: (sim, start, fields)}
@@ -100,11 +100,11 @@ def run_schedule(sim, plan, start, fields, dt, accum, last, stats):
                 batch = next(cpu_batches, None)
                 if batch is not None:
                     pending = pool.submit(
-                        _prefetch, inputs["cpu"], batch, plan.ordered, dt, reads, last
+                        _prefetch, inputs["cpu"], batch, plan.ordered, schedule, reads, last
                     )
             if device == "cpu" and pending is not None:
                 _accumulate(sim, accum, regions, pending.result(), True)
                 pending = None
             else:
-                samples = _solve(inputs[device], regions, plan.ordered, dt, reads, last, stats)
+                samples = _solve(inputs[device], regions, plan.ordered, schedule, reads, last, stats)
                 _accumulate(sim, accum, regions, samples, device != sim.backend_device)

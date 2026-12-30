@@ -346,6 +346,18 @@ successive deterministic compressors are available explicitly as
 The `sdcr` pair uses randomized SVDs for its successive environments. These
 modes are opt-in and do not change existing defaults.
 
+## Start from an ordered MPS
+
+Use `MpsOptimizer.from_ordered_mps(p, site_order, chi=64, gates=gates)`
+when the tensors in `p` already follow a physical permutation.
+For example, `site_order=[2, 0, 1]` puts logical site 2 at chain position 0.
+The constructor installs this layout without moving tensors or truncating
+bonds. Subsequent gates, `to_dense()` and sample remapping use logical
+indices. Choose a fixed MPS mode such as `"svd"` or `"direct"`.
+Exact and lazy permutation modes cannot install a persistent layout.
+For an evolved [blocked state](blocked_mps.md#continue-as-a-qubit-mps),
+`sim.to_mps_optimizer()` handles the basis change and permutation.
+
 ## Lazy permutation swap-and-split
 
 `mode="perm"` mirrors Quimb's `gate_with_auto_swap(..., swap_back=False)`:

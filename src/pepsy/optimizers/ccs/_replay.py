@@ -1,14 +1,12 @@
 """Ordered gate replay on independent coherent cores and their environments."""
 
-from math import prod
-
 import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
-from pepsy.backends import backend_infer
 from pepsy.operators.circuit_lightcone import _prepare_qubit_gates, _qubit_support
 
+from .._chain_geometry import _chain_support
 from ..mps._exact_batch import iter_exact_batches
 from ..mps._streams import (
     _contains_symbolic_gate,
@@ -20,27 +18,6 @@ from ..mps._streams import (
 from ..noise import compile_trajectory_stream
 from ._arrays import snapshot, tracks_grad
 from ._evolution import moments, product_vector
-
-
-def product_kets(state, size):
-    """Read a dense bond-one MPS in chain order without expanding it."""
-    if state.L != size or state.cyclic or state.isfermionic():
-        raise ValueError("Use an open qubit product MPS with one tensor per lattice site.")
-    if backend_infer(state)["backend"] not in ("numpy", "torch"):
-        raise TypeError("OC-CCS requires dense NumPy or Torch MPS tensors.")
-    vectors = []
-    for i in range(size):
-        tensor = state[i]
-        if tensor.ind_size(state.site_ind(i)) != 2 or prod(tensor.shape) != 2:
-            raise ValueError("OC-CCS requires a bond-one qubit product MPS.")
-        vectors.append(tensor.data.reshape(2))
-    # A bond-one gauge can move an arbitrary scalar between neighboring
-    # sites. Check all norms with a single read from the state device.
-    kets = ar.do("stack", vectors)
-    norms = ar.do("linalg.norm", kets, axis=1, keepdims=True)
-    if not ar.do("all", ar.do("isfinite", norms) & (norms > 0)):
-        raise ValueError("Product MPS tensors must be finite and nonzero.")
-    return kets / norms
 
 
 def _zz_phase(entry, gate, index, arrays):
@@ -82,8 +59,6 @@ def prepare_queue(gates, size, coordinates, bath, regions, arrays):
         ):
             arrays.check_gate(gate, i)
         if coordinates is not None:
-            from ..dmt._fit import _chain_support
-
             where = _chain_support(where, coordinates, "gate sites", allow_scalar=True)
         where = _qubit_support(where, size, "gate sites")
         if len(where) > 2:

@@ -2,12 +2,14 @@
 
 from io import BytesIO
 import json
+import sys
 from zipfile import ZipFile
 
 import numpy as np
 import pytest
 
 from examples import ccs_annealing as runner
+from examples import ccs_blocked_mps as single
 from examples import ccs_ensemble as ensemble
 from examples import ccs_mps_ensemble as mps
 
@@ -52,8 +54,12 @@ def test_mps_table_counts_and_rescoring_are_complete(tmp_path, monkeypatch):
     for kwargs in (dict(blocks=[[0]]), dict(block_order="weighted")):
         with pytest.raises(ValueError, match="partition"):
             mps.run_case(**args, balanced_blocks=True, **kwargs)
+    with pytest.raises(ValueError, match="cylinder"):
+        mps.run_case(tmp_path, output, ("diamond", 20), block_order="ring-search")
     diagnostic = mps.run_case(**args, diagnostics_only=True, pdf="paper.pdf")
     assert computed == list(range(5))
+    with pytest.raises(ValueError, match="settings changed"):
+        mps.run_case(**args, diagnostics_only=True, score_only=True, cutoff=1e-8)
     assert diagnostic["figure_7_seed_0"]["error_percent"] == pytest.approx(50)
     assert diagnostic["figure_7_seed_0"]["max_abs_vs_figure"] == 0
     assert diagnostic["subset_mean_error_percent"] is None
@@ -156,7 +162,7 @@ def test_per_seed_layout_and_cpu_svd_survive_singleton_resume(tmp_path, monkeypa
     layouts = [[[i], [(i + 1) % 3], [(i + 2) % 3]] for i in range(3)]
     for i in range(3):
         (folder / f"seed{i:02d}.npz").write_bytes(bytes([i]))
-    monkeypatch.setattr(mps, "find_balanced_blocks", lambda data, name, seed: layouts[seed])
+    monkeypatch.setattr(mps, "find_balanced_blocks", lambda data, name, seed, **kw: layouts[seed])
     built = []
 
     def build(data, name, seed, order, **settings):
@@ -340,3 +346,34 @@ def test_paper_thresholds_count_physical_spins():
     assert runner.paper_threshold("cylinder", 7) == 15
     assert runner.paper_threshold("cylinder", 20) == 18
     assert runner.paper_threshold("diamond", 20) == runner.paper_threshold("dimer", 20) == 14
+
+
+def test_single_cli_saves_selected_layout_cutoff_and_backend(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "instances" / runner.FOLDERS["cylinder"]
+    folder.mkdir(parents=True)
+    edges = [(i, i + 8) for i in range(56)]
+    edges += [(i, i // 8 * 8 + (i + 1) % 8) for i in range(64)]
+    i, j = np.array(edges).T
+    np.savez(folder / "seed00.npz", i=i, j=j, Jij=np.linspace(-1, 1, len(edges)))
+    monkeypatch.setattr(single, "integration_grid", lambda duration: [0, 0.01])
+    monkeypatch.setattr(single, "anneal_schedule", lambda *a: [(0, 1, 1), (0.01, 1, 1)])
+    build = single.solver_for
+    monkeypatch.setattr(single, "solver_for", lambda *a, **kw: build(*a, imaginary_steps=1, **kw))
+    out = tmp_path / "single.npz"
+    args = [
+        "ccs_blocked_mps", str(tmp_path), "--output", str(out), "--block-order", "ring-search",
+        "--chi", "2", "--cutoff", "2e-8",
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    single.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["blocks"] == single.balanced_blocks(tmp_path, "cylinder", 0, ring_search=True)
+    assert report["device"] == "numpy" and report["cutoff"] == 2e-8
+    assert report["max_bond"] == 2 and report["order"] == "ring-search"
+    with np.load(out, allow_pickle=False) as saved:
+        assert json.loads(saved["metadata"].item()) == report
+        assert saved["zz"].shape == (64, 64)
+    monkeypatch.setattr(sys, "argv", [*args, "--svd-device", "cpu"])
+    with pytest.raises(SystemExit):
+        single.main()
+    assert "Torch device" in capsys.readouterr().err

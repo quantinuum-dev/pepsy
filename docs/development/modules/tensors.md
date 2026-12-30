@@ -12,7 +12,9 @@ Backend configuration belongs to `pepsy.backends`.
 - `contractions.py`: contraction optimizers, compressed contraction, and
   `tn_norm`.
 - `maps.py`: `OneDMap` and regular-lattice traversal.
-- `observables.py`: `measure_obs`, `tn_fidelity`, and MPS entropy.
+- `observables.py` owns `measure_obs`, `tn_fidelity`, MPS entropy and the
+  [physical MPO trace](../../api/tensors/constructors.md#fermionic-density-operators).
+  Native MPO DMT shares the local graded trace with this readout.
 - `conversions.py`: explicit MPS-to-TTN and MPS-to-tree-PEPS conversion.
 - `core.py`: compatibility exports and historical contraction/fidelity patch
   hooks. Internal consumers use the owning modules directly.

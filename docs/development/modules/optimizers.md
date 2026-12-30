@@ -18,7 +18,21 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   cores, with optional CUDA fusion in `_cuda.py`. The shared bath model
   lives in `_bath.py`. `_batch_field.py` batches independent single-spin
   environments and `_cluster_bath.py` evolves coherent bath groups.
-  `_reconstruction.py` assembles the readouts.
+  `_reconstruction.py` assembles the readouts. In both Ising simulators,
+  `_model.py` handles physical inputs and gate export and `_schedule.py`
+  interpolates uniform and nonuniform grids. CCS and DMT share
+  `_chain_geometry.py` for coordinate supports and ordered graphs.
+
+- [FermionicCoreSimulator](../../api/optimizers/fermionic_ccs.md) in
+  `ccs/fermionic.py` combines occupation moments from overlapping sectors.
+  `_fermion_sector.py` evolves two spin species in determinant bases.
+  `_fermion_circuit.py` defines hopping order and native gate export.
+  `_fermion_bath.py` combines connected corrections on a fixed parent.
+  [Fermionic blocks](../../api/optimizers/fermionic_blocks.md) use
+  `ccs/fermionic_blocks.py` for graded fusion and observable embedding.
+  [MPO DMT](../../api/optimizers/mpo.md#native-hubbard-replay) replays
+  the native gates in `mpo/dmt.py` and uses
+  `operators/_symmetric_dmt.py` to distribute one rank budget over charges.
 
 - [BlockedMpsSimulator](../../api/optimizers/blocked_mps.md) in
   `ccs/blocked.py` prepares and evolves one MPS through `MpsOptimizer`.
@@ -29,7 +43,8 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   queues together for batched Torch QR and SVD calls or packed transfers
   to CPU SVD. The King geometry constraints and per-seed block search
   live in [the benchmark examples](../../../examples/ccs_layout.py).
-  `_blocked_readout.py` contracts longitudinal moments in lattice order.
+  `_blocked_readout.py` contracts longitudinal moments in lattice order
+  and expands the ket locally for `MpsOptimizer.from_ordered_mps`.
   See the [compression comparison](../notes/2026-12-29-star-compression.md).
 
 - `dmt/optimizer.py` owns the `DmtOptimizer` state and unitary gate queue.

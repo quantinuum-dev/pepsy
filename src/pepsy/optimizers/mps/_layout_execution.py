@@ -626,8 +626,9 @@ def apply_layout(
     allow_lossy_reorder=False,
     layout_kwargs=None,
     layout_report=True,
+    already_ordered=False,
 ):
-    """Implement the public ``MpsOptimizer.apply_layout`` operation."""
+    """Install a persistent layout, optionally on an externally ordered input."""
     if self.mode in EXACT_MODES:
         raise ValueError("persistent layouts require an MPS execution mode, not exact.")
     if self.mode == "perm":
@@ -663,7 +664,7 @@ def apply_layout(
             "a lazy permutation; restore it or create a new optimizer."
         )
 
-    if target_order != current_order:
+    if target_order != current_order and not already_ordered:
         if self._effective_max_bond(self.p) == 1:
             self._relabel_product_mps(target_order, current_order=current_order)
         elif not allow_lossy_reorder:

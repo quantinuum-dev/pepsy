@@ -27,6 +27,9 @@ bit zero means $+X$. The closing bond in this example spans the open
 chain. `hamiltonian` accepts a scalar or one value per `lattice.edges`
 entry. Every run starts from the supplied preparation.
 
+For spinful or spinless fermions, use [native fermionic blocks](fermionic_blocks.md)
+with the charge-conserving gate stream and an open product MPS.
+
 ## Evolution and compression
 
 Rows are time in ns, $\Gamma$ and $B$ in GHz. The solver interpolates
@@ -47,7 +50,11 @@ $$
   approximation from that state at fixed initial fields with
   `imaginary_steps=60` and `imaginary_dt=0.005` ns by default.
   Alternatively supply normalized Z-basis product kets in lattice
-  order or a product MPS.
+  order, a bond-one open MPS or a bond-one PEPS. A `mapper=OneDMap(...)`
+  sets the chain order for integer block positions and readout. For a
+  coordinate grid, blocks can also use physical labels. The
+  [shared anneal example](ccs.md#share-one-anneal-with-mps-mpo-and-peps)
+  shows how to export the circuit for other optimizers.
 - Internal ZZ interactions act inside each physical leg. A **star**
   groups cross-block interactions sharing one spin into one exact MPO
   of bond dimension two, including identity sites across gaps.
@@ -199,6 +206,27 @@ These contractions are expensive and disabled by default. Normalization
 and truncation still run. Ordinary `MpsOptimizer` calls outside the
 simulator retain their usual diagnostic behavior.
 
+## Continue as a qubit MPS
+
+```python
+row, info = sim.run(schedule, dt=0.005, return_info=True)
+print(row.sites, sim.backend_info(), info["max_bond"])
+opt = sim.to_mps_optimizer(gates=[("H", 0), ("CNOT", 0, 3)])
+opt.run(cutoff=0, progbar=False)
+print(opt.logical_order)
+sim.reset()
+```
+
+`to_mps_optimizer()` copies the last ket, converts each block to the Z
+basis and splits its physical leg exactly. The resulting qubit MPS has
+dense tensors, including when the original blocks use Z2 parity. Physical
+sites stay in flattened block order. Gates and logical measurements use
+positions in `row.sites` through [the persistent layout](mps.md#start-from-an-ordered-mps).
+The new internal bonds can exceed the original inter-block rank. Supply
+`chi` to control subsequent compression. The export performs no swaps
+or truncation and requires no global statevector. `reset()` releases
+the simulator's previous optimizer and diagnostics.
+
 ## Readout and benchmarks
 
 `run` returns the final `CoreResult`. `run_trajectory` returns a mapping
@@ -225,15 +253,19 @@ published coordinates. The cylinder and diamond defaults are example
 orders. Pass `--blocks` with a JSON list of lists of integer spin
 numbers to reproduce a specific order.
 
-Both runners accept `--balanced-blocks` to search for a partition and
-order separately for each seed. The [search](../../../examples/ccs_layout.py)
+Both runners accept `--block-order balanced` (also `--balanced-blocks`)
+to search for a partition and order separately for each seed. The [search](../../../examples/ccs_layout.py)
 minimizes the sum of squared crossing weights over chain cuts, using
 only the absolute Ising couplings. It can rotate the contiguous 3, 3, 2
 groups on each cylinder ring, swap spins between diamond blocks, or
 move intact dimers. The dimer order can then differ from Appendix D.2.
-Use this option alone without `--blocks` or `--block-order weighted`.
-Lower cut weights do not guarantee lower error. Single runs print
-`input_blocks` and the ensemble records each layout in its resume key.
+For the cylinder, `--block-order ring-search` tries eight starting
+offsets and keeps the lowest cut objective. These searches generate
+their own blocks. Choose `input` (default) or `weighted` for an explicit
+partition. Lower cut weights do not guarantee lower error. Both runners
+accept `--cutoff` (default `1e-7`) and Torch `--svd-device cpu`, including
+single-instance runs. Single predictions record input and resolved blocks.
+The ensemble includes layout and truncation settings in its resume key.
 
 ```bash
 python -m examples.ccs_blocked_mps "$DATA" --duration 2 --chi 32 --symmetry --pdf "$DATA/paper.pdf"
@@ -262,7 +294,8 @@ for the hybrid path, including the last group if it contains one seed.
 Omit `--svd-driver` in this mode. Choose separate output directories
 when changing the layout, tolerance, SVD placement or backend.
 
-See the [layout and CUDA measurements](../../development/notes/2026-12-29-blocked-layout.md),
+See the [7 ns and full-anneal measurements](../../development/notes/2026-12-29-ccs-anneals.md),
+[layout and CUDA measurements](../../development/notes/2026-12-29-blocked-layout.md),
 [five-case review](../../development/notes/2026-12-29-blocked-review.md),
 [rank and batch measurements](../../development/notes/2026-12-29-blocked-ensembles.md),
 [compression comparison](../../development/notes/2026-12-29-star-compression.md)

@@ -24,6 +24,9 @@ queue on that updated MPO. The operator retains its absolute scale.
 
 ## DMT gate-stream replay
 
+For an open Symmray MPO, see [native Hubbard replay](#native-hubbard-replay).
+The cached transfer and routing options below apply to dense MPOs.
+
 The [Pauli DMT driver](pauli_dmt.md#replay-a-gate-stream) accepts the same
 named rotations and bare dense gates in operand order. Ordinary MPO replay
 also supports separate ket and bra payloads. Repeated fixed two-qubit
@@ -229,8 +232,8 @@ exactness guarantee for the entire untruncated circuit trajectory.
   `atomic=True` restores the pre-run optimizer state on failure;
   `atomic=False` retains completed gates. No ordinary-compression fallback is
   allowed because it could drop protected data.
-- Supported replay uses dense open MPOs on NumPy/Torch/JAX. Real states are
-  promoted when complex gates require it. Native Symmray, cyclic MPOs,
+- Dense replay uses open MPOs on NumPy/Torch/JAX. Real states are
+  promoted when complex gates require it. Cyclic MPOs,
   channel-sum events and gates of arity above two are explicitly rejected.
   `layout=` during DMT replay, nonzero `target_cutoff`, ordinary compressor
   overrides and fallback selection are also rejected.
@@ -315,6 +318,39 @@ undo an installed layout. Inspect `last_run_status`, `last_run_error`, and
 
 Use `finite_check` in new code. The retained `fit_finite_check` alias is
 resolved at the public call boundary; explicitly conflicting values raise.
+
+### Native Hubbard replay
+
+Use the same `Fermion` instance for the Fock density and its gates. Entries
+in `occupations` are pairs of up and down occupations. This example measures
+the physical double occupancy at site 1 after a Hubbard Strang step.
+
+```python
+import pepsy
+from pepsy.tensors import trace_mpo
+
+f = pepsy.Fermion(spinful=True, symmetry="U1U1")
+rho = pepsy.ps_to_mpo(3, fermion=f, occupations=((1, 0), (0, 1), (0, 0)))
+gates = f.strang_gate_stream([(0, 1), (1, 2)], dt=0.03, t=1.0, U=2.0)
+opt = pepsy.MpoOptimizer(rho, gates=gates, chi=16, mode="dmt")
+rho = opt.run(progbar=False, dmt_diagnostics=True, dmt_check_regions=True)
+doublon = trace_mpo(rho, f.observable("double"), (1,), normalize=True)
+reports = opt.get_dmt_reports()
+```
+
+The default three-site window covers this whole example. On longer chains,
+`dmt_regions=[(0, 1), (1, 2)]` protects the specified two-site reduced
+operators at each compression. Use `dmt_variant="operator"` for traceless
+inputs. To compress the current MPO without replaying gates, use
+`opt.compress_dmt(regions=..., return_report=True)`.
+
+Native replay accepts neutral one- and two-site Symmray gates, including
+distant and reversed supports. Match their grading, symmetry and physical
+charge maps to the MPO. All update settings use the full gated target and
+a [charge-resolved sweep](../operators/mpo_dmt.md#symmray-charge-sectors)
+with one shared `chi`. Use `dmt_measure_errors=True` for per-gate local
+and global distances. Interval transfers, MPO sandwiches and additional
+protected MPO observables remain dense-only.
 
 ## Exact MPO sandwich followed by DMT
 

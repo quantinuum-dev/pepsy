@@ -1,5 +1,7 @@
 """Real-time annealing with disjoint spin blocks in one matrix product state."""
 
+from collections import Counter
+from copy import deepcopy
 from numbers import Real
 
 import numpy as np
@@ -11,59 +13,24 @@ from pepsy.operators import ClusterLattice
 from ._blocked_gates import BlockHamiltonian, block_positions, weighted_order
 from ._blocked_readout import measure_blocks
 from ._evolution import last_active
+from ._model import IsingSimulator, _mapped_groups
 from ._planning import _budget, validate_controls
 from ._reconstruction import CoreResult
-from .simulator import (
-    _couplings,
-    _initial_state,
-    _interpolate_fields,
-    _midpoint_fields,
-    _read_steps,
-    _schedule_grid,
-    _schedule_rows,
-)
+from ._schedule import Schedule, _midpoint_fields, _read_steps
 
 
-def _intervals(schedule, dt, time_grid, read_steps, arrays):
-    if time_grid is None:
-        grid, t, count = _schedule_grid(schedule, dt)
-        reads = _read_steps(read_steps, count)
-        fields = _midpoint_fields(grid, t, dt, arrays, 0, reads[-1])
-        widths = np.full(reads[-1], dt, dtype=float)
-    else:
-        if dt is not None:
-            raise ValueError("Specify only one of dt and time_grid.")
-        grid, t, rtol = _schedule_rows(schedule)
-        times = np.asarray(time_grid)
-        if (
-            times.ndim != 1
-            or len(times) < 2
-            or times.dtype.kind not in "iuf"
-            or times[0] != 0
-            or not np.all(np.isfinite(times))
-            or not np.isclose(times[-1], t[-1], rtol=rtol, atol=0)
-        ):
-            raise ValueError("time_grid must cover the schedule from zero to its end.")
-        times = times.astype(float)
-        widths = np.diff(times)
-        if np.any(widths <= 0):
-            raise ValueError("time_grid must be strictly increasing.")
-        reads = _read_steps(read_steps, len(widths))
-        widths = widths[: reads[-1]]
-        fields = _interpolate_fields(grid, t, arrays, times[: reads[-1]] + widths / 2)
-    return grid, reads, fields, widths
-
-
-class BlockedMpsSimulator:
+class BlockedMpsSimulator(IsingSimulator):
     """MPS-CCS using Pepsy's direct MpsOptimizer for star MPO compression.
 
     Each ordered block of k lattice labels is one 2**k dimensional site
     in the X basis. The first label is the most significant bit. Supply
     one Ising strength per lattice edge or a scalar. The initial state is
     'plus', 'ground' (imaginary-time preparation) or normalized product
-    kets in the physical Z basis. The optional Symmray Z2 mode requires
-    a named, even preparation. Grouping 'min-span' minimizes total MPO
-    spans for the given blocks. 'edges' retains individual input edges.
+    kets, a product MPS or a product PEPS in the physical Z basis. A
+    OneDMap sets chain order for kets, block indices and readouts.
+    The optional Symmray Z2 mode requires a named, even preparation.
+    Grouping 'min-span' minimizes total MPO spans for the given blocks.
+    'edges' retains individual input edges.
     block_order='weighted' first reorders whole blocks to reduce the
     sum of absolute coupling strengths times inter-block distances.
 
@@ -82,7 +49,8 @@ class BlockedMpsSimulator:
         self,
         initial_state="plus",
         *,
-        lattice,
+        lattice: ClusterLattice | None = None,
+        mapper=None,
         blocks,
         hamiltonian,
         chi,
@@ -100,9 +68,11 @@ class BlockedMpsSimulator:
         memory_budget="auto",
         to_backend=None,
     ):
-        if not isinstance(lattice, ClusterLattice):
-            raise TypeError("lattice must be a ClusterLattice.")
-        self.lattice = lattice
+        if hamiltonian is None:
+            raise ValueError("Blocked MPS evolution requires a Hamiltonian.")
+        super().__init__(initial_state, lattice, mapper, hamiltonian, to_backend)
+        lattice = self.lattice
+        blocks = _mapped_groups(blocks, lattice, self._coordinates, "blocks")
         self.blocks = tuple(tuple(group) for group in blocks)
         self._positions = block_positions(lattice, self.blocks)
         self.chi = normalize_integer(chi, name="chi")
@@ -158,10 +128,6 @@ class BlockedMpsSimulator:
         ):
             raise ValueError("imaginary_dt must be finite and positive.")
         self.imaginary_dt = float(imaginary_dt)
-        self._initial, self._arrays = _initial_state(
-            initial_state, len(lattice.sites), to_backend, None
-        )
-        self.backend, self.backend_dtype, self.backend_device = self._arrays.signature
         validate_controls("auto", memory_budget, False)
         self.memory_budget = memory_budget
         budget = _budget(self, self.backend_device)
@@ -175,9 +141,8 @@ class BlockedMpsSimulator:
                 f"Block tables alone require {self.table_bytes} bytes, "
                 f"exceeding the memory_budget of {budget} bytes."
             )
-        bonds = _couplings(lattice, hamiltonian, self._arrays)
         if block_order == "weighted":
-            order, before, after = weighted_order(lattice, self.blocks, bonds)
+            order, before, after = weighted_order(lattice, self.blocks, self._bonds)
             self.blocks = tuple(self.blocks[i] for i in order)
             self._positions = tuple(self._positions[i] for i in order)
             self._ordering = {
@@ -188,7 +153,7 @@ class BlockedMpsSimulator:
         self._model = BlockHamiltonian(
             lattice,
             self._positions,
-            bonds,
+            self._bonds,
             grouping,
             self._arrays,
             spin_flip_symmetry,
@@ -226,28 +191,12 @@ class BlockedMpsSimulator:
             return self.imaginary_steps
         return 0
 
-    def _prepare(self, grid):
-        opt = self._new_optimizer()
-        if self._install_preparation(opt, grid):
-            for _ in range(self.imaginary_steps):
-                opt.run(
-                    cutoff=self.cutoff,
-                    cutoff_mode="rsum2",
-                    progbar=False,
-                    non_unitary=True,
-                    normalize_every=True,
-                )
-                # MpsOptimizer records removed physical scale separately.
-                # Imaginary time prepares a unit ket, so discard that scale.
-                opt.p.exponent = 0.0
-            if self.overlap_diagnostics:
-                opt._star_compression.preparation_overlap = opt.get_nonunitary_diagnostics()
-        return opt
-
     def _measure(self, opt, step, evolved, time):
         z, zz, norm = measure_blocks(opt.p, self._model)
         info = {
+            **self.backend_info(),
             "step": step,
+            "time": time,
             "evolved_steps": evolved,
             "time_ns": time,
             "chi": self.chi,
@@ -261,18 +210,91 @@ class BlockedMpsSimulator:
             "norm_squared": to_float(norm),
             **opt._star_compression.summary(),
         }
-        return CoreResult({"mps": zz}, {}, None, "mps", z, info)
+        return CoreResult({"mps": zz}, {}, None, "mps", z, info, self.lattice.sites)
 
-    def run(self, schedule, dt=None, *, time_grid=None, skip_diagonal_tail=False):
-        """Return the final longitudinal moments. Use dt or explicit interval boundaries."""
+    def to_mps_optimizer(self, gates=None, *, chi=None, mode="direct"):
+        """Continue the last ket as a Z-basis qubit MPS with logical gate supports.
+
+        The returned optimizer owns an independent state. It keeps the block
+        order physically and maps logical sites to lattice.sites positions.
+        No swaps or truncation occur during export. A supplied chi controls
+        later compression, defaulting to at least the largest exported bond.
+        """
+        from ..mps import MpsOptimizer
+        from ._blocked_readout import qubit_mps
+
+        if self.optimizer is None:
+            raise RuntimeError("Run the blocked simulation before exporting its state.")
+        state, order = qubit_mps(self.optimizer.p, self._model)
+        if chi is None:
+            chi = max(self.chi, state.max_bond() or 1)
+        return MpsOptimizer.from_ordered_mps(state, order, gates=gates, chi=chi, mode=mode)
+
+    def reset(self):
+        """Release the last optimizer and diagnostics. Subsequent runs start fresh."""
+        self.optimizer = None
+        self.info = {}
+        return self
+
+    def run(
+        self,
+        schedule,
+        dt=None,
+        *,
+        time_grid=None,
+        skip_diagonal_tail=False,
+        svd_device="same",
+        return_info=False,
+    ):
+        """Return the final CoreResult, or (result, info) with return_info=True."""
         trajectory = self.run_trajectory(
-            schedule, dt, time_grid=time_grid, skip_diagonal_tail=skip_diagonal_tail
+            schedule,
+            dt,
+            time_grid=time_grid,
+            skip_diagonal_tail=skip_diagonal_tail,
+            svd_device=svd_device,
         )
-        return next(iter(trajectory.values()))
+        result = next(iter(trajectory.values()))
+        return (result, result.info) if return_info else result
+
+    def run_trajectory(
+        self,
+        schedule,
+        dt=None,
+        *,
+        time_grid=None,
+        read_steps=None,
+        skip_diagonal_tail=False,
+        svd_device="same",
+    ):
+        """Read selected completed intervals, with zero immediately after preparation.
+
+        With skip_diagonal_tail=True the retained state stops at the last
+        nonzero transverse midpoint of the requested prefix. Later readouts
+        reuse its longitudinal moments, which commute with exact ZZ gates.
+        Use svd_device="cpu" for packed CPU splits with Torch star compression.
+        """
+        (trajectory,) = _trajectories(
+            (self,),
+            schedule,
+            dt,
+            time_grid,
+            read_steps,
+            skip_diagonal_tail,
+            svd_device=svd_device,
+            batched=svd_device != "same",
+        )
+        return trajectory
 
     @staticmethod
     def run_batch(
-        simulators, schedule, dt=None, *, time_grid=None, skip_diagonal_tail=False, svd_device="same"
+        simulators,
+        schedule,
+        dt=None,
+        *,
+        time_grid=None,
+        skip_diagonal_tail=False,
+        svd_device="same",
     ):
         """Return one final result per independent Torch simulator in input order.
 
@@ -282,89 +304,98 @@ class BlockedMpsSimulator:
         With svd_device="cpu", pack each group for CPU SVD and return only
         the retained factors to the state device. QR stays on that device.
         """
-        from collections import Counter
-
-        from ..mps._star_batch import replay_stars
-
-        sims = tuple(simulators)
-        if svd_device not in ("same", "cpu"):
-            raise ValueError("svd_device must be 'same' or 'cpu'.")
-        if not sims or not all(isinstance(s, BlockedMpsSimulator) for s in sims):
-            raise ValueError("Supply a nonempty sequence of blocked simulators.")
-        if len({id(s) for s in sims}) != len(sims):
-            raise ValueError("Each simulator must be a distinct instance.")
-        if not isinstance(skip_diagonal_tail, bool):
-            raise TypeError("skip_diagonal_tail must be a boolean.")
-        first = sims[0]
-        if any(s.compression != "star" or s.backend != "torch" for s in sims):
-            raise ValueError("Batch replay requires Torch and compression='star'.")
-        if any(s._arrays.signature != first._arrays.signature for s in sims):
-            raise ValueError("Batch replay requires the same device and dtype.")
-        grid, reads, fields, widths = _intervals(schedule, dt, time_grid, None, first._arrays)
-        last = last_active(fields) if skip_diagonal_tail else len(fields)
-        opts = [s._new_optimizer() for s in sims]
-        pairs = tuple(zip(sims, opts, strict=True))
-        steps = {s._install_preparation(opt, grid) for s, opt in pairs}
-        if len(steps) != 1:
-            raise ValueError("Batch replay requires equal counts of preparation steps.")
-        cutoffs = [s.cutoff for s in sims]
-        stats = Counter(instances=len(sims))
-        for _ in range(steps.pop()):
-            replay_stars(opts, cutoffs, stats, imaginary=True, svd_device=svd_device)
-            for opt in opts:
-                opt.p.exponent = 0.0
-        for s, opt in pairs:
-            if s.overlap_diagnostics:
-                opt._star_compression.preparation_overlap = opt.get_nonunitary_diagnostics()
-        for step, ((gamma, scale), width) in enumerate(zip(fields, widths, strict=True), 1):
-            if step > last:
-                break
-            for s, opt in pairs:
-                opt.set_gates(s._model.gates(gamma, scale, float(width), reverse=step % 2 == 1))
-            replay_stars(opts, cutoffs, stats, svd_device=svd_device)
-
-        results = [s._measure(o, reads[-1], last, float(sum(widths))) for s, o in pairs]
-        # Publish only once every readout has succeeded.
-        for (s, opt), result in zip(pairs, results, strict=True):
-            result.info["batch"] = dict(stats, svd_device=svd_device)
-            s._publish(opt, result)
-        return results
+        trajectories = _trajectories(
+            tuple(simulators),
+            schedule,
+            dt,
+            time_grid,
+            None,
+            skip_diagonal_tail,
+            svd_device=svd_device,
+            batched=True,
+        )
+        return [next(iter(rows.values())) for rows in trajectories]
 
     def _publish(self, opt, result):
         # User-supplied gates on the exposed optimizer use ordinary replay.
         opt._star_compression = None
         self.optimizer = opt
-        self.info = result.info.copy()
+        self.info = deepcopy(result.info)
 
-    def run_trajectory(
-        self, schedule, dt=None, *, time_grid=None, read_steps=None, skip_diagonal_tail=False
-    ):
-        """Read selected completed intervals, with zero immediately after preparation.
 
-        With skip_diagonal_tail=True the retained state stops at the last
-        nonzero transverse midpoint of the requested prefix. Later readouts
-        reuse its longitudinal moments, which commute with exact ZZ gates.
-        """
-        if not isinstance(skip_diagonal_tail, bool):
-            raise TypeError("skip_diagonal_tail must be a boolean.")
-        grid, reads, fields, widths = _intervals(schedule, dt, time_grid, read_steps, self._arrays)
-        last = last_active(fields) if skip_diagonal_tail else len(fields)
-        opt = self._prepare(grid)
-        results = {}
-        elapsed = 0.0
-        if 0 in reads:
-            results[0] = self._measure(opt, 0, 0, elapsed)
-        for step, ((gamma, scale), width) in enumerate(zip(fields, widths, strict=True), 1):
-            if step <= last:
-                opt.set_gates(self._model.gates(gamma, scale, float(width), reverse=step % 2 == 1))
-                opt.run(
-                    cutoff=self.cutoff,
-                    cutoff_mode="rsum2",
-                    progbar=False,
-                    stabilize_unitary=True,
+def _trajectories(
+    sims, schedule, dt, time_grid, read_steps, skip_diagonal_tail, *, svd_device, batched
+):
+    """Use one preparation, time grid and publication policy for all replay paths."""
+    if svd_device not in ("same", "cpu"):
+        raise ValueError("svd_device must be 'same' or 'cpu'.")
+    if not sims or not all(isinstance(s, BlockedMpsSimulator) for s in sims):
+        raise ValueError("Supply a nonempty sequence of blocked simulators.")
+    if len({id(s) for s in sims}) != len(sims):
+        raise ValueError("Each simulator must be a distinct instance.")
+    if not isinstance(skip_diagonal_tail, bool):
+        raise TypeError("skip_diagonal_tail must be a boolean.")
+    first = sims[0]
+    if batched:
+        from ..mps._star_batch import replay_stars
+
+        if any(s.compression != "star" or s.backend != "torch" for s in sims):
+            raise ValueError(
+                "Batch replay and svd_device='cpu' require Torch and compression='star'."
+            )
+        if any(s._arrays.signature != first._arrays.signature for s in sims):
+            raise ValueError("Batch replay requires the same device and dtype.")
+    grid = Schedule(schedule, dt, time_grid)
+    reads = _read_steps(read_steps, grid.count)
+    fields = _midpoint_fields(grid, first._arrays, 0, reads[-1])
+    last = last_active(fields) if skip_diagonal_tail else len(fields)
+    opts = [s._new_optimizer() for s in sims]
+    pairs = tuple(zip(sims, opts, strict=True))
+    preparation = {s._install_preparation(opt, grid.rows) for s, opt in pairs}
+    if len(preparation) != 1:
+        raise ValueError("Batch replay requires equal counts of preparation steps.")
+    cutoffs = [s.cutoff for s in sims]
+    stats = Counter(instances=len(sims))
+
+    def advance(imaginary):
+        if batched:
+            replay_stars(opts, cutoffs, stats, imaginary=imaginary, svd_device=svd_device)
+        else:
+            options = (
+                dict(non_unitary=True, normalize_every=True)
+                if imaginary
+                else dict(stabilize_unitary=True)
+            )
+            opts[0].run(cutoff=first.cutoff, cutoff_mode="rsum2", progbar=False, **options)
+
+    steps = preparation.pop()
+    for _ in range(steps):
+        advance(True)
+        for opt in opts:
+            # Imaginary time prepares a unit ket. Discard the removed physical scale.
+            opt.p.exponent = 0.0
+    for s, opt in pairs:
+        if steps and s.overlap_diagnostics:
+            opt._star_compression.preparation_overlap = opt.get_nonunitary_diagnostics()
+
+    trajectories = [{} for _ in sims]
+    evolved = 0
+    for step in reads:
+        while evolved < min(step, last):
+            gamma, scale = fields[evolved]
+            evolved += 1
+            for s, opt in pairs:
+                opt.set_gates(
+                    s._model.gates(gamma, scale, grid.width(evolved), reverse=evolved % 2 == 1)
                 )
-            elapsed += float(width)
-            if step in reads:
-                results[step] = self._measure(opt, step, min(step, last), elapsed)
-        self._publish(opt, results[reads[-1]])
-        return results
+            advance(False)
+        for (s, opt), rows in zip(pairs, trajectories, strict=True):
+            result = s._measure(opt, step, evolved, grid.time(step))
+            if batched:
+                result.info["batch"] = dict(stats, svd_device=svd_device)
+            rows[step] = result
+
+    # A failed readout must not publish a partial trajectory or a partial batch.
+    for (s, opt), rows in zip(pairs, trajectories, strict=True):
+        s._publish(opt, rows[reads[-1]])
+    return trajectories

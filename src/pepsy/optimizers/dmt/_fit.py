@@ -17,7 +17,7 @@ import quimb.tensor as qtn
 from quimb.utils import tree_map
 
 from ..._internal.quimb import quimb_fit_guess_method, run_seeded_quimb
-from ..._internal.validation import is_strict_integer, normalize_integer, normalize_integer_tuple
+from ..._internal.validation import normalize_integer
 from ...backends.config import _ensure_dense_backend_dispatch
 from ...backends.convert import to_float
 from ...fitting._density_dmrg import _read_sweep_densities, _run_joint_sweeps
@@ -60,6 +60,7 @@ from ...fitting.local import FIT
 from ...operators import FirstDegreeMPO
 from ...solvers.gradient import GradientOptimizer, _LossWithData, _resolve_solver
 from ...tensors.contractions import build_optimizer
+from .._chain_geometry import _chain_support, _lattice_in_chain_order
 
 
 _read_sweep_mpo_densities = partial(_read_sweep_densities, density_mpo=True)
@@ -190,42 +191,6 @@ def _mps_replay_thresholds(cumulative, local_floor, cumulative_floor):
         if not (0 < local_floor <= 1 and 0 < cumulative_floor < 1 and 0 <= cumulative <= 1):
             raise ValueError("Invalid MPS replay fidelity thresholds or cumulative fidelity.")
     return cumulative, local_floor, cumulative_floor
-
-
-def _chain_support(sites, coordinate_to_site, name, *, allow_scalar=False):
-    if coordinate_to_site is None or is_strict_integer(sites):
-        return normalize_integer_tuple(sites, name=name, allow_scalar=allow_scalar)
-    try:
-        labels = tuple(sites)
-    except TypeError:
-        return normalize_integer_tuple(sites, name=name, allow_scalar=allow_scalar)
-    support = []
-    for label in labels:
-        if is_strict_integer(label):
-            support.append(int(label))
-            continue
-        coordinate = normalize_integer_tuple(label, name=f"{name} coordinate", allow_scalar=False)
-        if coordinate not in coordinate_to_site:
-            raise ValueError(f"{name} contains coordinate {coordinate} outside the mapper.")
-        support.append(coordinate_to_site[coordinate])
-    return tuple(support)
-
-
-def _lattice_in_chain_order(lattice, coordinate_to_site):
-    if lattice is None:
-        return None
-    from ...operators import ClusterLattice
-
-    if not isinstance(lattice, ClusterLattice):
-        raise TypeError("lattice must be a ClusterLattice.")
-    if coordinate_to_site is None:
-        return lattice
-    chain_sites = tuple(range(len(coordinate_to_site)))
-    if set(lattice.sites) == coordinate_to_site.keys():
-        chain_sites = tuple(sorted(lattice.sites, key=coordinate_to_site.__getitem__))
-    elif set(lattice.sites) != set(chain_sites):
-        raise ValueError("lattice.sites must match the mapper's coordinates or chain indices.")
-    return ClusterLattice.from_edges(chain_sites, lattice.edges, name=lattice.name)
 
 
 @lru_cache(maxsize=16)

@@ -87,8 +87,8 @@ def _cached_workspace(opt, options, measure_errors):
 
 
 def validate_state(opt, regions, variant, protected_observables=()):
-    if opt.p.cyclic or opt._has_symmray_data(opt.p):
-        raise NotImplementedError("MPO DMT requires a dense open-boundary MPO")
+    if opt.p.cyclic:
+        raise NotImplementedError("MPO DMT requires an open-boundary MPO")
     if variant not in {"density", "operator"}:
         raise ValueError("dmt_variant must be 'density' or 'operator'")
     if opt.ind_id_k != opt.p.upper_ind_id or opt.ind_id_b != opt.p.lower_ind_id:
@@ -107,6 +107,7 @@ def validate_replay(opt, regions, variant, *, target_cutoff, submpo_method,
         raise ValueError("Install a layout before DMT replay and map regions to its storage positions")
     from .optimizer import MpoChannelEvent
 
+    native = opt._has_symmray_data(opt.p)
     for payload, where in opt._stream_plan.entries:
         if isinstance(payload, MpoChannelEvent):
             raise NotImplementedError("DMT gate replay does not yet support channel-sum events")
@@ -116,6 +117,12 @@ def validate_replay(opt, regions, variant, *, target_cutoff, submpo_method,
                 or any(isinstance(i, bool) or not isinstance(i, Integral)
                        or not 0 <= i < opt.p.L for i in where)):
             raise ValueError("DMT gate sites must be distinct integer MPO positions in range")
+        if native:
+            from ...operators._symmetric_dmt import validate_gate
+
+            for gate in opt._parse_gate_entry(payload, where)[:2]:
+                if gate is not None:
+                    validate_gate(opt.p, gate, where)
     return regions
 
 
@@ -144,7 +151,8 @@ def _compress(opt, candidate, *, cutoff, cutoff_mode, variant, regions, diagnost
               protected_observables=(), observable_side="auto"):
     # The kernel writes only after the selected verification policy accepts
     # the candidate. Its wrappers are separate from the committed operator.
-    _promote(candidate)
+    if not opt._has_symmray_data(candidate):
+        _promote(candidate)
     result = opt._timed_call(
         "dmt.compress", _compress_mpo_dmt, candidate, max_bond=opt.chi,
         cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant, regions=regions,
@@ -188,8 +196,9 @@ def _compress_and_commit(opt, candidate, *, variant, regions, return_report, **o
     candidate, report, workspace = _compress(
         opt, candidate, variant=variant, regions=regions, diagnostics=return_report, **options,
     )
-    _commit(opt, candidate, center=workspace.center)
-    _remember(opt, workspace)
+    _commit(opt, candidate, center=workspace.center if workspace is not None else None)
+    if workspace is not None:
+        _remember(opt, workspace)
     opt._dmt_reports = [report] if report is not None else []
     opt._append_norm_proxy_sample(opt.p)
     return (opt.p, report) if return_report else opt.p
@@ -207,7 +216,7 @@ def sandwich_current(opt, operator, *, variant, regions, return_report, **option
     regions = validate_state(opt, regions, variant, options.get("protected_observables", ()))
     if not isinstance(operator, MatrixProductOperator):
         raise TypeError("DMT requires U to be a Quimb MatrixProductOperator.")
-    if operator.cyclic or opt._has_symmray_data(operator):
+    if operator.cyclic or opt._has_symmray_data(operator) or opt._has_symmray_data(opt.p):
         raise NotImplementedError("DMT requires a dense open-boundary U.")
     if (operator.L != opt.p.L or operator.num_tensors != operator.L
             or tuple(operator.gen_sites_present()) != tuple(range(operator.L))):
@@ -254,6 +263,8 @@ def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cuto
         raise ValueError('measure_errors must be True or False.')
     protected_observables = normalize_observables(protected_observables)
     regions = validate_state(opt, regions, variant, protected_observables)
+    if opt._has_symmray_data(opt.p):
+        raise NotImplementedError("Symmray DMT requires native gates instead of dense transfer cores.")
     source = opt.p.copy()
     operators = _promote(source, tuple(transfer_cores))
     _, cutoff, cutoff_mode, variant = _options(
@@ -335,22 +346,25 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
         workspace = workspace.copy()
         workspace.set_protected_observables(protected_observables, side=observable_side)
     sample_steps = opt._sampling_steps(len(gates), fidelity_samples)
+    native = opt._has_symmray_data(opt.p)
     with tqdm(total=len(gates), desc="dmt", disable=not progbar, leave=False) as bar:
         for step, (payload, where) in enumerate(zip(gates, wheres), 1):
             gate, bra_gate, where = opt._parse_gate_entry(payload, where)
             original = gate
             source = opt.p.copy()
-            if gate is bra_gate:
+            if not native and gate is bra_gate:
                 # Preserve conjugation through device/dtype conversion.
                 gate, = _promote(source, (gate,))
                 bra_gate = gate
-            else:
+            elif not native:
                 gate, bra_gate = _promote(source, (gate, bra_gate))
             next_workspace = None
             if workspace is not None and ar.get_dtype_name(source[0].data) != ar.get_dtype_name(workspace.cores[0]):
                 workspace = None
             transfer = None
-            if update == "interval" and len(where) == 2 and abs(where[0] - where[1]) > 1:
+            # Symmray always builds the complete target. Dense interval
+            # transfers and their cached canonical cores lose charges.
+            if not native and update == "interval" and len(where) == 2 and abs(where[0] - where[1]) > 1:
                 transfer = _interval_transfer(opt._stream_plan, original, gate, bra_gate, where, source)
             if transfer is not None:
                 # Prepare the source exactly even for a first distant gate.
@@ -394,8 +408,9 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                 )
                 candidate, report, next_workspace = _compress(opt, target, **split_options)
             opt._check_finite(finite_check, candidate)
-            _commit(opt, candidate, center=next_workspace.center)
-            _remember(opt, next_workspace)
+            _commit(opt, candidate, center=next_workspace.center if next_workspace is not None else None)
+            if next_workspace is not None:
+                _remember(opt, next_workspace)
             workspace = next_workspace
             if report is not None:
                 opt._dmt_reports.append(report)
