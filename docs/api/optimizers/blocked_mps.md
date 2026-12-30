@@ -67,7 +67,7 @@ $$
   Both parity sectors share a single `chi`. Singular values compete
   by magnitude, with even parity first on exact ties. The rank decision
   uses double-precision sums on the host. On CUDA this synchronizes
-  each split. The retained factors stay on the selected device.
+  each split. By default the retained factors stay on the selected device.
 - `compression="quimb"` uses the general direct sub-MPO implementation
   for comparison. It raises if retaining a whole degenerate multiplet
   exceeds `chi`. Finite-rank trajectories can differ between the two
@@ -133,13 +133,25 @@ print(results[0].info["batch"])
 ```
 
 For CUDA change the device to `"cuda"`. The call returns final results
-in input order. Each simulator retains its own optimizer. The driver
-groups compatible QR and SVD panels without padding, then reads the
+in input order. Each simulator retains its own optimizer. The default
+`svd_device="same"` groups compatible QR and SVD panels without padding, then reads the
 short spectra together and chooses ranks independently. `info["batch"]`
 reports group totals for instances, panels, factorization calls and
 spectrum transfers. The number of batches depends on the sector sizes.
 Account for the combined memory of all states and workspaces. The
 static table budget applies to each simulator individually.
+
+For small panels, try
+`BlockedMpsSimulator.run_batch(sims, schedule, dt=0.005, svd_device="cpu")`.
+The MPS, gates, QR and readout stay on the simulation device. At each
+bond the solver copies all panels in a group to the host together,
+applies the registered Torch CPU SVD to each panel, and returns the
+retained factors together. It uses the same rank and loss rules. Torch
+copies preserve gradients with a differentiable CPU SVD policy.
+The batch diagnostics include `svd_device`, `cpu_svd_groups` when used
+and `svd_bytes_to_cpu` and `svd_bytes_from_cpu` for device transfers.
+Allow host memory for full thin SVDs and compare with CPU-only replay.
+Transfer costs and the crossover in speed depend on panel sizes.
 
 The direct star path honors the registered Torch SVD policy. For
 small CUDA panels, compare the two non-approximate drivers on your
@@ -213,9 +225,21 @@ published coordinates. The cylinder and diamond defaults are example
 orders. Pass `--blocks` with a JSON list of lists of integer spin
 numbers to reproduce a specific order.
 
+Both runners accept `--balanced-blocks` to search for a partition and
+order separately for each seed. The [search](../../../examples/ccs_layout.py)
+minimizes the sum of squared crossing weights over chain cuts, using
+only the absolute Ising couplings. It can rotate the contiguous 3, 3, 2
+groups on each cylinder ring, swap spins between diamond blocks, or
+move intact dimers. The dimer order can then differ from Appendix D.2.
+Use this option alone without `--blocks` or `--block-order weighted`.
+Lower cut weights do not guarantee lower error. Single runs print
+`input_blocks` and the ensemble records each layout in its resume key.
+
 ```bash
 python -m examples.ccs_blocked_mps "$DATA" --duration 2 --chi 32 --symmetry --pdf "$DATA/paper.pdf"
 python -m examples.ccs_blocked_mps "$DATA" --name dimer --duration 20 --chi 32 --symmetry
+python -m examples.ccs_blocked_mps "$DATA" --name diamond --duration 20 --chi 128 \
+    --symmetry --balanced-blocks --pdf "$DATA/paper.pdf"
 ```
 
 The [ensemble runner](../../../examples/ccs_mps_ensemble.py) uses the
@@ -233,10 +257,13 @@ python -m examples.ccs_mps_ensemble "$DATA" "$OUTPUT" --case cylinder-2 --score-
 The second command requires the archived King references. The loader
 accepts `correlations.zip`, a `data_dwave.zip` containing the same paths
 under `data_dwave/`, or extracted directories. Use `--device cuda
---batch-size 2` to batch pairs of instances. Choose separate output
-directories when changing the order, tolerance or backend.
+--batch-size 2` to batch pairs of instances. Add `--svd-device cpu`
+for the hybrid path, including the last group if it contains one seed.
+Omit `--svd-driver` in this mode. Choose separate output directories
+when changing the layout, tolerance, SVD placement or backend.
 
-See the [five-case review](../../development/notes/2026-12-29-blocked-review.md),
+See the [layout and CUDA measurements](../../development/notes/2026-12-29-blocked-layout.md),
+[five-case review](../../development/notes/2026-12-29-blocked-review.md),
 [rank and batch measurements](../../development/notes/2026-12-29-blocked-ensembles.md),
 [compression comparison](../../development/notes/2026-12-29-star-compression.md)
 and [initial validation](../../development/notes/2026-12-29-blocked-mps.md)

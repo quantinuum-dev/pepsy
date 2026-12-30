@@ -45,6 +45,13 @@ def test_mps_table_counts_and_rescoring_are_complete(tmp_path, monkeypatch):
     args = dict(data=tmp_path, output=output, case=case)
     with pytest.raises(ValueError, match="CUDA"):
         mps.run_case(**args, svd_driver="gesvd", diagnostics_only=True)
+    with pytest.raises(ValueError, match="Torch device"):
+        mps.run_case(**args, svd_device="cpu", diagnostics_only=True)
+    with pytest.raises(ValueError, match="no CUDA"):
+        mps.run_case(**args, device="cuda", svd_device="cpu", svd_driver="gesvd")
+    for kwargs in (dict(blocks=[[0]]), dict(block_order="weighted")):
+        with pytest.raises(ValueError, match="partition"):
+            mps.run_case(**args, balanced_blocks=True, **kwargs)
     diagnostic = mps.run_case(**args, diagnostics_only=True, pdf="paper.pdf")
     assert computed == list(range(5))
     assert diagnostic["figure_7_seed_0"]["error_percent"] == pytest.approx(50)
@@ -131,6 +138,54 @@ def test_cuda_ensemble_driver_is_scoped_and_part_of_resume_key(tmp_path, monkeyp
         assert result["settings"]["svd_driver"] == "gesvd"
         with pytest.raises(ValueError, match="settings changed"):
             mps.run_case(**opts, svd_driver="gesvdj", score_only=True)
+
+
+@pytest.mark.optional
+def test_per_seed_layout_and_cpu_svd_survive_singleton_resume(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from pepsy.backends import build_backend
+
+    case = ("diamond", 20)
+    monkeypatch.setitem(mps.TABLE_III_MPS, case, (3, 0.0))
+    monkeypatch.setitem(mps.SPINS, "diamond", 3)
+    grid = np.array([0, 0.05])
+    monkeypatch.setattr(mps, "integration_grid", lambda duration: grid)
+    monkeypatch.setattr(mps, "anneal_schedule", lambda *a: np.array([[0, 1, 1], [0.05, 1, 1]]))
+    folder = tmp_path / "instances" / runner.FOLDERS["diamond"]
+    folder.mkdir(parents=True)
+    layouts = [[[i], [(i + 1) % 3], [(i + 2) % 3]] for i in range(3)]
+    for i in range(3):
+        (folder / f"seed{i:02d}.npz").write_bytes(bytes([i]))
+    monkeypatch.setattr(mps, "find_balanced_blocks", lambda data, name, seed: layouts[seed])
+    built = []
+
+    def build(data, name, seed, order, **settings):
+        assert order == layouts[seed]
+        built.append(seed)
+        return mps.BlockedMpsSimulator(
+            lattice=runner.ClusterLattice(3, [(0, 2)]), blocks=order, hamiltonian=0.5,
+            chi=settings["chi"], to_backend=build_backend("cpu", torch.complex64, set_default=False),
+        )
+
+    monkeypatch.setattr(mps, "solver_for", build)
+    output = tmp_path / "out"
+    opts = dict(
+        data=tmp_path, output=output, case=case, device="cpu", batch_size=2,
+        balanced_blocks=True, diagnostics_only=True, chi=2,
+    )
+    result = mps.run_case(**opts, svd_device="cpu")
+    assert built == [0, 1, 2]
+    with np.load(output / "diamond-20-2-02.npz", allow_pickle=False) as row:
+        meta = json.loads(row["metadata"].item())
+    assert meta["inputs"]["blocks"] == layouts[2]
+    assert meta["info"]["batch"]["cpu_svd_groups"] > 0
+    assert mps.run_case(**opts, svd_device="cpu", score_only=True) == result
+    with pytest.raises(ValueError, match="settings changed"):
+        mps.run_case(**opts, score_only=True)
+    layouts[1] = layouts[0]
+    with pytest.raises(ValueError, match="settings changed"):
+        mps.run_case(**opts, svd_device="cpu", score_only=True)
+    assert built == [0, 1, 2]
 
 
 def test_seed_average_is_not_a_pooled_norm():

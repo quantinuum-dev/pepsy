@@ -8,6 +8,11 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Blocked MPS batches](docs/api/optimizers/blocked_mps.md#batched-torch-simulations)
+  can send small SVD panels to the CPU together with `svd_device="cpu"`.
+  The King benchmark runners add `--balanced-blocks` to choose a layout
+  for each instance from the couplings alone.
+
 - [MPS and tree sampling](docs/api/sampling/samplers.md) decode spinful
   U1, U1U1 and Z2Z2 samples in physical `(n_up, n_down)` order while
   preserving the original Symmray tensor indices and raw sample codes.

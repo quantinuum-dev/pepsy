@@ -17,12 +17,13 @@ import numpy as np
 from examples.ccs_annealing import CASES, FOLDERS, anneal_schedule, figure7, references, score
 from examples.ccs_blocked_mps import (
     CUDA_DRIVERS,
-    default_blocks,
     integration_grid,
     solver_for,
     svd_policy,
 )
 from examples.ccs_ensemble import SPINS, _write
+from examples.ccs_layout import balanced_blocks as find_balanced_blocks
+from examples.ccs_layout import default_blocks
 from pepsy.optimizers import BlockedMpsSimulator
 
 # MPS-CCS uses the first five seeds on the 2 and 7 ns cylinders. The
@@ -74,10 +75,12 @@ def run_case(
     chi=128,
     device="numpy",
     svd_driver=None,
+    svd_device="same",
     dtype="complex64",
     batch_size=1,
     block_order="input",
     blocks=None,
+    balanced_blocks=False,
     adaptive_chi=None,
     adaptive_tolerance=1e-5,
     all_seeds=False,
@@ -93,6 +96,12 @@ def run_case(
         raise ValueError("Use a positive batch size and a Torch device for batches above one.")
     if svd_driver is not None and (device != "cuda" or svd_driver not in CUDA_DRIVERS):
         raise ValueError("Select a CUDA device and an exact driver (gesvd or gesvdj).")
+    if svd_device not in ("same", "cpu") or (
+        svd_device == "cpu" and (device == "numpy" or svd_driver is not None)
+    ):
+        raise ValueError("Use --svd-device cpu with a Torch device and no CUDA SVD driver.")
+    if balanced_blocks and (blocks is not None or block_order != "input"):
+        raise ValueError("--balanced-blocks selects both the partition and the order.")
     data, output = Path(data), Path(output)
     ref_chi, column = CASES[case][3:]
     refs = None if diagnostics_only else references(data, name, duration, ref_chi)
@@ -117,6 +126,10 @@ def run_case(
     settings = solver_options.copy()
     if svd_driver is not None:
         settings["svd_driver"] = svd_driver
+    if svd_device != "same":
+        settings["svd_device"] = svd_device
+    if balanced_blocks:
+        settings["balanced_blocks"] = True
     output.mkdir(parents=True, exist_ok=True)
     prefix = f"{name}-{duration}-{chi}"
     grid = integration_grid(duration)
@@ -131,7 +144,7 @@ def run_case(
             duration=duration,
             seed=seed,
             settings=settings,
-            blocks=order,
+            blocks=find_balanced_blocks(data, name, seed) if balanced_blocks else order,
             batch_size=batch_size,
             inputs_sha256=digest,
         )
@@ -144,13 +157,13 @@ def run_case(
         if score_only:
             raise FileNotFoundError(paths[group[0]])
         start = perf_counter()
-        sims = [solver_for(data, name, i, order, **solver_options) for i in group]
+        sims = [solver_for(data, name, i, inputs[i]["blocks"], **solver_options) for i in group]
         with svd_policy(device, svd_driver):
-            if len(sims) == 1:
+            if len(sims) == 1 and svd_device == "same":
                 rows = [sims[0].run(schedule, time_grid=grid, skip_diagonal_tail=True)]
             else:
                 rows = BlockedMpsSimulator.run_batch(
-                    sims, schedule, time_grid=grid, skip_diagonal_tail=True
+                    sims, schedule, time_grid=grid, skip_diagonal_tail=True, svd_device=svd_device
                 )
         arrays = [dict(z=ar.to_numpy(r.z), zz=ar.to_numpy(r.correlation_matrix)) for r in rows]
         seconds = perf_counter() - start
@@ -204,9 +217,11 @@ def main():
     parser.add_argument("--chi", type=int, default=128)
     parser.add_argument("--device", choices=("numpy", "cpu", "cuda"), default="numpy")
     parser.add_argument("--svd-driver", choices=CUDA_DRIVERS)
+    parser.add_argument("--svd-device", choices=("same", "cpu"), default="same")
     parser.add_argument("--dtype", choices=("complex64", "complex128"), default="complex64")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--blocks", type=Path)
+    parser.add_argument("--balanced-blocks", action="store_true")
     parser.add_argument("--block-order", choices=("input", "weighted"), default="input")
     parser.add_argument("--adaptive-chi", type=int)
     parser.add_argument("--adaptive-tolerance", type=float, default=1e-5)

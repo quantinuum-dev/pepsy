@@ -26,7 +26,9 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   X-basis gates and MPOs. `mps/_star.py` handles the direct QR and SVD
   sweeps, shared parity budget, adaptive ranks and split diagnostics
   inside MPS replay. `mps/_star_batch.py` advances independent optimizer
-  queues together for batched Torch QR and SVD calls.
+  queues together for batched Torch QR and SVD calls or packed transfers
+  to CPU SVD. The King geometry constraints and per-seed block search
+  live in [the benchmark examples](../../../examples/ccs_layout.py).
   `_blocked_readout.py` contracts longitudinal moments in lattice order.
   See the [compression comparison](../notes/2026-12-29-star-compression.md).
 

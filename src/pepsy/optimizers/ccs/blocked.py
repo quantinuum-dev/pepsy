@@ -271,18 +271,24 @@ class BlockedMpsSimulator:
         return next(iter(trajectory.values()))
 
     @staticmethod
-    def run_batch(simulators, schedule, dt=None, *, time_grid=None, skip_diagonal_tail=False):
+    def run_batch(
+        simulators, schedule, dt=None, *, time_grid=None, skip_diagonal_tail=False, svd_device="same"
+    ):
         """Return one final result per independent Torch simulator in input order.
 
         Share a time grid, device, dtype and number of preparation steps.
         Each instance retains its own bonds, block order, ranks and MPS.
-        Compatible QR and SVD panels use batched Torch operations.
+        By default compatible QR and SVD panels use batched Torch operations.
+        With svd_device="cpu", pack each group for CPU SVD and return only
+        the retained factors to the state device. QR stays on that device.
         """
         from collections import Counter
 
         from ..mps._star_batch import replay_stars
 
         sims = tuple(simulators)
+        if svd_device not in ("same", "cpu"):
+            raise ValueError("svd_device must be 'same' or 'cpu'.")
         if not sims or not all(isinstance(s, BlockedMpsSimulator) for s in sims):
             raise ValueError("Supply a nonempty sequence of blocked simulators.")
         if len({id(s) for s in sims}) != len(sims):
@@ -304,7 +310,7 @@ class BlockedMpsSimulator:
         cutoffs = [s.cutoff for s in sims]
         stats = Counter(instances=len(sims))
         for _ in range(steps.pop()):
-            replay_stars(opts, cutoffs, stats, imaginary=True)
+            replay_stars(opts, cutoffs, stats, imaginary=True, svd_device=svd_device)
             for opt in opts:
                 opt.p.exponent = 0.0
         for s, opt in pairs:
@@ -315,12 +321,12 @@ class BlockedMpsSimulator:
                 break
             for s, opt in pairs:
                 opt.set_gates(s._model.gates(gamma, scale, float(width), reverse=step % 2 == 1))
-            replay_stars(opts, cutoffs, stats)
+            replay_stars(opts, cutoffs, stats, svd_device=svd_device)
 
         results = [s._measure(o, reads[-1], last, float(sum(widths))) for s, o in pairs]
         # Publish only once every readout has succeeded.
         for (s, opt), result in zip(pairs, results, strict=True):
-            result.info["batch"] = dict(stats)
+            result.info["batch"] = dict(stats, svd_device=svd_device)
             s._publish(opt, result)
         return results
 

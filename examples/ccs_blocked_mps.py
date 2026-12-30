@@ -6,7 +6,6 @@ For author-specified block orders, supply a JSON list of lists of spin numbers.
 
 import argparse
 from contextlib import nullcontext
-from itertools import product
 import json
 from pathlib import Path
 from time import perf_counter
@@ -23,6 +22,7 @@ from examples.ccs_annealing import (
     reference,
     score,
 )
+from examples.ccs_layout import balanced_blocks, default_blocks
 from pepsy.backends import backend_numpy, build_backend
 from pepsy.optimizers import BlockedMpsSimulator
 
@@ -38,23 +38,6 @@ def svd_policy(device, driver):
     from pepsy.backends import TorchLinalgConfig
 
     return TorchLinalgConfig(svd_driver=driver).activated()
-
-
-def default_blocks(name):
-    """Spin numbers in MPS order. Only the dimer ordering is specified in full."""
-    if name == "dimer":
-        return [
-            (a, a + 27) for x, y, z in product(range(3), repeat=3) for a in (x + 3 * y + 9 * z,)
-        ]
-    if name == "cylinder":
-        return [
-            tuple(range(row + i, row + j))
-            for row in range(0, 64, 8)
-            for i, j in ((0, 3), (3, 6), (6, 8))
-        ]
-    if name == "diamond":
-        return [tuple(range(i, min(i + 3, 50))) for i in range(0, 50, 3)]
-    raise ValueError(f"Unknown lattice {name}")
 
 
 def integration_grid(duration):
@@ -98,6 +81,9 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--chi", type=int, default=8)
     parser.add_argument("--blocks", type=Path)
+    parser.add_argument(
+        "--balanced-blocks", action="store_true", help="Reduce coupling weights across MPS cuts."
+    )
     parser.add_argument("--block-order", choices=("input", "weighted"), default="input")
     parser.add_argument("--adaptive-chi", type=int, help="Soft rank before loss-based expansion.")
     parser.add_argument("--adaptive-tolerance", type=float, default=1e-5)
@@ -122,6 +108,8 @@ def main():
         parser.error("Use --pdf for seed zero alone or --reference for archive data.")
     if args.svd_driver and (args.device != "cuda" or args.compression != "star"):
         parser.error("--svd-driver requires --device cuda and --compression star.")
+    if args.balanced_blocks and (args.blocks or args.block_order != "input"):
+        parser.error("--balanced-blocks selects both the partition and the order.")
     _, _, _, ref_chi, column = CASES[args.name, args.duration]
     ref, predictions = None, {}
     if args.pdf:
@@ -129,8 +117,16 @@ def main():
     elif args.reference:
         ref = reference(args.data, args.name, args.duration, ref_chi, args.seed)
     schedule = anneal_schedule(args.data, args.duration)
-    blocks = json.loads(args.blocks.read_text()) if args.blocks else default_blocks(args.name)
     start = perf_counter()
+    if args.balanced_blocks:
+        blocks = balanced_blocks(args.data, args.name, args.seed)
+        order = "balanced"
+    elif args.blocks:
+        blocks = json.loads(args.blocks.read_text())
+        order = str(args.blocks)
+    else:
+        blocks = default_blocks(args.name)
+        order = "Appendix D.2" if args.name == "dimer" else "example order"
     solver = solver_for(
         args.data,
         args.name,
@@ -164,9 +160,8 @@ def main():
                 "device": args.device,
                 "svd_driver": args.svd_driver,
                 "seconds": seconds,
-                "order": str(args.blocks)
-                if args.blocks
-                else ("Appendix D.2" if args.name == "dimer" else "example order"),
+                "order": order,
+                "input_blocks": blocks,
                 **result.info,
                 **score({"mps": zz}, ref, predictions)["mps"],
             },
