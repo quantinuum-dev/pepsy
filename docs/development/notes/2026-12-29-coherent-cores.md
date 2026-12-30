@@ -612,8 +612,15 @@ the scope of this implementation.
   for the transform guard also used by Pepsy's Torch linear algebra.
   While active, small control vectors use scalar reads and the CUDA path
   avoids raw pointers. CPU and CUDA tests cover a frozen field and
-  a strong bond through the ground and log rules. Higher-order
-  derivatives and general vectorized transforms remain unverified.
+  a strong bond through the ground and log rules.
+  The [replay regression](../../../tests/test_ccs_gradients.py) also
+  exposed a NumPy export of fixed gates under `torch.func.jvp` and
+  `torch.func.grad`. The [exact-batch classifier](../../../src/pepsy/optimizers/mps/_exact_batch.py)
+  now shares the transform guard with CCS and skips both diagonal and
+  structured host inspection. The [MPS check](../../../tests/test_mps_exact_batch.py)
+  exercises the CPU affine phase path at a reduced size threshold.
+  Higher-order derivatives and general vectorized transforms remain
+  unverified.
 - **Adopt** optional CuPy compilation for shared-memory X rotations and
   the final ZZ phase on contiguous Torch CUDA buffers. Use Torch's current
   stream. Keep trainable tensors on the differentiable array path.

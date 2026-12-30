@@ -269,6 +269,29 @@ def test_exact_batch_torch_gradients_include_zero_off_diagonal_entries():
     assert abs(gradients[1][1, 0]) > 0.1
 
 
+def test_exact_batch_torch_func_with_fixed_phase(monkeypatch):
+    torch = pytest.importorskip("torch")
+    # Exercise the structural classifier without allocating a 24-qubit state.
+    monkeypatch.setattr(batch_module, "_AFFINE_PHASE_MIN_SIZE", 1)
+    state = qtn.MPS_computational_state("00", dtype="complex128")
+    state.apply_to_arrays(backend_torch(dtype=torch.complex128))
+
+    def amplitude(x):
+        c, s = x.cos(), x.sin()
+        rotation = torch.stack((c, -s, s, c)).to(torch.complex128).reshape(2, 2)
+        phase = torch.diag(torch.tensor([1, -1], dtype=torch.complex128))
+        gates = [(rotation, (0,)), (phase, (0,))]
+        opt = MpsOptimizer(state, gates, chi=1, mode="exact-batch")
+        opt.run()
+        return opt.to_dense().real.ravel()[2]
+
+    angle = torch.tensor(0.5, dtype=torch.float64)
+    value, tangent = torch.func.jvp(amplitude, (angle,), (torch.ones_like(angle),))
+    torch.testing.assert_close(value, -angle.sin())
+    torch.testing.assert_close(tangent, -angle.cos())
+    torch.testing.assert_close(torch.func.grad(amplitude)(angle), tangent)
+
+
 def test_exact_batch_mode_transitions_keep_torch_and_physical_order():
     torch = pytest.importorskip("torch")
     state = qtn.MPS_computational_state("0000", dtype="complex64", site_ind_id="q{}")

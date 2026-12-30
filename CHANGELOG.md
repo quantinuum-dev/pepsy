@@ -19,8 +19,10 @@ patch versions remain compatible.
   support complex64 and complex128, with CPU and CUDA execution on Torch.
   Internal circuit segments share MPS exact-batch replay. Torch retains
   first-order reverse and forward gradients through gates, environments
-  and reconstructed observables. Singular local ZZ matrices retain the
-  linear result even when a nonlinear reconstruction fails.
+  and reconstructed observables. CCS and MPS exact-batch replay now
+  support fixed gates alongside trainable rotations under `torch.func.jvp`
+  and `torch.func.grad`. Singular local ZZ matrices retain the linear
+  result even when a nonlinear reconstruction fails.
   [Execution plans](docs/api/optimizers/ccs.md#plan-memory-and-batch-execution)
   batch compatible cores within a forward memory budget and check the
   requested schedule prefix before interpolating fields. An optional

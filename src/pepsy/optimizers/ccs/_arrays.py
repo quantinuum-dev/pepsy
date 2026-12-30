@@ -11,18 +11,7 @@ from pepsy.backends import (
     infer_backend_signature,
 )
 
-from ..mps._exact_batch import tracks_grad as tracks_grad
-
-
-def torch_transform_active(array):
-    """Even constant intermediates can lack accessible storage inside torch.func."""
-    if ar.infer_backend(array) != "torch":
-        return False
-    import torch
-
-    # Use the same eager-execution guard as Pepsy's Torch linear algebra.
-    active = getattr(torch._C, "_are_functorch_transforms_active", None)
-    return active is not None and active()
+from ..mps._exact_batch import torch_transform_active, tracks_grad as tracks_grad
 
 
 def host_vector(array):

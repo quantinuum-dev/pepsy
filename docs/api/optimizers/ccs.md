@@ -140,8 +140,11 @@ Torch supports first derivatives through product kets, unitary gates,
 real Ising couplings, field amplitudes, frozen moments and reciprocal
 feedback. Supply trainable parameters as tensors. Both reverse mode
 and `torch.autograd.forward_ad` use differentiable array operations for
-tracked gates and schedule layers. Times, step counts,
-discrete gate choices and positivity decisions are fixed. The logarithmic
+tracked gates and schedule layers. Under `torch.func.jvp` or
+`torch.func.grad`, exact-batch replay uses dense fusion for fixed Torch
+gates too, since Torch can wrap them without exposing their storage.
+Times, step counts, discrete gate choices and positivity decisions are
+fixed. The logarithmic
 reconstruction uses a first-order derivative valid at repeated positive
 eigenvalues. Singular and nonpositive cases still report failures.
 The custom dense ground and matrix-log rules support first order only.

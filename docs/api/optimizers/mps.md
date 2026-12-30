@@ -468,8 +468,10 @@ Only tiny gate matrices are inspected on the host for exact structural zeros;
 small nonzero entries are never dropped. The structured CPU kernels use
 optional Numba; without it, NumPy uses the original fused blocks. CuPy uses
 small compiled kernels, while Torch stays on differentiable dense fusion.
-Torch matrices requiring gradients use dense fusion even when currently
-diagonal, preserving off-diagonal derivatives. RZZ runs with many
+Torch matrices carrying reverse gradients or forward tangents use dense
+fusion even when currently diagonal, preserving off-diagonal derivatives.
+During `torch.func.jvp` and `torch.func.grad`, ordinary exact-batch replay
+also skips host inspection of fixed Torch gates. RZZ runs with many
 distinct value pairs keep the existing diagonal blocks because a measured
 unrestricted per-edge one-pass prototype was slower. Operators
 are rebuilt on each replay so changed gate payloads and autograd graphs do

@@ -249,6 +249,31 @@ def test_diagonal_schedule_preserves_exact_zero_response(check_gradients, batch_
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_torch_func_replays_fixed_gates_around_a_trainable_rotation(device):
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    convert = build_backend(device, torch.complex128, set_default=False)
+    graph = ClusterLattice(3, ((0, 1), (1, 2)))
+
+    def observable(angle):
+        gates = [("H", 0), ("rz", 0.5, 0), ("ry", angle, 0), ("rx", 0.3, 0)]
+        sim = CoherentCoreSimulator(
+            "plus", gates, lattice=graph, core_size=2, to_backend=convert
+        )
+        return sim.run().z[0]
+
+    # H prepares |0>, so the fixed RZ has only a global phase. Even these
+    # constant gates can lack host-readable storage inside a Torch transform.
+    angle = torch.tensor(0.7, dtype=torch.float64, device=device)
+    value, tangent = torch.func.jvp(observable, (angle,), (torch.ones_like(angle),))
+    expected = -torch.sin(angle) * np.cos(0.3)
+    torch.testing.assert_close(value, torch.cos(angle) * np.cos(0.3))
+    torch.testing.assert_close(tangent, expected)
+    torch.testing.assert_close(torch.func.grad(observable)(angle), expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_torch_func_through_ground_state_and_log(device):
     torch = pytest.importorskip("torch")
     if device == "cuda" and not torch.cuda.is_available():

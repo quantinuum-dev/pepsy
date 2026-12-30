@@ -41,11 +41,26 @@ def tracks_grad(array):
     return unpack_dual(array).tangent is not None
 
 
+def torch_transform_active(array):
+    """Even constant intermediates can lack accessible storage inside torch.func."""
+    if ar.infer_backend(array) != "torch":
+        return False
+    import torch
+
+    # Use the same eager-execution guard as Pepsy's Torch linear algebra.
+    active = getattr(torch._C, "_are_functorch_transforms_active", None)
+    return active is not None and active()
+
+
+def _can_inspect_gate(gate):
+    # A structural zero may carry a tangent. Even an untracked gate can be
+    # wrapped inside a transform, where exporting it to NumPy would fail.
+    return not (tracks_grad(gate) or torch_transform_active(gate))
+
+
 def _diagonal(gate):
     """Recognize structural zeros, never discard a small off-diagonal entry."""
-    if tracks_grad(gate):
-        # A zero matrix element can still have a nonzero derivative. Keep
-        # trainable matrices on the full, differentiable contraction path.
+    if not _can_inspect_gate(gate):
         return None
     size = isqrt(int(np.prod(gate.shape)))
     matrix = ar.do("reshape", gate, (size, size))
@@ -246,7 +261,7 @@ def _iter_basic_batches(gate_entries, matrices=None, *, single_gate=False):
 
 def _structured_matrix(gate):
     """Inspect a tiny fixed matrix while preserving trainable gradients."""
-    if tracks_grad(gate):
+    if not _can_inspect_gate(gate):
         return None
     elements = int(np.prod(gate.shape))
     if elements not in (4, 16):
