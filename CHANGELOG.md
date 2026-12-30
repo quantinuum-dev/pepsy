@@ -8,6 +8,10 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [MPS and tree sampling](docs/api/sampling/samplers.md) decode spinful
+  U1, U1U1 and Z2Z2 samples in physical `(n_up, n_down)` order while
+  preserving the original Symmray tensor indices and raw sample codes.
+
 - [CoherentCoreSimulator](docs/api/optimizers/ccs.md) replays Pepsy's
   ordered gate queues and simulates Ising schedules on overlapping cores.
   Both paths support isolated cores and frozen or self-consistent ZZ mean

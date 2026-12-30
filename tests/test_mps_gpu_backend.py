@@ -161,13 +161,18 @@ def test_native_projector_route_does_not_construct_dense_constants(monkeypatch):
     assert opt._build_pauli_projector_submpo("ZZ", (0, 3), 1) is None
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("mode", ["direct", "svd", "swap", "perm", "dmrg2", "mix"])
-def test_unitary_ledger_reads_only_one_boolean_per_replay(mode, monkeypatch):
+def test_unitary_ledger_reads_only_one_boolean_per_replay(mode, device, monkeypatch):
     """No norm/fidelity becomes a host scalar inside the unitary gate loop."""
     torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from pepsy.backends import linalg_torch
+
     state = qtn.MPS_rand_state(4, 2, seed=27, dtype="complex128")
-    state.apply_to_arrays(lambda x: torch.tensor(x, dtype=torch.complex128))
-    gate = torch.tensor(np.array(qu.CNOT()), dtype=torch.complex128)
+    state.apply_to_arrays(lambda x: torch.tensor(x, dtype=torch.complex128, device=device))
+    gate = torch.tensor(np.array(qu.CNOT()), dtype=torch.complex128, device=device)
     opt = MpsOptimizer(state, [(gate, (0, 3))] * 3, chi=2, mode=mode)
     item = torch.Tensor.item
     tensor_bool = torch.Tensor.__bool__
@@ -175,6 +180,16 @@ def test_unitary_ledger_reads_only_one_boolean_per_replay(mode, monkeypatch):
     import quimb.tensor.decomp as qd
 
     trim = qd._trim_and_renorm_svd_result
+    needs_rescale = linalg_torch._needs_cpu_linalg_rescale
+
+    def check_cpu_factors(matrix, factors):
+        # The LAPACK recovery check inspects CPU factors for nonfinite
+        # entries. No accelerator read or ledger access is allowed here.
+        assert device == matrix.device.type == "cpu"
+        assert all(f.device.type == "cpu" for f in factors)
+        with monkeypatch.context() as cpu_patch:
+            cpu_patch.setattr(torch.Tensor, "__bool__", tensor_bool)
+            return needs_rescale(matrix, factors)
 
     def select_rank(*args, **kwargs):
         # Upstream adaptive rank allocation is a separate host boundary.
@@ -203,6 +218,7 @@ def test_unitary_ledger_reads_only_one_boolean_per_replay(mode, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(qd, "_trim_and_renorm_svd_result", select_rank)
+        patch.setattr(linalg_torch, "_needs_cpu_linalg_rescale", check_cpu_factors)
         patch.setattr(torch.Tensor, "item", boolean_only)
         patch.setattr(torch.Tensor, "__float__", forbidden)
         patch.setattr(torch.Tensor, "__bool__", forbidden)
@@ -238,7 +254,25 @@ def test_backend_ledger_matches_cpu_and_preserves_state_dtype(convert, restore):
     assert ar.infer_backend(opt._norm_log_survival) == info["backend"]
     np.testing.assert_allclose(ar.to_numpy(opt.to_dense()), cpu.to_dense(), atol=1e-5)
     full, compact = opt.norm_diagnostics(), opt.norm_diagnostics(include_history=False)
-    assert full["infidelity"] == pytest.approx(cpu.norm_diagnostics()["infidelity"], abs=3e-6)
+    # Roundoff in three independent complex64 decompositions can accumulate.
+    # Check each split against CPU, and the ledger against the actual state
+    # norm in complex128 when the norm has not been restored between splits.
+    np.testing.assert_allclose(
+        [e["local_infidelity"] for e in opt.get_norm_events()],
+        [e["local_infidelity"] for e in cpu.get_norm_events()],
+        rtol=0, atol=3e-6,
+    )
+    if restore:
+        assert full["infidelity"] == pytest.approx(cpu.norm_diagnostics()["infidelity"], abs=3e-6)
+    else:
+        def norm_squared(vector):
+            values = ar.to_numpy(vector).astype(np.complex128)
+            return np.vdot(values, values).real
+
+        initial_norm = norm_squared(initial.to_dense())
+        for replay in (cpu, opt):
+            loss = 1 - norm_squared(replay.to_dense()) / initial_norm
+            assert replay.norm_diagnostics()["infidelity"] == pytest.approx(loss, abs=1e-6)
     assert compact["infidelity"] == full["infidelity"]
     assert compact["local_infidelity"] == full["local_infidelity"]
     # A physical boundary after device-only compression must still compose

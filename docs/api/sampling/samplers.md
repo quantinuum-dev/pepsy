@@ -904,7 +904,10 @@ helpers omit their repeated Fermion argument.
 
 This is essential for collapsed sectors: spinful Symmray `Z2` uses physical
 codes in `empty, double, up, down` order, while resolved `U1`, `U1U1`, and
-`Z2Z2` use their sector-derived code order. The
+`Z2Z2` use `empty, up, down, double` for the standard physical index.
+Raw sample codes still index the source tensor leg. Decoding converts
+native `(n_down, n_up)` charges to physical `(n_up, n_down)` occupations.
+The
 `FermionConfigurationEncoding` object is immutable, site-aware, and rejects
 invalid codes instead of silently interpreting them with a VMC-specific
 default.

@@ -150,7 +150,7 @@ def _fermion_symmray_occupations(charge, offset, fermion):
                 return (1, 1)
         elif charge == 1:
             # Symmray's parity-collapsed physical basis is empty, double,
-            # up, down. This differs from the resolved U1/U1U1 ordering.
+            # up, down. The two one-particle states keep their Fock order.
             if offset == 0:
                 return (1, 0)
             if offset == 1:
@@ -166,13 +166,13 @@ def _fermion_symmray_occupations(charge, offset, fermion):
             return (0, 0)
         if occupation == 1:
             if offset == 0:
-                return (0, 1)
-            if offset == 1:
                 return (1, 0)
+            if offset == 1:
+                return (0, 1)
         if occupation == 2 and offset == 0:
             return (1, 1)
         raise ValueError(
-            "Spinful U1 physical sectors must be empty, down/up, or double; "
+            "Spinful U1 physical sectors must be empty, up/down, or double; "
             f"got {(charge, offset)!r}."
         )
 
@@ -186,7 +186,8 @@ def _fermion_symmray_occupations(charge, offset, fermion):
             raise ValueError(
                 f"Spinful {symmetry} physical sectors must not be degenerate."
             )
-        return occupation
+        # Invert Fermion.local_fock_state. Native charges are (down, up).
+        return occupation[::-1]
 
     raise ValueError(
         "Unsupported Fermion symmetry for sampled physical-code decoding: "

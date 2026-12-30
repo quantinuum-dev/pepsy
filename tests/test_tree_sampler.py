@@ -991,17 +991,17 @@ def test_tree_sampler_symmray_fermionic_native_matches_statevector(symmetry, str
         (
             "U1",
             (1, 1, 0, 2),
-            ((0, 0), (0, 1), (1, 0), (1, 1)),
+            ((0, 0), (1, 0), (0, 1), (1, 1)),
         ),
         (
             "U1U1",
             ((1, 0), (0, 1), (1, 0), (0, 1)),
-            ((0, 0), (0, 1), (1, 0), (1, 1)),
+            ((0, 0), (1, 0), (0, 1), (1, 1)),
         ),
         (
             "Z2Z2",
             ((1, 0), (0, 1), (1, 0), (0, 1)),
-            ((0, 0), (0, 1), (1, 0), (1, 1)),
+            ((0, 0), (1, 0), (0, 1), (1, 1)),
         ),
     ),
 )
@@ -1026,7 +1026,6 @@ def test_tree_sampler_symmray_fermion_code_maps(
     assert sampler.resolved_backend == "symmray"
     assert sampler._configuration_encoding.code_to_occupations == (expected,) * 4
     assert batch.occupations().shape == (4, 4, 2)
-    assert all(
-        tuple(occupation) in expected
-        for occupation in batch.occupations().reshape(-1, 2)
-    )
+    if symmetry in {"U1", "Z2"}:
+        occupations = ((1, 0), (0, 1), (0, 0), (1, 1))
+    np.testing.assert_array_equal(batch.occupations(), np.array([occupations] * 4))

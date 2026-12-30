@@ -1010,7 +1010,11 @@ def test_mps_sampler_detects_symmray_u1u1_product_without_densifying(monkeypatch
     configs, probs = sampler.sample_arrays(4, seed=7)
 
     assert sampler.resolved_backend == "symmray"
-    np.testing.assert_array_equal(configs, np.array([[2, 1, 2, 1]] * 4))
+    np.testing.assert_array_equal(configs, np.array([[1, 2, 1, 2]] * 4))
+    np.testing.assert_array_equal(
+        sampler.fermion_configuration_encoding(fermion).decode(configs),
+        np.array([[(1, 0), (0, 1), (1, 0), (0, 1)]] * 4),
+    )
     np.testing.assert_allclose(probs, np.ones(4))
     assert [
         dict(psi[site].data.indices[psi[site].inds.index(psi.site_ind(site))].chargemap)
@@ -1079,7 +1083,9 @@ def test_mps_sampler_symmray_fermionic_sector_probabilities_are_exhaustive(
     probabilities = sampler.probabilities(configs)
     amplitudes = sampler.amplitudes(configs)
     charge_maps = sampler.physical_code_maps
-    target_charge = fermion.total_charge(fermion.half_filled_occupations(L))
+    target_charge = fermion.total_charge(
+        fermion.half_filled_occupations(L), spin_occupations=True
+    )
     allowed = np.asarray(
         [
             fermion.total_charge(
@@ -1439,9 +1445,9 @@ def test_mps_sampler_symmray_physical_code_maps_retain_degenerate_sectors():
     ("symmetry", "expected"),
     (
         ("Z2", ((0, 0), (1, 1), (1, 0), (0, 1))),
-        ("U1", ((0, 0), (0, 1), (1, 0), (1, 1))),
-        ("U1U1", ((0, 0), (0, 1), (1, 0), (1, 1))),
-        ("Z2Z2", ((0, 0), (0, 1), (1, 0), (1, 1))),
+        ("U1", ((0, 0), (1, 0), (0, 1), (1, 1))),
+        ("U1U1", ((0, 0), (1, 0), (0, 1), (1, 1))),
+        ("Z2Z2", ((0, 0), (1, 0), (0, 1), (1, 1))),
     ),
 )
 def test_mps_sampler_fermion_configuration_encoding_is_symmetry_aware(
@@ -1472,6 +1478,9 @@ def test_mps_sampler_fermion_configuration_encoding_is_symmetry_aware(
     assert encoding.code_to_occupations == (expected,) * psi.L
     occupations = encoding.decode(codes)
     np.testing.assert_array_equal(occupations[:, 0], np.asarray(expected))
+    for spin, observable in enumerate(("number_up", "number_down")):
+        diagonal = np.diag(fermion.observable(observable).to_dense()).real
+        np.testing.assert_array_equal(occupations[:, 0, spin], diagonal)
     np.testing.assert_array_equal(encoding.encode(occupations), codes)
 
     batch = sampler.sample_batch(8, seed=7, to_numpy=True, fermion=fermion)
@@ -1823,7 +1832,11 @@ def test_mps_sampler_symmray_torch_blocks_stay_on_torch():
     assert tuple(batch.occupations().shape) == (3, 3, 2)
     torch.testing.assert_close(
         configs,
-        torch.tensor([[2, 1, 2]] * 3, dtype=torch.long, device=configs.device),
+        torch.tensor([[1, 2, 1]] * 3, dtype=torch.long, device=configs.device),
+    )
+    torch.testing.assert_close(
+        batch.occupations(),
+        torch.tensor([[[1, 0], [0, 1], [1, 0]]] * 3, dtype=torch.long, device=configs.device),
     )
     torch.testing.assert_close(probs, torch.ones(3, dtype=probs.dtype))
 
