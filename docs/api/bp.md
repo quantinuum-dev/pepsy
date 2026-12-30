@@ -20,6 +20,33 @@ For a reusable connected-region or sliding-window cover, call
 It runs the same loop-cluster expansion over the plan's patches and returns
 the `LoopClusterResult`. Pass a closed graph and `norm="1norm"` for D1BP.
 
+## Grouped-site BP
+
+Use `two_norm_bp(..., method="l2bp")` on a dense network with several
+factors per site. For a PEPO acting on a PEPS, one BP node represents
+the two factors at a lattice site. The outgoing message on each edge
+keeps both layer indices in the bra and ket. L2BP keys messages by
+`(source_site_tag, destination_site_tag)`. The default `method="d2bp"`
+uses individual tensors and `(index, destination_tensor_id)` keys.
+
+```python
+from pepsy.bp import two_norm_bp
+from pepsy.boundary import PatchContract
+
+layers = U.apply(state, contract=False, compress=False)
+bp = two_norm_bp(layers, method="l2bp", optimize="greedy", tol=1e-8)
+plan = PatchContract.from_sliding_windows(state, (2, 2), boundary="bp")
+envs = plan.contract_bonds(state, layers=layers, messages=bp.messages)
+```
+
+The usual convergence diagnostics, damping, DIIS and `init_messages=bp.snapshot()`
+are available. Reuse a snapshot only with the same site tags, layer order
+and shapes. For L2BP, a callable `init_messages` receives the dictionary
+of newly allocated Quimb message tensors. Return a complete array dictionary
+in that leg order. This permits transporting initial densities across
+changes of basis. To fit and insert the maps in one call, use
+[simultaneous patch compression](optimizers/peps.md#simultaneous-patch-compression).
+
 ## Simple-update schedules
 
 `pepsy.bp.gauge_all_simple(tn, ...)` returns a core, separate bond weights

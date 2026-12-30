@@ -118,10 +118,13 @@ def validate_bp_convergence_policy(policy: str) -> str:
 def enforce_bp_convergence_policy(info: dict[str, Any], policy: str) -> None:
     """Warn or raise when an internally run BP solve did not converge."""
     policy = validate_bp_convergence_policy(policy)
-    if info.get("source") != "fresh_bp" or info.get("converged", True):
+    if info.get("source") not in ("fresh_bp", "l2bp") or info.get("converged", True):
         return
+    context = ("grouped L2BP did not converge before patch contraction"
+               if info["source"] == "l2bp"
+               else "fresh D2BP did not converge before reduced loop-cluster construction")
     message = (
-        "fresh D2BP did not converge before reduced loop-cluster construction: "
+        f"{context}: "
         f"iterations={info.get('iterations')!r}, "
         f"max_mdiff={info.get('max_mdiff')!r}"
     )

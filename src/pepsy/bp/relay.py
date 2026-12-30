@@ -2,7 +2,7 @@
 
 This wraps quimb's **1-norm** belief propagation (``L1BP`` / ``HV1BP`` /
 ``D1BP``) for nonnegative / partition-function-style contractions, plus its
-dense **2-norm** ``D2BP`` for wavefunction / PEPS-like networks. Plain
+dense **2-norm** ``D2BP`` and grouped ``L2BP`` for wavefunction-like networks. Plain
 :func:`one_norm_bp` supports the three 1-norm implementations; the per-node
 disordered-memory :func:`relay_bp` extension supports the directed ``L1BP``,
 ``D1BP``, and ``D2BP`` message layouts:
@@ -658,9 +658,19 @@ def one_norm_bp(
     )
 
 
+def _prepare_l2bp_network(tn):
+    """Allow a real ket and complex operator to share native contractions."""
+    if _uses_symmray(tn):
+        raise TypeError("Grouped-site L2BP requires dense tensors")
+    if len({t.dtype for t in tn.tensors}) > 1:
+        return tn.astype(ar.get_common_dtype(*tn.arrays))
+    return tn
+
+
 def two_norm_bp(
     tn,
     *,
+    method: str = "d2bp",
     max_iterations: int = 1000,
     tol: float = 5e-6,
     tol_abs: float | None = None,
@@ -672,31 +682,40 @@ def two_norm_bp(
     init_messages: Any | None = None,
     **bp_opts,
 ) -> RelayBPResult:
-    """Run plain quimb D2BP to a fixed point on a wavefunction-like TN.
+    """Run Quimb D2BP or grouped-site L2BP on a wavefunction-like TN.
 
-    D2BP contracts the 2-norm internally, so ``tn`` must be the physical
+    Use ``method="l2bp"`` for dense layers grouped by ``site_tags``. Messages
+    then have (source tag, destination tag) keys and retain the separate
+    bra and ket legs of each layer. For L2BP, ``init_messages`` may also
+    be a callable mapping the current tagged tensors to initial arrays.
+    The default D2BP layout is unchanged.
+    Both contract the 2-norm internally, so ``tn`` must be the physical
     state/PEPS-like tensor network, not its explicitly doubled norm network.
     The result uses the same wrapper as :func:`one_norm_bp` and
     :func:`relay_bp`, including detached message snapshots for warm starts.
     """
     if not isinstance(max_iterations, (int, np.integer)) or max_iterations < 1:
         raise ValueError("max_iterations must be a positive integer")
-    if _uses_symmray(tn):
-        tn = _restore_fermionic_dummy_modes(tn)
+    method = _method_key(method, {"d2bp": "D2BP", "l2bp": "L2BP"})
     bp_opts = dict(bp_opts)
-    if _uses_symmray(tn):
+    if method == "l2bp":
+        tn = _prepare_l2bp_network(tn)
+    elif _uses_symmray(tn):
+        tn = _restore_fermionic_dummy_modes(tn)
         bp_opts.setdefault("distance", _symmray_message_distance)
         # Quimb's DIIS vectorizer asks Autoray for ``symmray.concatenate``.
         # Symmray intentionally has no such dense tree-vector operation; the
         # native sequential D2BP iteration remains fully backend aware.
         if diis is not False:
             diis = False
-    bp = _bp_class("d2bp")(
+    bp = _bp_class(method)(
         tn,
         **_bp_constructor_kwargs_with_diis(
-            "d2bp", damping, update, bp_opts, diis
+            method, damping, update, bp_opts, diis
         ),
     )
+    if method == "l2bp" and callable(init_messages):
+        init_messages = init_messages(bp.messages)
     if init_messages is not None:
         _set_messages(bp, init_messages)
     info: dict = {}

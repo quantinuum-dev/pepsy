@@ -79,6 +79,11 @@ def _network_outputs(plan, tn, output_inds, gauges, messages):
         raise ValueError("The patch cover must contain all output endpoints")
     internal = {ix for ix in output_inds if len(tn.ind_map[ix]) == 2}
     work, weights, caps = _working_network(plan, tn, gauges, messages, internal)
+    return _open_outputs(work, weights, caps, output_inds, internal)
+
+
+def _open_outputs(work, weights, caps, output_inds, internal):
+    """Split virtual outputs on an already prepared physical snapshot."""
     pins = set()
     ket = []
     replacements = {}
@@ -130,16 +135,16 @@ def _pair_outputs(plan, pair, output_inds, gauges, messages):
 def _normalize(data, reference):
     value = reference(data)
     scale = be.real(value)
-    if not be.all_finite(value) or not be.scalar_bool(scale > 0):
+    if not be.all_finite(value) or not be.scalar_bool(ar.do("all", scale > 0)):
         raise ValueError("Open patch reference norm must be finite and positive")
     if be.is_complex(value):
         tol = 1e-5 if be.dtype_name(value) == "complex64" else 1e-10
-        if be.scalar_bool(be.abs(ar.do("imag", value)) > tol * scale):
+        if be.scalar_bool(ar.do("any", be.abs(ar.do("imag", value)) > tol * scale)):
             raise ValueError("Open patch reference norm must be real")
     return data / scale
 
 
-def _layouts(plan, cluster, support, counts, tensors):
+def _layouts(plan, cluster, support, counts, tensors, *, canonical=False):
     """Cache only input positions and trees, never a state or its messages."""
     # An edge leaving the cover can become a dangling physical index without
     # changing any tensor shape or name inside the cover. Include its arity.
@@ -159,8 +164,18 @@ def _layouts(plan, cluster, support, counts, tensors):
             tids = tuple(t for t in tensors if t in region)
             network, cuts = cluster.network(tids)
             plan._check_frontier_size(network, "open", (cluster.outputs,))
+            outputs = cluster.outputs
+            signature = None
+            if canonical:
+                # Translated cuts can share one tree and one mapped kernel.
+                # Label the four outputs first so their order is in the key.
+                names = dict.fromkeys((*outputs, *network.ind_map))
+                labels = {ix: f"_leg{i}" for i, ix in enumerate(names)}
+                network.reindex_(labels)
+                outputs = tuple(labels[ix] for ix in outputs)
+                signature = ("open", tuple((t.inds, t.shape) for t in network))
             tree, _, _ = plan._paths.plan_for(
-                network, output_inds=cluster.outputs, optimize=plan.optimize,
+                network, output_inds=outputs, optimize=plan.optimize, signature=signature,
             )
             destinations = tuple(
                 (ix, next(t for t in tn.ind_map[ix] if t in region)) for ix in cuts
@@ -170,15 +185,11 @@ def _layouts(plan, cluster, support, counts, tensors):
         return layouts
 
 
-def contract_open(plan, source, *, output_inds, support, gauges, messages,
-                  psd_project, return_report):
-    """Accumulate signed tensors without carrying any numerical state across calls."""
+def _validate_open(plan, tn, psd_project):
     if plan.boundary not in ("su", "bp"):
         raise ValueError("contract_open requires boundary='su' or boundary='bp'")
     if not isinstance(psd_project, bool):
         raise TypeError("psd_project must be a bool")
-    pair = isinstance(source, ReducedBondPair)
-    tn = source.tn if pair else source
     plan._check_connected_topology(tn)
     if not plan._patch_tids.issubset(tn.tensor_map):
         raise ValueError("A patch contains unknown tensor ids")
@@ -187,6 +198,14 @@ def contract_open(plan, source, *, output_inds, support, gauges, messages,
     if any(len(tids) > 2 for tids in tn.ind_map.values()):
         raise ValueError("Open patches require pairwise virtual bonds")
     _ensure_dense_backend_dispatch(tn.backend)
+
+
+def contract_open(plan, source, *, output_inds, support, gauges, messages,
+                  psd_project, return_report):
+    """Accumulate signed tensors without carrying any numerical state across calls."""
+    pair = isinstance(source, ReducedBondPair)
+    tn = source.tn if pair else source
+    _validate_open(plan, tn, psd_project)
     if pair:
         cluster, pins, reference = _pair_outputs(plan, source, output_inds, gauges, messages)
     else:
@@ -229,9 +248,19 @@ def contract_open(plan, source, *, output_inds, support, gauges, messages,
         if return_report:
             costs.append(_region_cost(region, (tree,)))
 
+    result, minimum, clipped = _finish_open(total, cluster.outputs, reference, psd_project)
+    if not return_report:
+        return result
+    return result, PatchContractionReport(
+        len(plan.patches), tuple(costs), region_counts=tuple(c for _, c in counts),
+        raw_min_eigenvalue=minimum, clipped_eigenvalues=clipped,
+    )
+
+
+def _finish_open(total, outputs, reference, psd_project):
     # A signed sum need not be PSD even when all individual regions are.
     # Projection is nonlinear, so only apply it after all subtractions.
-    size = prod(total.shape[:len(cluster.outputs) // 2])
+    size = prod(total.shape[:len(outputs) // 2])
     matrix = be.reshape(total, (size, size))
     matrix = (matrix + be.dag(matrix)) * 0.5
     minimum, clipped = None, 0
@@ -240,11 +269,6 @@ def contract_open(plan, source, *, output_inds, support, gauges, messages,
         if clipped:
             matrix = projected
     result = qtn.Tensor(
-        _normalize(be.reshape(matrix, total.shape), reference), inds=cluster.outputs
+        _normalize(be.reshape(matrix, total.shape), reference), inds=outputs
     )
-    if not return_report:
-        return result
-    return result, PatchContractionReport(
-        len(plan.patches), tuple(costs), region_counts=tuple(c for _, c in counts),
-        raw_min_eigenvalue=minimum, clipped_eigenvalues=clipped,
-    )
+    return result, minimum, clipped

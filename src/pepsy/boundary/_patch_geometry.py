@@ -2,7 +2,7 @@
 
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from functools import cache
 from itertools import chain, product
 from math import log2
@@ -89,26 +89,50 @@ def _window_axes(value, ndim, name):
     return sizes
 
 
-def _sliding_patches(coords, window_shape, stride):
+def _window_shapes(value, ndim):
+    """Accept one width, one axis tuple or an ordered family of axis tuples."""
+    if isinstance(value, Iterable):
+        value = tuple(value)
+        if value and all(isinstance(v, Iterable) and not isinstance(v, str) for v in value):
+            return tuple(dict.fromkeys(_window_axes(v, ndim, "window_shape") for v in value))
+    return (_window_axes(value, ndim, "window_shape"),)
+
+
+def _sliding_patches(coords, window_shape, stride, periodic):
     starts = []
-    for positions, width, step in zip(zip(*coords, strict=True), window_shape, stride, strict=True):
+    for positions, width, step, wrap in zip(zip(*coords, strict=True), window_shape, stride,
+                                            periodic, strict=True):
         lo, end = min(positions), max(positions) - width + 1
         if end < lo:
             raise ValueError("window_shape must fit within the lattice extent")
-        origins = list(range(lo, end + 1, step))
-        if origins[-1] != end:
+        period = max(positions) - lo + 1 if wrap else 0
+        origins = list(range(lo, lo + period if wrap else end + 1, step))
+        if not wrap and origins[-1] != end:
             origins.append(end)
-        starts.append(origins)
+        starts.append((origins, period))
 
     windows = defaultdict(set)
     for pos, site in enumerate(coords):
-        covering = [origins[bisect_right(origins, x - width):bisect_right(origins, x)]
-                    for origins, x, width in zip(starts, site, window_shape, strict=True)]
-        if any(not axis for axis in covering):
-            raise ValueError("Sliding windows leave tensors uncovered; reduce stride or increase window_shape")
+        covering = []
+        for (origins, period), x, width in zip(starts, site, window_shape, strict=True):
+            options = origins[bisect_right(origins, x - width):bisect_right(origins, x)]
+            if period:
+                options += origins[bisect_right(origins, x + period - width):]
+            covering.append(options)
         for origin in product(*covering):
             windows[origin].add(pos)
-    return tuple(dict.fromkeys(frozenset(windows[origin]) for origin in sorted(windows)))
+    for origin in sorted(windows):
+        yield frozenset(windows[origin])
+
+
+def _window_cover(coords, shapes, stride, periodic):
+    # An orientation may fill a gap in another. Coverage and intersection
+    # counting both apply to the union of all translated supports.
+    patches = tuple(dict.fromkeys(patch for shape in shapes
+                                  for patch in _sliding_patches(coords, shape, stride, periodic)))
+    if len(frozenset().union(*patches)) != len(coords):
+        raise ValueError("Sliding windows leave tensors uncovered; reduce stride or increase window_shape")
+    return patches
 
 
 def _disjoint_patches(coords, shape):
@@ -311,12 +335,13 @@ class PatchGeometryCache:
         counts = tuple(map(len, levels))
         self._store(key, (size, counts), coordinates_weight + sum(map(len, incidence)) + len(counts))
 
-    def sliding_windows(self, tn, window_shape, *, stride=None, coordinates=None,
+    def sliding_windows(self, tn, window_shape, *, stride=None, coordinates=None, periodic=False,
                         tensor_order=None, cover_region_size=None, max_regions=None, block_shape=None):
         """Return translated windows or a disjoint tiling when block_shape is set.
 
-        The default stride is one for windows and the full width for blocks.
-        A tiling requires matching window, stride and block sizes.
+        A sequence of shapes shares a stride and one coverage check. The
+        default stride is one for windows and the full width for blocks.
+        A tiling requires one matching window, stride and block size.
         """
         tids, positions = _network_positions(tn)
         if max_regions is not None and cover_region_size is None:
@@ -329,12 +354,23 @@ class PatchGeometryCache:
             else:
                 coords = _lattice_coordinates(tn, tids, coordinates)
             ndim = len(coords[0])
-            shape = _window_axes(window_shape, ndim, "window_shape")
+            if isinstance(periodic, bool):
+                periodic = (periodic,) * ndim
+            if (not isinstance(periodic, (tuple, list)) or len(periodic) != ndim
+                    or not all(isinstance(x, bool) for x in periodic)):
+                raise ValueError("periodic requires a bool or one bool per axis")
+            periodic = tuple(periodic)
+            shapes = _window_shapes(window_shape, ndim)
             tiled = block_shape is not None
             if stride is None:
-                stride = shape if tiled else 1
+                stride = shapes[0] if tiled else 1
             strides = _window_axes(stride, ndim, "stride")
             if tiled:
+                if any(periodic):
+                    raise ValueError("Disjoint blocks do not support periodic windows")
+                if len(shapes) != 1:
+                    raise ValueError("Disjoint blocks require a single window_shape")
+                shape = shapes[0]
                 # The inferred block shape may be the same one-shot iterable.
                 if block_shape is not window_shape:
                     block_shape = _window_axes(block_shape, ndim, "block_shape")
@@ -342,11 +378,12 @@ class PatchGeometryCache:
                     block_shape = shape
                 if strides != shape or block_shape != shape:
                     raise ValueError("Disjoint blocks require block_shape and stride to match window_shape")
-            key = ("blocks" if tiled else "windows", coords, shape, strides)
+            key = ("blocks" if tiled else "windows", coords, shapes, strides, periodic)
             coordinates_weight = len(tids) * ndim
             patches = self._get(key)
             if patches is None:
-                patches = _disjoint_patches(coords, shape) if tiled else _sliding_patches(coords, shape, strides)
+                patches = (_disjoint_patches(coords, shapes[0]) if tiled
+                           else _window_cover(coords, shapes, strides, periodic))
                 self._store(key, patches, coordinates_weight + sum(map(len, patches)))
             if cover_region_size is not None:
                 size, limit = _region_limits(len(tids), cover_region_size, max_regions)

@@ -56,6 +56,7 @@ from ..sweep.environments import (
 from ._timing import profile_run, timed_phase
 from ._sweep_fit import SweepFitMixin
 from ._pepo_fit import PepoFitMixin
+from ._patch_update import PatchUpdateMixin
 from ._sweep_fit import _DEFAULT_SWEEP_OPTIMIZE_KWARGS as _DEFAULT_SWEEP_OPTIMIZE_KWARGS
 from .._boundary_control import (
     BoundaryAccuracyError, BoundaryChiLimitError, BoundaryGrowth,
@@ -153,7 +154,7 @@ def _is_nlopt_optimizer(optimizer):
     return upper.startswith(("LD_", "LN_", "GD_", "GN_"))
 
 
-class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-instance-attributes
+class PepsOptimizer(SweepFitMixin, PepoFitMixin, PatchUpdateMixin):  # pylint: disable=too-many-instance-attributes
     """Apply a PEPS/PEPO gate stream while keeping bonds capped at ``chi``.
 
     ``PepsOptimizer`` is a gate-stream compression driver. One-site gates are
@@ -882,6 +883,7 @@ class PepsOptimizer(SweepFitMixin, PepoFitMixin):  # pylint: disable=too-many-in
 
     def set_state(self, state, *, normalize_initial=None):
         """Replace the current state and reset initial-normalization status."""
+        self._patch_warm = None
         self.state = state if self.inplace else (state.copy() if hasattr(state, "copy") else state)
         self._initial_normalized = False
         self._full_update_su = None

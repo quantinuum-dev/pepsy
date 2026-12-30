@@ -12,6 +12,7 @@ based on the result you need.
 | `contract_batch(networks, output_inds=...)` | Run the same exact or CMI sweep on aligned networks. Return a tensor with a leading batch index. |
 | `contract_bp(tn, norm="2norm", ...)` | Run a loop-cluster expansion over the patches. Return a `LoopClusterResult` with the estimate, messages, and convergence diagnostics. |
 | `contract_open(tn, output_inds=...)` | Estimate a normalized double layer with open physical or virtual legs. Pass a prepared pair instead of `tn` for a gate environment. |
+| `contract_bonds(tn, bonds=...)` | Return a dictionary of four-leg environments, one independent virtual cut per requested bond. |
 
 For a sparse scalar sweep, call `contract` with `boundary="frontier"`.
 Choose [nonnegative selection](#sparse-frontier-sweeps-experimental)
@@ -128,6 +129,39 @@ The plan reuses topology and paths while reading fresh arrays. For custom
 path search use a reusable optimizer across different region shapes.
 Dense eager execution is supported. The validation and diagnostic scalars
 can synchronize accelerators. See [reduced ALS](../bp.md#open-patch-als).
+
+For [simultaneous compression](../optimizers/peps.md#simultaneous-patch-compression),
+request multiple **independent** cuts in one call. Each result follows
+the same endpoint order and normalization as opening that bond alone.
+
+```python
+all_envs = bp_plan.contract_bonds(state, bonds=[state.bond(*where)], messages=bp.messages)
+env = all_envs[state.bond(*where)]
+```
+
+Omit `bonds` for all internal indices of the input. The cover must contain
+both endpoints of each selected bond. Use `gauges=weights` with an SU core.
+A BP plan solves once when messages are omitted. Calling `contract_open`
+with several indices instead returns a single joint tensor.
+
+For a factored PEPO application, build the cover on the **base PEPS**.
+Pass `layers=U.apply(state, contract=False, compress=False)` to
+`contract_bonds(state, ...)`. Select cuts by the base virtual index names.
+The [grouped-site BP messages](../bp.md#grouped-site-bp) close both
+layers together. Each returned axis pairs the PEPS and PEPO edge indices
+in that order, with the PEPO index varying fastest. A bond of dimensions
+$D$ and $K$ gives an environment of shape $(DK, DK, DK, DK)$.
+
+The plan shares intersection counts and groups equivalent contraction
+trees across translated cuts. During a layered evaluation, each dangling
+tree outside the pinned endpoints contracts once into a directed density
+for a given set of incoming branches. Other cuts with that subtree reuse
+its value. Tree regions reduce to two densities with a shared open cut.
+This elimination is exact even at finite BP residual. Every new evaluation
+refreshes tensors, caps and intermediate values.
+Disconnected scalar spectators cancel before contraction under the usual
+positive regional norm assumption. Torch and JAX use mapped expressions,
+NumPy uses a leading batch index, and sliced trees run one lane at a time.
 
 ### Native fermionic networks
 
@@ -727,10 +761,42 @@ value = runner.contract(tn)
 two axes and two along the third. With one tensor per site a full window
 contains 18 tensors. `stride=(1, 1, 1)` moves the origin one lattice site
 at a time. The factory infers coordinates from Quimb site tags, or accepts
-`coordinates={tid: (x, y, z), ...}`. The last window on each axis is
-anchored at the far edge. The default BP mode uses the translated windows
+`coordinates={tid: (x, y, z), ...}`. On open axes the last window is
+anchored at the far edge. Use `periodic=True` to wrap all axes or pass
+one boolean per axis. Wrapped origins follow the stride across the full
+coordinate extent. Identical supports count once. Disjoint block tilings
+require open axes. The default BP mode uses the translated windows
 and their nonzero-weight intersections. Exact and CMI sweeps process the
 windows in coordinate order and absorb each tensor once.
+
+For multiple orientations, pass `window_shape=((2, 3), (3, 2))` or
+`window_shape=((4, 3), (3, 4))`. The plan translates each shape with
+the same stride, keeps each support once and checks coverage on the
+union. Disjoint block tilings still require one shape.
+
+In a BP or SU [open environment](#open-peps-environments), all shapes
+share the same pinned support. For a $4\times4$ lattice the two $4\times3$
+and two $3\times4$ windows give four positive terms, six pair subtractions,
+four triple additions and one four-way subtraction. Each term uses the
+normalized tensor of the intersection with both cut endpoints included.
+Identical supports combine, zero coefficients drop out and the final
+sum receives one PSD correction. Averaging two separately fitted
+orientations would miss those shared intersections.
+
+On an open rectangular lattice with unit stride there is a useful
+identity. Let $N_{a,b}$ be the **raw** open tensor after inclusion–exclusion
+over all translated $a\times b$ windows. A support fits both orientations
+of a $2\times3$ rectangle exactly when it fits a $2\times2$ square. Thus
+
+$$
+{\color{blue}N_{\mathrm{mixed}}}
+=N_{2,3}+N_{3,2}-{\color{purple}N_{2,2}} .
+$$
+
+The corresponding subtraction for $4\times3$ and $3\times4$ is
+$N_{3,3}$. These checks use the same frozen caps throughout and precede
+PSD clipping. The implementation obtains the weights from the complete
+intersection family, including for other strides.
 
 `cover_region_size=L` checks that every connected support through size
 `L` fits in a window. Region enumeration is only used for this optional

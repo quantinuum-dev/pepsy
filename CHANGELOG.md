@@ -8,6 +8,18 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Simultaneous patch compression](docs/api/optimizers/peps.md#simultaneous-patch-compression)
+  adds `PepsOptimizer.run_patch` for an entire PEPO step or an ordered gate
+  layer. PEPO steps default to [grouped-site BP](docs/api/bp.md#grouped-site-bp).
+  `PatchContract.contract_bonds` computes all requested environments with
+  separate PEPS and PEPO factors. Batched ALS fits every map before the
+  final site contractions. SU and D2BP also support contracted targets.
+  [Sliding windows](docs/api/boundary/sweeps.md#sliding-windows) accept
+  multiple shapes in one cover, including cross-orientation intersections
+  and periodic axes. Layered BP supports transported warm starts, bounded
+  retries, connected regions, shared tree contractions and an optional
+  second fit with frozen projected neighbors.
+
 - [CoherentCoreSimulator](docs/api/optimizers/ccs.md) replays Pepsy's
   ordered gate queues and simulates Ising schedules on overlapping cores.
   Both paths support isolated cores and frozen or self-consistent ZZ mean

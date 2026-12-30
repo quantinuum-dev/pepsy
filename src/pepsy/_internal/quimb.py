@@ -314,6 +314,7 @@ def quimb_bp_class(method):
         "hv1bp": "HV1BP",
         "d1bp": "D1BP",
         "d2bp": "D2BP",
+        "l2bp": "L2BP",
     }
     try:
         class_name = names[str(method).strip().lower()]

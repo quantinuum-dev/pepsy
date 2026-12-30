@@ -13,6 +13,17 @@ from ._timing import profile_run
 class PepoFitMixin:
     """The gate-stream driver also owns one complete operator step per fit."""
 
+    def _validate_pepo(self, pepo):
+        if (getattr(pepo, 'Lx', None), getattr(pepo, 'Ly', None)) != (self.state.Lx, self.state.Ly):
+            raise ValueError('PEPO and PEPS must have the same lattice shape')
+        if not callable(getattr(pepo, 'apply', None)):
+            raise TypeError('pepo must be a Quimb PEPO operator')
+        for site in self.state.gen_site_coos():
+            dim = self.state.ind_size(self.state.site_ind(*site))
+            if (pepo.ind_size(pepo.upper_ind(*site)) != dim
+                    or pepo.ind_size(pepo.lower_ind(*site)) != dim):
+                raise ValueError('PEPO physical dimensions must match the PEPS')
+
     @profile_run
     @boundary_growth_scope
     def run_pepo(
@@ -56,15 +67,7 @@ class PepoFitMixin:
             raise NotImplementedError('run_pepo currently supports dense PEPS/PEPO arrays')
         if step_callback is not None and not callable(step_callback):
             raise TypeError('step_callback must be callable or None')
-        if (getattr(pepo, 'Lx', None), getattr(pepo, 'Ly', None)) != (self.state.Lx, self.state.Ly):
-            raise ValueError('PEPO and PEPS must have the same lattice shape')
-        if not callable(getattr(pepo, 'apply', None)):
-            raise TypeError('pepo must be a Quimb PEPO operator')
-        for site in self.state.gen_site_coos():
-            dim = self.state.ind_size(self.state.site_ind(*site))
-            if (pepo.ind_size(pepo.upper_ind(*site)) != dim
-                    or pepo.ind_size(pepo.lower_ind(*site)) != dim):
-                raise ValueError('PEPO physical dimensions must match the PEPS')
+        self._validate_pepo(pepo)
         self._active_full_update = False
         cutoff = _resolve_gate_cutoff(self.state, cutoff)
         cutoff_mode = _resolve_gate_cutoff_mode(cutoff_mode)
