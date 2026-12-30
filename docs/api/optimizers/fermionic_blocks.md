@@ -112,6 +112,19 @@ maximum difference to meet `atol`. This checks sensitivity. Compare
 with an independent reference to establish accuracy. See the
 [long-time tests](../../development/notes/2026-12-30-fermionic-convergence.md).
 
+A cutoff can hide rank dependence by discarding the same states at
+every rank. For a simulation with `cutoff=1e-4`, add `check_cutoff=1e-14`
+to `run_convergence`. The check must be nonnegative and strictly below
+the simulation cutoff. It repeats the highest rank for each layout.
+The reported estimates still use the original cutoff. A step must also
+pass the cutoff change and the tighter layout comparison to be stable.
+`report["cutoff_check"]` stores `by_step` and `stable_before_check_by_step`.
+
+Run `python -m examples.ccs_hubbard_convergence --length 8 > study.csv`
+to compare ranks, layouts, cutoffs and interval widths against full
+sector evolution. The [calibration study](../../development/notes/2026-12-30-hubbard-reliability.md)
+shows when stability can miss a large observable error.
+
 ## Combine overlap and MPS correlations
 
 For an open chain, `run_hybrid` uses occupations and short-range

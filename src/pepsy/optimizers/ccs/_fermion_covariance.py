@@ -1,10 +1,100 @@
-"""Optional constrained reconstruction of overlapping occupation pairs."""
+"""Diagnostics and optional constrained reconstruction of overlapping occupation pairs."""
 
 from numbers import Real
 
 import numpy as np
 
 from pepsy._internal.validation import normalize_integer
+
+
+def _cone_residual(matrix):
+    """Residual from projection onto PSD matrices with two number null vectors."""
+    centered = matrix.copy()
+    for spin in (0, 1):
+        centered[spin::2] -= centered[spin::2].mean(axis=0)
+        centered[:, spin::2] -= centered[:, spin::2].mean(axis=1, keepdims=True)
+    values, vectors = np.linalg.eigh(centered)
+    return matrix - centered + (vectors * np.minimum(values, 0)) @ vectors.T
+
+
+def _pair_bound(n, joint):
+    """Lower bound on distinct-pair RMSE for this fixed spin sector."""
+    totals = n.reshape(-1, 2).sum(axis=0)
+    counts = np.rint(totals)
+    if (
+        np.max(abs(totals - counts)) > 1e-8
+        or counts.min() < 0
+        or counts.max() > len(n) // 2
+    ):
+        return None
+    particles = int(counts.sum())
+    i, j = np.triu_indices(len(n), 1)
+    q = joint[i, j]
+    if particles < 2 or particles == len(n):
+        return float(np.sqrt(np.mean((q - int(particles == len(n))) ** 2)))
+
+    # For any exact pair vector q the row sums recover the means.
+    # Thus E[(occupation - center)(occupation - center)^T] is affine
+    # in q and belongs to the cone for any fixed center with these totals.
+    center = n + np.tile((counts - totals) / (len(n) // 2), len(n) // 2)
+    moment = np.zeros((len(n), len(n)))
+    moment[i, j] = moment[j, i] = q
+    means = moment.sum(axis=1) / (particles - 1)
+    np.fill_diagonal(moment, means)
+    cross = np.outer(means, center)
+    moment += np.outer(center, center) - (cross + cross.T)
+    residual = _cone_residual(moment)
+    distance = np.linalg.norm(residual)
+    if distance <= 64 * np.finfo(float).eps * max(1, np.linalg.norm(moment)):
+        return 0.0
+
+    # Pull the separating plane back to the strict upper triangle.
+    # Each pair changes two off-diagonals and two recovered means.
+    shift = (residual.diagonal() - 2 * (residual @ center)) / (particles - 1)
+    normal = 2 * residual[i, j] + shift[i] + shift[j]
+    denominator = np.linalg.norm(normal) * np.sqrt(len(q))
+    return float(distance**2 / denominator) if denominator else 0.0
+
+
+def overlap_diagnostics(n, joint):
+    """Separate the two terms of Eq. 20 without retaining regional readouts."""
+    covariance = joint - np.outer(n, n)
+    if (
+        covariance.ndim != 2
+        or not len(covariance)
+        or len(covariance) % 2
+        or covariance.shape[0] != covariance.shape[1]
+        or not np.isrealobj(covariance)
+        or not np.isfinite(covariance).all()
+    ):
+        raise ValueError("Diagnostics require a finite real covariance with two modes per site.")
+    # Symmetrizing removes roundoff in the two cross entries. It can
+    # only reduce the distance to any real symmetric target.
+    cov = (covariance + covariance.T) / 2
+    values, vectors = np.linalg.eigh(cov)
+    direction = vectors[:, 0]
+    # Extending each regional covariance by zeros still annihilates
+    # both number vectors. The same-spin row sum therefore isolates
+    # the diagonal change. Opposite-spin sums should vanish separately.
+    delta = np.empty(len(cov))
+    cross = np.empty(len(cov))
+    for spin in (0, 1):
+        delta[spin::2] = cov[spin::2, spin::2].sum(axis=1)
+        cross[spin::2] = cov[spin::2, 1 - spin :: 2].sum(axis=1)
+    signed = cov - np.diag(delta)
+
+    distance = np.linalg.norm(_cone_residual(cov))
+    return {
+        "min_covariance_eigenvalue": float(values[0]),
+        "min_covariance_direction": tuple(map(float, direction)),
+        "min_signed_eigenvalue": float(np.linalg.eigvalsh(signed)[0]),
+        "signed_contribution": float(direction @ signed @ direction),
+        "diagonal_contribution": float((direction**2) @ delta),
+        "max_abs_diagonal_shift": float(np.max(np.abs(delta))),
+        "max_abs_cross_spin_residual": float(np.max(np.abs(cross))),
+        "covariance_rmse_lower_bound": float(distance / len(cov)),
+        "joint_pair_rmse_lower_bound": _pair_bound(n, joint),
+    }
 
 
 def fixed_sites(n, joint, *, preserve_doublons):

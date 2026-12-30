@@ -85,6 +85,28 @@ class FermionicCoreResult:
             "min_covariance_eigenvalue": float(np.linalg.eigvalsh(covariance)[0]),
         }
 
+    def overlap_diagnostics(self):
+        """Attribute the minimum covariance eigenvalue of a raw overlap estimate.
+
+        The signed regional sum and Bernoulli diagonal contributions use
+        the unit eigenvector min_covariance_direction in mode order. They
+        sum to the reported eigenvalue. The split assumes normalized regional
+        states and is sensitive to norm drift. The sign is arbitrary and a
+        degenerate minimum can give different splits for different eigenvectors.
+
+        covariance_rmse_lower_bound uses *all* covariance entries, including
+        the diagonal. It bounds the error from below for any state with both
+        spin populations fixed. joint_pair_rmse_lower_bound covers only
+        distinct joint occupations for the same two spin counts. It is
+        None if the counts cannot be recovered to within 1e-8.
+        These dense checks cannot certify accuracy.
+        """
+        from ._fermion_covariance import overlap_diagnostics
+
+        if self.info.get("estimator") != "overlap":
+            raise ValueError("Diagnostics require a raw overlap readout.")
+        return overlap_diagnostics(self.occupations, self.joint_occupations)
+
     def project_covariance(self, *, tol=1e-11, max_iterations=10000, preserve_doublons=False):
         """Return a separate constrained estimate for a full overlap readout.
 
@@ -191,7 +213,9 @@ class FermionicCoreSimulator(_HubbardCircuit):
     a time using NumPy on CPU (default) or CuPy on CUDA. Native storage
     defaults to complex128 and can use complex64. Scaled-fp16 and int12
     store real and imaginary parts with a shared float32 scale per block
-    of 32 or 256 amplitudes, using complex64 arithmetic. Occupation moments are
+    of 32 or 256 amplitudes, using complex64 arithmetic. Repack after each
+    gate by default. With repack="spin", use larger work strips to round
+    up to three times per step in a commuting spin order. Occupation moments are
     returned as NumPy float64 arrays. max_sector_size bounds the
     number of amplitudes in any one ket, excluding auxiliary storage.
     Native fermionic tensor-network gates are available via hubbard_gates.
@@ -214,6 +238,7 @@ class FermionicCoreSimulator(_HubbardCircuit):
         dtype="auto",
         storage="native",
         block_size=None,
+        repack="gate",
     ):
         super().__init__(
             initial_state,
@@ -225,6 +250,9 @@ class FermionicCoreSimulator(_HubbardCircuit):
             formula=formula,
         )
         self._storage = storage
+        if repack not in ("gate", "spin") or (storage == "native" and repack != "gate"):
+            raise ValueError("repack must be 'gate' or, for packed storage, 'spin'.")
+        self._repack = repack
         if storage == "native":
             if block_size is not None:
                 raise ValueError("block_size requires scaled-fp16 or int12 storage.")
@@ -306,7 +334,7 @@ class FermionicCoreSimulator(_HubbardCircuit):
         else:
             info = dict(backend="cupy", device=self._device, dtype=self._dtype)
         if self._storage != "native":
-            info.update(storage=self._storage, block_size=self._block_size)
+            info.update(storage=self._storage, block_size=self._block_size, repack=self._repack)
         return info
 
     def _evolve(self, circuit, reads):
@@ -322,7 +350,7 @@ class FermionicCoreSimulator(_HubbardCircuit):
         other = exchange_spins(circuit)
         swap = other < circuit
         args = (other if swap else circuit, reads, mirrored)
-        opts = dict(storage=self._storage, block_size=self._block_size)
+        opts = dict(storage=self._storage, block_size=self._block_size, repack=self._repack)
         if self._device == "cpu":
             evolution = evolve_packed(*args, **opts)
         else:

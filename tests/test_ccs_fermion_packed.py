@@ -66,8 +66,8 @@ def test_actual_layout_and_independent_tail_scale(storage, block_size):
     np.testing.assert_array_equal(restored[2], 0)
 
 
-def _rounded_reference(initial, layers, interaction, storage, block_size):
-    """Independent full-matrix rounding after each spin hop and on-site layer."""
+def _rounded_reference(initial, layers, interaction, storage, block_size, repack="gate"):
+    """Full-matrix rounding independent of the streaming implementation."""
     up, down = (sectors._Basis(spin) for spin in zip(*initial))
     state = np.zeros((len(up.positions), len(down.positions)), dtype=np.complex64)
     state[up.initial, down.initial] = 1
@@ -85,20 +85,49 @@ def _rounded_reference(initial, layers, interaction, storage, block_size):
                 else:
                     part[:] = np.rint(x) * scale
 
-    for k, layer in enumerate(layers):
-        if k:
-            energy = (up.occupations * interaction) @ down.occupations.T
-            state *= np.exp(-1j * energy).astype(np.complex64)
-            quantize()
-        spins = (1, 0) if k == 1 and layer == layers[0][::-1] else (0, 1)
+    def hops(layer, spins):
         for i, j, angles, phase in layer:
             for spin in spins:
                 view, basis, angle = (state, state.T)[spin], (up, down)[spin], angles[spin]
                 if angle:
                     a, b, d, c = basis.rotation(i, j, angle, phase)
                     sectors._rotate(view, (a, b, np.float32(d), c.astype(np.complex64)))
-                    quantize()
+                    if repack == "gate":
+                        quantize()
+
+    energy = (up.occupations * interaction) @ down.occupations.T
+    if repack == "spin":
+        hops(layers[0], (0,))
+        quantize()
+        hops(layers[0], (1,))
+        state *= np.exp(-1j * energy).astype(np.complex64)
+        hops(layers[1], (1,))
+        quantize()
+        hops(layers[1], (0,))
+        quantize()
+    else:
+        hops(layers[0], (0, 1))
+        state *= np.exp(-1j * energy).astype(np.complex64)
+        quantize()
+        hops(layers[1], (1, 0) if layers[1] == layers[0][::-1] else (0, 1))
     return sectors._moments(state, up.occupations, down.occupations)
+
+
+@pytest.mark.parametrize("storage", _FORMATS)
+def test_spin_sweep_rounds_once_per_strip_including_partial_groups(monkeypatch, storage):
+    sim = FermionicCoreSimulator(
+        _INITIAL, core_size=8, t=1, U=np.linspace(-2, 1, 8), peierls_angle=0.31,
+        storage=storage, block_size=32, repack="spin",
+    )
+    expected = _rounded_reference(_INITIAL, *sim._circuit(0.33), storage, 32, repack="spin")
+    # 56 rows and 70 columns. Force three column and three row strips.
+    monkeypatch.setattr(packed, "_SWEEP_LIMIT", 56 * 32)
+    actual = sim.run(0.33)
+    assert actual.info["repack"] == "spin"
+    np.testing.assert_allclose(actual.joint_occupations, expected[1], rtol=0, atol=3e-15)
+    monkeypatch.setattr(packed, "_SWEEP_LIMIT", 56 * 32 - 1)
+    with pytest.raises(ValueError, match="slab"):
+        sim.run(0.33)
 
 
 @pytest.mark.parametrize("storage", _FORMATS)
@@ -128,11 +157,14 @@ def test_streamed_hops_round_each_gate_across_block_boundaries(monkeypatch, stor
 
 @pytest.mark.parametrize("storage", _FORMATS)
 @pytest.mark.parametrize("block_size", (32, 256))
-def test_packed_trajectory_and_full_bath_against_double(storage, block_size):
+@pytest.mark.parametrize("repack", ("gate", "spin"))
+def test_packed_trajectory_and_full_bath_against_double(storage, block_size, repack):
     options = dict(core_size=8, t=1, U=-2, formula="mirrored", peierls_angle=0.3)
     initial = tuple(x[::-1] for x in _INITIAL)
     ref = FermionicCoreSimulator(initial, **options)
-    sim = FermionicCoreSimulator(initial, storage=storage, block_size=block_size, **options)
+    sim = FermionicCoreSimulator(
+        initial, storage=storage, block_size=block_size, repack=repack, **options
+    )
     # The canonical exchange makes a 56 by 70 ket from a 70 by 56 sector.
     assert sim.statevector_bytes == packed.packed_bytes((56, 70), storage, block_size)
     series = sim.run_trajectory(0.2, steps=5, read_steps=[0, 2, 5])
@@ -157,7 +189,8 @@ def test_packed_trajectory_and_full_bath_against_double(storage, block_size):
 
 
 @pytest.mark.parametrize("storage", _FORMATS)
-def test_spin_exchange_reuse_matches_independent_signed_parents(storage):
+@pytest.mark.parametrize("repack", ("gate", "spin"))
+def test_spin_exchange_reuse_matches_independent_signed_parents(storage, repack):
     sim = FermionicCoreSimulator(
         [(1, 0), (0, 1)] * 5,
         core_size=8,
@@ -165,6 +198,7 @@ def test_spin_exchange_reuse_matches_independent_signed_parents(storage):
         U=-2,
         formula="mirrored",
         storage=storage,
+        repack=repack,
         block_size=32,
         dtype="complex64",
     )
@@ -183,10 +217,11 @@ def test_spin_exchange_reuse_matches_independent_signed_parents(storage):
 
 
 @pytest.mark.parametrize("storage", _FORMATS)
-def test_frozen_up_sector_single_row_across_multiple_blocks(storage):
+@pytest.mark.parametrize("repack", ("gate", "spin"))
+def test_frozen_up_sector_single_row_across_multiple_blocks(storage, repack):
     initial = ((0, 1), (0, 0)) * 4
     options = dict(core_size=8, t=1, U=2, formula="first-order")
-    sim = FermionicCoreSimulator(initial, storage=storage, block_size=32, **options)
+    sim = FermionicCoreSimulator(initial, storage=storage, block_size=32, repack=repack, **options)
     result = sim.run(0.21, steps=2)
     reference = FermionicCoreSimulator(initial, **options).run(0.21, steps=2)
     np.testing.assert_array_equal(result.occupations[::2], 0)
@@ -203,6 +238,10 @@ def test_explicit_packed_storage_and_norm_guards():
         model(storage="int12", dtype="complex128")
     with pytest.raises(ValueError, match="storage"):
         model(storage="int16")
+    with pytest.raises(ValueError, match="repack"):
+        model(repack="spin")
+    with pytest.raises(ValueError, match="repack"):
+        model(storage="int12", repack="unknown")
     with pytest.raises(ValueError, match="block_size"):
         model(block_size=32)
     with pytest.raises(ValueError, match="block_size"):

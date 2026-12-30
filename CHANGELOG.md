@@ -12,6 +12,11 @@ patch versions remain compatible.
   support real `PauliPEPO` and ordinary qubit PEPOs, weighted Pauli
   coefficients, SU or BP norm environments and frozen pair or trace protection.
 
+- [Fermionic CCS](docs/api/optimizers/fermionic_ccs.md) can diagnose
+  negative covariance eigenvalues and group hopping gates by spin before
+  rounding packed states. [MPS convergence checks](docs/api/optimizers/fermionic_blocks.md#check-bond-convergence)
+  can repeat the highest rank with a tighter cutoff.
+
 - [Simultaneous patch compression](docs/api/optimizers/peps.md#simultaneous-patch-compression)
   adds `PepsOptimizer.run_patch` for an entire PEPO step or an ordered gate
   layer. PEPO steps default to [grouped-site BP](docs/api/bp.md#grouped-site-bp).

@@ -5,15 +5,44 @@ or python -m examples.ccs_hubbard --case chain16 --block-size 2 --chi 16.
 """
 
 import argparse
+from contextlib import contextmanager
 import csv
 from itertools import combinations, product
 from pathlib import Path
 import sys
+from time import perf_counter
 
 import numpy as np
 
 from pepsy.operators import ClusterLattice
 from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
+
+
+@contextmanager
+def measure(device):
+    """Measure elapsed solver time and peak live CuPy pool bytes on the selected GPU."""
+    stats = {"gpu_pool_bytes": None}
+    if device == "cpu":
+        start = perf_counter()
+        yield stats
+        stats["seconds"] = perf_counter() - start
+        return
+
+    import cupy as cp
+
+    pool = cp.get_default_memory_pool()
+
+    class Peak(cp.cuda.MemoryHook):
+        def malloc_postprocess(self, **kwargs):
+            stats["gpu_pool_bytes"] = max(stats["gpu_pool_bytes"], pool.used_bytes())
+
+    with cp.cuda.Device() as gpu, Peak():
+        stats["gpu_pool_bytes"] = pool.used_bytes()
+        gpu.synchronize()
+        start = perf_counter()
+        yield stats
+        gpu.synchronize()
+        stats["seconds"] = perf_counter() - start
 
 
 def square_regions(side, family):
@@ -60,6 +89,7 @@ def quench(
     dtype=None,
     storage=None,
     scale_block=None,
+    repack=None,
 ):
     """Return a digitized quench and the initial sublattice signs."""
     if block_size is None:
@@ -72,11 +102,12 @@ def quench(
             dtype="auto" if dtype is None else dtype,
             storage="native" if storage is None else storage,
             block_size=scale_block,
+            repack="gate" if repack is None else repack,
         )
     else:
         if block_size <= 0 or chi is None:
             raise ValueError("Choose a positive --block-size and supply --chi.")
-        sector_options = (core_size, family, max_sector_size, device, dtype, storage, scale_block)
+        sector_options = (core_size, family, max_sector_size, device, dtype, storage, scale_block, repack)
         if any(v is not None for v in sector_options):
             raise ValueError("Sector options cannot be combined with --block-size.")
         options = dict(
@@ -148,6 +179,7 @@ def main():
     parser.add_argument("--device", help="Sector device, cpu (default), cuda or cuda:N")
     parser.add_argument("--dtype", choices=("complex64", "complex128"), help="Sector arithmetic")
     parser.add_argument("--storage", choices=("native", "scaled-fp16", "int12"))
+    parser.add_argument("--repack", choices=("gate", "spin"))
     parser.add_argument("--scale-block", type=int, choices=(32, 256), help="Amplitudes per scale")
     parser.add_argument(
         "--project-covariance",
@@ -179,6 +211,7 @@ def main():
         device=args.device,
         dtype=args.dtype,
         storage=args.storage,
+        repack=args.repack,
         scale_block=args.scale_block,
     )
     try:

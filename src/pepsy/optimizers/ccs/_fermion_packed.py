@@ -3,7 +3,7 @@
 import numpy as np
 
 
-# Each decoded tile holds at most 512 KiB of complex64. Column cuts must
+# Gate rounding uses at most 512 KiB of complex64 per tile. Column cuts must
 # coincide with block boundaries so each gate rounds an output block once.
 _TILE = 65536
 _LIMIT = {"scaled-fp16": 32768, "int12": 2047}
@@ -46,6 +46,14 @@ def _unpack(payload, scales):
     return values
 
 
+def _expand(scales, width, block_size):
+    # A spin sweep can load every row of a nearly frozen sector at once.
+    # Broadcasting a single scale avoids padding each short row to 256.
+    if width <= block_size:
+        return np.broadcast_to(scales, (len(scales), width))
+    return scales.repeat(block_size, axis=1)[:, :width]
+
+
 def _pack(values, storage, block_size):
     """Consume a complex64 work tile and return its compressed representation."""
     peaks = np.maximum(np.abs(values.real), np.abs(values.imag))
@@ -56,9 +64,9 @@ def _pack(values, storage, block_size):
     scales /= np.float32(_LIMIT[storage])
     np.maximum(scales, np.finfo(np.float32).tiny, where=active, out=scales)
     # Use a safe divisor for empty blocks while retaining their zero scale.
-    denom = np.repeat(np.where(active, scales, np.float32(1)), block_size, axis=1)
+    denom = _expand(np.where(active, scales, np.float32(1)), values.shape[1], block_size)
     parts = np.ascontiguousarray(values).view(np.float32).reshape(*values.shape, 2)
-    parts /= denom[:, : values.shape[1], None]
+    parts /= denom[..., None]
     if storage == "scaled-fp16":
         return parts.astype(np.float16), scales
     np.rint(parts, out=parts)
@@ -126,8 +134,8 @@ class _PackedKet:
                     yield rows, cols, blocks
 
     def _load(self, rows, cols, blocks):
-        scales = self.scales[rows, blocks].repeat(self.block_size, axis=1)
-        return _unpack(self.payload[rows, cols], scales[:, : cols.stop - cols.start])
+        scales = _expand(self.scales[rows, blocks], cols.stop - cols.start, self.block_size)
+        return _unpack(self.payload[rows, cols], scales)
 
     def _store(self, rows, cols, blocks, values):
         data, scales = _pack(values, self.storage, self.block_size)
@@ -238,9 +246,69 @@ def _rotations(layers, up, down):
     return rotations
 
 
-def evolve_packed(circuit, reads, mirrored, *, storage, block_size=256):
+_SWEEP_LIMIT = 1 << 24
+
+
+def spin_sweep(xp, rotations, occ, interaction, block_size, rotate, load, store):
+    """Build a step with three rounding passes, preserving within-spin gate order."""
+    up, down = occ
+    nr, nc = len(up), len(down)
+    # Each column strip must include whole scale groups. Each row strip
+    # must contain all down determinants, including long-range partners.
+    if nr * min(block_size, nc) > _SWEEP_LIMIT or nc > _SWEEP_LIMIT:
+        raise ValueError("Spin sweep slab too large. Use repack='gate' or smaller blocks.")
+    limit = min(_SWEEP_LIMIT, 1 << 20 if xp is np else 1 << 23)
+    width = block_size * max(1, limit // nr // block_size)
+    height = max(1, limit // nc)
+    potential = up * xp.asarray(interaction) if any(interaction) else None
+
+    def gates(layer, axis):
+        return [
+            (xp.asarray(i), xp.asarray(j), diag, xp.asarray(coeff))
+            for spin, (i, j, diag, coeff) in layer
+            if spin == axis and i.size
+        ]
+
+    ordered = [(gates(layer, 0), gates(layer, 1)) for layer in rotations]
+
+    def vertical(ops):
+        if not ops:
+            return
+        rows = slice(0, nr)
+        for k in range(0, nc, width):
+            cols = slice(k, min(k + width, nc))
+            tile = load(rows, cols)
+            for op in ops:
+                rotate(tile, op)
+            store(rows, cols, tile)
+            del tile
+
+    def step(reverse):
+        # Opposite-spin hoppings commute within a half step. Keep both
+        # down-spin passes and the intervening phase in the same row slab.
+        (left, before), (right, after) = reversed(ordered) if reverse else ordered
+        vertical(left)
+        if before or after or potential is not None:
+            cols = slice(0, nc)
+            for k in range(0, nr, height):
+                rows = slice(k, min(k + height, nr))
+                tile = load(rows, cols)
+                for op in before:
+                    rotate(tile.T, op)
+                if potential is not None:
+                    tile *= xp.exp(-1j * (potential[rows] @ down.T)).astype(xp.complex64)
+                for op in after:
+                    rotate(tile.T, op)
+                store(rows, cols, tile)
+                del tile
+        vertical(right)
+
+    return step
+
+
+def evolve_packed(circuit, reads, mirrored, *, storage, block_size=256, repack="gate"):
     """Evolve a single packed region and yield normalized moments at each read."""
-    from ._fermion_sector import _Basis
+    from ._fermion_sector import _Basis, _rotate
 
     initial, layers, interaction = circuit
     up, down = (_Basis(spin) for spin in zip(*initial))
@@ -248,10 +316,23 @@ def evolve_packed(circuit, reads, mirrored, *, storage, block_size=256):
     state = _PackedKet(shape, (up.initial, down.initial), storage, block_size)
     rotations = _rotations(layers, up, down)
     u, d = up.occupations, down.occupations
+    if repack == "spin":
+        def groups(c):
+            return slice(c.start // block_size, (c.stop - 1) // block_size + 1)
+
+        sweep = spin_sweep(
+            np, rotations, (u, d), interaction, block_size, _rotate,
+            lambda r, c: state._load(r, c, groups(c)),
+            lambda r, c, tile: state._store(r, c, groups(c), tile),
+        )
     weighted_up = u * interaction if np.any(interaction) and d.any() else None
     depth = 0
     for read in reads:
         while depth < read:
+            if repack == "spin":
+                sweep(mirrored and depth % 2)
+                depth += 1
+                continue
             first, last = rotations
             if mirrored and depth % 2:
                 first, last = last, first

@@ -9,8 +9,8 @@ from functools import lru_cache
 
 import numpy as np
 
-from ._fermion_packed import _rotations, validate_packing
-from ._fermion_sector import _Basis
+from ._fermion_packed import _rotations, spin_sweep, validate_packing
+from ._fermion_sector import _Basis, _cuda_rotation_kernel
 
 
 _SOURCE = r"""
@@ -136,6 +136,21 @@ extern "C" __global__ void probability(
         out[(long long)i * cols + j] = (double)v.x*v.x + (double)v.y*v.y;
     }
 }
+
+// A strip spans all rows or all columns. Its first column is always
+// aligned to a scale group and only the last strip can end mid-group.
+extern "C" __global__ void transfer(
+    sample *ket, float *scales, int cols, int groups, int row, int col,
+    int width, int blocks, float2 *tile, int encode) {
+    int i = blockIdx.x / blocks, j = (blockIdx.x % blocks)*B + threadIdx.x;
+    long long k = (long long)i * width + j;
+    if (encode) {
+        float2 v = j < width ? tile[k] : make_float2(0, 0);
+        write_block(ket, scales, row+i, col+j, cols, groups, v);
+    } else if (j < width) {
+        tile[k] = read_amp(ket, scales, row+i, col+j, cols, groups);
+    }
+}
 """
 
 
@@ -150,7 +165,7 @@ def _kernels(storage, block_size):
     )
     return tuple(
         cp.RawKernel(source, name)
-        for name in ("up_gate", "down_gate", "interaction", "probability")
+        for name in ("up_gate", "down_gate", "interaction", "probability", "transfer")
     )
 
 
@@ -202,8 +217,29 @@ def _read(cp, kernel, block, ket, scales, dims, occ, slab):
     return cp.asnumpy(mean) / norm, cp.asnumpy(joint) / norm
 
 
-def evolve_cuda(circuit, reads, mirrored, *, storage, block_size, device):
-    """Advance a packed ket without ever allocating a full decoded array."""
+def _strip_io(cp, kernel, block_size, ket, scales, dims):
+    def transfer(rows, cols, tile, encode):
+        height, width = tile.shape
+        blocks = (width + block_size - 1) // block_size
+        bounds = tuple(map(np.int32, (rows.start, cols.start, width, blocks)))
+        kernel(
+            (height * blocks,), (block_size,),
+            (ket, scales, *dims, *bounds, tile, np.int32(encode)),
+        )
+
+    def load(rows, cols):
+        tile = cp.empty((rows.stop - rows.start, cols.stop - cols.start), dtype=cp.complex64)
+        transfer(rows, cols, tile, False)
+        return tile
+
+    def store(rows, cols, tile):
+        transfer(rows, cols, tile, True)
+
+    return load, store
+
+
+def evolve_cuda(circuit, reads, mirrored, *, storage, block_size, device, repack="gate"):
+    """Advance a packed ket with bounded scratch for either rounding schedule."""
     import cupy as cp
 
     initial, layers, interaction = circuit
@@ -212,7 +248,7 @@ def evolve_cuda(circuit, reads, mirrored, *, storage, block_size, device):
         raise ValueError("Packed CUDA currently supports at most 32 sites per region.")
     ctx = cp.cuda.Device(int(device.split(":")[1]))
     with ctx:
-        up_gate, down_gate, onsite, read = _kernels(storage, block_size)
+        up_gate, down_gate, onsite, read, transfer = _kernels(storage, block_size)
         block = (block_size,)
         bases = tuple(_Basis(spin) for spin in zip(*initial))
         nr, nc = (len(b.positions) for b in bases)
@@ -231,19 +267,25 @@ def evolve_cuda(circuit, reads, mirrored, *, storage, block_size, device):
         one = [255, 7, 0] if width == 3 else np.array([limit, 0], dtype="<f2").view(np.uint8)
         ket[r, c] = cp.asarray(one, dtype=cp.uint8)
         scales[r, c // block_size] = 1.0 / limit
-        temp = cp.empty_like(ket[:slab])
-        temp_scales = cp.empty_like(scales[:slab])
-        masks = tuple(cp.asarray(list(b.positions), dtype=cp.uint32) for b in bases)
         occ = tuple(cp.asarray(b.occupations) for b in bases)
-        uniform = np.int32(len(set(interaction)) == 1)
-        phases = cp.asarray(
-            np.exp(-1j * np.arange(len(initial) + 1) * interaction[0]), dtype=cp.complex64
-        )
-        angles = cp.asarray(interaction, dtype=cp.float64)
-        rotations = [
-            [_rotation(cp, bases[spin], spin, rot) for spin, rot in layer if len(rot[0])]
-            for layer in _rotations(layers, *bases)
-        ]
+        if repack == "spin":
+            sweep = spin_sweep(
+                cp, _rotations(layers, *bases), occ, interaction, block_size,
+                _cuda_rotation_kernel(), *_strip_io(cp, transfer, block_size, ket, scales, dims),
+            )
+        else:
+            temp = cp.empty_like(ket[:slab])
+            temp_scales = cp.empty_like(scales[:slab])
+            masks = tuple(cp.asarray(list(b.positions), dtype=cp.uint32) for b in bases)
+            uniform = np.int32(len(set(interaction)) == 1)
+            phases = cp.asarray(
+                np.exp(-1j * np.arange(len(initial) + 1) * interaction[0]), dtype=cp.complex64
+            )
+            angles = cp.asarray(interaction, dtype=cp.float64)
+            rotations = [
+                [_rotation(cp, bases[spin], spin, rot) for spin, rot in layer if len(rot[0])]
+                for layer in _rotations(layers, *bases)
+            ]
 
     def apply(layer):
         for spin, pairs, args in layer:
@@ -265,6 +307,10 @@ def evolve_cuda(circuit, reads, mirrored, *, storage, block_size, device):
     for step in reads:
         with ctx:
             while depth < step:
+                if repack == "spin":
+                    sweep(mirrored and depth % 2)
+                    depth += 1
+                    continue
                 first = (depth % 2) if mirrored else 0
                 apply(rotations[first])
                 if any(interaction):

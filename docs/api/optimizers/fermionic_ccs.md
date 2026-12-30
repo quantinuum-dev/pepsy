@@ -142,6 +142,17 @@ for time in (0.3, 0.6):
 Each target time in [Appendix A](https://arxiv.org/pdf/2612.29058#page=18)
 uses three steps from the same preparation. Use a fresh `run` for each time.
 
+The [dynamics driver](../../../examples/ccs_hubbard_dynamics.py) uses the
+paper's time grids for `chain60-hole`, `square4-F2` and `square6-F3`.
+It can compare saved trajectories with the original PDF. See the
+[trajectory and resource tables](../../development/notes/2026-12-30-hubbard-dynamics.md)
+for the other square families and the two full-reference controls.
+
+For Appendix C, `python -m examples.ccs_hubbard_bath OUTPUT --device cuda`
+runs four tiled parents, the full 16-site reference and the F2 control.
+This is a large calculation. The [bath study](../../development/notes/2026-12-30-hubbard-bath.md)
+gives memory, time grids and commands for extracting the plotted errors.
+
 ## Compare the two expansions
 
 `core_size` counts physical sites. Each retains both spins. The default
@@ -177,6 +188,28 @@ roundoff in either minimum signal a consistency failure. Passing both
 checks cannot establish accuracy. The eigenvalue check uses a dense
 eigendecomposition and runs only on request. For a parent, the particle
 numbers cover only its sites, so number fluctuations can be physical.
+
+### Diagnose a negative eigenvalue
+
+On a raw overlap result, `result.overlap_diagnostics()` separates the
+signed regional covariance from the change needed to enforce the
+Bernoulli diagonal. The fields `signed_contribution` and
+`diagonal_contribution` sum to `min_covariance_eigenvalue` along
+`min_covariance_direction`. The split assumes normalized regional states.
+`max_abs_cross_spin_residual` checks for inconsistent spin sums.
+
+`covariance_rmse_lower_bound` gives the minimum possible RMS error over
+**all** covariance entries, including the diagonal, from the PSD and
+fixed-number constraints alone. A value above tolerance rules out that
+accuracy. A small value cannot certify it.
+
+`joint_pair_rmse_lower_bound` applies to joint occupation probabilities
+over distinct mode pairs for a target with the same fixed spin counts.
+It allows the true means to differ from the reported occupations.
+It returns `None` if either spin total differs from an allowed integer
+by more than $10^{-8}$. The two bounds and attribution together use at
+most four dense spectral decompositions. See the [derivation and controls](../../development/notes/2026-12-30-covariance-origin.md)
+and the [offline scorer](../../../examples/ccs_hubbard_covariance.py).
 
 ### Constrain the overlap covariance
 
@@ -285,6 +318,17 @@ require complex64 arithmetic, selected automatically. `statevector_bytes`
 includes scales. Packed CUDA supports up to 32 sites per region and
 requires CuPy with CUDA headers for runtime kernel compilation.
 See the [storage conventions and memory estimates](../../development/notes/2026-12-30-packed-sectors.md).
+
+The default `repack="gate"` rounds each spin hopping gate and the
+on-site layer. With packed storage, `repack="spin"` groups commuting
+opposite-spin hoppings on each side of the interaction. It rounds at
+most three times per step and preserves the order within each spin.
+The work strips need more memory. A strip must hold one complete
+column group across all rows or one complete row. The solver rejects
+strips above $2^{24}$ complex entries. This limit applies per array.
+Phases and other temporary buffers also use memory. Compare both
+rounding choices at the same width before interpreting compression
+error. The CLI accepts `--repack spin`.
 
 ```bash
 python -m examples.ccs_hubbard --case chain60 --core-size 18 --max-sector-size 2500000000 --device cuda --storage scaled-fp16 --scale-block 256 --project-covariance --output width18.npz

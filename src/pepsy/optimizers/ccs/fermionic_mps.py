@@ -287,7 +287,15 @@ class FermionicMpsSimulator(_HubbardCircuit):
         )
 
     def run_convergence(
-        self, dt, *, lower_chis, steps=1, read_steps=None, atol=1e-3, alternate_blocks=None
+        self,
+        dt,
+        *,
+        lower_chis,
+        steps=1,
+        read_steps=None,
+        atol=1e-3,
+        alternate_blocks=None,
+        check_cutoff=None,
     ):
         """Compare independent trajectories through this simulator's target chi.
 
@@ -295,10 +303,21 @@ class FermionicMpsSimulator(_HubbardCircuit):
         strictly increasing lower_chis. With alternate_blocks, run both layouts
         and return an equal mixture of their raw moments. Stability requires
         each layout's last two changes and the final layout spread to be within
-        atol at every selected step. This tests sensitivity. The simulator's
-        saved state and diagnostics are unchanged.
+        atol at every selected step. If supplied, 0 <= check_cutoff < cutoff
+        repeats the highest rank with that tighter truncation. Both the cutoff
+        changes and the tighter layout spread must then also pass. The returned
+        estimates use the original cutoff. Compare with a reference separately
+        for accuracy. The simulator's saved state and diagnostics are unchanged.
         """
-        return self._sweep(dt, steps, read_steps, lower_chis, alternate_blocks, atol)
+        if check_cutoff is not None and (
+            isinstance(check_cutoff, bool)
+            or not isinstance(check_cutoff, Real)
+            or not 0 <= float(check_cutoff) < self.cutoff
+        ):
+            raise ValueError("check_cutoff must be nonnegative and strictly below cutoff.")
+        return self._sweep(
+            dt, steps, read_steps, lower_chis, alternate_blocks, atol, check_cutoff=check_cutoff
+        )
 
     def run_hybrid(
         self,
@@ -335,7 +354,18 @@ class FermionicMpsSimulator(_HubbardCircuit):
             hybrid=(overlap, mask, int(mps_from)),
         )
 
-    def _sweep(self, dt, steps, read_steps, lower_chis, alternate_blocks, atol, hybrid=None):
+    def _sweep(
+        self,
+        dt,
+        steps,
+        read_steps,
+        lower_chis,
+        alternate_blocks,
+        atol,
+        *,
+        hybrid=None,
+        check_cutoff=None,
+    ):
         dt, steps = _duration(dt, steps)
         reads = _read_steps(read_steps, steps)
         if hybrid is not None and lower_chis is None:
@@ -359,10 +389,13 @@ class FermionicMpsSimulator(_HubbardCircuit):
             if layouts[0] == layouts[1]:
                 raise ValueError("alternate_blocks must differ from the original layout.")
 
-        def trial(chi, blocks):
-            sim = copy(self)
-            sim.chi, sim.blocks = chi, blocks
-            return sim.run_trajectory(dt, steps=steps, read_steps=reads)
+        def trial(chi, cutoff):
+            series = []
+            for blocks in layouts:
+                sim = copy(self)
+                sim.chi, sim.blocks, sim.cutoff = chi, blocks, cutoff
+                series.append(sim.run_trajectory(dt, steps=steps, read_steps=reads))
+            return {s: tuple(rows[s] for rows in series) for s in reads}
 
         previous, history = {}, {}
         if hybrid is not None:
@@ -375,8 +408,7 @@ class FermionicMpsSimulator(_HubbardCircuit):
                     raise ValueError(f"Invalid overlap at step {step}. {exc}") from exc
             prev_hybrid, hybrid_history = {}, {}
         for chi in chis:
-            series = [trial(chi, blocks) for blocks in layouts]
-            current = {s: tuple(rows[s] for rows in series) for s in reads}
+            current = trial(chi, self.cutoff)
             history[chi] = _rank_changes(current, previous)
             previous = current
             if hybrid is not None:
@@ -390,6 +422,20 @@ class FermionicMpsSimulator(_HubbardCircuit):
                 prev_hybrid = combined
         estimates = {s: _estimate(rows) for s, rows in previous.items()}
         report = _rank_report(history, atol)
+        if check_cutoff is not None:
+            # Once the cutoff selects fewer states than all requested ranks,
+            # raising chi alone can give an exactly flat but biased trajectory.
+            tighter = trial(self.chi, float(check_cutoff))
+            changes = _rank_changes(tighter, previous)
+            before = report["stable_by_step"]
+            report["cutoff_check"] = dict(
+                cutoff=float(check_cutoff), by_step=changes, stable_before_check_by_step=before
+            )
+            report["stable_by_step"] = {
+                s: before[s] and row["max_change"] <= atol and (row["layout_spread"] or 0) <= atol
+                for s, row in changes.items()
+            }
+            report["stable"] = all(report["stable_by_step"].values())
         if hybrid is None:
             return estimates, report
         return {s: _estimate(rows) for s, rows in prev_hybrid.items()}, dict(
