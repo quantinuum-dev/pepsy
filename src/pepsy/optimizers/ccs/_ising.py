@@ -5,13 +5,24 @@ from math import pi
 
 import autoray as ar
 
-from ._arrays import indices
+from ._arrays import indices, tracks_grad
+
+
+def conditional_energy(gamma, field):
+    """Bath splitting with the zero subgradient at the norm's cusp."""
+    if not (tracks_grad(gamma) or tracks_grad(field)):
+        return ar.do("hypot", gamma, field)
+    # Mask the arguments before evaluating hypot. Masking its result alone
+    # still propagates 0/0 from inactive entries in the backward pass.
+    origin = (gamma == 0) & (field == 0)
+    norm = ar.do("hypot", gamma + origin, field)
+    return ar.do("where", origin, ar.do("zeros_like", field), norm)
 
 
 def conditional_angle(gamma, field):
     """Angle from +X, with unit overlap for a missing longitudinal field."""
     g = abs(gamma)
-    if getattr(gamma, "requires_grad", False) or getattr(field, "requires_grad", False):
+    if tracks_grad(gamma) or tracks_grad(field):
         # atan2(0, 0) has an undefined derivative. Only regularize those
         # entries so gamma * overlap keeps its correct slope at gamma=0.
         g = g + ((gamma == 0) & (field == 0))
@@ -21,20 +32,22 @@ def conditional_angle(gamma, field):
 class IsingEnvironment:
     """Bind a bath to the bonds and state of one independent Ising solve."""
 
-    def __init__(self, bath, region, neighbors, initial, like):
+    def __init__(self, bath, region, neighbors, initial, like, *, spin_flip=False):
         self.n = len(region)
+        self.spin_flip = spin_flip
         self.internal_energy, self.singles, self.shared = _local_model(
-            region, neighbors, bath.conditional, like
+            region, neighbors, bath.conditional, like, spin_flip
         )
         self.commuting_flips = all(len(sites) == 2 for sites, _, _ in self.shared)
         self.field = None
-        # With no symmetry-breaking source, zero is the exact mean-field solution.
+        # With named preparations, each cluster retains spin-flip symmetry.
+        # Even entangled bath clusters then produce zero longitudinal field.
         if not bath.symmetric_schedule(initial):
             self.field = bath.environment(region, len(neighbors), initial)
         if self.field is not None:
             self.terms = self.field.interactions(neighbors)
 
-    def apply_diagonal(self, state, diagonal, gamma, scale, dt):
+    def apply_diagonal(self, state, diagonal, gamma, scale, dt, *, mixed=False):
         """Advance the exterior in lockstep with the internal ZZ phase.
 
         The first exterior X half-step commutes with the first core half-step.
@@ -44,7 +57,12 @@ class IsingEnvironment:
             half = pi * dt * gamma
             self.field.transverse(half)
             state = self.field.interact(state, self.terms, 2 * pi * dt * scale)
-        state = state * ar.do("exp", (-2j * pi * dt) * diagonal)
+        phase = (-2 * pi * dt) * diagonal
+        if mixed:
+            phase = ar.astype(phase, "float32")
+            if self.field is not None:
+                state = ar.astype(state, "complex64")
+        state = state * ar.do("exp", 1j * phase)
         if self.field is not None:
             self.field.transverse(half)
         return state
@@ -53,7 +71,7 @@ class IsingEnvironment:
         """Return the diagonal and the positive overlap factors in B7–B9."""
         diagonal = scale * self.internal_energy
         overlap = [1.0] * self.n
-        trainable = getattr(gamma, "requires_grad", False)
+        trainable = tracks_grad(gamma)
         if self.singles and (trainable or gamma):
             for i, coupling in self.singles:
                 # The omitted energy is a configuration-independent phase.
@@ -64,7 +82,7 @@ class IsingEnvironment:
                     overlap[i] = overlap[i] * abs(gamma) / ar.do("hypot", gamma, field)
         for sites, pattern, field in self.shared:
             f = scale * field
-            diagonal = diagonal - ar.do("hypot", gamma, f)[pattern]
+            diagonal = diagonal - conditional_energy(gamma, f)[pattern]
             if not trainable and not gamma:
                 continue
             theta = conditional_angle(gamma, f)
@@ -75,16 +93,22 @@ class IsingEnvironment:
                     factor = ar.do("cos", (theta[0] - theta[1 << k]) / 2)
                 else:
                     delta = theta - theta[indices(f, len(f)) ^ (1 << k)]
-                    lower = pattern.reshape(-1, 2, 1 << i)[:, 0]
+                    # All representatives have the omitted spin at zero.
+                    # Its complementary partner has the same overlap.
+                    lower = (
+                        pattern
+                        if self.spin_flip and i == self.n - 1
+                        else pattern.reshape(-1, 2, 1 << i)[:, 0]
+                    )
                     factor = ar.do("cos", delta / 2)[lower]
                 overlap[i] = overlap[i] * factor
         return diagonal, overlap
 
 
-def _local_model(region, neighbors, conditional, like):
+def _local_model(region, neighbors, conditional, like, spin_flip=False):
     """Compile the internal diagonal and each distinct exterior spin once."""
     positions = {site: i for i, site in enumerate(region)}
-    basis = indices(like, 1 << len(region))
+    basis = indices(like, 1 << (len(region) - int(spin_flip)))
     energy = ar.do("zeros", (len(basis),), like=like)
     exterior = defaultdict(list)
     for site, i in positions.items():

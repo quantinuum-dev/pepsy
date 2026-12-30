@@ -4,6 +4,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from ._arrays import torch_transform_active, tracks_grad
 
 _SOURCE = r"""
 typedef SCALAR Real;
@@ -11,13 +12,17 @@ typedef VECTOR Pair;
 
 __device__ __forceinline__ Pair phase_mul(Pair v, Real angle) {
     Real s, c;
-    SINCOS(angle, &s, &c);
+    PHASE_TRIG(angle, &s, &c);
     return Pair{c * v.x - s * v.y, c * v.y + s * v.x};
+}
+
+__device__ __forceinline__ Pair rotate(Pair u, Pair v, Pair cs) {
+    return Pair{cs.x*u.x - cs.y*v.y, cs.x*u.y + cs.y*v.x};
 }
 
 extern "C" __global__ void transverse(
     const Pair* src, Pair* dst, const Real* angles, const Real* phase,
-    int n, int first, int count, int pad
+    int n, int first, int count, int pad, int spin_flip
 ) {
     // Each block owns a disjoint subcube. Place pad inactive low bits
     // beside the active ones to coalesce global loads on high-bit passes.
@@ -25,6 +30,7 @@ extern "C" __global__ void transverse(
     const int i = threadIdx.x;
     const int idle = first - pad;
     const int batch = block >> (n - count - pad);
+    const Real* row = angles + (unsigned long long)batch * (n + spin_flip);
     const unsigned long long base = ((block >> idle) << (first + count))
         | ((block & ((1ULL << idle) - 1)) << pad);
     const unsigned long long a = base | ((i >> pad) * (1ULL << first))
@@ -33,10 +39,26 @@ extern "C" __global__ void transverse(
 
     __shared__ Pair tile[1024];
     __shared__ Pair trig[10];
-    tile[i] = src[a];
-    tile[i + blockDim.x] = src[b];
     if (i < count) {
-        SINCOS(angles[(unsigned long long)batch * n + first + i], &trig[i].y, &trig[i].x);
+        SINCOS(row[first + i], &trig[i].y, &trig[i].x);
+    }
+    if (spin_flip && first == 0) {
+        // Flipping the omitted spin moves to the complementary stored
+        // word. Only the first pass reads an immutable, disjoint source,
+        // so its partner may safely belong to a different thread block.
+        __shared__ Pair last;
+        if (i == 0) {
+            SINCOS(row[n], &last.y, &last.x);
+        }
+        const unsigned long long mask = (1ULL << n) - 1;
+        const Pair left = src[a], right = src[b];
+        const Pair left_flip = src[a ^ mask], right_flip = src[b ^ mask];
+        __syncthreads();
+        tile[i] = rotate(left, left_flip, last);
+        tile[i + blockDim.x] = rotate(right, right_flip, last);
+    } else {
+        tile[i] = src[a];
+        tile[i + blockDim.x] = src[b];
     }
     for (int k = 0; k < count; ++k) {
         // Insert a zero at the target bit. Each thread now owns a pair
@@ -46,8 +68,8 @@ extern "C" __global__ void transverse(
         const int high = low | bit;
         __syncthreads();
         const Pair u = tile[low], v = tile[high], cs = trig[k];
-        tile[low] = Pair{cs.x*u.x - cs.y*v.y, cs.x*u.y + cs.y*v.x};
-        tile[high] = Pair{cs.x*v.x - cs.y*u.y, cs.x*v.y + cs.y*u.x};
+        tile[low] = rotate(u, v, cs);
+        tile[high] = rotate(v, u, cs);
     }
     // The final pair lies at offsets i and i + blockDim.x. Its owner
     // writes both amplitudes directly, folding in the signed ZZ phase.
@@ -63,7 +85,7 @@ extern "C" __global__ void transverse(
 
 
 @lru_cache(maxsize=8)
-def _kernel(device, double):
+def _kernel(device, double, fast_phase=False):
     """Compile once on the active Torch device, leaving CuPy optional."""
     try:
         import cupy as cp
@@ -74,6 +96,9 @@ def _kernel(device, double):
             ("double", "double2", "sincos") if double else ("float", "float2", "sincosf")
         )
         code = _SOURCE.replace("SCALAR", real).replace("VECTOR", vec).replace("SINCOS", trig)
+        # Restrict approximate trigonometry to each amplitude's diagonal
+        # phase. A global fast-math flag also changes the X rotations.
+        code = code.replace("PHASE_TRIG", "__sincosf" if fast_phase and not double else trig)
         with cp.cuda.Device(device):
             kernel = cp.RawKernel(code, "transverse", options=("--std=c++11",))
             kernel.compile()
@@ -82,24 +107,26 @@ def _kernel(device, double):
         return None
 
 
-def fused_transverse(state, angles, phase=None):
+def fused_transverse(state, angles, phase=None, *, spin_flip=False, fast_phase=False):
     """Return a fresh batch after exp(+i angle X) on every bit and exp(+i phase).
 
     All operands must be contiguous Torch CUDA arrays on one device. The
-    optional phase has one signed real angle per amplitude. Return None for
-    unsupported inputs so the caller can use the differentiable array path.
+    optional phase has one signed real angle per stored amplitude. With
+    spin_flip=True the even sector stores only the high-bit-zero words.
+    The final angle acts by complementing all the stored bits. Return None
+    for unsupported inputs so the caller can use the differentiable path.
     """
     if not getattr(state, "is_cuda", False):
         return None
     import torch
 
-    if torch.version.hip is not None:
+    if torch.version.hip is not None or torch_transform_active(state):
         return None
     operands = (state, angles) if phase is None else (state, angles, phase)
     if any(
         not isinstance(x, torch.Tensor)
         or x.device != state.device
-        or x.requires_grad
+        or tracks_grad(x)
         or x.is_conj()
         or x.is_neg()
         or not x.is_contiguous()
@@ -112,7 +139,9 @@ def fused_transverse(state, angles, phase=None):
     n = width.bit_length() - 1
     if batch == 0 or n < 1 or width != 1 << n:
         return None
-    if angles.shape != (batch, n) or angles.dtype != state.real.dtype:
+    if not isinstance(spin_flip, bool):
+        return None
+    if angles.shape != (batch, n + int(spin_flip)) or angles.dtype != state.real.dtype:
         return None
     if phase is not None and (phase.shape != state.shape or phase.dtype != state.real.dtype):
         return None
@@ -121,7 +150,8 @@ def fused_transverse(state, angles, phase=None):
     blocks = state.numel() >> tile
     if blocks >= 1 << 31:
         return None
-    compiled = _kernel(state.device.index, state.dtype == torch.complex128)
+    double = state.dtype == torch.complex128
+    compiled = _kernel(state.device.index, double, fast_phase and not double and phase is not None)
     if compiled is None:
         return None
 
@@ -143,7 +173,13 @@ def fused_transverse(state, angles, phase=None):
             count = tile if first == 0 else min(6, n - first)
             apply_phase = phase is not None and first + count == n
             phi = np.uint64(phase.data_ptr() if apply_phase else 0)
-            dims = (np.int32(n), np.int32(first), np.int32(count), np.int32(tile - count))
+            dims = (
+                np.int32(n),
+                np.int32(first),
+                np.int32(count),
+                np.int32(tile - count),
+                np.int32(spin_flip),
+            )
             kernel((blocks,), (1 << (tile - 1),), (src, dst, theta, phi, *dims), stream=stream)
             # A block reads its entire subcube before writing. Later passes
             # can reuse the destination without any overlapping writes.

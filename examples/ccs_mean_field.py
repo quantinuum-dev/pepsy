@@ -11,7 +11,7 @@ from pepsy.optimizers import CoherentCoreSimulator
 from pepsy.tensors import ps_to_mps
 
 
-def compare(*, to_backend=None):
+def compare(*, to_backend=None, include_clusters=False):
     """Return native exact and two-strip <M_Z²> traces at the same Trotter step."""
     lattice = ClusterLattice.square(4, 4, cyclic=True)
     psi = ps_to_mps(16, theta=np.pi / 36)
@@ -32,18 +32,27 @@ def compare(*, to_backend=None):
     traces = {"full": ar.do("stack", [r.z_sq for r in exact.values()])}
     period = list(full.ising_gates([schedule[0], (dt, *schedule[0][1:])], dt))
 
-    for bath in ("isolated", "mean-field", "self-consistent", "conditional"):
+    baths = {name: None for name in ("isolated", "mean-field", "self-consistent", "conditional")}
+    if include_clusters:
+        # Each strip leaves one row outside. Its intersection leaves two.
+        for name, width in (("pairs", 2), ("rows", 4)):
+            baths[name] = [
+                [(i, j + k) for k in range(width)] for i in range(4) for j in range(0, 4, width)
+            ]
+    for name, clusters in baths.items():
+        bath = name if clusters is None else "self-consistent"
         options = dict(
             lattice=lattice,
             core_size=12,
             regions=strips,
             bath=bath,
+            bath_clusters=clusters,
             reconstruction="log",
             to_backend=to_backend,
         )
         model = CoherentCoreSimulator(psi, hamiltonian=-1, **options)
         results = model.run_trajectory(schedule, dt, read_steps=reads)
-        traces[bath] = ar.do("stack", [r.z_sq for r in results.values()])
+        traces[name] = ar.do("stack", [r.z_sq for r in results.values()])
         if bath != "conditional":
             replay = CoherentCoreSimulator(psi, period, **options)
             circuit = replay.run_trajectory(steps=len(reads), read_steps=reads)
@@ -56,12 +65,15 @@ def compare(*, to_backend=None):
                 ]
                 worst = ar.do("stack", errors).max().item()
                 if not worst <= atol:
-                    raise AssertionError(f"{bath} {observable} replay error {worst} exceeds {atol}")
+                    raise AssertionError(f"{name} {observable} replay error {worst} exceeds {atol}")
     return traces
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--clusters", action="store_true", help="Also evolve pairs and rows in the bath."
+    )
     parser.add_argument("--backend", choices=("numpy", "torch-cpu", "torch-cuda"), default="numpy")
     args = parser.parse_args()
     if args.backend == "numpy":
@@ -73,7 +85,7 @@ if __name__ == "__main__":
         if device == "cuda" and not torch.cuda.is_available():
             parser.error("Torch CUDA requires a visible GPU.")
         convert = build_backend(device, dtype=torch.complex128, set_default=False)
-    traces = compare(to_backend=convert)
+    traces = compare(to_backend=convert, include_clusters=args.clusters)
     print(f"{'Bath':>16} {'MAE':>10} {'Max error':>10}")
     for name, values in traces.items():
         error = abs(values - traces["full"])

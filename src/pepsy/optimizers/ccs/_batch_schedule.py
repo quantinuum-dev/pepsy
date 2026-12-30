@@ -9,13 +9,14 @@ from ..mps._exact_structured import _cpu_kernels
 from ._arrays import indices
 from ._batch_field import BatchField
 from ._evolution import _ground, _rotate, _walsh, moments
-from ._ising import conditional_angle
+from ._ising import conditional_angle, conditional_energy
 
 
-def _geometry(regions, neighbors, conditional, like):
+def _geometry(regions, neighbors, conditional, like, spin_flip):
     """Expand internal ZZ coefficients by Walsh transform in one batch."""
-    n = len(regions[0])
-    coeff = ar.do("zeros", (len(regions), 1 << n), like=like)
+    width = len(regions[0]) - int(spin_flip)
+    size = 1 << width
+    coeff = ar.do("zeros", (len(regions), size), like=like)
     rows, masks, couplings, boundary = [], [], [], []
     for row, region in enumerate(regions):
         position = {site: i for i, site in enumerate(region)}
@@ -26,14 +27,16 @@ def _geometry(regions, neighbors, conditional, like):
                     j = position[other]
                     if i < j:
                         rows.append(row)
-                        masks.append((1 << i) | (1 << j))
+                        # In a complementary pair the stored word always
+                        # has Z_high=+1, so the top bit drops out of ZZ.
+                        masks.append(((1 << i) | (1 << j)) & (size - 1))
                         couplings.append(coupling)
                 elif conditional:
                     exterior[other].append((i, coupling))
         boundary.append(tuple(exterior.values()))
     if rows:
         coeff[indices(like, rows), indices(like, masks)] = ar.do("stack", couplings)
-    return _walsh(coeff, n), boundary
+    return _walsh(coeff, width), boundary
 
 
 class _Conditional:
@@ -90,26 +93,30 @@ class _Conditional:
         )
         for i, slot, odd, present in self.shared:
             key = self.rows, i, slot
-            # Padded rows have no energy. Avoid the undefined derivative
-            # of hypot(0, 0) before multiplying those rows by zero.
-            g = ar.do("where", present[:, 0], gamma, ar.do("ones_like", gamma))
-            even_energy = ar.do("hypot", g, plus[key])
-            odd_energy = ar.do("hypot", g, minus[key])
+            even_energy = conditional_energy(gamma, plus[key])
+            odd_energy = conditional_energy(gamma, minus[key])
             diagonal = diagonal - present * ar.do(
                 "where", odd, odd_energy[:, None], even_energy[:, None]
             )
         return diagonal, ar.do("prod", factors, axis=2)
 
 
-def _transverse(state, angles, phase, kernel, use_cuda, stats, uniform):
+def _transverse(
+    state, angles, phase, kernel, use_cuda, stats, uniform, spin_flip, fast_phase=False
+):
     if use_cuda:
         from ._cuda import fused_transverse
 
-        result = fused_transverse(state, angles, phase)
+        result = fused_transverse(state, angles, phase, spin_flip=spin_flip, fast_phase=fast_phase)
         if result is not None:
             stats["fused_layers"] += 1
+            if fast_phase and phase is not None and ar.get_dtype_name(state) == "complex64":
+                stats["fast_phase_layers"] += 1
             return result
     batch, n = angles.shape
+    if spin_flip:
+        n -= 1
+        state = _rotate(state, n, angles[:, n:], None, complement=True)
     if kernel is not None:
         if uniform:
             for i in range(n):
@@ -135,7 +142,11 @@ def evolve_batch(sim, regions, start, fields, dt, reads, last, stats):
     """Yield one batched moment block at each requested time."""
     n, batch = len(regions[0]), len(regions)
     bath, arrays, initial = sim._bath, sim._arrays, sim._initial
-    energy, boundary = _geometry(regions, sim._neighbors, bath.conditional, arrays.sample.real)
+    spin_flip = sim.spin_flip_symmetry
+    mixed = arrays.mixed(n)
+    energy, boundary = _geometry(
+        regions, sim._neighbors, bath.conditional, arrays.sample.real, spin_flip
+    )
     projection = _Conditional(energy, boundary, n) if any(boundary) else None
     field = None
     if bath.mean_field and not bath.symmetric_schedule(initial) and n < len(sim._neighbors):
@@ -143,19 +154,23 @@ def evolve_batch(sim, regions, start, fields, dt, reads, last, stats):
 
     if isinstance(initial, str):
         if initial == "ground":
-            state = arrays.complex(_ground(energy, n, *start))
+            state = arrays.complex(_ground(energy, n, *start, spin_flip=spin_flip))
         else:
-            state = ar.do("ones", energy.shape, like=arrays.sample) / sqrt(1 << n)
+            state = ar.do("ones", energy.shape, like=arrays.sample) / sqrt(energy.shape[-1])
     else:
         kets = initial[indices(initial, regions)]
         state = ar.do("ones", (batch, 1), like=initial)
         for i in reversed(range(n)):
             state = (state[:, :, None] * kets[:, None, i, :]).reshape(batch, -1)
     if 0 in reads:
-        yield moments(state, n)
+        yield moments(state, n, spin_flip=spin_flip)
+    if mixed and last:
+        state = ar.astype(state, "complex64")
     use_cuda = sim.cuda_fusion and sim.backend_device.startswith("cuda")
     kernels = (
-        _cpu_kernels() if sim.backend == "numpy" and n >= 9 and arrays.itemsize == 16 else None
+        _cpu_kernels()
+        if sim.backend == "numpy" and n >= 9 and arrays.itemsize == 16 and not mixed
+        else None
     )
     single = kernels[-1] if kernels is not None else None
     uniform = ar.do("ones", (batch, n), like=energy)
@@ -171,17 +186,30 @@ def evolve_batch(sim, regions, start, fields, dt, reads, last, stats):
             # All Z moments commute with the internal phase. The exterior
             # therefore reads the same fields on either side of that phase.
             phase = (-2 * pi * dt) * diagonal
+            if mixed:
+                angles = ar.astype(angles, "float32")
+                phase = ar.astype(phase, "float32")
             state = _transverse(
-                state, angles + pending, phase, single, use_cuda, stats, projection is None
+                state,
+                angles + pending,
+                phase,
+                single,
+                use_cuda,
+                stats,
+                projection is None,
+                spin_flip,
+                fast_phase=sim.cuda_fast_phase,
             )
             if field is not None:
                 state = field.advance(state, half, 2 * pi * dt * scale)
+                if mixed:
+                    state = ar.astype(state, "complex64")
             if step < last and step not in reads:
                 pending = angles
             else:
                 state = _transverse(
-                    state, angles, None, single, use_cuda, stats, projection is None
+                    state, angles, None, single, use_cuda, stats, projection is None, spin_flip
                 )
                 pending = 0
         if step in reads:
-            yield moments(state, n)
+            yield moments(arrays.complex(state) if mixed else state, n, spin_flip=spin_flip)

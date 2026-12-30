@@ -5,11 +5,14 @@ See examples/ccs_annealing.ipynb for a small offline example and the data URLs.
 """
 
 import argparse
+from functools import lru_cache
+from io import BytesIO
 from itertools import combinations, product
 from math import prod
 from pathlib import Path
 import re
 from time import perf_counter
+from zipfile import ZipFile
 
 import autoray as ar
 import numpy as np
@@ -31,6 +34,19 @@ FOLDERS = {
     "diamond": "diamond_(5, 5, 8)_precision256",
     "dimer": "3ddimer_(3, 3, 3)_precision256",
 }
+
+
+def paper_threshold(name, duration):
+    """Physical core sizes assigned to single-precision GPU propagation in D.1."""
+    if name != "cylinder":
+        return 14
+    return {2: 65, 7: 15, 20: 18}[duration]  # All 64 spins stay on CPU at 2 ns.
+
+
+def gpu_threshold(value):
+    if value in ("auto", "paper"):
+        return value
+    return int(value)
 
 
 def grouped_boxes(name, cap):
@@ -65,6 +81,11 @@ def simulator(
     batch_size="auto",
     memory_budget="auto",
     cuda_fusion=True,
+    cuda_fast_phase=False,
+    gpu_min_size=None,
+    precision="native",
+    mixed_precision_min_size=1,
+    spin_flip_symmetry="auto",
 ):
     """Load each undirected bond exactly once, preserving the paper's spin labels."""
     path = Path(data) / "instances" / FOLDERS[name] / f"seed{seed:02d}.npz"
@@ -95,6 +116,11 @@ def simulator(
         batch_size=batch_size,
         memory_budget=memory_budget,
         cuda_fusion=cuda_fusion,
+        cuda_fast_phase=cuda_fast_phase,
+        gpu_min_size=gpu_min_size,
+        precision=precision,
+        mixed_precision_min_size=mixed_precision_min_size,
+        spin_flip_symmetry=spin_flip_symmetry,
     )
 
 
@@ -130,33 +156,72 @@ def figure7(pdf, column):
     return ref, predictions
 
 
-def reference(data, name, duration, chi, seed):
-    """Read the row-major strict upper triangle from the King MPS archive."""
+def references(data, name, duration, chi):
+    """Read one series of King et al. MPS references, extracted or in correlations.zip."""
     folder = FOLDERS[name].replace("3ddimer_", "3d_")
-    root = Path(data) / "correlations" / "mps" / folder / f"{duration}ns" / f"chi{chi}"
-    with np.load(root / "correlations_uppertriangular_20_seeds.npz") as archive:
-        return archive["corrs"][seed]
+    relative = Path("mps") / folder / f"{duration}ns" / f"chi{chi}"
+    relative /= "correlations_uppertriangular_20_seeds.npz"
+    source = Path(data) / "correlations" / relative
+    compressed = Path(data) / "correlations.zip"
+    if not source.is_file() and compressed.is_file():
+        with ZipFile(compressed) as archive:
+            candidates = [f"correlations/{relative.as_posix()}", relative.as_posix()]
+            matches = [key for key in candidates if key in archive.namelist()]
+            if len(matches) != 1:
+                raise ValueError(f"Expected one {relative} in {compressed}.")
+            source = BytesIO(archive.read(matches[0]))
+    with np.load(source, allow_pickle=False) as archive:
+        return archive["corrs"]
+
+
+def reference(data, name, duration, chi, seed):
+    """Read the row-major strict upper triangle for one disorder seed."""
+    return references(data, name, duration, chi)[seed]
+
+
+def anneal_schedule(data, duration):
+    """Use the corrected ADV1 schedule in GHz and convert reduced time to ns."""
+    schedule = np.loadtxt(Path(data) / "ADV1.csv")
+    if (
+        schedule.ndim != 2
+        or schedule.shape[1] != 3
+        or schedule[0, 0] != 0
+        or schedule[-1, 0] != 1
+        or not np.allclose(schedule[0, 1:], [5.596, 0.113])
+    ):
+        raise ValueError("Use the corrected ADV1 schedule in reduced time.")
+    schedule[:, 0] *= duration
+    return schedule
+
+
+@lru_cache(maxsize=3)
+def _triples(n):
+    return np.array(list(combinations(range(n), 3))).T
 
 
 def score(matrices, ref, predictions):
     """Equation 17 error in percent, Appendix G consistency and figure agreement."""
     output = {}
+    norm = None if ref is None else np.linalg.norm(ref)
     for name, matrix in matrices.items():
         n = len(matrix)
         pairs = matrix[np.triu_indices(n, 1)]
-        if ref.shape != pairs.shape or not np.linalg.norm(ref):
-            raise ValueError("Expected a nonzero upper-triangle reference in pair order.")
-        i, j, k = np.array(list(combinations(range(n), 3))).T
+        i, j, k = _triples(n)
         minimum = min(
             np.min(1 + a * matrix[i, j] + b * matrix[j, k] + a * b * matrix[i, k])
             for a, b in product((-1, 1), repeat=2)
         )
-        row = {
-            "error_percent": float(100 * np.linalg.norm(pairs - ref) / np.linalg.norm(ref)),
-            "min_G1": float(minimum),
-        }
+        row = {"min_G1": float(minimum)}
+        if ref is not None:
+            if ref.shape != pairs.shape or not np.isfinite(norm) or not norm:
+                raise ValueError("Expected a nonzero upper-triangle reference in pair order.")
+            row["error_percent"] = float(100 * np.linalg.norm(pairs - ref) / norm)
         if name in predictions:
-            row["max_abs_vs_figure"] = float(np.max(np.abs(pairs - predictions[name])))
+            if ref is None:
+                raise ValueError("Figure comparisons require a reference.")
+            plotted = predictions[name]
+            row["figure_error_percent"] = float(100 * np.linalg.norm(plotted - ref) / norm)
+            row["max_abs_vs_figure"] = float(np.max(np.abs(pairs - plotted)))
         output[name] = row
     return output
 
@@ -175,9 +240,25 @@ def benchmark(
     batch_size="auto",
     memory_budget="auto",
     cuda_fusion=True,
+    cuda_fast_phase=False,
+    gpu_min_size=None,
+    precision="native",
+    mixed_precision_min_size=1,
+    spin_flip_symmetry="auto",
 ):
     """Run one instance, returning the matrices and per-method measurements."""
     q, default_bath, dt, chi, column = CASES[name, duration]
+    paper = precision == "paper"
+    if paper:
+        if mixed_precision_min_size != 1:
+            raise ValueError("Use --precision mixed to specify a custom threshold.")
+        # Appendix D.1. Match propagation precision by physical core size
+        # on the selected backend. The 2 ns reference is entirely double.
+        precision = "native" if duration == 2 else "mixed"
+        if duration != 2:
+            mixed_precision_min_size = paper_threshold(name, duration)
+    if gpu_min_size == "paper":
+        gpu_min_size = paper_threshold(name, duration)
     cap = q if core_size is None else core_size
     bath = bath or default_bath
     if pdf is not None:
@@ -189,14 +270,7 @@ def benchmark(
     else:
         ref = reference(data, name, duration, chi, seed)
         plotted = {}
-    schedule = np.loadtxt(Path(data) / "ADV1.csv")
-    if (
-        schedule[0, 0] != 0
-        or schedule[-1, 0] != 1
-        or not np.allclose(schedule[0, 1:], [5.596, 0.113])
-    ):
-        raise ValueError("Use the corrected ADV1 schedule in reduced time.")
-    schedule[:, 0] *= duration
+    schedule = anneal_schedule(data, duration)
     sim = simulator(
         data,
         name,
@@ -207,7 +281,14 @@ def benchmark(
         batch_size=batch_size,
         memory_budget=memory_budget,
         cuda_fusion=cuda_fusion,
+        cuda_fast_phase=cuda_fast_phase,
+        gpu_min_size=gpu_min_size,
+        precision=precision,
+        mixed_precision_min_size=mixed_precision_min_size,
+        spin_flip_symmetry=spin_flip_symmetry,
     )
+    if paper and sim.backend_dtype != "complex128":
+        raise ValueError("Paper precision requires double-precision preparation and readout.")
     print(
         name,
         duration,
@@ -269,6 +350,27 @@ if __name__ == "__main__":
         help="Forward memory budget in bytes",
     )
     parser.add_argument("--cuda-fusion", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--cuda-fast-phase",
+        action="store_true",
+        help="Test approximate sine and cosine for fused single-precision diagonal phases.",
+    )
+    parser.add_argument(
+        "--gpu-min-size",
+        type=gpu_threshold,
+        metavar="N|auto|paper",
+        help="Send smaller cores to CPU when using torch-cuda. Default keeps one device.",
+    )
+    parser.add_argument(
+        "--precision",
+        choices=("native", "mixed", "paper"),
+        default="native",
+        help="Use backend precision, mixed precision, or Appendix D.1 propagation thresholds",
+    )
+    parser.add_argument("--mixed-precision-min-size", type=int, default=1)
+    parser.add_argument(
+        "--spin-flip-symmetry", action=argparse.BooleanOptionalAction, default="auto"
+    )
     parser.add_argument("--output", type=Path, help="Save matrices as NPZ")
     args = parser.parse_args()
     if (args.name, args.duration) not in CASES:

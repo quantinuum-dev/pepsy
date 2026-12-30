@@ -35,18 +35,20 @@ EXACT = np.array(
     ]
 )
 
-# Log reconstruction on two strips with the original NumPy implementation.
+# Log reconstruction on two strips with NumPy, including paired and row baths.
 STRIP_MAE = {
     "isolated": 0.17646087405415656,
     "mean-field": 0.09964524599950458,
     "self-consistent": 0.11980675084175411,
     "conditional": 0.09525711901553682,
+    "pairs": 0.15234035156823142,
+    "rows": 0.1690729355854832,
 }
 
 
 @pytest.fixture(scope="module")
 def numpy_traces():
-    return compare(to_backend=backend_numpy(dtype=np.complex128))
+    return compare(to_backend=backend_numpy(dtype=np.complex128), include_clusters=True)
 
 
 def test_torus_quench_against_archived_exact_batch(numpy_traces):
@@ -65,7 +67,10 @@ def test_torus_quench_torch_matches_every_numpy_period(device, numpy_traces):
     torch = pytest.importorskip("torch")
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
-    traces = compare(to_backend=build_backend(device, dtype=torch.complex128, set_default=False))
+    traces = compare(
+        to_backend=build_backend(device, dtype=torch.complex128, set_default=False),
+        include_clusters=True,
+    )
     assert traces.keys() == numpy_traces.keys()
     for name, values in traces.items():
         assert isinstance(values, torch.Tensor)

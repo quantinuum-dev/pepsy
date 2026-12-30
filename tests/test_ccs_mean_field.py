@@ -129,7 +129,10 @@ def test_symmetric_preparation_has_zero_field(initial, bath):
         np.testing.assert_allclose(actual.matrices[name], matrix, atol=1e-13)
     if initial == "plus":
         explicit = np.full((6, 2), 1 / np.sqrt(2))
-        simulated = CoherentCoreSimulator(explicit, bath=bath, **options).run(SCHEDULE, 0.06)
+        # Force the explicit exterior update as the full-space reference.
+        simulated = CoherentCoreSimulator(
+            explicit, bath=bath, spin_flip_symmetry=False, **options
+        ).run(SCHEDULE, 0.06)
         assert not simulated.info["zero_field_by_symmetry"]
         np.testing.assert_allclose(
             simulated.matrices["linear"], actual.matrices["linear"], atol=1e-13

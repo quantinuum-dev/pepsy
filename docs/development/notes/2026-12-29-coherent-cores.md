@@ -3,8 +3,11 @@
 The [simulator](../../api/optimizers/ccs.md) reproduces the
 isolated 2 ns inverse and logarithmic predictions plotted for seed 0
 in [Figure 7a](https://arxiv.org/pdf/2612.39709v2#page=19).
-The [7 ns check](#conditional-cylinder-at-7-ns) measures the remaining
-discrepancy for the larger conditional cores.
+The [precision and symmetry checks](#precision-and-spin-flip-symmetry)
+cover all three durations for the same seed. The
+[cubic runs](#cubic-benchmarks-at-20-ns) complete the five seed-0 cases.
+The [disorder ensembles](#disorder-ensembles) cover 100 predictions and
+all 85 instances used for the OC-CCS rows of Table III.
 The 4×4 polarized quench is a separate test of transfer to another problem.
 
 ## 8×8 cylinder
@@ -19,9 +22,10 @@ from the PDF for this one seed.
 
 The [runner](../../../examples/ccs_annealing.py) reads the marker centers
 with `pypdf` and checks both panels give the same reference in pair order.
-That horizontal coordinate represents the finite-bond MPS prediction at
-$\chi_{\rm ref}=1024$. The vertical coordinate is the published OC-CCS
-estimate. For all 2,016 pairs, compute the relative Euclidean error in percent,
+For the 2 ns cylinder, the horizontal coordinate represents the finite-bond
+MPS prediction at $\chi_{\rm ref}=1024$. The vertical coordinate is the
+published OC-CCS estimate. For all 2,016 pairs, compute the relative
+Euclidean error in percent,
 
 $$
 \epsilon_C=100\,
@@ -61,25 +65,82 @@ python examples/ccs_annealing.py "$DATA" --pdf "$DATA/paper.pdf" --output seed0.
 python examples/ccs_annealing.py "$DATA" --pdf "$DATA/paper.pdf" --bath conditional
 ```
 
-With the extracted `correlations/mps/` folder, omit `--pdf` and choose
+With `correlations.zip` or its extracted `correlations/mps/` folder, omit `--pdf` and choose
 `--seed`. `--duration` selects 2, 7 or 20 ns. `--name` selects
 `cylinder`, `diamond` or `dimer`. Use `--duration 20` for either cubic model.
 Explicit `--core-size` and `--bath` overrides support the Appendix E ablations.
 Each run prints failed methods. A mean over successful seeds alone would
 change the paper's metric.
 
-| Geometry | Duration (ns) | Cap | Largest | Nonzero weights | Missing pairs | Verified here |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Cylinder | 2 | 16 | 16 | 693 | 376 | Seed 0 dynamics |
-| Cylinder | 7 | 20 | 20 | 781 | 224 | Seed 0 dynamics |
-| Cylinder | 20 | 20 | 20 | 781 | 224 | Geometry |
-| Diamond cubic | 20 | 24 | 24 | 89 | 120 | Geometry |
-| Dimerized cubic | 20 | 20 | 18 | 186 | 240 | Geometry |
+With `--pdf`, `error_percent` compares Pepsy with the MPS reference.
+`figure_error_percent` compares the published prediction with that
+same reference. `max_abs_vs_figure` is the largest absolute difference
+between the two predictions for any pair. A small value of the latter
+can coexist with a large error against the MPS reference.
+
+| Geometry | Duration (ns) | Cap | Largest | Nonzero weights | Missing pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cylinder | 2 | 16 | 16 | 693 | 376 |
+| Cylinder | 7 | 20 | 20 | 781 | 224 |
+| Cylinder | 20 | 20 | 20 | 781 | 224 |
+| Diamond cubic | 20 | 24 | 24 | 89 | 120 |
+| Dimerized cubic | 20 | 20 | 18 | 186 | 240 |
 
 All five nonzero region counts match
 [Appendix D.1](https://arxiv.org/pdf/2612.39709v2#page=14).
-The cubic checks used the corresponding seed-0 graphs. Full large-core
-CPU propagation remains expensive.
+Full large-core CPU propagation remains expensive.
+
+## Disorder ensembles
+
+We verified the 60 disorder inputs against the pinned GitHub blobs
+and ran 20 seeds per case using the corrected ADV1 schedule, a 4 GiB
+budget, one RTX A5000 and the precision cutoffs of Appendix D.1.
+All 100 solves produced linear and log matrices. Each archived matrix
+matched the original output exactly. Positive inverse counts match
+[Table III](https://arxiv.org/pdf/2612.39709v2#page=17) in every row.
+
+| Case | Paper inverse | Pepsy on paper subset | Pepsy on all seeds | Linear G1 | Inverse G1 | Log G1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cylinder, 2 ns | 20/20 | 20/20 | 20/20 | 0/20 | 0/20 | 0/20 |
+| Cylinder, 7 ns | 20/20 | 20/20 | 20/20 | 5/20 | 2/20 | 3/20 |
+| Cylinder, 20 ns | 0/20 | 0/20 | 0/20 | 20/20 | — | 20/20 |
+| Diamond cubic, 20 ns | 0/5 | 0/5 | 0/20 | 20/20 | — | 20/20 |
+| Dimerized cubic, 20 ns | 1/20 | 1/20 | 1/20 | 20/20 | 1/1 | 20/20 |
+
+G1 columns count seeds with at least one three-spin inequality below
+$-10^{-10}$ among available reconstructions. A dash means no prediction
+was available. The 2 and 7 ns counts agree with
+[Appendix G](https://arxiv.org/pdf/2612.39709v2#page=18).
+Seed 14 was the only dimerized cubic case with a positive inverse kernel.
+Its reconstructed correlations still violated G1.
+
+The [reference archive](https://zenodo.org/records/14063693) returned
+HTTP 403, so the 20-seed mean MPS errors remain unverified. Figure 7
+provides the reference for seed 0 only. The runner keeps its comparisons
+separate and leaves unavailable means null.
+
+The [ensemble runner](../../../examples/ccs_ensemble.py) uses the main
+OC-CCS settings from Table I and the reference dimensions from
+[Table III](https://arxiv.org/pdf/2612.39709v2#page=17). It saves one
+compressed NPZ per simulation, including the couplings and schedule
+digest, numerical settings, plan, norm drift, inverse minimum eigenvalue,
+available ZZ matrices and failures. Rerun in the same directory to
+resume. Use another directory when changing the inputs or precision.
+
+```bash
+python -m examples.ccs_ensemble "$DATA" "$OUTPUT" --backend torch-cuda \
+    --memory-budget 4294967296 --diagnostics-only --pdf "$DATA/paper.pdf"
+python -m examples.ccs_ensemble "$DATA" "$OUTPUT" --score-only
+```
+
+The first command needs the schedule and the 60 instance files.
+Omit `--pdf` to skip the separate seed-zero Figure 7 check.
+The second reads the MPS references, checks the saved matrices and
+scores all cases without evolving any kets. Use `--case cylinder-7` to
+limit either command. Summaries keep the five diamond seeds used in
+Table III separate from the full set. Errors are arithmetic means of
+individual relative errors. Missing predictions or references leave
+the corresponding mean unavailable.
 
 ## Conditional cylinder at 7 ns
 
@@ -92,7 +153,7 @@ three-spin inequalities.
 
 ```bash
 python examples/ccs_annealing.py "$DATA" --pdf "$DATA/paper.pdf" --duration 7 \
-    --backend torch-cuda --memory-budget 2147483648
+    --backend torch-cuda --memory-budget 2147483648 --no-spin-flip-symmetry
 ```
 
 | Reconstruction | Pepsy error | Plotted error | Max absolute difference from plotted prediction |
@@ -105,10 +166,157 @@ This is a close numerical comparison with a remaining discrepancy.
 [Appendix D.1](https://arxiv.org/pdf/2612.39709v2#page=14) uses single
 precision for GPU propagation from 15 spins upward and double precision
 for smaller CPU cores. Pepsy used complex128 throughout on the RTX A5000.
-We have not isolated the source of the difference. On the first 20-spin
+On the first 20-spin
 rectangle, serial unfused and batched fused local ZZ moments agreed within
 $1.5\times10^{-15}$ at steps 500 and 1,400. The full run took 114.96 s
 with other processes sharing the GPU.
+
+We repeated the mixed run with `--gpu-min-size paper` and
+`--precision paper`. Sending the smaller cores to Torch CPU changed
+entries by at most $1.7\times10^{-13}$ compared with the same cutoffs
+on CUDA. Separating adjacent transverse half steps did not reproduce
+the plotted points either.
+
+For the 279 regions at or above the 15-spin threshold, we also tested
+the preparation tolerance of $10^{-12}$ and a 20-iteration limit.
+We suppressed X-basis coefficients below $10^{-12}$ when applying
+the interaction. All four size groups converged in eight iterations.
+The largest Euclidean change from unpruned preparation was
+$8.51\times10^{-13}$ before the single-precision conversion and
+$4.66\times10^{-10}$ afterward. This checks the prepared kets only.
+
+Changing only the fused complex64 diagonal phase from `sincosf` to
+`__sincosf` had the largest effect on agreement. Both versions used
+standard transverse rotations, normalized moments and double-precision
+reconstruction. All 2,016 pairs were compared in the original order.
+
+| Phase at 7 ns | Inverse error | Log error | Max inverse difference | Max log difference | Max squared-norm drift |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard | 0.270280% | 0.336498% | 4.54e-4 | 2.72e-4 | 3.32e-5 |
+| Fast diagonal | 0.274255% | 0.328869% | 3.12e-5 | 2.22e-5 | 5.32e-5 |
+| Plotted | 0.273717% | 0.329056% | — | — | — |
+
+```bash
+python examples/ccs_annealing.py "$DATA" --pdf "$DATA/paper.pdf" --duration 7 \
+    --backend torch-cuda --memory-budget 4294967296 --precision paper --cuda-fast-phase
+```
+
+The alternative ran 3,764 fused batch layers with a fast diagonal.
+It reduced the maximum inverse difference by about 15 times and
+increased norm drift. The paper does not specify the CUDA trigonometric
+intrinsics. This sensitivity test leaves a residual and cannot identify
+the authors' implementation. Pepsy keeps standard phases by default.
+
+The fast-phase test at 20 ns gave log errors of 6.602835% on the
+cylinder, 4.293970% on diamond and 27.866262% on dimerized cubic.
+Maximum absolute differences from the corresponding Figure 7
+predictions were 3.53e-5, 1.16e-5 and 1.92e-5. This change reduced
+the difference for some cases and increased it for others.
+
+## Precision and spin-flip symmetry
+
+The [even sector](../../api/optimizers/ccs.md#use-spin-flip-symmetry)
+reproduced the full complex128 matrices across all three durations.
+The largest absolute entrywise difference was $1.57\times10^{-12}$.
+In the table, errors are relative to the horizontal axis of
+[Figure 7](https://arxiv.org/pdf/2612.39709v2#page=19) for **seed 0**.
+The plotted column uses the vertical axis of the same panel. These are
+single-instance comparisons. The paper averages 20 instances in Table II.
+
+| Duration | Reconstruction | Even complex128 | Even with paper cutoffs | Plotted |
+| ---: | --- | ---: | ---: | ---: |
+| 2 ns | Inverse | 0.262788% | 0.262788% | 0.262788% |
+| 2 ns | Log | 0.323640% | 0.323640% | 0.323640% |
+| 7 ns | Inverse | 0.269778% | 0.270280% | 0.273717% |
+| 7 ns | Log | 0.334753% | 0.336498% | 0.329056% |
+| 20 ns | Log | 6.601497% | 6.601183% | 6.602638% |
+
+At 20 ns the inverse kernel failed positivity with a minimum eigenvalue
+near −4146 in all three implementations. We retained the failure and
+evaluated linear and log. The log reconstruction violated a three-spin
+inequality (minimum −0.03405 with the paper cutoffs). The upper panel at
+20 ns shows MPS-CCS. Only the lower panel supplies an OC-CCS prediction.
+
+The [runner](../../../examples/ccs_annealing.py) applies the propagation
+cutoffs in [Appendix D.1](https://arxiv.org/pdf/2612.39709v2#page=14).
+At 2 ns every core uses double precision. The threshold for complex64
+is 15 physical spins at 7 ns and 18 at 20 ns. We used one RTX A5000
+for all sizes, double-precision preparation with no amplitude pruning,
+and double-precision readout. The paper splits work across CPU and GPU
+and prunes small amplitudes during GPU preparation. Matching the cutoffs
+alone did not resolve the 7 ns difference.
+
+```bash
+for duration in 2 7 20
+do
+    python examples/ccs_annealing.py "$DATA" --pdf "$DATA/paper.pdf" \
+        --backend torch-cuda --memory-budget 2147483648 \
+        --duration "$duration" --precision paper
+done
+```
+
+Use `--precision native` for double precision throughout. Add
+`--no-spin-flip-symmetry` to reproduce the full-space reference.
+For 2 ns we reused the original NumPy reference. The 7 and 20 ns full
+references used Torch CUDA. The following elapsed times are single
+observations on a shared device. CUDA synchronization surrounded each
+run and the 2 GiB budget let the planner change the number of batches.
+
+| Duration | Even double (s) | Even with paper cutoffs (s) | Max matrix change from full double, paper cutoffs | Max squared-norm drift, paper cutoffs |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 ns | 3.19 | 3.19 | 3.56e-14 | 3.63e-14 |
+| 7 ns | 58.51 | 18.61 | 8.55e-5 | 3.32e-5 |
+| 20 ns | 92.37 | 28.08 | 2.45e-5 | 9.46e-5 |
+
+The 2 ns columns describe one double-precision run. An additional
+all-complex64 propagation at 2 ns took 1.50 s and changed the inverse
+error to 0.262638%. The full-space 20 ns run took 160.71 s.
+
+To isolate storage, we capped the 7 ns run at eight cores per batch and
+read only step 20. All three runs used the same 98 batches. Torch's peak
+allocation includes the double-precision workspaces. A smaller ket alone
+does not guarantee a lower peak.
+
+| Representation | Largest propagating ket | Peak Torch allocation |
+| --- | ---: | ---: |
+| Full complex128 | 16 MiB | 672.3 MiB |
+| Even complex128 | 8 MiB | 340.3 MiB |
+| Even with 15-spin cutoff | 4 MiB | 340.3 MiB |
+
+With automatic widths the 7 ns double run used 13 batches and peaked at
+1260.4 MiB. The mixed run used 12 batches and peaked at 1700.4 MiB.
+Specify a batch cap when peak memory matters more than throughput.
+
+## Cubic benchmarks at 20 ns
+
+We ran the conditional bath on the two cubic graphs using seed 0, the
+corrected ADV1 schedule and a 4 GiB forward budget on one RTX A5000.
+The single-precision threshold was 14 physical spins. The reference
+bond dimensions were 1024 for diamond and 724 for dimerized cubic.
+Only the lower panels of [Figure 7d–e](https://arxiv.org/pdf/2612.39709v2#page=19)
+show OC-CCS. The table compares logarithmic reconstructions.
+
+| Graph | Pairs | Pepsy error | Plotted error | Max absolute pair difference | Min G1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Diamond cubic | 1,225 | 4.293802% | 4.294046% | 1.29e-5 | −0.04610 |
+| Dimerized cubic | 1,431 | 27.866289% | 27.866197% | 1.68e-5 | −0.18677 |
+
+Both inverse kernels were indefinite (minimum eigenvalues about −3091
+and −213441, respectively). Linear errors were 22.135942% and 47.996134%.
+All three 20 ns log reconstructions violated at least one
+[Appendix G inequality](https://arxiv.org/pdf/2612.39709v2#page=18).
+The close match to the plotted predictions therefore establishes agreement
+with the published approximation for this seed, with no guarantee of
+physical consistency or accuracy on other seeds.
+
+```bash
+for graph in diamond dimer
+do
+    python examples/ccs_annealing.py "$DATA" --pdf "$DATA/paper.pdf" \
+        --name "$graph" --duration 20 --precision paper \
+        --backend torch-cuda --memory-budget 4294967296
+done
+```
 
 ## Periodic 4×4 quench
 
@@ -159,11 +367,20 @@ the self-consistent fields gave the smallest error of the four for both
 reconstructions. Changing the cover had the larger impact.
 
 The reciprocal update follows [the original CCS discussion](https://arxiv.org/pdf/2612.17309#page=3)
-with independent single-spin bath clusters per region. The static variant
+with independent bath clusters per region. The static variant
 freezes the initial product moments. Both adapt mean field to the overlapping
 cover. The quantitative quench results above are local measurements.
 The [OC-CCS annealing paper](https://arxiv.org/pdf/2612.39709v2#page=10)
 uses a different conditional projection.
+
+With `python examples/ccs_mean_field.py --clusters`, each strip's
+exterior row can be divided into two adjacent pairs or kept as one
+four-spin cluster. In the overlap both exterior rows remain. At the
+same 20 readouts the log MAE was 0.119807 for single spins, 0.152340
+for pairs and 0.169073 for rows. All three backends gave those values
+and passed the Z and ZZ replay checks. Larger bath clusters increased
+the error on this cover. This quench is a local test of the reciprocal
+model. The paper's conditional anneals use no such clusters.
 
 The [field tests](../../../tests/test_ccs_mean_field.py) compare a coherent
 pair and two exterior spins with dense exponentials at every step.
@@ -260,6 +477,9 @@ ordering across boundary operations.
 
 ## Batched execution on the 64-spin cylinder
 
+These measurements used full kets before automatic spin-flip reduction.
+Use `spin_flip_symmetry=False` for the same representation.
+
 The [execution planner](../../api/optimizers/ccs.md#plan-memory-and-batch-execution)
 grouped the 693 seed-0 regions by size into nine batches, the largest
 with 110 states. The isolated runs used the same 2 ns schedule, $q=16$,
@@ -306,6 +526,50 @@ streams. The [kernel tests](../../../tests/test_ccs_cuda.py) check the
 CUDA stream and numerical agreement. The zero-field gradient check uses
 finite differences with missing conditional neighbors in the same batch.
 
+## Review of physics and numerical safeguards
+
+The [original CCS prescription](https://arxiv.org/pdf/2612.17309#page=3)
+gives the reciprocal approximation by dropping the product of fluctuations.
+Pepsy evolves the spins in each bath cluster jointly, using incoming Z
+moments for both ends of each cut. With symmetric initial states those fields
+vanish. The [tilted quench](#periodic-44-quench) tests actual feedback.
+The [OC-CCS construction](https://arxiv.org/pdf/2612.39709v2#page=3)
+uses isolated or conditional boundaries and independent regional solves.
+The [guide](../../api/optimizers/ccs.md#what-the-papers-cover) describes
+the scope of this implementation.
+
+- **Counting and order.** The review compared 250 small covers with
+  direct inclusion-exclusion and 48 mapped schedules with other site
+  orderings across the four baths. The maximum discrepancy over the mapped
+  results was below $4\times10^{-13}$. Site validation now rejects duplicate
+  coordinates and integer aliases within a region before forming sets.
+- **Preparation.** When the low-energy doublet is numerically unresolved,
+  diagonalizing the full matrix can select a symmetry-breaking vector.
+  The [regression](../../../tests/test_ccs_parity_math.py) checks parity
+  and the full Hamiltonian residual for an eight-spin ferromagnetic ring
+  in both precisions. Full propagation expands the even ground vector.
+- **Autodiff.** The [gradient checks](../../../tests/test_ccs_gradients.py)
+  compare NumPy finite differences with Torch reverse and forward
+  derivatives. They include identity gates, repeated positive eigenvalues,
+  a shared bath spin at zero net field and an entirely diagonal schedule.
+  The latter keeps a connected zero derivative without rounding the ket.
+  At zero splitting the conditional energy uses the zero subgradient.
+- **Reconstruction.** A singular all-ones matrix can have a tiny positive
+  computed minimum on CUDA. A Cholesky check on borderline spectra
+  preserves [linear readouts](../../../tests/test_ccs_batch_reconstruction.py)
+  when an inverse fails. No spectral shift or clipping is used.
+  A separate test injects a failed spectral exponential after the local
+  checks. The direct exponential retry recovers the expected normalized
+  pair on NumPy, Torch CPU and CUDA.
+- **Planning.** The [execution tests](../../../tests/test_ccs_execution.py)
+  check the budget before interpolation, bound the expanded grid by the
+  final requested step and check dense even-sector workspace. Forward
+  estimates exclude supplied rows, autograd storage and allocator overhead.
+- **Regression.** A fresh CUDA run with the paper cutoffs reproduced every
+  available entry of the saved cylinder matrices exactly at 2, 7 and 20 ns.
+  The unresolved 7 ns discrepancy is largest for inverse, with a maximum
+  absolute pair difference of $4.54\times10^{-4}$.
+
 ## Implementation and upstream review
 
 - **Adopt** a shared bath configuration with independent mutable exterior
@@ -314,6 +578,15 @@ finite differences with missing conditional neighbors in the same batch.
   both use the [field model](../../../src/pepsy/optimizers/ccs/_bath.py).
   A [batched implementation](../../../src/pepsy/optimizers/ccs/_batch_field.py)
   groups sparse reductions by degree without sharing exterior states.
+  [Multi-spin baths](../../../src/pepsy/optimizers/ccs/_cluster_bath.py)
+  share the same cut convention and use exact internal ZZ phases.
+  The [cluster tests](../../../tests/test_ccs_cluster_bath.py) include
+  independent dense trajectories, gate replay, rollback and gradients.
+- **Adopt** Torch transfers between the existing Pepsy CPU and CUDA
+  backends. The [dispatcher](../../../src/pepsy/optimizers/ccs/_placement.py)
+  overlaps one prefetched CPU batch with CUDA, subject to memory and
+  gradient checks. The [placement tests](../../../tests/test_ccs_placement.py)
+  exercise both directions of spillover and the fixed split.
 
 - **Adopt** the Pepsy MPS stream parser, light-cone unitary validation,
   DMT coordinate mapping and exact-batch fusion for internal circuit segments.
@@ -327,11 +600,31 @@ finite differences with missing conditional neighbors in the same batch.
 - **Adopt** Pepsy's sample converters and Autoray dispatch with native
   NumPy or Torch statevectors, real symmetric spectral functions and
   device-local ground preparation. NumPy retains the SciPy fallback.
-  No changes to the existing exact-batch solver, tensor gates or DMT kernels.
+  The exact-batch gate classifier now preserves forward duals as well as
+  reverse gradients. The tensor gates and DMT kernels are unchanged by CCS.
+- **Adopt** the [Torch custom derivative interface](https://docs.pytorch.org/docs/2.14/notes/extending.func.html)
+  for the dense ground vector and matrix logarithm. The custom rules
+  use first-order responses with fixed primal eigenpairs. The installed
+  Torch 2.14.1+cu126 build exposes `forward_ad.unpack_dual`.
+- **Compatibility shim.** Under `torch.func` a constant intermediate
+  can lack addressable storage even if its own tangent is absent.
+  [Array handling](../../../src/pepsy/optimizers/ccs/_arrays.py) checks
+  for the transform guard also used by Pepsy's Torch linear algebra.
+  While active, small control vectors use scalar reads and the CUDA path
+  avoids raw pointers. CPU and CUDA tests cover a frozen field and
+  a strong bond through the ground and log rules. Higher-order
+  derivatives and general vectorized transforms remain unverified.
 - **Adopt** optional CuPy compilation for shared-memory X rotations and
   the final ZZ phase on contiguous Torch CUDA buffers. Use Torch's current
   stream. Keep trainable tensors on the differentiable array path.
-- **Defer** parity-reduced storage, blocked MPS-CCS and
+- **Adopt** dense even-sector indexing for Ising schedules, with the
+  omitted flip acting on the complementary word. The [math tests](../../../tests/test_ccs_parity_math.py)
+  check dense references and Torch ground derivatives. The
+  [symmetry](../../../tests/test_ccs_spin_flip.py) and
+  [precision](../../../tests/test_ccs_precision.py) checks exercise
+  ordered baths, mixed sizes and fallback. Autoray `astype` and `flip`
+  dispatch on NumPy and Torch in the installed stack below.
+- **Defer** blocked MPS-CCS and
   DMT-assisted bath dynamics. This path introduces no symmetry, contraction
   or backend dispatch shim. Reviewed the [Quimb changelog](https://quimb.readthedocs.io/en/latest/changelog.html),
   [Autoray](https://github.com/jcmgray/autoray), [Cotengra documentation](https://cotengra.readthedocs.io/en/latest/)

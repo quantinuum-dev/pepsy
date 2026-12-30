@@ -1,6 +1,6 @@
 ---
 name: ccs-optimizer
-description: 'Run, debug or extend Pepsy OC-CCS and CoherentCoreSimulator for overlapping core covers, exact statevector replay, Ising anneals, mean-field or conditional baths, Z and ZZ reconstruction, and cross-backend validation.'
+description: 'Run, review or extend Pepsy CoherentCoreSimulator and OC-CCS. Use for paper comparisons, overlap weights, statevector replay, Ising annealing, cluster mean-field and conditional baths, Z and ZZ reconstruction, gradients, memory planning and CPU/GPU placement.'
 ---
 
 # Overlapping coherent cores in Pepsy
@@ -10,6 +10,17 @@ Start with the [CCS guide](../../../docs/api/optimizers/ccs.md) and
 [MPS optimizer skill](../mps-optimizer/SKILL.md) for changes to the shared
 gate grammar or exact-batch engine. Use [DMT](../dmt-optimizer/SKILL.md)
 for a comparison involving mapped DMT gate streams.
+
+## Identify the method
+
+- The [original CCS paper](https://arxiv.org/pdf/2612.17309#page=3)
+  describes several environment models. Pepsy implements reciprocal
+  fields between the core and independent quantum clusters for ZZ
+  interactions. Frozen fields are a baseline.
+- For [OC-CCS](https://arxiv.org/pdf/2612.39709v2#page=3), check
+  Eqs. 4–13 for the readout, Appendix B for conditional projection and
+  Appendix D.1 for execution. Each core has an independent ket. Sharing
+  the MPS gate engine does not implement the paper's blocked MPS-CCS.
 
 ## Reproduce the physical problem
 
@@ -21,19 +32,24 @@ for a comparison involving mapped DMT gate streams.
    anneal. The transverse sign is negative. `ising_gates` exports the
    physical RX/RZZ step before boundary projection. Circuit replay retains
    both core and bath states across calls. Stage them together on success.
-3. Keep all nonempty intersections in the counting calculation. Only
+3. Reject repeated sites within a region, including mapped aliases.
+   Keep all nonempty intersections in the counting calculation. Only
    spin-flip symmetric schedules with independent components allow the
    automatic split. A shared conditional neighbor can connect components.
 4. Check the reconstruction explicitly. Circuits default to linear and
    schedules to inverse. `z_sq` averages the entire selected ZZ matrix.
    Preserve positivity failures in `result.failures` and report coverage
-   when comparing errors. Never silently regularize the inverse or log.
+   when comparing errors. Keep linear results on nonlinear failure.
+   Check borderline positive spectra by Cholesky on the original matrix.
+   Never shift or clip a failed spectrum.
 
 ## Respect the environment
 
 - `isolated` drops cuts. `mean-field` freezes exterior Z.
-  `self-consistent` evolves a separate one-spin product exterior per core.
-  Both ends read Z from the same incoming ZZ layer. The default longitudinal
+  `self-consistent` evolves an independent exterior per core and overlap.
+  Intersect each disjoint `bath_clusters` group with the exterior, leaving
+  unlisted sites as singletons. Apply internal gates exactly. Across cuts
+  both ends read Z from the same incoming ZZ layer. The default longitudinal
   fields vanish for symmetric named Ising preparations. Exercise feedback
   with tilted spins.
 - `conditional` needs a schedule. Keep both the bath energy shift and the
@@ -48,19 +64,29 @@ for a comparison involving mapped DMT gate streams.
 Resolve the converter once using Pepsy's backend helpers. Check
 `backend_info()`, the actual ket and readout devices, and the real precision
 paired with the complex state. Use `sim.to_backend` for caller-supplied
-dense gates. Keep statevectors, bath kets and reconstructed arrays on the
-state device. A detached validation copy cannot carry gate gradients.
+dense gates. Keep each bath with its core on the assigned device. Reduce
+moments on the selected state device. A detached validation copy cannot
+carry gate gradients.
 
 Compare a full core with exact-batch, then a reduced cover with the same
-schedule or a dense projection. Include finite differences and repeated
-positive eigenvalues when changing differentiable reconstruction.
-Use the [validation record](../../../docs/development/notes/2026-12-29-coherent-cores.md)
-to identify the data and metric of a paper benchmark.
+schedule or a dense projection. Check Torch reverse gradients and
+`forward_ad` tangents against finite differences, including identity
+gates, zero fields and repeated positive eigenvalues. A dual tensor can
+carry a derivative even when `requires_grad` is false. Keep it out of
+constant-gate, symmetry and raw CUDA shortcuts that lose the derivative.
+Under `torch.func`, check constant layers too. A wrapped tensor may
+have no accessible data pointer.
 
 ## Check execution plans
 
 Compare `batch_size=1, cuda_fusion=False` with automatic execution at
-identical readouts. Check `execution_plan` before allocating large covers.
+identical readouts. For the full reference set `spin_flip_symmetry=False`
+and select native complex128. Verify complementary pairs, the high-spin
+flip, and zero Z in the even sector. Preserve full kets for trainable
+product states and trainable frozen fields, even at zero bias. Compare
+mixed propagation with the double reference and inspect the actual
+`propagation_dtypes` by physical size. For schedules pass the last requested
+step as `schedule_steps` to `execution_plan` to include interpolation.
 Include the circuit's final readout and leave room for autograd and
 allocator workspaces. Confirm the reported batch sizes and `fused_layers`
 on CUDA. Test with CuPy unavailable, trainable fields, mixed core sizes
@@ -68,11 +94,35 @@ and ordered conditional baths. Equal core size alone cannot establish
 that local circuits have the same ordered gates. Synchronize the target
 device around timings and record warm-up and peak allocated bytes.
 
+Check `gpu_min_size="auto"` against single-device execution. Inspect
+`devices_by_size`, `spilled_sizes`, the two device budgets and the runtime
+`concurrent` flag. Keep differentiable steps on the caller thread. Count
+cluster kets in planning, including both generations of persistent replay.
+Keep `cuda_fast_phase` opt-in. Compare the actual `fast_phase_layers`,
+norm drift and pair residuals against the standard and double paths.
+
+## Validate a paper comparison
+
+Use the [validation record](../../../docs/development/notes/2026-12-29-coherent-cores.md)
+for data sources and commands. Match the corrected ADV1 schedule, lattice,
+seed, core cap, bath, step size and MPS reference bond dimension. The
+runner's `--precision paper` matches precision thresholds. Add
+`--backend torch-cuda --gpu-min-size paper` to match placement.
+Report the relative error over distinct pairs, positivity failures and
+the minimum of the Appendix G inequalities. Distinguish a Figure 7
+seed-zero comparison from Tables II and III. For all 20 ns cases the
+upper panel shows MPS-CCS. Compare OC-CCS log with the lower panel.
+Use [the ensemble runner](../../../examples/ccs_ensemble.py) to keep all
+20 seeds separate from Table III's first five diamond seeds. With missing
+MPS files use `--diagnostics-only`. Use `--score-only` with the archive to
+add errors. Never report a mean over only successful inverse solves.
+
 After activating the repository environment, run the relevant checks.
 
 ```bash
 python -m pytest -q -o addopts='' tests/test_coherent_core.py tests/test_ccs_*.py
-python examples/ccs_mean_field.py --backend numpy
+python examples/ccs_replay.py
+python examples/ccs_mean_field.py --backend numpy --clusters
 ```
 
 Use `--backend torch-cpu` or `--backend torch-cuda` for the corresponding

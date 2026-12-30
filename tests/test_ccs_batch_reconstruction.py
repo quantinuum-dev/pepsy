@@ -46,6 +46,30 @@ def _reference(matrix, z, norms):
     return recon.finish("linear")
 
 
+def test_invalid_spectral_exponential_retried_on_native_backend(native, monkeypatch):
+    from pepsy.optimizers.ccs import _reconstruction
+
+    pair = native(np.array([[1.0, 0.3], [0.3, 1.0]]))
+    recon = Reconstruction(2, like=pair)
+    recon.add((0, 1), 1, pair)
+    original = _reconstruction._spectrum
+
+    def broken_basis(matrix):
+        values, vectors = original(matrix)
+        if matrix is recon.log:
+            vectors = ar.do("zeros_like", vectors)
+        return values, vectors
+
+    monkeypatch.setattr(_reconstruction, "_spectrum", broken_basis)
+    result = recon.finish("log")
+    assert result.info["log_exp_fallback"]
+    assert not result.failures
+    actual = result.correlation_matrix
+    if ar.infer_backend(pair) == "torch":
+        assert actual.device == pair.device
+    np.testing.assert_allclose(ar.to_numpy(actual), ar.to_numpy(pair), atol=1e-13, rtol=0)
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("singular", [False, True])
 def test_batch_matches_single_regions_across_overlaps(native, dtype, singular):
@@ -98,6 +122,74 @@ def test_same_batch_preserves_first_local_failure_and_all_linear_contributions(m
     assert actual.info["min_local_eigenvalue"] == pytest.approx(-0.4)
     np.testing.assert_array_equal(actual.z, expected.z)
     np.testing.assert_array_equal(actual.correlation_matrix, expected.correlation_matrix)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_singular_zz_keeps_linear_for_scalar_and_batch(native, dtype):
+    # A computational-basis pair gives rank one. Some CUDA eigensolvers
+    # report a strictly positive minimum even for these exact integer entries.
+    data = native(np.stack([np.eye(2), np.ones((2, 2))]).astype(dtype))
+    for batched in (False, True):
+        recon = Reconstruction(4, like=data)
+        if batched:
+            recon.add_batch(((0, 1), (2, 3)), (1, 1), data, data[:, 0], data[:, 0, 0] * 0)
+        else:
+            recon.add((0, 1), 1, data[0])
+            recon.add((2, 3), 1, data[1])
+        result = recon.finish("linear")
+        assert set(result.failures) == {"inverse", "log"}
+        assert "Core (2, 3)" in result.failures["inverse"]
+        assert result.correlation_matrix[2, 3].item() == 1
+
+
+def test_positive_roundoff_requires_factorization_and_preserves_log_for_bad_kernel(monkeypatch):
+    # Emulate a positive eigensolver roundoff on the assembled kernel so
+    # that CPU CI also exercises the factorization check.
+    recon = Reconstruction(2)
+    recon.add((0, 1), 1, np.eye(2))
+    recon.inverse[:] = 1
+    original = ar.do
+
+    def round_up(fn, *args, **kwargs):
+        answer = original(fn, *args, **kwargs)
+        if fn == "linalg.eigh" and args[0] is recon.inverse:
+            answer[0][0] = np.finfo(float).eps
+        return answer
+
+    monkeypatch.setattr(ar, "do", round_up)
+    result = recon.finish("log")
+    assert result.inverse_min_eigenvalue == np.finfo(float).eps
+    assert set(result.failures) == {"inverse"}
+    assert "Cholesky failed" in result.failures["inverse"]
+    np.testing.assert_allclose(result.correlation_matrix, np.eye(2))
+
+
+def test_tiny_positive_eigenvalue_does_not_trigger_a_spectral_cut(native):
+    tiny = np.finfo(float).eps
+    matrix = native(np.diag([1.0, tiny]))
+    recon = Reconstruction(2, like=matrix)
+    recon.add((0, 1), 1, matrix)
+    assert recon.inverse[1, 1].item() == pytest.approx(1 / tiny)
+    assert recon.log[1, 1].item() == pytest.approx(np.log(tiny))
+    result = recon.finish("inverse")
+    assert not result.failures
+    np.testing.assert_allclose(ar.to_numpy(result.correlation_matrix), np.eye(2))
+
+
+@pytest.mark.optional
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_trainable_singular_qubit_pair_still_has_a_linear_readout(device):
+    torch = pytest.importorskip("torch")
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
+    from pepsy.optimizers import CoherentCoreSimulator
+
+    kets = torch.tensor([[1, 0], [1, 0]], device=device, dtype=torch.complex128, requires_grad=True)
+    result = CoherentCoreSimulator(kets, core_size=2).measure()
+    assert set(result.failures) == {"inverse", "log"}
+    assert result.z_sq.item() == 1
+    grad = torch.autograd.grad(result.z_sq, kets)[0]
+    torch.testing.assert_close(grad, torch.zeros_like(kets))
 
 
 @pytest.mark.optional

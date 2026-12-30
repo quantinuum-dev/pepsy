@@ -18,7 +18,7 @@ from ..mps._streams import (
     _wrap_single_descriptor,
 )
 from ..noise import compile_trajectory_stream
-from ._arrays import snapshot
+from ._arrays import snapshot, tracks_grad
 from ._evolution import moments, product_vector
 
 
@@ -98,7 +98,7 @@ def prepare_queue(gates, size, coordinates, bath, regions, arrays):
         # The light-cone validator intentionally detaches its Torch copy.
         # Keep the validated shape but take trainable data from the source.
         source = entries[i][0]
-        if getattr(source, "requires_grad", False):
+        if tracks_grad(source):
             gate = snapshot(source.reshape(gate.shape))
         phase = None
         if len(where) == 2 and bath.mean_field:
@@ -175,9 +175,9 @@ def replay(region, previous, initial, queue, steps, accum, weight, environment, 
                 op.apply(tensor)
                 continue
             gate, where, phase = op
-            if len(where) == 1:
-                environment.single(where[0], gate)
-            elif phase is not None:
+            if environment.local_gate(gate, where):
+                continue
+            if phase is not None:
                 state = tensor.transpose(*inds).data.reshape(-1)
                 state = environment.interact(state, ((*where, phase),))
                 tensor.modify(data=state.reshape(shape), inds=inds)

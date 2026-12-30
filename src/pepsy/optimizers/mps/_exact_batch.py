@@ -30,9 +30,20 @@ def supports_batch(state):
     )
 
 
+def tracks_grad(array):
+    """A zero primal element can carry a reverse or forward Torch derivative."""
+    if getattr(array, "requires_grad", False):
+        return True
+    if array is None or ar.infer_backend(array) != "torch":
+        return False
+    from torch.autograd.forward_ad import unpack_dual
+
+    return unpack_dual(array).tangent is not None
+
+
 def _diagonal(gate):
     """Recognize structural zeros, never discard a small off-diagonal entry."""
-    if getattr(gate, "requires_grad", False):
+    if tracks_grad(gate):
         # A zero matrix element can still have a nonzero derivative. Keep
         # trainable matrices on the full, differentiable contraction path.
         return None
@@ -235,7 +246,7 @@ def _iter_basic_batches(gate_entries, matrices=None, *, single_gate=False):
 
 def _structured_matrix(gate):
     """Inspect a tiny fixed matrix while preserving trainable gradients."""
-    if getattr(gate, "requires_grad", False):
+    if tracks_grad(gate):
         return None
     elements = int(np.prod(gate.shape))
     if elements not in (4, 16):

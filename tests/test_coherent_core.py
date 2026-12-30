@@ -9,6 +9,7 @@ from pepsy.operators import ClusterLattice, rx, rzz
 from pepsy.optimizers import CoherentCoreSimulator, MpsOptimizer
 from pepsy.optimizers.ccs import _evolution
 from pepsy.optimizers.ccs._reconstruction import Reconstruction
+from pepsy.tensors import OneDMap
 
 
 def _pairs(prob, n):
@@ -210,6 +211,33 @@ def test_reject_invalid_cover_and_time_grid():
         sim.run([[0, 1, 0], [1, 0, 1]], 0.3)
 
 
+@pytest.mark.parametrize("site", [False, 0.0])
+def test_regions_reject_noninteger_aliases(site):
+    graph = ClusterLattice(2, ((0, 1),))
+    with pytest.raises(TypeError, match="integer"):
+        CoherentCoreSimulator(lattice=graph, core_size=2, regions=[(site, 1)], hamiltonian=1)
+    with pytest.raises(TypeError, match="integer"):
+        CoherentCoreSimulator(
+            lattice=ClusterLattice.square(1, 2),
+            core_size=2,
+            regions=[((0, site), (0, 1))],
+            hamiltonian=1,
+        )
+
+
+def test_regions_reject_repeated_sites_including_mapped_aliases():
+    graph = ClusterLattice(2, ((0, 1),))
+    with pytest.raises(ValueError, match="distinct"):
+        CoherentCoreSimulator(lattice=graph, core_size=2, regions=[(0, 0), (1,)], hamiltonian=1)
+    with pytest.raises(ValueError, match="distinct"):
+        CoherentCoreSimulator(
+            mapper=OneDMap(2, 2),
+            core_size=2,
+            regions=[(0, (0, 0)), (1, 2), (2, 3)],
+            hamiltonian=1,
+        )
+
+
 def test_custom_cover_keeps_correlated_disconnected_overlap_in_label_order():
     labels = ("a", (1, 2), 9, "d")
     a, b, c, d = labels
@@ -248,6 +276,38 @@ def test_paper_grouped_covers(name, n, q, count, largest):
     )
     assert len(sim.region_weights) == count
     assert max(map(len, sim.region_weights)) == largest
+
+
+def test_figure_scores_separate_reference_error_from_prediction_difference():
+    from examples.ccs_annealing import score
+
+    # The upper triangle is in lexicographic order. Its first entry
+    # differs from the MPS reference by 0.1 and from the plot by 0.05.
+    pairs = np.array([[1, 0.4, 0.4], [0.4, 1, 0], [0.4, 0, 1]])
+    reference = np.array([0.3, 0.4, 0])
+    predicted = np.array([0.35, 0.4, 0])
+    scores = score({"linear": pairs, "log": pairs}, reference, {"log": predicted})
+    assert scores["log"] == pytest.approx(
+        dict(error_percent=20, figure_error_percent=10, max_abs_vs_figure=0.05, min_G1=0.2)
+    )
+    assert scores["linear"] == pytest.approx(dict(error_percent=20, min_G1=0.2))
+
+
+def test_paper_runner_rejects_single_precision_at_two_ns(tmp_path):
+    from examples.ccs_annealing import FOLDERS, benchmark
+    from pepsy.backends import backend_numpy
+
+    lattice = ClusterLattice.square(8, 8, cyclic=(False, True))
+    ends = np.array([[8 * x + y for x, y in edge] for edge in lattice.edges])
+    folder = tmp_path / "instances" / FOLDERS["cylinder"]
+    folder.mkdir(parents=True)
+    np.savez(folder / "seed00.npz", i=ends[:, 0], j=ends[:, 1], Jij=np.ones(len(ends)))
+    target = tmp_path / "correlations" / "mps" / FOLDERS["cylinder"] / "2ns" / "chi1024"
+    target.mkdir(parents=True)
+    np.savez(target / "correlations_uppertriangular_20_seeds.npz", corrs=np.ones((1, 2016)))
+    np.savetxt(tmp_path / "ADV1.csv", [[0, 5.596, 0.113], [1, 0, 1]])
+    with pytest.raises(ValueError, match="double-precision"):
+        benchmark(tmp_path, core_size=1, precision="paper", to_backend=backend_numpy(np.complex64))
 
 
 def test_archived_torus_one_step_and_frequency_convention():

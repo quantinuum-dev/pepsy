@@ -11,20 +11,20 @@ from pepsy._internal.validation import is_strict_integer, normalize_integer_tupl
 from pepsy.operators import ClusterLattice
 from pepsy.tensors import OneDMap
 
-from ._arrays import CoreArrays, indices, snapshot
+from ._arrays import CoreArrays, host_vector, indices, snapshot, tracks_grad
 from ._bath import Bath
-from ._evolution import evolve, last_active, moments, product_vector
-from ._planning import plan_execution, validate_controls
+from ._evolution import last_active, moments, product_vector
+from ._planning import plan_execution, validate_controls, validate_placement
 from ._reconstruction import CoreResult, Reconstruction
-from ._regions import weighted_regions
+from ._regions import bath_partition, weighted_regions
 
 
-def _initial_state(initial, size, to_backend):
+def _initial_state(initial, size, to_backend, mixed_min_size):
     if isinstance(initial, qtn.MatrixProductState):
         from ._replay import product_kets
 
         initial = product_kets(initial, size)
-    arrays = CoreArrays(initial, to_backend)
+    arrays = CoreArrays(initial, to_backend, mixed_min_size=mixed_min_size)
     if isinstance(initial, str):
         if initial not in ("plus", "ground"):
             raise ValueError("initial_state must be 'plus', 'ground' or a product state.")
@@ -52,35 +52,54 @@ def _couplings(lattice, hamiltonian, arrays):
 def _neighbors(lattice, bonds):
     index = {site: i for i, site in enumerate(lattice.sites)}
     # Transfer the topology mask once. Keep differentiable zero bonds.
-    mask = None if getattr(bonds, "requires_grad", False) else ar.to_numpy(bonds != 0)
+    mask = None if tracks_grad(bonds) else host_vector(bonds != 0)
     return tuple(
         tuple((index[j], bonds[k]) for j, k in neighbors if mask is None or mask[k])
         for neighbors in lattice.adjacency.values()
     )
 
 
-def _schedule(schedule, dt, arrays):
-    data = arrays.real(schedule, "Schedule times and fields")
-    if data.ndim != 2 or data.shape[1] != 3 or len(data) < 2:
-        raise ValueError("schedule needs at least two rows of (time, Gamma, B).")
-    # Only the time grid controls the Python iteration count. Field values
-    # stay on the state device, including during linear interpolation.
+def _schedule_grid(schedule, dt):
+    """Validate the supplied rows without expanding the requested time grid."""
     grid = schedule if hasattr(schedule, "shape") else np.asarray(schedule)
-    t = ar.to_numpy(grid[:, 0])
+    if grid.ndim != 2 or grid.shape[1] != 3 or len(grid) < 2:
+        raise ValueError("schedule needs at least two rows of (time, Gamma, B).")
+    # Only the time grid controls the Python iteration count. The fields
+    # remain on their source device until the requested range is known.
+    t = host_vector(grid[:, 0])
+    if np.iscomplexobj(t):
+        raise ValueError("Schedule times and fields must be real.")
     time_eps = np.finfo(t.dtype).eps if t.dtype.kind == "f" else 0
     t = t.astype(float)
-    if not ar.do("all", ar.do("isfinite", data)) or t[0] != 0 or np.any(np.diff(t) <= 0):
+    if not ar.do("all", ar.do("isfinite", grid)) or t[0] != 0 or np.any(np.diff(t) <= 0):
         raise ValueError("Use finite schedule rows with increasing times from zero.")
     if isinstance(dt, bool) or not isinstance(dt, Real) or not np.isfinite(dt) or dt <= 0:
         raise ValueError("dt must be finite and positive.")
     count = round(t[-1] / dt)
     if count < 1 or not np.isclose(count * dt, t[-1], atol=0, rtol=max(1e-12, 4 * time_eps)):
         raise ValueError("Schedule duration must be an integer multiple of dt.")
-    mid = (np.arange(count) + 0.5) * dt
+    return grid, t, count
+
+
+def _midpoint_fields(grid, t, dt, arrays, start, stop):
+    """Interpolate only the requested half-open range of steps."""
+    if start == stop:
+        return ar.do("zeros", (0, 2), like=arrays.sample.real)
+    mid = (np.arange(start, stop) + 0.5) * dt
     left = np.searchsorted(t, mid, side="right") - 1
-    weight = arrays.real(((mid - t[left]) / np.diff(t)[left])[:, None], "weights")
-    pos = indices(data, left)
-    return data[0, 1:], (1 - weight) * data[pos, 1:] + weight * data[pos + 1, 1:]
+    np.minimum(left, len(t) - 2, out=left)
+    weight = arrays.real(((mid - t[left]) / (t[left + 1] - t[left]))[:, None], "weights")
+    del mid
+    pos = indices(grid, left)
+    # Gather on the source device before placement to avoid copying
+    # unused schedule rows to the state device for a short prefix.
+    low = arrays.real(grid[pos, 1:], "Schedule fields")
+    high = arrays.real(grid[pos + 1, 1:], "Schedule fields")
+    del left, pos
+    fields = (1 - weight) * low + weight * high
+    if not ar.do("all", ar.do("isfinite", fields)):
+        raise ValueError("Schedule fields must be finite in the selected precision.")
+    return fields
 
 
 def _read_steps(read_steps, count):
@@ -92,7 +111,21 @@ def _read_steps(read_steps, count):
     return tuple(sorted(set(steps)))
 
 
-def _mapped_lattice(lattice, mapper, regions, initial):
+def _mapped_groups(groups, lattice, coordinates, name):
+    if groups is None or coordinates is None:
+        return groups
+    from ..dmt._fit import _chain_support
+
+    mapped = []
+    for group in groups:
+        sites = _chain_support(group, coordinates, name)
+        if any(i < 0 or i >= len(lattice.sites) for i in sites):
+            raise ValueError(f"{name} contains a position outside the mapper.")
+        mapped.append(tuple(lattice.sites[i] for i in sites))
+    return mapped
+
+
+def _mapped_lattice(lattice, mapper, initial):
     if mapper is not None and not isinstance(mapper, OneDMap):
         raise TypeError("mapper must be a OneDMap.")
     if lattice is None:
@@ -108,20 +141,11 @@ def _mapped_lattice(lattice, mapper, regions, initial):
     if not isinstance(lattice, ClusterLattice):
         raise TypeError("lattice must be a ClusterLattice.")
     if mapper is None:
-        return lattice, regions, None
-    from ..dmt._fit import _chain_support, _lattice_in_chain_order
+        return lattice, None
+    from ..dmt._fit import _lattice_in_chain_order
 
     _, coordinates = mapper.build()
-    lattice = _lattice_in_chain_order(lattice, coordinates)
-    if regions is not None:
-        mapped = []
-        for region in regions:
-            sites = _chain_support(region, coordinates, "region")
-            if any(i < 0 or i >= len(lattice.sites) for i in sites):
-                raise ValueError("Region contains a position outside the mapper.")
-            mapped.append(tuple(lattice.sites[i] for i in sites))
-        regions = mapped
-    return lattice, regions, coordinates
+    return _lattice_in_chain_order(lattice, coordinates), coordinates
 
 
 class CoherentCoreSimulator:
@@ -153,12 +177,15 @@ class CoherentCoreSimulator:
         Regions may then use chain positions or physical coordinates.
     bath : {"isolated", "conditional", "mean-field", "self-consistent"}
         Drop cut bonds, use conditional projection (schedules only), freeze
-        exterior Z moments, or evolve reciprocal single-spin mean fields.
-        Mean-field replay requires RZZ for interactions across a cut and
-        between evolving exterior spins.
+        exterior Z moments, or evolve reciprocal cluster mean fields.
+        Mean-field replay requires RZZ across core and cluster boundaries.
     bath_magnetization : float or sequence of float, optional
         Frozen Z in [-1, 1] for "mean-field", uniform or in chain order.
         Defaults to the initial product moments or zero for named states.
+    bath_clusters : iterable of iterables, optional
+        Disjoint site groups for "self-consistent". Each core removes its
+        own sites from the groups. Unspecified exterior sites evolve as
+        individual spins. The default uses single spins throughout.
     reconstruction : {"linear", "inverse", "log"}
         Select the correlation_matrix property. Defaults to linear for circuits
         and inverse for schedules. All three are evaluated.
@@ -171,6 +198,22 @@ class CoherentCoreSimulator:
         Estimated forward memory limit in bytes. None disables the limit.
     cuda_fusion : bool
         Allow the optional fused Torch CUDA schedule kernel.
+    cuda_fast_phase : bool
+        Opt into approximate CUDA sine and cosine for complex64 diagonal
+        phases in fused schedule layers. This can change norm drift.
+    gpu_min_size : "auto", positive int or None
+        Torch CUDA schedules can offload smaller cores to the CPU. The cap
+        counts physical spins before symmetry reduction. None keeps all
+        evolution on the chosen backend. Readouts keep the chosen device.
+    precision : {"native", "mixed"}
+        Native follows the backend dtype. Mixed schedules use complex64
+        propagation with double-precision preparation, fields and readout.
+    mixed_precision_min_size : int
+        Minimum physical region size for single-precision propagation
+        in mixed mode. Smaller regions use complex128 throughout.
+    spin_flip_symmetry : "auto" or bool
+        Store one representative of each complementary pair for even
+        Ising schedules. True requires eligibility. False uses full kets.
     diagnostics : bool
         Measure disagreement between overlapping cores on shared ZZ entries.
     """
@@ -187,20 +230,47 @@ class CoherentCoreSimulator:
         mapper=None,
         bath="isolated",
         bath_magnetization=None,
+        bath_clusters=None,
         reconstruction=None,
         diagnostics=False,
         to_backend=None,
         batch_size="auto",
         memory_budget="auto",
         cuda_fusion=True,
+        cuda_fast_phase=False,
+        gpu_min_size=None,
+        precision="native",
+        mixed_precision_min_size=1,
+        spin_flip_symmetry="auto",
     ):
         validate_controls(batch_size, memory_budget, cuda_fusion)
+        if precision not in ("native", "mixed"):
+            raise ValueError("precision must be 'native' or 'mixed'.")
+        if precision == "mixed" and hamiltonian is None:
+            raise ValueError("Mixed precision requires an Ising schedule.")
+        if not is_strict_integer(mixed_precision_min_size) or mixed_precision_min_size < 1:
+            raise ValueError("mixed_precision_min_size must be a positive integer.")
+        if precision == "native" and mixed_precision_min_size != 1:
+            raise ValueError("mixed_precision_min_size requires precision='mixed'.")
+        if not isinstance(spin_flip_symmetry, bool) and spin_flip_symmetry != "auto":
+            raise ValueError("spin_flip_symmetry must be 'auto', True or False.")
         self.batch_size = batch_size
         self.memory_budget = memory_budget
         self.cuda_fusion = cuda_fusion
-        lattice, regions, self._coordinates = _mapped_lattice(
-            lattice, mapper, regions, initial_state
-        )
+        if not isinstance(cuda_fast_phase, bool):
+            raise TypeError("cuda_fast_phase must be a bool.")
+        if cuda_fast_phase and hamiltonian is None:
+            raise ValueError("cuda_fast_phase requires an Ising schedule.")
+        self.cuda_fast_phase = cuda_fast_phase
+        self.gpu_min_size = validate_placement(gpu_min_size, hamiltonian is not None)
+        lattice, self._coordinates = _mapped_lattice(lattice, mapper, initial_state)
+        regions = _mapped_groups(regions, lattice, self._coordinates, "Region")
+        clusters = ()
+        if bath_clusters is not None:
+            if bath != "self-consistent":
+                raise ValueError("bath_clusters only applies to bath='self-consistent'.")
+            groups = _mapped_groups(bath_clusters, lattice, self._coordinates, "bath_clusters")
+            clusters = bath_partition(lattice, groups)
         if not is_strict_integer(core_size) or not 1 <= core_size <= len(lattice.sites):
             raise ValueError("core_size must be between one and the number of sites.")
         if reconstruction is None:
@@ -211,10 +281,20 @@ class CoherentCoreSimulator:
         self._core_size = int(core_size)
         self._reconstruction = reconstruction
         self.diagnostics = diagnostics
-        self._initial, self._arrays = _initial_state(initial_state, len(lattice.sites), to_backend)
+        self._initial, self._arrays = _initial_state(
+            initial_state,
+            len(lattice.sites),
+            to_backend,
+            int(mixed_precision_min_size) if precision == "mixed" else None,
+        )
         self.backend, self.backend_dtype, self.backend_device = self._arrays.signature
         self._bath = Bath.build(
-            bath, self._initial, len(lattice.sites), bath_magnetization, self._arrays
+            bath,
+            self._initial,
+            len(lattice.sites),
+            bath_magnetization,
+            self._arrays,
+            clusters=clusters,
         )
         self._bonds = None
         if hamiltonian is None:
@@ -244,6 +324,22 @@ class CoherentCoreSimulator:
             ),
             conditional=self._bath.conditional,
         )
+        self._spin_flip = False
+        if spin_flip_symmetry is not False and self._bonds is not None:
+            # A fixed product of exact +X factors is equivalent up to a
+            # global phase. Never replace trainable kets by a named state.
+            if (
+                not isinstance(self._initial, str)
+                and not tracks_grad(self._initial)
+                and self._bath.symmetric_schedule("plus")
+                and ar.do("all", self._initial[:, 0] == self._initial[:, 1])
+            ):
+                self._initial = "plus"
+            self._spin_flip = self._bath.symmetric_schedule(self._initial)
+        if spin_flip_symmetry is True and not self._spin_flip:
+            raise ValueError(
+                "spin_flip_symmetry=True requires a spin-flip symmetric Ising schedule."
+            )
         self._queue = ()
         self._states = {}
         self._bath_states = {}
@@ -263,6 +359,11 @@ class CoherentCoreSimulator:
         return self._bath.name
 
     @property
+    def bath_clusters(self):
+        """Explicit bath groups in physical labels before each core is removed."""
+        return tuple(tuple(self.lattice.sites[i] for i in group) for group in self._bath.clusters)
+
+    @property
     def core_size(self):
         """Configured cap on the number of spins in one coherent region."""
         return self._core_size
@@ -271,6 +372,16 @@ class CoherentCoreSimulator:
     def reconstruction(self):
         """Default ZZ matrix selected on each readout."""
         return self._reconstruction
+
+    @property
+    def spin_flip_symmetry(self):
+        """Whether this simulator uses the even spin-flip sector."""
+        return self._spin_flip
+
+    @property
+    def precision(self):
+        """Policy for schedule propagation and measurement."""
+        return "mixed" if self._arrays.mixed_min_size is not None else "native"
 
     @property
     def region_weights(self):
@@ -289,19 +400,27 @@ class CoherentCoreSimulator:
     @property
     def statevector_bytes(self):
         """One largest schedule ket or all live circuit kets, excluding scratch."""
-        sizes = (1 << len(r) for r in self._weights)
-        return self._arrays.itemsize * (sum(sizes) if self._bonds is None else max(sizes))
+        sizes = (self._arrays.ket_bytes(len(r), self._spin_flip) for r in self._weights)
+        return sum(sizes) if self._bonds is None else max(sizes)
 
-    def execution_plan(self, *, readouts=1):
+    def execution_plan(self, *, readouts=1, schedule_steps=0):
         """Estimate forward storage and grouping for the next run.
 
-        Count the final step in readouts for circuits. The estimate excludes
-        autograd history, external allocations and backend allocator overhead.
+        Count the final step in readouts for circuits. For schedules set
+        schedule_steps to the last requested step to include interpolation
+        and field storage. The estimate excludes input rows, autograd
+        history, external allocations and backend allocator overhead.
         """
         if not is_strict_integer(readouts) or readouts < 1:
             raise ValueError("readouts must be a positive integer.")
+        if not is_strict_integer(schedule_steps) or schedule_steps < 0:
+            raise ValueError("schedule_steps must be a nonnegative integer.")
         queue = self._queue if self._bonds is None else None
-        return plan_execution(self, int(readouts), queue).summary
+        if queue is not None and schedule_steps:
+            raise ValueError("schedule_steps requires an Ising schedule.")
+        return plan_execution(
+            self, int(readouts), queue, schedule_steps=int(schedule_steps)
+        ).summary
 
     def backend_info(self):
         """Return the effective state backend, complex dtype and device."""
@@ -395,16 +514,19 @@ class CoherentCoreSimulator:
         """
         if self._bonds is None:
             raise ValueError("ising_gates requires a Hamiltonian.")
-        _, fields = _schedule(schedule, dt, self._arrays)
+        grid, t, count = _schedule_grid(schedule, dt)
         index = {site: i for i, site in enumerate(self.lattice.sites)}
-        for gamma, scale in fields:
-            half = -2 * np.pi * dt * gamma
-            for i in range(len(index)):
-                yield ("rx", half, i)
-            for (a, b), coupling in zip(self.lattice.edges, self._bonds, strict=True):
-                yield ("rzz", 4 * np.pi * dt * scale * coupling, index[a], index[b])
-            for i in reversed(range(len(index))):
-                yield ("rx", half, i)
+        # A consumer can stop after any gate without expanding a long anneal.
+        for first in range(0, count, 1024):
+            fields = _midpoint_fields(grid, t, dt, self._arrays, first, min(first + 1024, count))
+            for gamma, scale in fields:
+                half = -2 * np.pi * dt * gamma
+                for i in range(len(index)):
+                    yield ("rx", half, i)
+                for (a, b), coupling in zip(self.lattice.edges, self._bonds, strict=True):
+                    yield ("rzz", 4 * np.pi * dt * scale * coupling, index[a], index[b])
+                for i in reversed(range(len(index))):
+                    yield ("rx", half, i)
 
     def run(self, schedule=None, dt=None, *, steps=None, return_info=False):
         """Replay the queue on the live states or run a fresh (ns, GHz, GHz) schedule.
@@ -426,40 +548,28 @@ class CoherentCoreSimulator:
             return self._run_gates(self._queue, int(count), _read_steps(read_steps, int(count)))
         if steps is not None or schedule is None or dt is None:
             raise ValueError("Provide schedule and dt together without a gate step count.")
-        start, fields = _schedule(schedule, dt, self._arrays)
-        reads = _read_steps(read_steps, len(fields))
-        fields = fields[: reads[-1]]
-        from ._batch_schedule import evolve_batch
+        grid, t, count = _schedule_grid(schedule, dt)
+        reads = _read_steps(read_steps, count)
+        plan = plan_execution(self, len(reads), schedule_steps=reads[-1])
+        start = self._arrays.real(grid[0, 1:], "Schedule fields")
+        fields = _midpoint_fields(grid, t, dt, self._arrays, 0, reads[-1])
+        from ._placement import run_schedule
 
-        plan = plan_execution(self, len(reads))
         stats = dict(plan.summary, fused_layers=0)
+        if self.cuda_fast_phase:
+            stats["fast_phase_layers"] = 0
         last = last_active(fields)
         accum = self._accumulators(reads)
-        for regions in plan.batches:
-            region = regions[0]
-            if region in plan.ordered or (
-                len(regions) == 1
-                and not (self.cuda_fusion and self.backend_device.startswith("cuda"))
-            ):
-                samples = evolve(
-                    region,
-                    self._neighbors,
-                    self._bath,
-                    self._initial,
-                    start,
-                    fields,
-                    dt,
-                    accum,
-                    self._arrays,
-                    last,
-                )
-                for result, sample in zip(accum.values(), samples, strict=True):
-                    result.add(region, self._weights[region], *sample)
-            else:
-                weights = tuple(self._weights[r] for r in regions)
-                samples = evolve_batch(self, regions, start, fields, dt, accum, last, stats)
-                for result, sample in zip(accum.values(), samples, strict=True):
-                    result.add_batch(regions, weights, *sample)
+        run_schedule(self, plan, start, fields, dt, accum, last, stats)
+        if not last and len(fields):
+            # Skipping a purely diagonal evolution must preserve its zero
+            # derivatives, without rounding a mixed-precision ket.
+            for value in (self._bonds, self._bath.fixed_z):
+                if tracks_grad(value):
+                    zero = (value * 0).sum()
+                    for step, readout in accum.items():
+                        if step:
+                            readout.connect_zero(zero)
         results = self._finish(accum, dt=dt, plan=stats)
         self.info = deepcopy(results[reads[-1]].info)
         return results

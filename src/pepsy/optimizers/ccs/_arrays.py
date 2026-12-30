@@ -11,6 +11,26 @@ from pepsy.backends import (
     infer_backend_signature,
 )
 
+from ..mps._exact_batch import tracks_grad as tracks_grad
+
+
+def torch_transform_active(array):
+    """Even constant intermediates can lack accessible storage inside torch.func."""
+    if ar.infer_backend(array) != "torch":
+        return False
+    import torch
+
+    # Use the same eager-execution guard as Pepsy's Torch linear algebra.
+    active = getattr(torch._C, "_are_functorch_transforms_active", None)
+    return active is not None and active()
+
+
+def host_vector(array):
+    """Extract small, nondifferentiable control vectors such as schedule times."""
+    if torch_transform_active(array):
+        return np.asarray([x.item() for x in array], dtype=ar.get_dtype_name(array))
+    return ar.to_numpy(array)
+
 
 def snapshot(array):
     """Own storage while retaining Torch's autograd history."""
@@ -32,7 +52,7 @@ def _supported(array):
 class CoreArrays:
     """Resolve one complex state dtype and its corresponding real precision."""
 
-    def __init__(self, initial, to_backend):
+    def __init__(self, initial, to_backend, *, mixed_min_size=None):
         if to_backend is not None and not callable(to_backend):
             raise TypeError("to_backend must be callable or None.")
         named = isinstance(initial, str)
@@ -56,7 +76,11 @@ class CoreArrays:
         else:
             seed = ar.do("ones", (1,), like=raw)
         dtype = ar.get_dtype_name(seed)
-        precision = "complex64" if dtype in ("float16", "float32", "complex64") else "complex128"
+        self.mixed_min_size = mixed_min_size
+        # Mixed mode still prepares the ground state, evaluates the fields
+        # and reconstructs the observables in double precision.
+        single = dtype in ("float16", "float32", "complex64") and mixed_min_size is None
+        precision = "complex64" if single else "complex128"
         self.sample = ar.astype(seed, precision)
         self.info = backend_infer(self.sample)
         self.signature = infer_backend_signature(self.sample)
@@ -64,6 +88,13 @@ class CoreArrays:
         self._real = infer_backend_converter_from_sample(self.sample.real)
         self.eps = np.finfo(precision).eps
         self.itemsize = np.dtype(precision).itemsize
+
+    def mixed(self, n):
+        return self.mixed_min_size is not None and n >= self.mixed_min_size
+
+    def ket_bytes(self, n, spin_flip):
+        """Size of one propagating ket, excluding preparation and readout."""
+        return (8 if self.mixed(n) else self.itemsize) * (1 << (n - int(spin_flip)))
 
     def real(self, value, name):
         """Place a real parameter without silently losing an imaginary part."""

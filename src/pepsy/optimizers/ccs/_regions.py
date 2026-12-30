@@ -5,6 +5,7 @@ from itertools import product
 
 from quimb.tensor.belief_propagation.regions import gen_region_counts
 
+from pepsy._internal.validation import is_strict_integer, normalize_integer, normalize_integer_tuple
 from pepsy.bp.cluster import _intersection_closure
 
 
@@ -59,15 +60,48 @@ def _components(region, links):
         yield frozenset(component)
 
 
+def _region_positions(sites, index, region, name="regions"):
+    """Validate labels before forming a set, including mapped aliases."""
+    positions = set()
+    for label in region:
+        try:
+            position = index[label]
+        except KeyError as exc:
+            raise ValueError(f"Unknown site in {name}: {label!r}") from exc
+        canonical = sites[position]
+        if is_strict_integer(canonical):
+            normalize_integer(label, name=f"{name} site")
+        elif isinstance(canonical, tuple) and all(map(is_strict_integer, canonical)):
+            normalize_integer_tuple(label, name=f"{name} coordinate", allow_scalar=False)
+        if position in positions:
+            raise ValueError(f"Each group in {name} must contain distinct sites.")
+        positions.add(position)
+    return frozenset(positions)
+
+
+def bath_partition(lattice, groups):
+    """Resolve disjoint bath groups before restricting them to each exterior."""
+    index = {site: i for i, site in enumerate(lattice.sites)}
+    assigned = set()
+    clusters = []
+    for group in groups:
+        sites = _region_positions(lattice.sites, index, group, "bath_clusters")
+        if not sites:
+            raise ValueError("Each group in bath_clusters must be nonempty.")
+        if not assigned.isdisjoint(sites):
+            raise ValueError("The groups in bath_clusters must be disjoint.")
+        assigned.update(sites)
+        clusters.append(tuple(sorted(sites)))
+    return tuple(clusters)
+
+
 def weighted_regions(lattice, cap, regions, *, split_components, conditional):
     """Use integer positions even for heterogeneous, unordered site labels."""
     index = {site: i for i, site in enumerate(lattice.sites)}
     if regions is None:
-        regions = _automatic_cover(lattice, cap)
-    try:
-        cover = {frozenset(index[i] for i in region) for region in regions}
-    except KeyError as exc:
-        raise ValueError(f"Unknown site in regions: {exc}") from exc
+        cover = {frozenset(index[i] for i in region) for region in _automatic_cover(lattice, cap)}
+    else:
+        cover = {_region_positions(lattice.sites, index, r) for r in regions}
     if not cover or any(not r or len(r) > cap for r in cover):
         raise ValueError("Each region must contain 1 to core_size distinct sites.")
     if frozenset.union(*cover) != frozenset(index.values()):

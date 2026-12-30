@@ -133,3 +133,117 @@ the unrelated DMT changes in the shared working tree.
   102 nonoptional CCS cases. Ruff, the four guide examples, notebook
   schema, skill checks, local links and whitespace passed. The full
   repository suite was outside this focused validation.
+
+## 2026-12-29 — Even-sector storage and mixed precision
+
+The preceding CCS implementation reached `origin/develop` in `e79b3b14`.
+The changes below are in the working tree. Concurrent DMT work is
+independent of this validation.
+
+- [Spin-flip symmetry](../docs/api/optimizers/ccs.md#use-spin-flip-symmetry)
+  defaults to automatic selection for eligible Ising schedules. Dense
+  ground preparation, ordered conditional flips, CPU and CUDA batches
+  and Walsh readout use normalized complementary pairs. A trainable
+  product state or frozen bias always takes the full-space path.
+- [Mixed precision](../docs/api/optimizers/ccs.md#choose-propagation-precision)
+  is opt-in. The simulator uses a physical size threshold and reports the
+  propagation dtype per size. The CLI supports the paper's cutoffs on a
+  single device. Automatic distribution across CPU and GPU remains open.
+- A dense Torch ground-state derivative failed when excited levels
+  coincided. The first-order rule now uses only gaps from the ground
+  state. Tests check finite differences, analytic derivatives and
+  degenerate excited levels. Higher derivatives remain unverified.
+- [Seed-0 benchmarks](../docs/development/notes/2026-12-29-coherent-cores.md#precision-and-spin-flip-symmetry)
+  include 2, 7 and 20 ns. The 7 ns discrepancy remains. At 20 ns the
+  inverse kernel is indefinite and the log reconstruction violates a
+  three-spin inequality. Neither result was regularized.
+- The numerical selection passed 361 tests including Torch CPU and CUDA,
+  MPS exact batches, packed replay and DMT streams. API, package and
+  import checks passed 83 tests. The base environment separately passed
+  141 nonoptional CCS tests. All five guide examples, Ruff, skill and
+  catalog checks passed. The full repository suite was not run.
+
+## 2026-12-29 — Paper and implementation review
+
+Reviewed the working tree on `develop` at `6d4faa9d`. Concurrent DMT
+work advanced HEAD to `06e7636e`. The CCS review and preceding symmetry
+and precision edits remain unstaged. No new CCS commit or push.
+
+- The [review record](../docs/development/notes/2026-12-29-coherent-cores.md#review-of-physics-and-numerical-safeguards)
+  covers the original single-spin field approximation and the OC-CCS
+  projection and reconstruction rules. Fixed low-field ground parity,
+  shared-bath derivatives at zero splitting, forward dual preservation,
+  singular CUDA spectra and duplicate region labels. Schedule planning
+  checks storage before interpolating the requested prefix.
+- A CUDA `torch.func.jvp` regression exposed a constant overlap tensor
+  without accessible storage. Active transforms now avoid raw CUDA
+  pointers and use scalar reads for control vectors. The regression
+  and a separate frozen-field case passed on CPU and CUDA.
+- [Cubic seed-0 runs](../docs/development/notes/2026-12-29-coherent-cores.md#cubic-benchmarks-at-20-ns)
+  extend numerical checks to all five Figure 7 cases. The 7 ns
+  discrepancy remains. Each 20 ns case had an indefinite inverse kernel
+  and an unphysical log triple. The 20-seed means remain unverified.
+- Updated the [CCS skill](../.github/skills/ccs-optimizer/SKILL.md),
+  agent metadata, catalog and maintainer routing. Both skill validators
+  and the 18-skill catalog passed. Replay agreed with full MPS and
+  Pauli DMT on the example. The four-bath quench ran on NumPy, Torch
+  CPU and CUDA. The guide snippets, notebook schema and links passed.
+- The focused CCS, MPS exact replay and DMT selection passed 424 tests.
+  A separate base run passed 156 nonoptional CCS tests. API, package
+  layout and import boundaries passed 83 tests. Ruff and whitespace
+  checks passed. The full repository suite was not run.
+
+## 2026-12-29 — Cluster baths, device placement and ensemble validation
+
+This pass began on `develop` at `06e7636e`. An unrelated DMT change
+advanced the branch to `9c1679ee` during validation. This commit includes
+the CCS changes since `e79b3b14` and the shared exact-batch derivative
+guard. Concurrent DMT observable edits remain separate.
+
+- `bath_clusters` partitions the self-consistent exterior into disjoint
+  coherent groups. Schedule and replay agree on the tilted torus.
+  Pairs and full rows raised the two-strip log MAE relative to single
+  spins. See the [mean-field checks](../docs/development/notes/2026-12-29-coherent-cores.md#mean-field-checks).
+- `gpu_min_size` controls optional CPU work from Torch CUDA schedules.
+  Automatic placement respects the two forward budgets. A fixed threshold
+  pins the assignment. Readout order, the target device and Torch gradients
+  survive transfers. The default keeps the entire solve on one device.
+- A combined test once lost the single-device log readout for a small
+  symmetric trajectory. The failure did not recur in 45 paired trials.
+  A finite log sum with invalid spectral output now retries a direct
+  matrix exponential on the same backend. The fallback has an injected
+  failure test and a diagnostic flag. The cause of the transient is unknown.
+- At 7 ns the device split changed ZZ by at most 1.64e-13. The opt-in
+  `cuda_fast_phase` changed the inverse error to 0.274255% and reduced
+  the largest [Figure 7 discrepancy](../docs/development/notes/2026-12-29-coherent-cores.md#conditional-cylinder-at-7-ns)
+  to 3.13e-5. It increased norm drift. Standard phases remain the default.
+- The [ensemble runner](../examples/ccs_ensemble.py) saves each prediction,
+  checks resumed inputs and keeps the first five diamond seeds separate.
+  The MPS archive returned HTTP 403 from Zenodo. `--score-only` adds
+  reference errors without rerunning any dynamics.
+- [All 100 predictions](../docs/development/notes/2026-12-29-coherent-cores.md#disorder-ensembles)
+  completed. The 85 paper instances reproduced all five published
+  inverse counts. At 7 ns the three G1 counts were 5, 2 and 3. All
+  15 additional diamond seeds failed inverse positivity. The compressed
+  matrices matched raw output exactly. ZIP integrity and checksums passed.
+  The CLI reproduced every diagnostics file from an extracted copy of
+  the predictions with `--score-only --diagnostics-only --pdf`.
+- On the final implementation, 477 focused tests passed across CCS, MPS
+  exact batches, packed replay and DMT gate streams. This includes the
+  split-device log gradient with coherent bath clusters. Separate runs
+  passed 188 nonoptional CCS tests, 116 smoke tests and 83 API, layout
+  and import checks. The full repository suite was not run.
+
+### Publication checks
+
+The same four test selections passed on an isolated export from
+`9c1679ee` with just the changes in this commit. Ruff, both skill
+validators, the catalog and local links passed. Replaying the diagnostics
+from the ZIP reproduced all five summaries byte for byte. All 100 input
+digests and all 241 saved matrices matched the original runs.
+
+The generated archive stays in the local ignored directory
+`store/oc-ccs-20261229/` with the extracted predictions and checksums.
+The [MPS reference archive](https://zenodo.org/records/14063693) still
+returned HTTP 403 on retry. The published inverse counts and seed-zero
+checks do not establish the full mean errors.

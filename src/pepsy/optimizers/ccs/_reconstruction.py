@@ -7,7 +7,7 @@ import numpy as np
 
 from pepsy.backends import to_float
 
-from ._arrays import indices
+from ._arrays import host_vector, indices, tracks_grad
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,38 @@ class CoreResult:
         return self.correlation_matrix.mean()
 
 
+def _roundoff(matrix):
+    # Local ZZ blocks have unit diagonal. For the unnormalized inverse
+    # kernel we also scale this bound by its largest eigenvalue.
+    return 8 * matrix.shape[-1] * np.finfo(ar.get_dtype_name(matrix)).eps
+
+
+def _positive(matrix, minimum, maximum=1.0):
+    """Confirm a borderline positive eigenvalue on the original matrix."""
+    if minimum <= 0:
+        return False
+    if minimum > _roundoff(matrix) * maximum:
+        return True
+    # Some eigensolvers return a small positive minimum for a rank-one
+    # all-ones block. Roundoff only triggers a check, never a spectral cut.
+    if ar.infer_backend(matrix) == "torch":
+        _, status = ar.do("linalg.cholesky_ex", matrix)
+        return status.item() == 0
+    try:
+        ar.do("linalg.cholesky", matrix)
+    except np.linalg.LinAlgError:
+        return False
+    return True
+
+
+def _spectrum_bounds(values):
+    # Read both kernel extrema in a single transfer on the accelerator.
+    if ar.infer_backend(values) == "torch":
+        lo, hi = host_vector(ar.do("stack", (values[0], values[-1])))
+        return float(lo), float(hi)
+    return to_float(values[0]), to_float(values[-1])
+
+
 def _normalize(matrix):
     diag = ar.do("diagonal", matrix)
     if not ar.do("all", ar.do("isfinite", matrix)) or ar.do("any", diag <= 0):
@@ -47,29 +79,60 @@ def _normalize(matrix):
     return matrix / d[:, None] / d[None, :]
 
 
+def _spectrum(matrix):
+    # Only the primal eigenpairs enter the checks and the custom log rule.
+    # Differentiating the basis itself is undefined for repeated levels.
+    return ar.do("linalg.eigh", matrix.detach() if tracks_grad(matrix) else matrix)
+
+
 def _inverse(matrix, values, vectors):
-    if getattr(matrix, "requires_grad", False):
+    if tracks_grad(matrix):
         # Differentiating eigenvectors is singular at repeated eigenvalues.
         return ar.do("linalg.inv", matrix)
     return (vectors / values) @ vectors.T
 
 
+def _normalized_exp(matrix, info):
+    """Exponentiate the weighted log sum, preserving its normalized diagonal."""
+    values, vectors = _spectrum(matrix)
+    # A common exponential scale cancels in the normalization.
+    if tracks_grad(matrix):
+        shift = values[-1] * ar.do("eye", len(values), like=matrix)
+        return _normalize(ar.do("linalg.matrix_exp", matrix - shift))
+    try:
+        return _normalize((vectors * ar.do("exp", values - values[-1])) @ vectors.T)
+    except FloatingPointError:
+        # A finite symmetric log sum has a positive definite exponential.
+        # Retry a failed spectral reconstruction directly on the same device.
+        # This cannot bypass any local positivity check or change the kernel.
+        if not ar.do("all", ar.do("isfinite", matrix)):
+            raise
+        info["log_exp_fallback"] = True
+        bound = ar.do("max", ar.do("sum", abs(matrix), axis=1))
+        shift = bound * ar.do("eye", len(matrix), like=matrix)
+        return _normalize(ar.do("linalg.expm", matrix - shift))
+
+
 def _logarithm(matrix, values, vectors):
     """Log on the positive cone, including the repeated-eigenvalue limit."""
-    if not getattr(matrix, "requires_grad", False):
+    if not tracks_grad(matrix):
         return (vectors * ar.do("log", values)) @ vectors.T
 
     import torch
 
     class LogSPD(torch.autograd.Function):
         @staticmethod
-        def forward(ctx, source, spectrum, basis):
-            ctx.save_for_backward(spectrum, basis)
+        def forward(source, spectrum, basis):
             return (basis * ar.do("log", spectrum)) @ basis.T
 
         @staticmethod
-        @torch.autograd.function.once_differentiable
-        def backward(ctx, grad):
+        def setup_context(ctx, inputs, output):
+            _, spectrum, basis = inputs
+            ctx.save_for_backward(spectrum, basis)
+            ctx.save_for_forward(spectrum, basis)
+
+        @staticmethod
+        def derivative(ctx, grad):
             # The Fréchet derivative in the eigenbasis uses divided
             # differences of log, with derivative 1/x on repeated pairs.
             x, basis = ctx.saved_tensors
@@ -78,9 +141,18 @@ def _logarithm(matrix, values, vectors):
             safe = ar.do("where", gap == 0, ar.do("ones_like", gap), gap)
             slopes = ar.do("where", gap == 0, 1 / low, ar.do("log1p", gap / low) / safe)
             projected = basis.T @ ((grad + grad.T) / 2) @ basis
-            return basis @ (slopes * projected) @ basis.T, None, None
+            return basis @ (slopes * projected) @ basis.T
 
-    return LogSPD.apply(matrix, values.detach(), vectors.detach())
+        @staticmethod
+        def jvp(ctx, tangent, _spectrum, _basis):
+            return LogSPD.derivative(ctx, tangent)
+
+        @staticmethod
+        @torch.autograd.function.once_differentiable
+        def backward(ctx, grad):
+            return LogSPD.derivative(ctx, grad), None, None
+
+    return LogSPD.apply(matrix, values, vectors)
 
 
 class Reconstruction:
@@ -101,6 +173,13 @@ class Reconstruction:
             self.low = ar.do("full_like", self.linear, np.inf)
             self.high = ar.do("full_like", self.linear, -np.inf)
 
+    def connect_zero(self, zero):
+        """Keep the derivative of an omitted diagonal layer on every readout."""
+        self.z = self.z + zero
+        self.linear = self.linear + zero
+        self.inverse = self.inverse + zero
+        self.log = self.log + zero
+
     def _embed_raw(self, idx, weight, matrix, z):
         ix = (idx[:, None], idx[None, :])
         self.linear[ix] += weight * matrix
@@ -112,18 +191,19 @@ class Reconstruction:
         return ix
 
     def _record_failure(self, region, minimum):
-        reason = f"Core {region} is not positive definite (min={minimum:.6g})."
+        check = ", Cholesky failed" if minimum > 0 else ""
+        reason = f"Core {region} is not positive definite (min={minimum:.6g}{check})."
         self.failures.update(inverse=reason, log=reason)
 
     def add(self, region, weight, matrix, z=None, norm_error=0.0):
         ix = self._embed_raw(indices(self.linear, region), weight, matrix, z)
         self.max_norm_error = max(self.max_norm_error, to_float(norm_error))
-        values, vectors = ar.do("linalg.eigh", matrix)
+        values, vectors = _spectrum(matrix)
         minimum = to_float(values[0])
         self.min_eigenvalue = min(self.min_eigenvalue, minimum)
         if self.failures:
             return
-        if minimum <= 0:
+        if not _positive(matrix, minimum):
             self._record_failure(region, minimum)
             return
         self.inverse[ix] += weight * _inverse(matrix, values, vectors)
@@ -133,7 +213,7 @@ class Reconstruction:
         """Accumulate equally sized cores with one batched local eigensolve."""
         if not regions:
             return
-        if getattr(matrix, "requires_grad", False) or getattr(z, "requires_grad", False):
+        if tracks_grad(matrix) or tracks_grad(z):
             # Keep the scalar Fréchet rule at repeated eigenvalues.
             for args in zip(regions, weights, matrix, z, norm_error, strict=True):
                 self.add(*args)
@@ -143,13 +223,14 @@ class Reconstruction:
         # Synchronize once for the batch's scalar diagnostics. Local minima
         # identify the first failing region even if a later one is worse.
         metrics = ar.do("concatenate", (values[:, 0], ar.do("max", norm_error).reshape(1)))
-        metrics = ar.to_numpy(metrics)
+        metrics = host_vector(metrics)
         self.max_norm_error = max(self.max_norm_error, float(metrics[-1]))
         self.min_eigenvalue = min(self.min_eigenvalue, float(metrics[:-1].min()))
-        failed = np.flatnonzero(metrics[:-1] <= 0)
-        if not self.failures and len(failed):
-            first = failed[0]
-            self._record_failure(regions[first], float(metrics[first]))
+        if not self.failures:
+            for k in np.flatnonzero(metrics[:-1] <= _roundoff(matrix)):
+                if not _positive(matrix[k], float(metrics[k])):
+                    self._record_failure(regions[k], float(metrics[k]))
+                    break
         if not self.failures:
             transpose = ar.do("transpose", vectors, (0, 2, 1))
             inverse = (vectors / values[:, None, :]) @ transpose
@@ -168,28 +249,21 @@ class Reconstruction:
         matrices = {"linear": self.linear}
         minimum = None
         if not self.failures:
-            values, vectors = ar.do("linalg.eigh", self.inverse)
-            minimum = to_float(values[0])
-            if minimum > 0:
+            values, vectors = _spectrum(self.inverse)
+            minimum, maximum = _spectrum_bounds(values)
+            if _positive(self.inverse, minimum, maximum):
                 try:
                     with np.errstate(over="raise", invalid="raise"):
                         matrices["inverse"] = _normalize(_inverse(self.inverse, values, vectors))
                 except FloatingPointError as exc:
                     self.failures["inverse"] = str(exc)
             else:
+                check = ", Cholesky failed" if minimum > 0 else ""
                 self.failures["inverse"] = (
-                    f"Inverse kernel is not positive definite (min={minimum:.6g})."
+                    f"Inverse kernel is not positive definite (min={minimum:.6g}{check})."
                 )
-            values, vectors = ar.do("linalg.eigh", self.log)
-            # A common exponential scale cancels in the normalization.
-            if getattr(self.log, "requires_grad", False):
-                # The overall exponential scale cancels after normalization.
-                shift = values[-1].detach() * ar.do("eye", len(values), like=self.log)
-                exp = ar.do("linalg.matrix_exp", self.log - shift)
-            else:
-                exp = (vectors * ar.do("exp", values - values[-1])) @ vectors.T
             try:
-                matrices["log"] = _normalize(exp)
+                matrices["log"] = _normalized_exp(self.log, info)
             except FloatingPointError as exc:
                 self.failures["log"] = str(exc)
         info.update(
