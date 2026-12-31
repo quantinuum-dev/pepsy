@@ -1,5 +1,8 @@
 """Group adjacent fermionic MPS sites using Symmray's graded tensor algebra."""
 
+from collections import Counter
+from functools import lru_cache
+
 import autoray as ar
 import quimb.tensor as qtn
 
@@ -7,6 +10,67 @@ from pepsy._internal.validation import normalize_integer, normalize_integer_tupl
 
 
 _DEFAULT_ELEMENTS = 1 << 20
+
+
+def _split_cost(length, cut, left, right, chi):
+    """Dense SVD work proxy for an adjacent block pair before charge splitting."""
+
+    def rank(position):
+        return min(chi, 4 ** min(position, length - position))
+
+    m = 4**left * rank(cut - left)
+    n = 4**right * rank(cut + right)
+    return m * n * min(m, n)
+
+
+def _layout_cost(blocks, chi):
+    length = blocks[-1][-1] + 1
+    return sum(_split_cost(length, b[0], len(a), len(b), chi) for a, b in zip(blocks, blocks[1:]))
+
+
+def _place_blocks(blocks, losses, max_elements, *, chi=None):
+    """Minimize total pilot loss on exposed cuts for a fixed inventory of widths."""
+    counts = Counter(map(len, blocks))
+    widths = tuple(sorted(counts))
+    length = len(losses) + 1
+    before = sum(losses[b[-1]] for b in blocks[:-1])
+    if len(widths) == 1 or before == 0:
+        return blocks, before, before
+
+    @lru_cache(None)
+    def search(remaining, previous, budget):
+        start = length - sum(w * n for w, n in zip(widths, remaining))
+        if start == length:
+            return 0.0, ()
+        best = (float("inf"), ())
+        for k, w in enumerate(widths):
+            # Each neighboring pair must fit the same lifted gate limit
+            # as the original layout. Never change physical site order.
+            if not remaining[k] or 16 ** (previous + w) > max_elements:
+                continue
+            balance = budget
+            if previous and budget is not None:
+                balance -= _split_cost(length, start, previous, w, chi)
+                if balance < 0:
+                    continue
+            left = list(remaining)
+            left[k] -= 1
+            cost, suffix = search(tuple(left), w, balance)
+            if start:
+                cost += losses[start - 1]
+            best = min(best, (cost, (w, *suffix)))
+        return best
+
+    budget = _layout_cost(blocks, chi) if chi is not None else None
+    score, sizes = search(tuple(counts[w] for w in widths), 0, budget)
+    if score >= before - 1e-12 * max(1.0, before):
+        return blocks, before, before
+    placed = []
+    start = 0
+    for w in sizes:
+        placed.append(tuple(range(start, start + w)))
+        start += w
+    return tuple(placed), before, score
 
 
 def _layout(blocks, length=None):

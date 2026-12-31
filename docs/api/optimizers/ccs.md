@@ -20,7 +20,12 @@ Use the rightmost column to check which benchmark each implementation covers.
 | Hubbard occupations and pairs | [`FermionicCoreSimulator`](fermionic_ccs.md) | [Vacancy and square dynamics](../../development/notes/2026-12-30-hubbard-dynamics.md) and [fixed-parent bath](../../development/notes/2026-12-30-hubbard-bath.md). [Packed rounding](../../development/notes/2026-12-30-packed-sectors.md) is implementation specific. |
 | Charge-resolved Hubbard MPS | [`FermionicMpsSimulator`](fermionic_blocks.md) | [Experimental hybrid](fermionic_blocks.md#select-rank-and-distance-automatically). A stable rank can still have a large observable error. |
 | Open XY chain, local response | [`xy_response`](ccs_response.md#xy-response) | [Gaussian circuit comparison](../../development/notes/2026-12-30-ccs-adaptive.md#response-and-scrambling) with site-dependent compression. |
-| Stochastic scrambling echoes | [`OtocCoreSimulator`](ccs_response.md#shared-history-otocs) | [Experimental six-spin checks](../../development/notes/2026-12-30-ccs-adaptive.md#response-and-scrambling). Hardware ensembles remain unverified. |
+| Stochastic scrambling echoes | [`OtocCoreSimulator`](ccs_response.md#shared-history-otocs) | [Synthetic ladders through 64 spins](../../development/notes/2026-12-31-ccs-embedding.md). Hardware ensembles remain unverified. |
+
+See the [embedded core and placement guide](fermionic_blocks.md#evolve-an-embedded-core)
+for independent interface ranks, [self-consistent fitting](fermionic_blocks.md#fit-the-core-and-its-quantum-environment-together)
+and connected spin correlations. The [four-method comparison](../../development/notes/2026-12-31-ccs-embedding.md#matched-ising-ladders)
+uses the same Ising ladder for CCS, DMT, MPS and PEPO.
 
 The two Ising solvers return `CoreResult`. Both Hubbard solvers return
 [`FermionicCoreResult`](fermionic_ccs.md#readouts-and-cost). For these

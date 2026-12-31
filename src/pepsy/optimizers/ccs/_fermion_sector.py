@@ -275,9 +275,17 @@ def _prepare(circuit, xp, dtype, bath=None):
 
 
 def evolve_region(
-    circuit, reads, mirrored, *, device="cpu", dtype="complex128", readout=None, bath=None
+    circuit,
+    reads,
+    mirrored,
+    *,
+    device="cpu",
+    dtype="complex128",
+    readout=None,
+    bath=None,
+    after_step=None,
 ):
-    """Advance one circuit. Private readouts must not modify or retain the live ket."""
+    """Advance one circuit. Only the optional step update may modify the live ket."""
     if readout is None:
         readout = _moments
     dtype = _precision(dtype)
@@ -302,5 +310,7 @@ def evolve_region(
                 for view, rotation in last:
                     rotate(view, rotation)
                 depth += 1
+                if after_step is not None:
+                    after_step(state, up, down, xp, depth)
             moments = readout(state, up, down, xp)
         yield read, moments

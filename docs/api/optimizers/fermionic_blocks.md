@@ -108,6 +108,117 @@ For a ground state from `SymDMRG2`, restore native grading with
 [`MpsOptimizer`](mps.md). The [dimer test](../../../tests/test_ccs_fermionic_mps.py)
 checks this separate entangled-state workflow.
 
+## Evolve an embedded core
+
+Use this experimental option to spend more rank in a chosen part of an
+open chain. One MPS carries the core and both environments throughout
+the circuit. A hop across the interface changes both sides. Every
+inter-block gate splits in its original order with the current canonical
+center and the configured cutoff.
+
+~~~python
+from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
+
+model = dict(initial_state=[(0, 1), (1, 0)] * 5, t=1, U=-2, formula="mirrored")
+sim = FermionicMpsSimulator(**model, blocks=[(i,) for i in range(10)],
+                            chi=16, cutoff=1e-14)
+args = dict(core=range(2, 8), core_chi=256, steps=4)
+rows = sim.run_embedded(0.2, **args)
+print(rows[4].info["bond_caps"], rows[4].info["bond_sizes"])
+overlap = FermionicCoreSimulator(**model, core_size=8)
+hybrid, report = sim.run_hybrid(0.2, overlap=overlap, mps_from=5, mps_until=8, **args)
+print(hybrid[4].spin_correlations[0, -1], report["mps"][4].info["core"])
+~~~
+
+The core uses physical **positions** in resolved order. Include one or
+more whole consecutive blocks and leave at least one exterior site.
+`core_chi >= chi` applies to internal bonds. A single block has no
+internal split. Bath bonds use `chi`. Set `interface_chi` to a positive
+integer or a pair of positive integers in left, right order. A missing
+interface at an open end is ignored. The default follows the bath rank.
+The rank targets permit tied multiplets.
+Neither method replaces the simulator's saved state.
+
+`run_embedded` returns moments of this one state. `run_hybrid` still
+evolves the overlap solver independently and combines moments at readout.
+With `lower_chis`, the bath caps vary. Explicit interface caps stay
+fixed. With two layouts the core must align with both. Check the
+internal rank separately.
+See the [measured limitations](../../development/notes/2026-12-31-ccs-embedding.md).
+
+### Fit the core and its quantum environment together
+
+`run_self_consistent` uses one shared state for propagation, density
+and connected correlations. The core and baths exchange amplitudes
+through the physical hopping gates. After every step the fit updates
+each tensor against environments rebuilt from the other tensors.
+Use this experimental option when testing the effect of truncation.
+
+~~~python
+from pepsy.optimizers import FermionicMpsSimulator
+
+sim = FermionicMpsSimulator(
+    [(0, 1), (1, 0)] * 5, t=1, U=-2, chi=8, cutoff=1e-14,
+    formula="mirrored", blocks=[(i,) for i in range(10)],
+)
+series = sim.run_self_consistent(
+    0.2, core=range(3, 7), core_chi=32, interface_chi=(12, 16),
+    work_factor=2, max_sweeps=16, rtol=1e-6, steps=5, read_steps=(1, 5),
+)
+row = series[5]
+print(row.connected_spin_correlations[2, 7])
+print(row.info["bond_caps"], row.info["fit_converged"])
+print([s["step"] for s in row.info["fit_history"] if not s["converged"]])
+~~~
+
+1. Evolve the previous fitted state through one full circuit step.
+   Multiply each bond cap by `work_factor` (integer, at least two).
+   This temporary target still has a rank limit and uses the configured
+   cutoff. Its memory cost can exceed that of the carried state.
+2. If the target fits the output caps, keep it. Otherwise initialize
+   the output with a Schmidt sweep, reversing direction on alternate
+   steps. Apply the same cutoff and the requested cap at each bond.
+3. Alternate one-site [FIT sweeps](mps.md) over the entire chain at
+   the resulting ranks. Stop when successive terminal center norms
+   satisfy the relative tolerance or after `max_sweeps` (default 16,
+   at least two).
+   Record the squared overlap before restoring the working norm.
+   Propagate the last iterate even when the tolerance is missed.
+
+Every history entry gives target bond sizes, local working survival,
+seed and fitted fidelities, per-sweep fidelity trace, sweep count and
+stopping reason. `fit_converged` covers all steps through this readout.
+It measures stationarity of the overlap fit. Time evolution can still
+accumulate substantial error. `compression_survival` multiplies working
+and projection weights across steps. It is a diagnostic, with no
+guarantee on observable errors. Compare [direct and fitted runs](../../development/notes/2026-12-31-ccs-coupling.md)
+at the same output ranks and at the larger working ranks.
+
+### Place blocks using a pilot
+
+~~~python
+from pepsy.optimizers import FermionicMpsSimulator
+
+sim = FermionicMpsSimulator([(0, 1), (1, 0)] * 4, t=1, U=-2, chi=32,
+    blocks=[(0,), (1, 2, 3), (4,), (5,), (6, 7)], formula="mirrored")
+placed, plan = sim.optimize_blocks(0.2, steps=6, pilot_chi=8)
+print(plan["blocks"], plan["input_split_work"], plan["split_work"])
+result = placed.run(0.2, steps=6)
+~~~
+
+The single-site pilot sums local infidelities by bond. Dynamic programming
+minimizes their sum on the cuts that remain between blocks. The search
+permutes block widths while preserving site order and `max_elements`.
+It returns a fresh simulator. The original layout wins numerical ties.
+Only the input order is possible with equal widths.
+
+By default the sum of $m n \min(m,n)$ over splits cannot increase.
+Here $m,n$ are the two block dimensions multiplied by the respective
+outer rank bounds from `chi` and the smaller Hilbert space at each cut.
+`match_cost=False` removes that budget. The estimate excludes the pilot,
+actual symmetry sectors, readout and runtime. Inspect `losses`, `input_cost`
+and `cost`, then check the observable of interest at the target rank.
+
 ## Check bond convergence
 
 ```python

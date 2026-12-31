@@ -63,6 +63,12 @@ class FermionicCoreResult:
         difference = self.joint_occupations[::2] - self.joint_occupations[1::2]
         return difference[:, ::2] - difference[:, 1::2]
 
+    @property
+    def connected_spin_correlations(self):
+        """Connected up-minus-down correlations, with on-site spin variances."""
+        spin = self.spin_density
+        return self.spin_correlations - np.outer(spin, spin)
+
     def compare(self, other: "FermionicCoreResult") -> dict[str, float]:
         """Compare two readouts in the same physical site order.
 
@@ -238,6 +244,12 @@ class _HubbardCircuit:
     def formula(self):
         """Logical gate ordering, shared with hubbard_gates."""
         return self._formula
+
+    def _require_open_chain(self, method):
+        sites = self.lattice.sites
+        edges = {frozenset(e) for e in self.lattice.edges}
+        if edges != {frozenset(e) for e in zip(sites, sites[1:])}:
+            raise ValueError(f"{method} requires an open chain in site order.")
 
     def hubbard_gates(self, dt, *, steps=1, fermion=None, format="mps"):
         """Export the full circuit as native Symmray gates for MPS or PEPS.
@@ -438,6 +450,62 @@ class FermionicCoreSimulator(_HubbardCircuit):
             [(i, j, (dt * a, dt * b), phi) for i, j, (a, b), phi in layer] for layer in self._layers
         ]
         return layers, dt * self._interaction
+
+    def run_mps_bath(self, dt, *, chi, start=None, steps=1, read_steps=None):
+        """Evolve a coherent interval between two entangled exterior blocks.
+
+        Experimental three-block MPS control for an open chain. The center
+        has core_size sites starting at position start (default centered).
+        Apply each complete step in the full number sector, then compress
+        the two exterior bonds to chi, retaining numerical ties. This uses
+        full-sector workspace, subject to max_sector_size. There is no
+        overlap reconstruction. Only native complex128 is supported.
+        """
+        from ._fermion_schmidt import SchmidtBath
+
+        dt, steps = _duration(dt, steps)
+        reads = _read_steps(read_steps, steps)
+        chi = normalize_integer(chi, name="chi")
+        sites = self.lattice.sites
+        outside = len(sites) - self.core_size
+        start = outside // 2 if start is None else normalize_integer(start, name="start")
+        widths = (start, outside - start)
+        if chi < 1 or min(widths) < 0 or not outside:
+            raise ValueError("Use positive chi and a valid core start with a nonempty exterior.")
+        if self._storage != "native" or self._dtype != "complex128":
+            raise ValueError("Schmidt baths require native complex128.")
+        self._require_open_chain("Schmidt bath evolution")
+        # The exterior Gram matrix can dwarf the sector for asymmetric
+        # cuts. Restrict this control to the smaller half on either side.
+        if 2 * max(widths) > len(sites):
+            raise ValueError("Each exterior block may span at most half the chain.")
+        shapes = self._sector_shapes([tuple(range(len(sites)))])
+        bath = SchmidtBath(widths, chi)
+        series = evolve_region(
+            (self._initial, *self._circuit(dt)),
+            reads,
+            self.formula == "mirrored",
+            device=self._device,
+            dtype=self._dtype,
+            after_step=bath,
+        )
+        rows = {}
+        for step, (n, joint) in series:
+            info = dict(
+                estimator="schmidt-bath",
+                step=step,
+                time=step * dt,
+                formula=self.formula,
+                core_size=self.core_size,
+                start=start,
+                chi=chi,
+                bath_widths=widths,
+                history=tuple(bath.history),
+                sector_bytes=self._ket_bytes(shapes),
+                **self.backend_info(),
+            )
+            rows[step] = FermionicCoreResult(sites, n, joint, info)
+        return rows
 
     def run_parent(
         self, dt, parent, *, steps=1, bath_order=0, max_regions=10000, return_info=False

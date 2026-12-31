@@ -102,7 +102,11 @@ on CUDA. Pooled errors below compare with the same discrete full circuit.
 | F1 | 0.005877 | 3.19e−4 |
 | F2 | 0.002270 | 1.08e−4 |
 | F3 | 0.000744 | 2.16e−5 |
-| F4 | 0.0000134 | 3.82e−6 |
+| F4 | 0.0000134 | 3.82e−7 |
+
+Correction on 31 December 2026. Pooling the eight saved F4 pair RMSEs
+in `square.csv` gives $3.81570\times10^{-7}$. The previous exponent
+was −6. The maximum is unchanged.
 
 Run `python -m examples.ccs_hubbard_square --device cuda > square.csv`.
 This establishes convergence on this 4×4 test only. Zenodo returned

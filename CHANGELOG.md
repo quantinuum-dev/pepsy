@@ -8,6 +8,15 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Embedded Hubbard evolution](docs/api/optimizers/fermionic_blocks.md#evolve-an-embedded-core)
+  assigns separate MPS ranks to the center, interfaces and bath.
+  [Self-consistent fitting](docs/api/optimizers/fermionic_blocks.md#fit-the-core-and-its-quantum-environment-together)
+  updates the shared state after each step. Readouts include
+  connected spin correlations. A pilot can place
+  blocks under a split cost budget. The [Schmidt bath control](docs/api/optimizers/fermionic_ccs.md#schmidt-bath-control)
+  requires full-sector memory. [Stochastic echoes](docs/api/optimizers/ccs_response.md#shared-history-otocs)
+  support batched history evaluation.
+
 - [Adaptive DAOE](docs/api/optimizers/mpo.md#adaptive-daoe) optionally
   bounds the physical change per filter in both MPO drivers.
   [Zero-damping extrapolation](docs/api/optimizers/pauli_dmt.md#zero-damping-extrapolation)

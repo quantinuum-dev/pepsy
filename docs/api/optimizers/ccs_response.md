@@ -61,9 +61,9 @@ python -m examples.ccs_xy --placement --chi 8
 
 ## Shared-history OTOCs
 
-This experimental solver has been checked against dense six-spin
-circuits. The accuracy of reduced cores on the hardware ensembles
-remains open.
+The full-core solver has been checked against physical-frame echoes
+through 16 spins. Reduced-core tests include 64-spin synthetic ladders.
+The accuracy of reduced cores on hardware ensembles remains open.
 
 ~~~python
 from pepsy.optimizers import OtocCoreSimulator
@@ -125,5 +125,21 @@ Only runs with Pauli pairs return `c4_diag`, `c4_off` and
 `diagonal_samples`. The last array contains one mean per history.
 At fixed seed and history count, changing the number of Pauli pairs
 preserves the bath draws.
+
+Use `sim.run(histories=32, batch_size=8, seed=42)` to evolve up to eight
+histories together on NumPy. The default batch size is one. The final
+batch may be shorter. The same history supplies both echoes and all its
+Pauli pairs. Kets and conditional phases scale with batch size. Returned
+samples and contact records scale with the total number of histories.
+
+The [ladder example](../../../examples/ccs_echo_scaling.py) estimates
+standard errors over independent scrambles. It checks the full core
+against a physical-statevector calculation unless `--no-reference` is set.
+See the [results](../../development/notes/2026-12-31-ccs-embedding.md).
+
+~~~bash
+python -m examples.ccs_echo_scaling --size 16 --cycles 16
+python -m examples.ccs_echo_scaling --size 64 --cycles 64 --widths 8 10 12 --seeds 2 --no-reference
+~~~
 
 See the [results and limitations](../../development/notes/2026-12-30-ccs-adaptive.md).

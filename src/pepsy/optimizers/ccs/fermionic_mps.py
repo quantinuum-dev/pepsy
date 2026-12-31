@@ -1,6 +1,7 @@
 """Charge-resolved fermionic cores coupled by the bonds of one open MPS."""
 
 from copy import copy
+from itertools import groupby
 from numbers import Real
 from typing import TypedDict
 import warnings
@@ -21,6 +22,8 @@ from .fermionic_blocks import (
     _DEFAULT_ELEMENTS,
     _check_size,
     _layout,
+    _layout_cost,
+    _place_blocks,
     blocked_fermion_mps,
     blocked_fermion_operator,
 )
@@ -51,6 +54,17 @@ class AdaptiveHybridReport(TypedDict):
     mps: dict[int, FermionicCoreResult]
     hybrid: dict[int, FermionicCoreResult]
     fallback_steps: tuple[int, ...]
+
+
+def _interfaces(value):
+    if value is None:
+        return None
+    pair = normalize_integer_tuple(value, name="interface_chi")
+    if len(pair) == 1:
+        pair = pair * 2
+    if len(pair) != 2 or min(pair) < 1:
+        raise ValueError("Use one positive interface_chi or a left/right pair.")
+    return pair
 
 
 def _numbers(fermion, blocks, limit):
@@ -146,7 +160,15 @@ def _estimate(rows):
         info.update(
             estimator="hybrid-mixture", core_size=a.info["core_size"], mps_from=a.info["mps_from"]
         )
-        for key in ("mps_until", "bath_sites", "density_width", "density_max_change"):
+        for key in (
+            "mps_until",
+            "bath_sites",
+            "density_width",
+            "density_max_change",
+            "core",
+            "core_chi",
+            "interface_chi",
+        ):
             if key in a.info:
                 info[key] = a.info[key]
     return FermionicCoreResult(a.sites, joint.diagonal().copy(), joint, info)
@@ -171,8 +193,7 @@ def _validate_overlap(sim, overlap, name="overlap"):
     _matching_sector(sim, overlap, name)
     sites = sim.lattice.sites
     width = overlap.core_size
-    if {frozenset(e) for e in sim.lattice.edges} != {frozenset(e) for e in zip(sites, sites[1:])}:
-        raise ValueError("Hybrid readout requires an open chain in site order.")
+    sim._require_open_chain("Hybrid readout")
     if width == len(sites):
         raise ValueError("Use the full-sector result directly when core_size covers the chain.")
     if not all(
@@ -469,6 +490,55 @@ class FermionicMpsSimulator(_HubbardCircuit):
             format=format,
         )
 
+    def optimize_blocks(self, dt, *, steps=1, pilot_chi=None, match_cost=True):
+        """Return a fresh simulator and placement diagnostics for an open chain.
+
+        Run a single-site MPS pilot and minimize the sum of observed local
+        infidelities on the surviving cuts. Permute the existing block
+        widths, preserving physical site order and the lifted gate limit.
+        By default the estimated dense split work may not increase. Set
+        match_cost=False to relax only this budget. The pilot uses no
+        reference data. This heuristic does not bound observable
+        errors or runtime. The original simulator and its state are unchanged.
+        """
+        dt, steps = _duration(dt, steps)
+        sites = self.lattice.sites
+        self._require_open_chain("Placement")
+        if not isinstance(match_cost, bool):
+            raise TypeError("match_cost must be boolean.")
+        pilot = copy(self)
+        pilot.chi = (
+            self.chi if pilot_chi is None else normalize_integer(pilot_chi, name="pilot_chi")
+        )
+        if pilot.chi < 1 or steps < 1:
+            raise ValueError("Use positive pilot_chi and steps.")
+        pilot.blocks = pilot._checked_blocks([(i,) for i in range(len(sites))])
+        pilot.run(dt, steps=steps)
+        losses = np.zeros(len(sites) - 1)
+        for event in pilot.optimizer.get_norm_events():
+            if event["kind"] == "unitary_compression" and len(event["where"]) == 2:
+                value = event["local_infidelity"]
+                if not event["valid"] or value is None or not np.isfinite(value):
+                    raise FloatingPointError("Invalid pilot compression loss.")
+                losses[min(event["where"])] += max(0.0, float(value))
+        chosen, before, after = _place_blocks(
+            self.blocks, losses, self.max_elements, chi=self.chi if match_cost else None
+        )
+        result = copy(self)
+        result.blocks = result._checked_blocks(chosen)
+        result.optimizer, result.info = None, {}
+        return result, dict(
+            input_blocks=self.blocks,
+            blocks=chosen,
+            pilot_chi=pilot.chi,
+            losses=tuple(map(float, losses)),
+            input_cost=float(before),
+            cost=float(after),
+            input_split_work=_layout_cost(self.blocks, self.chi),
+            split_work=_layout_cost(chosen, self.chi),
+            match_cost=match_cost,
+        )
+
     def run_convergence(
         self,
         dt,
@@ -505,6 +575,9 @@ class FermionicMpsSimulator(_HubbardCircuit):
         mps_until=None,
         bath_sites=0,
         density_width=None,
+        core=None,
+        core_chi=None,
+        interface_chi=None,
         steps=1,
         read_steps=None,
         lower_chis=None,
@@ -519,6 +592,9 @@ class FermionicMpsSimulator(_HubbardCircuit):
         at mps_until. Positive bath_sites requests run_spin_bath for the
         short-range estimate. A larger density_width uses separate means
         while preserving short-range doublons. These options are experimental.
+        Pass core and core_chi together to use run_embedded as the MPS
+        source. An explicit interface_chi holds the two boundary caps fixed
+        as lower_chis varies the bath rank. Otherwise they follow the bath.
         Project the combined moments while preserving all on-site probabilities.
         With two layouts each is projected separately before averaging.
 
@@ -531,6 +607,12 @@ class FermionicMpsSimulator(_HubbardCircuit):
         depth = normalize_integer(bath_sites, name="bath_sites")
         if depth < 0:
             raise ValueError("bath_sites must be nonnegative.")
+        embedded = None
+        if core is not None or core_chi is not None or interface_chi is not None:
+            if core is None or core_chi is None:
+                raise ValueError("Supply core and core_chi together.")
+            core = normalize_integer_tuple(core, name="core", allow_scalar=False)
+            embedded = (core, core_chi, _interfaces(interface_chi))
         return self._sweep(
             dt,
             steps,
@@ -539,6 +621,7 @@ class FermionicMpsSimulator(_HubbardCircuit):
             alternate_blocks,
             atol,
             hybrid=(overlap, mask, int(mps_from), mps_until, depth, density_width),
+            embedded=embedded,
         )
 
     def run_adaptive_hybrid(
@@ -612,6 +695,7 @@ class FermionicMpsSimulator(_HubbardCircuit):
         *,
         hybrid=None,
         adaptive=None,
+        embedded=None,
         check_cutoff=None,
     ):
         dt, steps = _duration(dt, steps)
@@ -643,13 +727,21 @@ class FermionicMpsSimulator(_HubbardCircuit):
             if layouts[0] == layouts[1]:
                 raise ValueError("alternate_blocks must differ from the original layout.")
 
+        embeddings = {}
+        if embedded is not None:
+            for blocks in layouts:
+                embeddings[blocks] = self._embedded_plan(blocks, *embedded)
+
         def trial(chi, cutoff, requested=reads):
             series = []
             for blocks in layouts:
                 sim = copy(self)
                 sim.chi, sim.blocks = chi, blocks
                 sim.cutoff = self.cutoff if cutoff is None else cutoff
-                series.append(sim.run_trajectory(dt, steps=steps, read_steps=requested))
+                if embedded is None:
+                    series.append(sim.run_trajectory(dt, steps=steps, read_steps=requested))
+                else:
+                    series.append(sim._trajectory(dt, steps, requested, **embeddings[blocks]))
             return {s: tuple(rows[s] for rows in series) for s in requested}
 
         previous, history = {}, {}
@@ -723,8 +815,90 @@ class FermionicMpsSimulator(_HubbardCircuit):
             hybrid_convergence=_rank_report(hybrid_history, atol),
         )
 
+    def run_embedded(self, dt, *, core, core_chi, interface_chi=None, steps=1, read_steps=None):
+        """Evolve a high-rank contiguous core with two live MPS environments.
+
+        Supply a sequence of contiguous physical positions forming complete
+        blocks. Internal splits use core_chi. Boundary splits use interface_chi
+        (a shared rank or a left/right pair), defaulting to the bath rank chi.
+        All splits use the configured cutoff. With sufficient rank
+        and zero cutoff, internal gates are exact. The default trajectory
+        and the simulator's previously published state remain unchanged.
+        """
+        plan = self._embedded_plan(self.blocks, core, core_chi, _interfaces(interface_chi))
+        return copy(self)._trajectory(dt, steps, read_steps, **plan)
+
+    def run_self_consistent(
+        self,
+        dt,
+        *,
+        core,
+        core_chi,
+        interface_chi=None,
+        work_factor=2,
+        max_sweeps=16,
+        rtol=1e-6,
+        steps=1,
+        read_steps=None,
+    ):
+        """Fit a single shared core and bath state after each full circuit step.
+
+        Use the run_embedded ranks for the carried state. The temporary
+        step target multiplies those caps by work_factor. A Schmidt sweep
+        seeds alternating one-site overlap fits, allowing each side to
+        respond to updated tensors on the other side. A single whole block
+        may form the core. No independent density estimate enters the fit.
+
+        fit_history reports the retained overlap and stopping test per step.
+        If max_sweeps is reached, carry the last iterate and flag that step.
+        Convergence of the fit does not certify accuracy of the evolution.
+        The simulator's previously published state remains unchanged.
+        """
+        work_factor = normalize_integer(work_factor, name="work_factor")
+        max_sweeps = normalize_integer(max_sweeps, name="max_sweeps")
+        if work_factor < 2 or max_sweeps < 2:
+            raise ValueError("work_factor and max_sweeps must both be at least two.")
+        if isinstance(rtol, bool) or not isinstance(rtol, Real) or not 0 <= rtol < 1:
+            raise ValueError("rtol must be in [0, 1).")
+        plan = self._embedded_plan(self.blocks, core, core_chi, _interfaces(interface_chi))
+        return copy(self)._trajectory(
+            dt, steps, read_steps, **plan, fit=(work_factor, max_sweeps, float(rtol))
+        )
+
+    def _embedded_plan(self, blocks, core, core_chi, interface_chi):
+        self._require_open_chain("Embedded evolution")
+        core = normalize_integer_tuple(core, name="core", allow_scalar=False)
+        inside = set(core)
+        indices = [k for k, b in enumerate(blocks) if inside.issuperset(b)]
+        if (
+            not indices
+            or len(core) >= len(self.lattice.sites)
+            or core != tuple(i for b in blocks[indices[0] : indices[-1] + 1] for i in b)
+        ):
+            raise ValueError("Use one or more whole consecutive blocks and a nonempty bath.")
+        core_chi = normalize_integer(core_chi, name="core_chi")
+        if core_chi < self.chi:
+            raise ValueError("core_chi must be at least chi.")
+        return dict(
+            core=core, inside=frozenset(indices), core_chi=core_chi, interface_chi=interface_chi
+        )
+
     def run_trajectory(self, dt, *, steps=1, read_steps=None) -> dict[int, FermionicCoreResult]:
         """Return FermionicCoreResult at each requested step, by default the last."""
+        return self._trajectory(dt, steps, read_steps)
+
+    def _trajectory(
+        self,
+        dt,
+        steps,
+        read_steps,
+        *,
+        core=None,
+        inside=None,
+        core_chi=None,
+        interface_chi=None,
+        fit=None,
+    ):
         dt, steps = _duration(dt, steps)
         reads = _read_steps(read_steps, steps)
         state = ps_to_mps(
@@ -747,19 +921,74 @@ class FermionicMpsSimulator(_HubbardCircuit):
         )
         stream = opt.gate_stream
         stride = len(stream) // period
+        if core is not None:
+            interface_chi = interface_chi or (self.chi, self.chi)
+            caps = [self.chi] * (len(self.blocks) - 1)
+            first, last = min(inside), max(inside)
+            caps[first:last] = [core_chi] * (last - first)
+            if first:
+                caps[first - 1] = interface_chi[0]
+            if last < len(caps):
+                caps[last] = interface_chi[1]
+            caps = tuple(caps)
+            factor = fit[0] if fit else 1
+
+            # Partition each step in the gate period into consecutive runs.
+            # Only the split budget changes. The physical time order and
+            # the live canonical MPS must cross every interface intact.
+            def budget(entry):
+                # The open chain has only nearest-neighbor block hops.
+                # A single-block gate does not split a virtual bond.
+                sites = entry[1]
+                if len(sites) == 2:
+                    return factor * caps[min(sites)]
+                return factor * (core_chi if inside.issuperset(sites) else self.chi)
+
+            segments = [
+                [
+                    (cap, tuple(g))
+                    for cap, g in groupby(stream[k * stride : (k + 1) * stride], budget)
+                ]
+                for k in range(period)
+            ]
+        history = []
+        survival = 1.0
         numbers = tuple(_numbers(self.fermion, self.blocks, self.max_elements))
         results = {}
         depth = 0
         peak = 1
         for step in reads:
             while depth < step:
-                if period > 1:
-                    start = depth % period * stride
-                    opt.set_gates(stream[start : start + stride])
-                opt.run(cutoff=self.cutoff, cutoff_mode="rsum2", stabilize_unitary=True)
+                if core is not None:
+                    for cap, gates in segments[depth % period]:
+                        opt.chi = cap
+                        opt.set_gates(gates)
+                        opt.run(cutoff=self.cutoff, cutoff_mode="rsum2", stabilize_unitary=True)
+                else:
+                    if period > 1:
+                        start = depth % period * stride
+                        opt.set_gates(stream[start : start + stride])
+                    opt.run(cutoff=self.cutoff, cutoff_mode="rsum2", stabilize_unitary=True)
                 depth += 1
+                if fit:
+                    from ._fermion_feedback import fit_step
+
+                    # Installing a fitted state resets the optimizer's local
+                    # norm log. Preserve preparation and fit loss separately.
+                    working = opt.norm_diagnostics(include_history=False)["cumulative_fidelity"]
+                    projected, record = fit_step(opt.p, caps, self.cutoff, *fit[1:], depth)
+                    history.append(dict(step=depth, working_survival=working, **record))
+                    survival *= working * record["fidelity"]
+                    opt.set_p(projected)
                 rank = max(opt.p.bond_sizes(), default=1)
-                if peak <= self.chi < rank:
+                if core is not None and any(b > c for b, c in zip(opt.p.bond_sizes(), caps)):
+                    warnings.warn(
+                        f"At step {depth}, Symmray retained a multiplet above a requested "
+                        "bond cap. Inspect bond_sizes and bond_caps.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                if core is None and peak <= self.chi < rank:
                     warnings.warn(
                         f"At step {depth}, Symmray retained a multiplet with bond dimension "
                         f"{rank} above chi={self.chi}. Inspect peak_step_bond.",
@@ -791,6 +1020,24 @@ class FermionicMpsSimulator(_HubbardCircuit):
                 ],
                 **opt.backend_info(),
             )
+            if core is not None:
+                info.update(
+                    estimator="embedded-mps",
+                    core=core,
+                    core_chi=core_chi,
+                    interface_chi=interface_chi,
+                    bond_caps=caps,
+                )
+            if fit:
+                info.update(
+                    estimator="self-consistent-mps",
+                    fit_history=tuple(history),
+                    fit_converged=all(row["converged"] for row in history),
+                    work_factor=fit[0],
+                    max_sweeps=fit[1],
+                    rtol=fit[2],
+                    compression_survival=survival,
+                )
             results[step] = FermionicCoreResult(self.lattice.sites, occupations, joint, info)
         self.optimizer = opt
         self.info = results[reads[-1]].info.copy()

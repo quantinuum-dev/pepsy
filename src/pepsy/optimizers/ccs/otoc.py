@@ -100,44 +100,48 @@ def _select(size, queue, probe, targets, width):
     return tuple(sorted(core))
 
 
-def _zero(n):
-    state = np.zeros((2,) * n, dtype=complex)
-    state.flat[0] = 1
+def _zero(n, count):
+    state = np.zeros((count,) + (2,) * n, dtype=complex)
+    state.reshape(count, -1)[:, 0] = 1
     return state
 
 
 def _apply(state, gate, axes):
-    front = tuple(range(len(axes)))
-    local = np.moveaxis(state, axes, front)
-    updated = gate @ local.reshape(len(gate), -1)
-    return np.moveaxis(updated.reshape(local.shape), front, axes)
+    # Axis zero indexes histories. A shared gate broadcasts
+    # over it, while a measured phase has one matrix per history.
+    front = tuple(range(1, len(axes) + 1))
+    physical = tuple(i + 1 for i in axes)
+    local = np.moveaxis(state, physical, front)
+    updated = gate @ local.reshape(len(state), gate.shape[-1], -1)
+    return np.moveaxis(updated.reshape(local.shape), front, physical)
 
 
 def _project(state, axis, coordinate):
     """Project and rescale one uniform coordinate for all future contacts (Eq. 17)."""
-    view = np.moveaxis(state, axis, 0)
-    weights = np.sum(abs(view.reshape(2, -1)) ** 2, axis=1)
-    p = weights[0] / weights.sum()
-    bit = int(coordinate >= p)
+    view = np.moveaxis(state, axis + 1, 1)
+    weights = np.sum(abs(view.reshape(len(state), 2, -1)) ** 2, axis=2)
+    p = weights[:, 0] / weights.sum(axis=1)
+    bit = (coordinate >= p).astype(int)
     # Reuse the conditional coordinate within this branch. At p=0 or p=1
     # the chosen branch always has unit mass since the input is in [0, 1).
-    coordinate = (coordinate - p) / (1 - p) if bit else coordinate / p
-    view[1 - bit] = 0
-    view[bit] /= np.sqrt(weights[bit])
-    return bit, min(coordinate, np.nextafter(1.0, 0.0))
+    coordinate = (coordinate - bit * p) / np.where(bit, 1 - p, p)
+    rows = np.arange(len(state))
+    view[rows, 1 - bit] = 0
+    view[rows, bit] /= np.sqrt(weights[rows, bit]).reshape((-1,) + (1,) * (state.ndim - 2))
+    return bit, np.minimum(coordinate, np.nextafter(1.0, 0.0))
 
 
 def _butterfly(state, queue, targets, cut=None, pauli=None):
     """Apply V†BV, optionally inserting the same Pauli at the cut in V and V†."""
     if pauli is not None:
-        inserts = tuple((_PAULI[p], (i,)) for i, p in enumerate(pauli) if p)
+        inserts = tuple((_PAULI[p], (i,)) for i, p in enumerate(pauli.T) if p.any())
         queue = queue[:cut] + inserts + queue[cut:]
     for op, axes in queue:
         state = _apply(state, op, axes)
     for axis in targets:
-        state = np.flip(state, axis=axis)
+        state = np.flip(state, axis=axis + 1)
     for op, axes in reversed(queue):
-        state = _apply(state, op.conj().T, axes)
+        state = _apply(state, op.conj().swapaxes(-2, -1), axes)
     return state
 
 
@@ -145,9 +149,9 @@ def _echo(queue, initial, probe, targets, cut=None, pair=(None, None)):
     # With M=Z and M|0>=|0>, two Z measurements suffice for the C2
     # and C4 echoes. The same identity gives the direct Eq. 23 estimator.
     def measure(state):
-        p = np.moveaxis(state, probe, 0).reshape(2, -1)
-        z = np.sum(abs(p) ** 2, axis=1)
-        return z[0] - z[1]
+        p = np.moveaxis(state, probe + 1, 1).reshape(len(state), 2, -1)
+        z = np.sum(abs(p) ** 2, axis=2)
+        return z[:, 0] - z[:, 1]
 
     first = _butterfly(initial, queue, targets, cut, pair[0])
     second = _butterfly(_apply(first, _PAULI[3], (probe,)), queue, targets, cut, pair[1])
@@ -237,7 +241,7 @@ class OtocCoreSimulator:
         }
 
     def _history(self, coordinates):
-        states = [_zero(len(c)) for c in self.bath_clusters]
+        states = [_zero(len(c), len(coordinates)) for c in self.bath_clusters]
         queue, contacts = [], []
         for t, op, sites in self._queue:
             owners, axes = zip(*(self._owner[i] for i in sites))
@@ -253,14 +257,17 @@ class OtocCoreSimulator:
                 for side, owner in enumerate(owners):
                     if owner:
                         k = owner - 1
-                        bit, coordinates[k] = _project(states[k], axes[side], coordinates[k])
+                        bit, coordinates[:, k] = _project(states[k], axes[side], coordinates[:, k])
                         contacts.append((t, sites[side], 1 - 2 * bit))
                         if owners[1 - side] == 0:
-                            phase = op.diagonal().reshape(2, 2).take(bit, axis=side)
-                            queue.append((t, np.diag(phase), (axes[1 - side],)))
-        return queue, tuple(contacts)
+                            phase = op.diagonal().reshape(2, 2)
+                            values = (phase.T if side else phase)[bit]
+                            queue.append((t, values[:, :, None] * np.eye(2), (axes[1 - side],)))
+        return queue, contacts
 
-    def run(self, *, histories=1, seed=0, sampling="sobol", pauli_pairs=0, cut=None) -> OtocResult:
+    def run(
+        self, *, histories=1, seed=0, sampling="sobol", pauli_pairs=0, cut=None, batch_size=1
+    ) -> OtocResult:
         """Return C2, C4, individual history estimates and sampled contact signs.
 
         For pauli_pairs > 0, sample independent uniform Pauli pairs on each
@@ -270,8 +277,13 @@ class OtocCoreSimulator:
         of two histories. Each call starts fresh. Samples have shape
         (histories, 2) in C2, C4 order. Contacts are grouped by history
         as (zero-based physical gate index, moving bath label, Z sign).
+        batch_size bounds simultaneous histories. Ket memory grows linearly
+        in this value. The random streams are indexed in history order.
         """
         count = normalize_integer(histories, name="histories")
+        batch = normalize_integer(batch_size, name="batch_size")
+        if batch < 1:
+            raise ValueError("batch_size must be positive.")
         pairs = normalize_integer(pauli_pairs, name="pauli_pairs")
         if count < 1 or pairs < 0 or sampling not in ("sobol", "random"):
             raise ValueError("Use positive histories, nonnegative pauli_pairs and sobol or random.")
@@ -296,25 +308,29 @@ class OtocCoreSimulator:
             ).random_base2(count.bit_length() - 1)
         else:
             points = np.random.default_rng(bath_seed).random((count, dim))
-        initial = _zero(len(self.core))
-        values, signs, diagonal = [], [], []
-        for point in points:
-            history, contacts = self._history(point)
-            signs.append(contacts)
+        values = np.empty((count, 2))
+        signs = []
+        diagonal = np.zeros(count)
+        for start in range(0, count, batch):
+            region = slice(start, start + batch)
+            n = len(points[region])
+            initial = _zero(len(self.core), n)
+            history, contacts = self._history(points[region])
+            signs.extend(tuple((t, label, int(z[i])) for t, label, z in contacts) for i in range(n))
             queue = tuple((op, axes) for _, op, axes in history)
-            values.append(_echo(queue, initial, self._probe, self._targets))
+            values[region] = np.stack(_echo(queue, initial, self._probe, self._targets), axis=1)
             if pairs:
                 offset = sum(t < cut for t, _, _ in history)
-                total = 0.0
-                for _ in range(pairs):
-                    pair = rng.integers(4, size=(2, len(self.core)))
-                    total += _echo(queue, initial, self._probe, self._targets, offset, pair)[1]
-                diagonal.append(total / pairs)
+                # Draw history-major even though we evaluate pair-major.
+                draws = rng.integers(4, size=(n, pairs, 2, len(self.core)))
+                for pair in draws.transpose(1, 2, 0, 3):
+                    diagonal[region] += _echo(
+                        queue, initial, self._probe, self._targets, offset, pair
+                    )[1]
+                diagonal[region] /= pairs
         c2, c4 = np.mean(values, axis=0)
-        result = OtocResult(
-            c2=float(c2), c4=float(c4), samples=np.array(values), contacts=tuple(signs)
-        )
+        result = OtocResult(c2=float(c2), c4=float(c4), samples=values, contacts=tuple(signs))
         if pairs:
             avg = float(np.mean(diagonal))
-            result.update(c4_diag=avg, c4_off=float(c4 - avg), diagonal_samples=np.array(diagonal))
+            result.update(c4_diag=avg, c4_off=float(c4 - avg), diagonal_samples=diagonal)
         return result

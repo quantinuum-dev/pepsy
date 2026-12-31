@@ -354,18 +354,55 @@ for h in (0, 1, 2):
     print(h, local.sites, local.double_occupancy, local.info["regions"])
 ```
 
+## Schmidt bath control
+
+Use `run_mps_bath` to isolate the effect of truncating two bath links on
+a small open chain. This experimental control stores the **full sector**
+in native complex128 on NumPy or CuPy. Use [embedded MPS evolution](fermionic_blocks.md#evolve-an-embedded-core)
+when the full sector is too large.
+
+~~~python
+from pepsy.optimizers import FermionicCoreSimulator
+
+sim = FermionicCoreSimulator([(0, 1), (1, 0)] * 5, core_size=4,
+                             t=1, U=-2, formula="mirrored")
+rows = sim.run_mps_bath(0.2, steps=6, chi=32, read_steps=[0, 3, 6])
+print(rows[6].info["history"][-1])
+~~~
+
+The central interval has `core_size` sites and starts at the zero-based
+position `start` (centered by default). It ignores the overlap cover.
+At least one bath site is required. Each bath fits in half the chain.
+After every complete step, project each exterior onto its leading
+Schmidt vectors across all spin-number sectors, then normalize. The
+second projection sees the updated state. The sweep starts on the
+left on odd steps and on the right on even steps, including skipped
+readouts. The next step evolves that projected ket.
+
+`history` records (retained dimension, relative discarded weight) per
+nonempty side. Ties within relative tolerance $10^{-10}$ are retained.
+When the threshold is nonpositive the entire exterior basis is kept,
+since a Gram eigenvalue can lose precision near zero. Inspect the actual
+dimensions. The usual `max_sector_size` guard applies to the full ket.
+`sector_bytes` excludes phase tables, Gram matrices and scratch memory.
+These independent runs leave `sim.info` unchanged.
+
 ## Readouts and cost
 
 `FermionicCoreResult.sites` labels the readout axes. For the $i$th listed
 site, modes $2i$ and $2i+1$ denote up and down. `occupations` is a flat
 vector and `joint_occupations` and `covariance` are square mode matrices.
 `spin_density` is the up density minus the down density. `spin_correlations`
-contains its unconnected pair moments. `double_occupancy` and `holon_density`
+contains its unconnected pair moments. `connected_spin_correlations`
+subtracts the outer product of the spin densities and gives spin variances
+on the diagonal. For a [self-consistent environment](fermionic_blocks.md#fit-the-core-and-its-quantum-environment-together)
+all three come from the same state. `double_occupancy` and `holon_density`
 are the local expectations for doubly occupied and empty sites.
 
 Use `result.info["estimator"]` to identify the source. Regional calculations
 report `"overlap"` and the requested `core_size`. A fixed parent reports
-`"fixed-parent"` and `bath_order`. A single blocked MPS reports `"mps"`.
+`"fixed-parent"` and `bath_order`. A single blocked MPS reports `"mps"`,
+`"embedded-mps"` or `"self-consistent-mps"` according to the evolution method.
 Mixtures and projected estimates carry their own labels.
 
 ### Compare two readouts
