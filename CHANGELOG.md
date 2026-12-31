@@ -8,6 +8,12 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Mobile spin baths](docs/api/optimizers/fermionic_ccs.md#mobile-spin-bath)
+  extend open Hubbard cores with spin-selective hopping. The experimental
+  [gradual MPS crossover](docs/api/optimizers/fermionic_blocks.md#gradual-mps-crossover)
+  blends connected correlations over a range of distances. Both options
+  are opt-in and leave the standard paper benchmarks unchanged.
+
 - [Adaptive Hubbard readout](docs/api/optimizers/fermionic_blocks.md#select-rank-and-distance-automatically)
   selects a rank and covariance switch per step, with optional full-sector
   fallback. [XY response and stochastic OTOCs](docs/api/optimizers/ccs_response.md)

@@ -37,13 +37,16 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   holding the full on-site distribution fixed.
   `_fermion_circuit.py` defines hopping order and native gate export.
   `_fermion_bath.py` combines connected corrections on a fixed parent.
+  `_fermion_spin_bath.py` builds nested interval covers with one mobile
+  spin species in the exterior and averages connected moments over depth.
   [FermionicMpsSimulator](../../api/optimizers/fermionic_blocks.md) in
   `ccs/fermionic_mps.py` shares the Hubbard circuit, uses
   `ccs/fermionic_blocks.py` for graded fusion and observable embedding,
   and sweeps the MPS for all occupation pairs. Its `run_convergence`
   compares ranks and optionally two layouts. `run_hybrid` replaces
   long-range connected correlations of chain intervals with MPS values
-  before projection and tracks both convergence reports.
+  before projection and tracks both convergence reports. It can also
+  ramp the MPS weight or use mobile spin bath moments at short range.
   `run_adaptive_hybrid` selects a distance and rank for each time and
   tracks optional full-sector replacements. `FermionicCoreResult.compare`
   defines the error metrics for convergence and the benchmark drivers.

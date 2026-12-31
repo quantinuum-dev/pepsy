@@ -34,8 +34,8 @@ def test_mixed_precision_signed_cover_and_fixed_parent(monkeypatch):
     expected = reference.run_trajectory(0.37, steps=24, read_steps=reads)
     prepare = sectors._prepare
 
-    def check_storage(circuit, xp, dtype):
-        state, phase, layers, up, down = prepare(circuit, xp, dtype)
+    def check_storage(circuit, xp, dtype, bath=None):
+        state, phase, layers, up, down = prepare(circuit, xp, dtype, bath)
         assert state.dtype == phase.dtype == np.complex64
         for layer in layers:
             for _, (_, _, diagonal, coeff) in layer:
@@ -45,6 +45,8 @@ def test_mixed_precision_signed_cover_and_fixed_parent(monkeypatch):
     with monkeypatch.context() as mp:
         mp.setattr(sectors, "_prepare", check_storage)
         series = sim.run_trajectory(0.37, steps=24, read_steps=reads)
+        mobile = sim.run_spin_bath(0.37, steps=3)
+    _assert_matches(mobile[3], reference.run_spin_bath(0.37, steps=3)[3], 2e-6)
     for k in reads:
         assert series[k].info["dtype"] == "complex64"
         _assert_matches(series[k], expected[k], 2e-6)

@@ -232,7 +232,7 @@ The method raises on nonconvergence after
 more than $10^{-12}$. Increase the core size in the latter case.
 The result records the raw minimum eigenvalue, correction norm, residual
 and iteration count. Projection uses dense host eigensolves and applies
-only to full overlap readouts. The default projection can change the
+to full overlap and mobile spin bath readouts. The default projection can change the
 mean double occupancy.
 
 Use `result.project_covariance(preserve_doublons=True)` to hold every
@@ -246,6 +246,45 @@ limit. It never silently drops a constraint.
 
 To supply long-range correlations from a second calculation, see
 [hybrid chain readout](fermionic_blocks.md#combine-overlap-and-mps-correlations).
+
+### Mobile spin bath
+
+Use `run_spin_bath` to let particles of one spin species hop beyond
+each open-chain interval. This experimental extension changes connected
+moments, including double occupancy. It keeps both one-body densities
+from the ordinary overlap calculation. It cannot repair an inaccurate
+local spin density.
+
+~~~python
+from pepsy.optimizers import FermionicCoreSimulator
+
+model = FermionicCoreSimulator(
+    [(0, 1), (1, 0)] * 4, core_size=6, t=1, U=-2, formula="mirrored"
+)
+rows = model.run_spin_bath(0.2, steps=5, read_steps=[0, 5], bath_sites=2)
+fixed = rows[5].project_covariance(preserve_doublons=True)
+print(rows[5].info["statevector_bytes"], fixed.diagnostics())
+~~~
+
+For a width $W$ and depth $h$, use the signed interval cover of width
+$W+h$. In each outer interval, move one spin species on the whole
+interval. Use the width-$W$ signed cover inside it for the other spin.
+Outside its inner interval that spin has no hopping gates and supplies
+its global filling in the on-site interaction. Count only pairs of mobile
+modes. Average both spin assignments and all depths from zero through
+`bath_sites`, including the original overlap at zero. Restore the
+occupation diagonal before returning the raw readout. Check number
+variances and pair probabilities before interpreting this approximation.
+
+Supply a complete open interval cover, native storage, $W\ge 2$ and
+`1 <= bath_sites <= len(initial_state) - core_size`. The default is one.
+Each mobile sector must fit `max_sector_size`. The returned
+`info["statevector_bytes"]` includes the largest extended ket, excluding
+scratch space. The simulator property still describes the original cover.
+`distinct_circuits` counts all solves including `distinct_bath_circuits`.
+Use `--bath-sites` in the [quench example](../../../examples/ccs_hubbard.py)
+or combine the bath with an [MPS tail](fermionic_blocks.md#gradual-mps-crossover).
+See the [measured tradeoffs](../../development/notes/2026-12-30-ccs-spin-bath.md).
 
 ### Fixed parents
 

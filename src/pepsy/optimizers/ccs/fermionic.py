@@ -21,6 +21,7 @@ from ._fermion_sector import (
     sector_shape,
     validate_execution,
 )
+from ._fermion_spin_bath import spin_bath_covariances
 from ._model import _mapped_groups, _mapped_lattice
 from ._regions import _region_positions, weighted_regions
 from ._schedule import _read_steps
@@ -147,7 +148,7 @@ class FermionicCoreResult:
         return overlap_diagnostics(self.occupations, self.joint_occupations)
 
     def project_covariance(self, *, tol=1e-11, max_iterations=10000, preserve_doublons=False):
-        """Return a separate constrained estimate for a full overlap readout.
+        """Return a separate constrained estimate for overlap or spin-bath moments.
 
         Keep valid means, enforce the Bernoulli diagonal, all pair bounds,
         positive semidefiniteness and fixed spin totals to tolerance. The
@@ -158,8 +159,9 @@ class FermionicCoreResult:
         """
         from ._fermion_covariance import project_moments
 
-        if self.info.get("estimator") != "overlap":
-            raise ValueError("Projection requires a full overlap readout.")
+        estimator = self.info.get("estimator")
+        if estimator not in ("overlap", "spin-bath"):
+            raise ValueError("Projection requires a full overlap readout or spin bath.")
         n, joint, changes = project_moments(
             self.occupations,
             self.joint_occupations,
@@ -167,7 +169,7 @@ class FermionicCoreResult:
             max_iterations=max_iterations,
             preserve_doublons=preserve_doublons,
         )
-        info = dict(self.info, estimator="projected-overlap", projection=changes)
+        info = dict(self.info, estimator=f"projected-{estimator}", projection=changes)
         return FermionicCoreResult(self.sites, n, joint, info)
 
 
@@ -455,6 +457,35 @@ class FermionicCoreSimulator(_HubbardCircuit):
         )
         self.info = info.copy()
         return (result, info) if return_info else result
+
+    def run_spin_bath(
+        self, dt, *, bath_sites=1, steps=1, read_steps=None
+    ) -> dict[int, FermionicCoreResult]:
+        """Estimate open-chain connected moments with a mobile spin bath.
+
+        Average the ordinary overlap and all extensions through bath_sites.
+        For each extension, either spin can hop throughout the wider interval.
+        Its partner moves only inside the core and supplies its chain-average
+        filling outside. Keep the overlap means and reset the Bernoulli
+        diagonal. The raw result can violate number sum rules and pair bounds.
+
+        Experimental. Requires native storage and the complete interval cover.
+        The sector cap applies to each extended ket before any evolution.
+        """
+        dt, steps = _duration(dt, steps)
+        reads = _read_steps(read_steps, steps)
+        base, covariances, details = spin_bath_covariances(self, dt, steps, reads, bath_sites)
+        results = {}
+        for step, row in base.items():
+            mean = row.occupations
+            joint = covariances[step]
+            joint += np.outer(mean, mean)
+            np.fill_diagonal(joint, mean)
+            info = dict(row.info, **details)
+            info["distinct_circuits"] += details["distinct_bath_circuits"]
+            results[step] = FermionicCoreResult(row.sites, mean, joint, info)
+        self.info = results[reads[-1]].info.copy()
+        return results
 
     def run_trajectory(self, dt, *, steps=1, read_steps=None) -> dict[int, FermionicCoreResult]:
         """Read requested depths, including zero if given. Default to the final step."""

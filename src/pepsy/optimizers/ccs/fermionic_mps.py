@@ -140,6 +140,9 @@ def _estimate(rows):
         info.update(
             estimator="hybrid-mixture", core_size=a.info["core_size"], mps_from=a.info["mps_from"]
         )
+        for key in ("mps_until", "bath_sites"):
+            if key in a.info:
+                info[key] = a.info[key]
     return FermionicCoreResult(a.sites, joint.diagonal().copy(), joint, info)
 
 
@@ -172,24 +175,34 @@ def _validate_overlap(sim, overlap, name="overlap"):
         raise ValueError(f"{name} requires the complete interval cover.")
 
 
-def _hybrid_mask(sim, overlap, mps_from):
+def _hybrid_mask(sim, overlap, mps_from, mps_until):
     """Validate the physical circuit and select long-distance mode pairs."""
     _validate_overlap(sim, overlap)
     distance = normalize_integer(mps_from, name="mps_from")
     if not 1 <= distance <= overlap.core_size:
         raise ValueError("mps_from must lie between 1 and core_size.")
     positions = np.arange(2 * len(sim.lattice.sites)) // 2
-    return np.abs(positions[:, None] - positions) >= distance
+    separations = np.abs(positions[:, None] - positions)
+    if mps_until is None:
+        return separations >= distance
+    end = normalize_integer(mps_until, name="mps_until")
+    if not distance <= end <= overlap.core_size:
+        raise ValueError("mps_until must lie between mps_from and core_size.")
+    return np.clip((separations - distance + 1) / (end - distance + 1), 0, 1)
 
 
 def _splice(core, mps, mask):
     n = core.occupations
     joint = core.joint_occupations.copy()
-    joint[mask] = (mps.covariance + np.outer(n, n))[mask]
+    if mask.dtype == bool:
+        joint[mask] = (mps.covariance + np.outer(n, n))[mask]
+    else:
+        # Hold the overlap means fixed while switching connected moments.
+        joint += mask * (mps.covariance - core.covariance)
     return FermionicCoreResult(core.sites, n, joint, {})
 
 
-def _hybrid_row(core, mps, mask, width, mps_from):
+def _hybrid_row(core, mps, mask, width, mps_from, mps_until=None):
     """Switch connected moments, then enforce joint constraints on the whole chain."""
     raw = _splice(core, mps, mask)
     n, joint, projection = project_moments(
@@ -203,6 +216,10 @@ def _hybrid_row(core, mps, mask, width, mps_from):
         overlap=core.info,
         projection=projection,
     )
+    if mps_until is not None:
+        info["mps_until"] = int(mps_until)
+    if "bath_sites" in core.info:
+        info["bath_sites"] = core.info["bath_sites"]
     return FermionicCoreResult(core.sites, n, joint, info)
 
 
@@ -458,6 +475,8 @@ class FermionicMpsSimulator(_HubbardCircuit):
         *,
         overlap,
         mps_from,
+        mps_until=None,
+        bath_sites=0,
         steps=1,
         read_steps=None,
         lower_chis=None,
@@ -466,8 +485,11 @@ class FermionicMpsSimulator(_HubbardCircuit):
     ) -> tuple[dict[int, FermionicCoreResult], dict]:
         """Combine overlap moments and long-range MPS covariances on an open chain.
 
-        Use the same circuit and state in both solvers. At site separations
-        >= mps_from, replace the connected covariance by the MPS estimate.
+        Use the same circuit and state in both solvers. By default replace
+        the connected covariance at separations >= mps_from. Set mps_until
+        to ramp the MPS fraction linearly from zero at mps_from - 1 to one
+        at mps_until. Positive bath_sites requests run_spin_bath for the
+        short-range estimate. Both extensions are experimental.
         Project the combined moments while preserving all on-site probabilities.
         With two layouts each is projected separately before averaging.
 
@@ -476,7 +498,10 @@ class FermionicMpsSimulator(_HubbardCircuit):
         rank sensitivity separately for both the MPS and hybrid estimates.
         Neither simulator's saved state or diagnostics are changed.
         """
-        mask = _hybrid_mask(self, overlap, mps_from)
+        mask = _hybrid_mask(self, overlap, mps_from, mps_until)
+        depth = normalize_integer(bath_sites, name="bath_sites")
+        if depth < 0:
+            raise ValueError("bath_sites must be nonnegative.")
         return self._sweep(
             dt,
             steps,
@@ -484,7 +509,7 @@ class FermionicMpsSimulator(_HubbardCircuit):
             lower_chis,
             alternate_blocks,
             atol,
-            hybrid=(overlap, mask, int(mps_from)),
+            hybrid=(overlap, mask, int(mps_from), mps_until, depth),
         )
 
     def run_adaptive_hybrid(
@@ -600,8 +625,16 @@ class FermionicMpsSimulator(_HubbardCircuit):
 
         previous, history = {}, {}
         if hybrid is not None or adaptive is not None:
-            overlap = (hybrid or adaptive)[0]
-            cores = copy(overlap).run_trajectory(dt, steps=steps, read_steps=reads)
+            if hybrid is not None:
+                overlap, mask, distance, end, depth = hybrid
+            else:
+                overlap, depth = adaptive[0], 0
+            if depth:
+                cores = copy(overlap).run_spin_bath(
+                    dt, steps=steps, read_steps=reads, bath_sites=depth
+                )
+            else:
+                cores = copy(overlap).run_trajectory(dt, steps=steps, read_steps=reads)
             for step, r in cores.items():
                 try:
                     fixed_sites(r.occupations, r.joint_occupations, preserve_doublons=True)
@@ -620,7 +653,6 @@ class FermionicMpsSimulator(_HubbardCircuit):
                     atol,
                     check_cutoff,
                 )
-            _, mask, distance = hybrid
             prev_hybrid, hybrid_history = {}, {}
         for chi in chis:
             current = trial(chi, self.cutoff)
@@ -629,7 +661,8 @@ class FermionicMpsSimulator(_HubbardCircuit):
             if hybrid is not None:
                 combined = {
                     s: tuple(
-                        _hybrid_row(cores[s], r, mask, overlap.core_size, distance) for r in rows
+                        _hybrid_row(cores[s], r, mask, overlap.core_size, distance, end)
+                        for r in rows
                     )
                     for s, rows in current.items()
                 }

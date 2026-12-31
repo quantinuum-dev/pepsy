@@ -182,6 +182,44 @@ input estimates under `overlap_` and `mps_` prefixes. For a 60-site run
 the [Table III scorer](fermionic_ccs.md#score-a-60-site-quench) with
 `--include-raw` scores all three estimates.
 
+### Gradual MPS crossover
+
+Two independent options extend `run_hybrid`. Set `bath_sites` above
+zero for [mobile spin bath](fermionic_ccs.md#mobile-spin-bath) moments.
+Supply `mps_until` to increase the MPS share linearly from zero at
+`mps_from - 1` to one at `mps_until`. Both distances are inclusive and
+must satisfy `1 <= mps_from <= mps_until <= core_size`. Omitting both
+options keeps the ordinary overlap and hard switch.
+
+~~~python
+from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
+
+args = dict(initial_state=[(0, 1), (1, 0)] * 4, t=1, U=-2, formula="mirrored")
+core = FermionicCoreSimulator(**args, core_size=6)
+mps = FermionicMpsSimulator(
+    **args, blocks=[(i, i+1) for i in range(0, 8, 2)], chi=32, cutoff=1e-14
+)
+rows, report = mps.run_hybrid(
+    0.2, steps=5, overlap=core, bath_sites=2, mps_from=4, mps_until=6
+)
+print(rows[5].compare(report["overlap"][5]))
+~~~
+
+The MPS fractions at separations 4, 5 and 6 are one third, two thirds
+and one. Blend covariances before projection, keeping the short-range
+occupations and doublons fixed. The comparison above measures the change
+from the raw bath. An independent reference is needed to measure error.
+The CLI runs a longer chain for 30 steps. Use a wider core because
+width 6 gives invalid occupations at step 20 on this circuit.
+
+~~~bash
+python -m examples.ccs_hubbard --case chain16 --block-size 2 --chi 32 \
+  --hybrid 12 7 --mps-until 12 --bath-sites 2 --device cuda --output hybrid.npz
+~~~
+
+The [benchmark](../../development/notes/2026-12-30-ccs-spin-bath.md)
+includes a control with the same crossover and no bath.
+
 ## Select rank and distance automatically
 
 Use `run_adaptive_hybrid` on an open chain with two interval widths

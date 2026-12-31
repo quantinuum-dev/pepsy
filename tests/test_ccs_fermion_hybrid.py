@@ -65,6 +65,36 @@ def test_connected_tail_and_on_site_constraints():
     )
 
 
+def test_mobile_bath_and_linear_crossover_are_separate_options():
+    sim, core = _mps(), _overlap()
+    opts = dict(overlap=core, steps=4, mps_from=3, mps_until=4)
+    rows, report = sim.run_hybrid(0.2, **opts, bath_sites=2)
+    assert sim.optimizer is None and core.info == {}
+    raw = core.run_spin_bath(0.2, steps=4, bath_sites=2)[4]
+    np.testing.assert_array_equal(report["overlap"][4].joint_occupations, raw.joint_occupations)
+    mps = report["mps"][4]
+    expected = raw.joint_occupations.copy()
+    for i, j in np.ndindex(expected.shape):
+        d = abs(i // 2 - j // 2)
+        share = 1 if d >= 4 else 0.5 if d == 3 else 0
+        expected[i, j] += share * (mps.covariance[i, j] - raw.covariance[i, j])
+    assert rows[4].info["bath_sites"] == 2 and rows[4].info["mps_until"] == 4
+    np.testing.assert_allclose(
+        np.linalg.norm(rows[4].joint_occupations - expected),
+        rows[4].info["projection"]["correction_frobenius"],
+        atol=1e-14,
+    )
+    np.testing.assert_array_equal(rows[4].double_occupancy, raw.double_occupancy)
+    mixture, report = sim.run_hybrid(0.2, **opts, alternate_blocks=_B)
+    assert mixture[4].info["mps_until"] == 4 and "bath_sites" not in mixture[4].info
+    assert report["overlap"][4].info["estimator"] == "overlap"
+    for bad in (2, 5):
+        with pytest.raises(ValueError, match="mps_until"):
+            sim.run_hybrid(0.2, overlap=core, mps_from=3, mps_until=bad)
+    with pytest.raises(ValueError, match="bath_sites"):
+        sim.run_hybrid(0.2, **opts, bath_sites=-1)
+
+
 def test_hybrid_rank_sweep_runs_core_once_and_reports_each_estimator(monkeypatch):
     model, core = _mps(), _overlap()
     calls = []

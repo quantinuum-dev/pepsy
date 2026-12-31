@@ -168,6 +168,12 @@ def main():
     cover.add_argument("--block-size", type=int, help="Sites per disjoint MPS block")
     parser.add_argument("--chi", type=int, help="Target MPS bond dimension")
     parser.add_argument(
+        "--bath-sites", type=int, default=0, help="Mobile spin bath depth for chain cores"
+    )
+    parser.add_argument(
+        "--mps-until", type=int, help="Reach full MPS weight at this separation in --hybrid"
+    )
+    parser.add_argument(
         "--hybrid",
         type=int,
         nargs=2,
@@ -204,6 +210,13 @@ def main():
         parser.error("--time must be finite and nonnegative")
     if args.hybrid and (args.block_size is None or not args.case.startswith("chain")):
         parser.error("--hybrid requires a chain and --block-size")
+    if args.mps_until is not None and not args.hybrid:
+        parser.error("--mps-until requires --hybrid")
+    if args.bath_sites < 0 or (
+        args.bath_sites
+        and (not args.case.startswith("chain") or (args.block_size is not None and not args.hybrid))
+    ):
+        parser.error("--bath-sites requires a nonnegative depth and a chain core or hybrid")
     if args.block_size is not None and project and not args.hybrid:
         parser.error("Covariance projection requires overlapping sectors")
     sector = dict(
@@ -236,10 +249,18 @@ def main():
                 read_steps=range(31),
                 overlap=overlap,
                 mps_from=distance,
+                mps_until=args.mps_until,
+                bath_sites=args.bath_sites,
             )
             results = list(rows.values())
         else:
-            raw = list(readouts(sim, args.time))
+            if args.bath_sites:
+                rows = sim.run_spin_bath(
+                    0.2, steps=30, read_steps=range(31), bath_sites=args.bath_sites
+                )
+                raw = list(rows.values())
+            else:
+                raw = list(readouts(sim, args.time))
             results = (
                 [r.project_covariance(preserve_doublons=args.preserve_doublons) for r in raw]
                 if project
@@ -279,7 +300,7 @@ def main():
                 core_size=sim.core_size,
                 family=args.family or "",
                 estimator=results[0].info["estimator"],
-                statevector_bytes=sim.statevector_bytes,
+                statevector_bytes=results[0].info["statevector_bytes"],
             )
             if project:
                 metadata.update(
@@ -313,7 +334,7 @@ def main():
                 core_size=width,
                 mps_from=distance,
                 preserve_doublons=True,
-                statevector_bytes=overlap.statevector_bytes,
+                statevector_bytes=report["overlap"][0].info["statevector_bytes"],
                 correction_frobenius=[
                     r.info["projection"]["correction_frobenius"] for r in results
                 ],
@@ -323,6 +344,10 @@ def main():
                 series = list(report[source].values())
                 metadata[f"{source}_occupations"] = [r.occupations for r in series]
                 metadata[f"{source}_joint_occupations"] = [r.joint_occupations for r in series]
+        if args.bath_sites:
+            metadata["bath_sites"] = args.bath_sites
+        if args.mps_until is not None:
+            metadata["mps_until"] = args.mps_until
         np.savez_compressed(
             args.output,
             case=args.case,

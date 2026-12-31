@@ -216,12 +216,21 @@ def exchange_spins(circuit):
     return tuple(pair[::-1] for pair in initial), exchanged, interaction
 
 
-def _prepare(circuit, xp, dtype):
+def _prepare(circuit, xp, dtype, bath=None):
     initial, layers, interaction = circuit
-    up, down = (_Basis(spin) for spin in zip(*initial))
+    left, right, filling = (0, len(initial), 0.0) if bath is None else bath
+    up_bits, down_bits = zip(*initial)
+    up, down = _Basis(up_bits), _Basis(down_bits[left:right])
     state = xp.zeros((len(up.positions), len(down.positions)), dtype=dtype)
     state[up.initial, down.initial] = 1
     u, d = xp.asarray(up.occupations), xp.asarray(down.occupations)
+    if bath is not None:
+        # Only the mobile down-spin interval enters the determinant basis.
+        # Pad its density table for the on-site phase and discard all
+        # padded readouts before summing connected moments.
+        density = xp.full((d.shape[0], len(initial)), filling, dtype=d.dtype)
+        density[:, left:right] = d
+        d = density
     energy = (u * xp.asarray(interaction)) @ d.T
     phase = xp.exp(-1j * energy).astype(dtype, copy=False)
     del energy
@@ -243,25 +252,26 @@ def _prepare(circuit, xp, dtype):
             # The symmetric half steps share the same determinant pairs.
             rotations.append(rotations[0][::-1])
             continue
-        rotations.append(
-            [
-                (view, rotation(basis, i, j, angle, phi))
-                for i, j, angles, phi in layer
-                for view, basis, angle in zip((state, state.T), (up, down), angles)
-                if angle
-            ]
-        )
+        gates = []
+        for i, j, (a, b), phi in layer:
+            if a:
+                gates.append((state, rotation(up, i, j, a, phi)))
+            if b and left <= i < right and left <= j < right:
+                gates.append((state.T, rotation(down, i - left, j - left, b, phi)))
+        rotations.append(gates)
     return state, phase, rotations, u, d
 
 
-def evolve_region(circuit, reads, mirrored, *, device="cpu", dtype="complex128", readout=None):
+def evolve_region(
+    circuit, reads, mirrored, *, device="cpu", dtype="complex128", readout=None, bath=None
+):
     """Advance one circuit. Private readouts must not modify or retain the live ket."""
     if readout is None:
         readout = _moments
     dtype = _precision(dtype)
     xp, context = _backend(device)
     with context:
-        state, phase, rotations, up, down = _prepare(circuit, xp, dtype)
+        state, phase, rotations, up, down = _prepare(circuit, xp, dtype, bath)
         if xp is np:
             rotate = _rotation_kernel() if state.size >= 2**18 else _rotate
         else:
