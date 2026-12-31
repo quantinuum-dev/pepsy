@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from pepsy.operators import ClusterLattice
-from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
+from pepsy.optimizers import AdaptiveHybridReport, FermionicCoreSimulator, FermionicMpsSimulator
 
 pytest.importorskip("symmray")
 
@@ -27,6 +27,7 @@ def _overlap(width=4, **changes):
 def test_connected_tail_and_on_site_constraints():
     model, core = _mps(), _overlap()
     raw = model.run(0.2, steps=5)
+    assert raw.info["estimator"] == "mps"
     overlap_row = core.run(0.2, steps=5)
     saved = model.optimizer
     results, report = model.run_hybrid(0.2, steps=5, overlap=core, mps_from=2)
@@ -217,3 +218,144 @@ def test_cli_records_both_estimators_and_sector_backend(tmp_path, monkeypatch):
             np.testing.assert_array_equal(
                 z.diagonal(axis1=1, axis2=2), data[prefix + "occupations"]
             )
+
+
+def test_adaptive_rank_distance_and_unstable_fallback(monkeypatch):
+    model, wide, narrow, full = _mps(chi=16), _overlap(5), _overlap(4), _overlap(6)
+    expected = full.run(0.2, steps=6)
+    before = full.info.copy()
+    calls = []
+    run = FermionicCoreSimulator.run_trajectory
+
+    def count(self, *args, **kwargs):
+        calls.append((self.core_size, tuple(kwargs["read_steps"])))
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(FermionicCoreSimulator, "run_trajectory", count)
+    rows, report = model.run_adaptive_hybrid(
+        0.2,
+        steps=6,
+        read_steps=iter([6, 0]),
+        overlap=wide,
+        smaller_overlap=narrow,
+        lower_chis=[2, 4, 8],
+        alternate_blocks=_B,
+        atol=1e-8,
+        check_cutoff=0,
+        full_fallback=full,
+    )
+    assert calls == [(5, (0, 6)), (4, (0, 6)), (6, (6,))]
+    assert list(rows) == [0, 6]
+    assert model.optimizer is None and wide.info == narrow.info == {} and full.info == before
+    assert report["by_step"][0]["chi"] == 8
+    assert list(report["history"][16]) == [6]
+    assert report["stable_by_step"] == {0: True, 6: False}
+    assert report["fallback_steps"] == (6,)
+    assert report.keys() == AdaptiveHybridReport.__required_keys__
+    assert rows[6].info["fallback_for"] == "adaptive-hybrid"
+    assert rows[6].info["estimator"] == "overlap"
+    assert rows[6].info["core_size"] == 6
+    assert "fallback_for" not in report["hybrid"][6].info
+    assert "fallback_for" not in rows[0].info
+    assert rows[0] is report["hybrid"][0]
+    np.testing.assert_allclose(rows[6].joint_occupations, expected.joint_occupations, atol=1e-14)
+    choice = report["by_step"][6]
+    assert choice["chi"] == 16 and len(choice["scores"]) == 4
+    assert "cutoff_change" in choice["checks"] and "layout_spread" in choice["checks"]
+    assert choice["scores"][choice["mps_from"] - 1] == min(choice["scores"])
+    hybrid = report["hybrid"][6]
+    np.testing.assert_array_equal(hybrid.double_occupancy, report["overlap"][6].double_occupancy)
+    assert hybrid.diagnostics()["min_covariance_eigenvalue"] > -1e-10
+    # Match a completely independent fixed-distance replay at the selected rank.
+    fixed, _ = model.run_hybrid(
+        0.2, steps=6, overlap=wide, alternate_blocks=_B, mps_from=choice["mps_from"]
+    )
+    np.testing.assert_allclose(hybrid.joint_occupations, fixed[6].joint_occupations, atol=1e-12)
+
+
+def test_distance_score_uses_width_changes_inside_and_both_rank_increments_outside():
+    from pepsy.optimizers.ccs.fermionic_mps import _switch
+    from pepsy.optimizers import FermionicCoreResult
+
+    # A single spin channel per distance suffices to distinguish the three
+    # candidates. Include a late layout disagreement at distance three.
+    def source(a, b, c):
+        joint = np.zeros((8, 8))
+        joint[0, 2::2] = joint[2::2, 0] = (a, b, c)
+        return FermionicCoreResult(tuple(range(4)), np.zeros(8), joint, {})
+
+    pos = np.arange(8) // 2
+    distances = abs(pos[:, None] - pos)
+    zero = source(0, 0, 0)
+    ranks = [(source(5, 0, 0), zero), (zero, zero), (source(0, 2, 2), source(0, 2, -2))]
+    cut, costs = _switch(source(1, 3, 7), zero, ranks, distances, 3)
+    # Width squares are 1, 9, 49. The MPS squares are 25, 4, 16.
+    # The symmetric entries contribute twice.
+    assert costs == (90, 42, 52)
+    assert cut == 2
+    assert _switch(zero, zero, [(zero,)] * 3, distances, 3)[0] == 3
+
+
+def test_adaptive_stops_at_first_stable_rank_and_checks_both_inputs(monkeypatch):
+    model = _mps(chi=16)
+    opts = dict(overlap=_overlap(5), smaller_overlap=_overlap(4), lower_chis=[2, 4, 8])
+    for invalid in (
+        dict(smaller_overlap=_overlap(5)),
+        dict(smaller_overlap=_overlap(3, U=0)),
+        dict(full_fallback=_overlap(4)),
+        dict(full_fallback=_overlap(6, t=0)),
+        dict(lower_chis=[4, 4]),
+        dict(check_cutoff=1e-4),
+    ):
+        with pytest.raises(ValueError):
+            model.run_adaptive_hybrid(0.2, **{**opts, **invalid})
+    ranks = []
+    run = FermionicMpsSimulator.run_trajectory
+
+    def count(self, *args, **kwargs):
+        ranks.append(self.chi)
+        return run(self, *args, **kwargs)
+
+    monkeypatch.setattr(FermionicMpsSimulator, "run_trajectory", count)
+    rows, report = model.run_adaptive_hybrid(0, steps=0, **opts)
+    assert ranks == [2, 4, 8]
+    assert report["stable"] and report["fallback_steps"] == ()
+    assert rows[0].info["mps_from"] == 4
+    assert report["hybrid"][0] is rows.pop(0)
+    assert 0 in report["hybrid"]
+
+
+@pytest.mark.parametrize("name", ["overlap", "smaller_overlap", "full_fallback"])
+def test_invalid_sector_argument_identifies_input(name):
+    options = dict(overlap=_overlap(5), smaller_overlap=_overlap(4), lower_chis=[2, 4])
+    options[name] = object()
+    with pytest.raises(TypeError, match=name):
+        _mps().run_adaptive_hybrid(0.2, **options)
+
+
+def test_adaptive_cli_separates_reference_and_fallback(tmp_path):
+    from examples.ccs_hubbard_adaptive import study
+
+    dest = tmp_path / "adaptive.npz"
+    rows = list(study(6, [4, 5], [2, 4, 8], 4, 1e-7, False, "full", dest, 1024, "native"))
+    assert rows[-1]["full_sector"] and not rows[-1]["stable"] and rows[-1]["accurate"]
+    with np.load(dest, allow_pickle=False) as data:
+        assert data["fallback_steps"][-1] == 4
+        assert data["source"].tolist() == ["hybrid" if ok else "overlap" for ok in data["stable"]]
+        assert data["joint_occupations"].shape == (5, 12, 12)
+        assert not np.allclose(data["raw_joint_occupations"][-1], data["joint_occupations"][-1])
+
+
+def test_adaptive_cli_protects_its_reference_before_evolution(tmp_path, monkeypatch):
+    from examples.ccs_hubbard_adaptive import study
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a reference collision should fail before evolution")
+
+    monkeypatch.setattr(FermionicMpsSimulator, "run_adaptive_hybrid", unexpected)
+    ref = tmp_path / "exact.npz"
+    ref.write_bytes(b"original")
+    for dest in (ref, ref.with_suffix("")):
+        with pytest.raises(ValueError, match="output and reference"):
+            list(study(6, [4, 5], [2, 4, 8], 4, 1e-7, False, ref, dest, 1024))
+        assert ref.read_bytes() == b"original"

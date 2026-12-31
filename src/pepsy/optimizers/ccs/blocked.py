@@ -245,7 +245,7 @@ class BlockedMpsSimulator(IsingSimulator):
         skip_diagonal_tail=False,
         svd_device="same",
         return_info=False,
-    ):
+    ) -> CoreResult | tuple[CoreResult, dict]:
         """Return the final CoreResult, or (result, info) with return_info=True."""
         trajectory = self.run_trajectory(
             schedule,
@@ -266,7 +266,7 @@ class BlockedMpsSimulator(IsingSimulator):
         read_steps=None,
         skip_diagonal_tail=False,
         svd_device="same",
-    ):
+    ) -> dict[int, CoreResult]:
         """Read selected completed intervals, with zero immediately after preparation.
 
         With skip_diagonal_tail=True the retained state stops at the last
@@ -295,7 +295,7 @@ class BlockedMpsSimulator(IsingSimulator):
         time_grid=None,
         skip_diagonal_tail=False,
         svd_device="same",
-    ):
+    ) -> list[CoreResult]:
         """Return one final result per independent Torch simulator in input order.
 
         Share a time grid, device, dtype and number of preparation steps.

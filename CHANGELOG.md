@@ -8,6 +8,16 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Adaptive Hubbard readout](docs/api/optimizers/fermionic_blocks.md#select-rank-and-distance-automatically)
+  selects a rank and covariance switch per step, with optional full-sector
+  fallback. [XY response and stochastic OTOCs](docs/api/optimizers/ccs_response.md)
+  add an MPS benchmark, Gaussian reference and correlated cluster histories.
+  Product phases and bare SWAPs preserve bath coherence. Both Hubbard
+  solvers share [readout comparisons](docs/api/optimizers/fermionic_ccs.md#compare-two-readouts).
+  The spin and fermion result types are available in `pepsy.optimizers`.
+  The [validation record](docs/development/notes/2026-12-30-ccs-adaptive.md)
+  includes small-system and matched ladder comparisons.
+
 - [Protected PEPO updates](docs/api/optimizers/pepo.md#protected-svd)
   support real `PauliPEPO` and ordinary qubit PEPOs, weighted Pauli
   coefficients, SU or BP norm environments and frozen pair or trace protection.

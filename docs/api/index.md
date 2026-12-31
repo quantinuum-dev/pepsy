@@ -37,6 +37,7 @@ in the [package map](package.md). The guides below explain behavior and options.
 - [Belief propagation](bp.md)
 - [MPS optimization](optimizers/mps.md)
 - [Overlapping coherent cores](optimizers/ccs.md)
+- [XY response and stochastic OTOCs](optimizers/ccs_response.md)
 - [Blocked MPS annealing](optimizers/blocked_mps.md)
 - [Fermionic coherent cores](optimizers/fermionic_ccs.md)
 - [Blocked fermionic MPS](optimizers/fermionic_blocks.md)

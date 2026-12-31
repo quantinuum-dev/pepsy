@@ -15,6 +15,48 @@ def _chain(size):
     )
 
 
+def test_compare_uses_distinct_mode_pairs_and_all_spin_correlations():
+    sites = ("left", "right")
+    n = np.full(4, 0.5)
+    joint = np.outer(n, n)
+    np.fill_diagonal(joint, n)
+    reference = FermionicCoreResult(sites, n, joint, {})
+    delta = np.zeros_like(joint)
+    # A change in all four cross-site spin channels adds coherently in ZZ.
+    delta[:2, 2:] = delta[2:, :2] = [[0.01, -0.01], [-0.01, 0.01]]
+    delta[0, 1] = delta[1, 0] = 0.015
+    other = FermionicCoreResult(sites, n, joint + delta, {})
+    expected = dict(max_error=0.04, pair_rmse=np.sqrt((4 * 0.01**2 + 0.015**2) / 6))
+    assert other.compare(reference) == pytest.approx(expected)
+    assert reference.compare(other) == pytest.approx(expected)
+    assert other.compare(other) == {"max_error": 0.0, "pair_rmse": 0.0}
+
+
+def test_compare_rejects_misalignment_broadcasting_and_nonfinite_inputs():
+    row = _chain(4).run(0.2)
+    with pytest.raises(TypeError, match="FermionicCoreResult"):
+        row.compare(row.joint_occupations)
+    with pytest.raises(ValueError, match="same order"):
+        row.compare(
+            FermionicCoreResult(row.sites[::-1], row.occupations, row.joint_occupations, {})
+        )
+    with pytest.raises(ValueError, match="two spin modes"):
+        row.compare(FermionicCoreResult(row.sites, np.zeros(1), np.zeros((1, 1)), {}))
+    with pytest.raises(FloatingPointError, match="Nonfinite"):
+        row.compare(
+            FermionicCoreResult(row.sites, row.occupations * np.nan, row.joint_occupations, {})
+        )
+
+
+def test_parent_and_overlap_identify_their_estimator():
+    sim = _chain(4)
+    overlap = sim.run(0.2)
+    parent = sim.run_parent(0.2, [0, 1])
+    assert overlap.info["estimator"] == "overlap"
+    assert overlap.info["core_size"] == 4
+    assert parent.info["estimator"] == "fixed-parent"
+
+
 def test_project_signed_overlap_preserves_means_and_number_nullspace():
     raw = _chain(3).run(0.2, steps=5)
     before = raw.joint_occupations.copy()

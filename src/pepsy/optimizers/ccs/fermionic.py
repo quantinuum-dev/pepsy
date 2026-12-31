@@ -61,6 +61,45 @@ class FermionicCoreResult:
         difference = self.joint_occupations[::2] - self.joint_occupations[1::2]
         return difference[:, ::2] - difference[:, 1::2]
 
+    def compare(self, other: "FermionicCoreResult") -> dict[str, float]:
+        """Compare two readouts in the same physical site order.
+
+        max_error covers occupations, joint occupations, covariance, spin
+        density and spin correlations. pair_rmse counts each distinct
+        mode pair once, including the two spins on the same site.
+        The caller chooses the circuit, time and reference accuracy.
+        """
+        if not isinstance(other, FermionicCoreResult):
+            raise TypeError("Compare against another FermionicCoreResult.")
+        if self.sites != other.sites:
+            raise ValueError("Comparison requires the same sites in the same order.")
+        # Parent and whole-chain results can otherwise silently broadcast.
+        size = 2 * len(self.sites)
+        for row in (self, other):
+            if (
+                not size
+                or row.occupations.shape != (size,)
+                or row.joint_occupations.shape != (size, size)
+            ):
+                raise ValueError("Expected two spin modes per site and a square joint matrix.")
+        delta = self.joint_occupations - other.joint_occupations
+        pairs = delta[np.triu_indices(size, k=1)]
+        # np.max propagates a NaN in any channel. A Python max can ignore
+        # a later NaN and accidentally pass a convergence check.
+        peak = np.max(
+            [
+                np.max(np.abs(self.occupations - other.occupations)),
+                np.max(np.abs(delta)),
+                np.max(np.abs(self.covariance - other.covariance)),
+                np.max(np.abs(self.spin_density - other.spin_density)),
+                np.max(np.abs(self.spin_correlations - other.spin_correlations)),
+            ]
+        )
+        rms = np.sqrt(np.mean(pairs**2))
+        if not np.isfinite(peak) or not np.isfinite(rms):
+            raise FloatingPointError("Nonfinite fermionic moment difference.")
+        return {"max_error": float(peak), "pair_rmse": float(rms)}
+
     def diagnostics(self):
         """Check pair probabilities and covariance constraints without repairing them.
 
@@ -186,7 +225,9 @@ class _HubbardCircuit:
         dt, steps = _duration(dt, steps)
         return native_gates(self, dt, steps, fermion, format)
 
-    def run(self, dt, *, steps=1, return_info=False):
+    def run(
+        self, dt, *, steps=1, return_info=False
+    ) -> FermionicCoreResult | tuple[FermionicCoreResult, dict]:
         """Run a fresh digitized circuit and return its final occupation moments."""
         result = next(iter(self.run_trajectory(dt, steps=steps).values()))
         return (result, result.info) if return_info else result
@@ -371,7 +412,7 @@ class FermionicCoreSimulator(_HubbardCircuit):
 
     def run_parent(
         self, dt, parent, *, steps=1, bath_order=0, max_regions=10000, return_info=False
-    ):
+    ) -> FermionicCoreResult | tuple[FermionicCoreResult, dict]:
         """Measure one parent with the direct observable expansion of Eqs. 8-11.
 
         Include up to bath_order sites beyond the supplied parent. Bound the
@@ -400,6 +441,7 @@ class FermionicCoreSimulator(_HubbardCircuit):
             joint += weight * pairs[np.ix_(modes, modes)]
         np.fill_diagonal(joint, occupation)
         info = dict(
+            estimator="fixed-parent",
             step=steps,
             time=steps * dt,
             formula=self.formula,
@@ -414,7 +456,7 @@ class FermionicCoreSimulator(_HubbardCircuit):
         self.info = info.copy()
         return (result, info) if return_info else result
 
-    def run_trajectory(self, dt, *, steps=1, read_steps=None):
+    def run_trajectory(self, dt, *, steps=1, read_steps=None) -> dict[int, FermionicCoreResult]:
         """Read requested depths, including zero if given. Default to the final step."""
         dt, steps = _duration(dt, steps)
         reads = _read_steps(read_steps, steps)
@@ -452,6 +494,7 @@ class FermionicCoreSimulator(_HubbardCircuit):
             np.fill_diagonal(joint, occupation)
             info = dict(
                 estimator="overlap",
+                core_size=self.core_size,
                 step=s,
                 time=s * dt,
                 formula=self.formula,

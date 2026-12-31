@@ -366,12 +366,14 @@ class CoherentCoreSimulator(IsingSimulator):
             accum[0].add(region, self._weights[region], *moments(vector, len(region)))
         return self._finish(accum)[0]
 
-    def apply_gate(self, gate, where):
+    def apply_gate(self, gate, where) -> CoreResult:
         """Apply a single dense gate in operand order without changing the queue."""
         queue = self._prepare_queue([(gate, where)])
         return self._run_gates(queue, 1, (1,))[1]
 
-    def run(self, schedule=None, dt=None, *, time_grid=None, steps=None, return_info=False):
+    def run(
+        self, schedule=None, dt=None, *, time_grid=None, steps=None, return_info=False
+    ) -> CoreResult | tuple[CoreResult, dict]:
         """Replay the queue on the live states or run a fresh (ns, GHz, GHz) schedule.
 
         For a schedule supply dt or a time_grid of interval boundaries.
@@ -383,8 +385,13 @@ class CoherentCoreSimulator(IsingSimulator):
 
     def run_trajectory(
         self, schedule=None, dt=None, *, time_grid=None, steps=None, read_steps=None
-    ):
-        """Read selected relative steps. Step zero precedes this call's evolution."""
+    ) -> dict[int, CoreResult]:
+        """Return readouts by sorted, distinct step, defaulting to the final step.
+
+        Step zero precedes this call's evolution. Circuit replay advances
+        the live state through all steps, even past the last readout.
+        A fresh schedule needs only the prefix through the last readout.
+        """
         if self._bonds is None:
             if schedule is not None or dt is not None or time_grid is not None:
                 raise ValueError("A schedule requires a Hamiltonian.")

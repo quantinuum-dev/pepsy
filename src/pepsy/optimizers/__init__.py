@@ -9,10 +9,12 @@ import warnings
 
 
 _SYMBOL_MODULES = {
+    "AdaptiveHybridReport": ".ccs",
     "BlockedMpsSimulator": ".ccs",
     "BoundaryChiLimitError": "._boundary_control",
     "BudgetedDmtOptimizer": ".dmt",
     "CoherentCoreSimulator": ".ccs",
+    "CoreResult": ".ccs",
     "DmtOptimizer": ".dmt",
     "EnergyEstimate": ".energy",
     "blocked_fermion_mps": ".ccs",
@@ -20,6 +22,10 @@ _SYMBOL_MODULES = {
     "FermionicCoreResult": ".ccs",
     "FermionicCoreSimulator": ".ccs",
     "FermionicMpsSimulator": ".ccs",
+    "OtocCoreSimulator": ".ccs",
+    "OtocResult": ".ccs",
+    "XYResponseResult": ".ccs",
+    "xy_response": ".ccs",
     "MpsEnergyOptimizer": ".energy",
     "PepsEnergyOptimizer": ".energy",
     "TreeEnergyOptimizer": ".energy",

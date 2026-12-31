@@ -31,11 +31,13 @@ def test_coherent_core_optimizers_share_one_public_owner():
     from pepsy import optimizers
     from pepsy.optimizers import ccs
 
-    for name in (
-        "BlockedMpsSimulator", "CoherentCoreSimulator", "FermionicCoreSimulator",
-        "FermionicCoreResult", "FermionicMpsSimulator",
+    assert set(ccs.__all__) == {
+        "AdaptiveHybridReport", "BlockedMpsSimulator", "CoherentCoreSimulator", "CoreResult",
+        "FermionicCoreSimulator", "FermionicCoreResult", "FermionicMpsSimulator",
+        "OtocCoreSimulator", "OtocResult", "XYResponseResult", "xy_response",
         "blocked_fermion_mps", "blocked_fermion_operator",
-    ):
+    }
+    for name in ccs.__all__:
         assert name in optimizers.__all__
         assert getattr(optimizers, name) is getattr(ccs, name)
         assert name not in pepsy.__all__

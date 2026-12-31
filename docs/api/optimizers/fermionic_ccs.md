@@ -278,6 +278,34 @@ vector and `joint_occupations` and `covariance` are square mode matrices.
 contains its unconnected pair moments. `double_occupancy` and `holon_density`
 are the local expectations for doubly occupied and empty sites.
 
+Use `result.info["estimator"]` to identify the source. Regional calculations
+report `"overlap"` and the requested `core_size`. A fixed parent reports
+`"fixed-parent"` and `bath_order`. A single blocked MPS reports `"mps"`.
+Mixtures and projected estimates carry their own labels.
+
+### Compare two readouts
+
+Use the [open-chain example](#start-with-an-open-chain) above to compare
+the last readout with a full eight-site sector for the same circuit.
+
+~~~python
+full = FermionicCoreSimulator(initial, core_size=8, t=1.0, U=-2.0, formula="mirrored")
+reference = full.run(0.2, steps=4)
+errors = result.compare(reference)
+print(errors["max_error"], errors["pair_rmse"])
+~~~
+
+`max_error` is the largest absolute entrywise difference over occupations,
+joint occupations, connected covariance, spin density and spin correlations.
+`pair_rmse` uses the strict upper triangle of the joint occupation matrix.
+It counts the up/down pair on each site once. The same metrics drive
+[rank checks](fermionic_blocks.md#check-bond-convergence).
+Both readouts must have identical site labels in the same order and two
+spin modes per site. A nonfinite difference raises `FloatingPointError`.
+Check the circuit, time and reference precision separately.
+
+### Memory and execution
+
 A region of $s$ sites uses a determinant matrix with
 $\binom{s}{N_\uparrow}$ rows and $\binom{s}{N_\downarrow}$ columns.
 Hopping rotates pairs of determinants. Its sign depends on the occupied

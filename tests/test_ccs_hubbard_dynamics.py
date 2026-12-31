@@ -25,6 +25,24 @@ def test_publication_grids_are_distinct():
         dynamics.times("chain16")
 
 
+def test_controlled_square_sweep_uses_all_families(monkeypatch):
+    from examples import ccs_hubbard_square as square
+
+    calls = []
+
+    def small(case, width, cap, *, family, device):
+        calls.append((width, family))
+        return quench(case, 2, device=device)
+
+    monkeypatch.setattr(square, "quench", small)
+    records = list(square.study(times=[0.2, 0.4]))
+    assert calls == [(16, None), *((None, f"F{i}") for i in range(5))]
+    assert [r["time"] for r in records] == [0.2] * 5 + [0.4] * 5
+    for row in records:
+        assert row["max_change"] == (None if row["family"] == "F0" else 0)
+        assert row["max_error"] == row["staggered_spin_error"] == 0
+
+
 def test_second_moment_includes_diagonal_and_holon_distance_is_unnormalized():
     sites = tuple(np.ndindex(4, 4))
     n = np.array([(1, 0) if sum(p) % 2 == 0 else (0, 1) for p in sites], float)

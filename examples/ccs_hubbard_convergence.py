@@ -39,18 +39,11 @@ def partition(length, name):
 
 
 def discrepancy(row, target):
-    """Use the same observable set as run_convergence for the maximum."""
-    delta = row.joint_occupations - target.joint_occupations
-    distinct = delta[np.triu_indices(len(delta), 1)]
+    """Add chain-specific observables to the shared convergence metrics."""
+    errors = row.compare(target)
     spin = row.spin_density - target.spin_density
     return {
-        "max_error": max(
-            abs(delta).max(),
-            abs(row.covariance - target.covariance).max(),
-            abs(spin).max(),
-            abs(row.spin_correlations - target.spin_correlations).max(),
-        ),
-        "pair_rmse": np.sqrt(np.mean(distinct**2)),
+        **errors,
         "staggered_error": abs((spin[1::2] - spin[::2]).mean() / 2),
         "doublon_error": abs((row.double_occupancy - target.double_occupancy).mean()),
     }

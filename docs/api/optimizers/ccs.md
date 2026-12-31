@@ -8,7 +8,25 @@ statevectors. Choose the interface by the information available at the boundary.
 | Product state and unitary gates | Isolated, frozen or self-consistent mean field | Replay on live core and bath states |
 | Ising couplings and field schedule | All three, plus conditional projection | Start each anneal from the supplied preparation |
 
-For spinful Fermi–Hubbard circuits, use [fermionic coherent cores](fermionic_ccs.md).
+## Choose a CCS workflow
+
+Import the entries below from `pepsy.optimizers` or `pepsy.optimizers.ccs`.
+Use the rightmost column to check which benchmark each implementation covers.
+
+| Input and observable | Entry point | Validation and limits |
+| --- | --- | --- |
+| Spin circuits or anneals, Z and ZZ | `CoherentCoreSimulator` | [Annealing ensembles](../../development/notes/2026-12-30-ccs-ensembles.md#overlapping-cores). Check nonlinear failures before scoring. |
+| Disjoint blocks for Ising anneals | [`BlockedMpsSimulator`](blocked_mps.md) | [Finite-rank MPS references](../../development/notes/2026-12-30-ccs-ensembles.md#blocked-mps). The original diamond ordering remains unverified. |
+| Hubbard occupations and pairs | [`FermionicCoreSimulator`](fermionic_ccs.md) | [Vacancy and square dynamics](../../development/notes/2026-12-30-hubbard-dynamics.md) and [fixed-parent bath](../../development/notes/2026-12-30-hubbard-bath.md). [Packed rounding](../../development/notes/2026-12-30-packed-sectors.md) is implementation specific. |
+| Charge-resolved Hubbard MPS | [`FermionicMpsSimulator`](fermionic_blocks.md) | [Experimental hybrid](fermionic_blocks.md#select-rank-and-distance-automatically). A stable rank can still have a large observable error. |
+| Open XY chain, local response | [`xy_response`](ccs_response.md#xy-response) | [Gaussian circuit comparison](../../development/notes/2026-12-30-ccs-adaptive.md#response-and-scrambling) with site-dependent compression. |
+| Stochastic scrambling echoes | [`OtocCoreSimulator`](ccs_response.md#shared-history-otocs) | [Experimental six-spin checks](../../development/notes/2026-12-30-ccs-adaptive.md#response-and-scrambling). Hardware ensembles remain unverified. |
+
+The two Ising solvers return `CoreResult`. Both Hubbard solvers return
+[`FermionicCoreResult`](fermionic_ccs.md#readouts-and-cost). For these
+four solvers, `run_trajectory` returns a dictionary keyed by sorted,
+distinct step numbers. Omitting `read_steps` requests the last step.
+Pass `return_info=True` to `run` for a pair of the result and its `info`.
 For a separate check using Dirac moments see [Patchwork Propagation](patchwork_hubbard.md).
 
 ## What the papers cover

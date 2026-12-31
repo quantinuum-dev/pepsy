@@ -182,6 +182,84 @@ input estimates under `overlap_` and `mps_` prefixes. For a 60-site run
 the [Table III scorer](fermionic_ccs.md#score-a-60-site-quench) with
 `--include-raw` scores all three estimates.
 
+## Select rank and distance automatically
+
+Use `run_adaptive_hybrid` on an open chain with two interval widths
+and a list of candidate MPS ranks. This experimental estimator uses
+no external target. Keep `run_hybrid` for a fixed switching distance.
+
+~~~python
+from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
+
+args = dict(initial_state=[(0, 1), (1, 0)] * 4, t=1, U=-2, formula="mirrored")
+sim = FermionicMpsSimulator(
+    **args, blocks=[(i, i+1) for i in range(0, 8, 2)], chi=32, cutoff=1e-14
+)
+rows, report = sim.run_adaptive_hybrid(
+    0.2, steps=6, read_steps=range(7), lower_chis=[4, 8, 16],
+    smaller_overlap=FermionicCoreSimulator(**args, core_size=5),
+    overlap=FermionicCoreSimulator(**args, core_size=7),
+    atol=1e-3,
+)
+choice = report["by_step"][6]
+print(choice["chi"], choice["mps_from"], choice["stable"])
+print(rows[6].compare(report["overlap"][6]))
+~~~
+
+For each readout, let $A$ be the absolute covariance change between
+the two widths. Let $B$ be the elementwise maximum absolute covariance
+change across the last two rank increments for every layout and, if
+supplied, the final layout difference. For mode pair $p,q$ with site
+separation $d$, minimize the following score over $r$ from 1 to the
+smaller width, breaking ties toward larger $r$.
+
+$$
+S(r)=\sum_{d<r}{\color{blue}A_{pq}^2}
+     +\sum_{d\ge r}{\color{purple}B_{pq}^2}.
+$$
+
+The wider cover supplies means and doublons. For each layout the
+selected distance stays fixed while checking the three projected
+hybrids. The first rank passing **all** checks at `atol` wins. The
+checks use the maximum absolute changes in occupations, pairs, connected
+covariance, spin density and spin pairs. They include both rank increments,
+the final layout spread when available, and the width change of the
+unprojected splice with the same MPS. A smaller cover with invalid local
+probabilities can only contribute to this sensitivity estimate. Invalid
+local constraints in the wider cover stop the run. Optional
+`check_cutoff` repeats each candidate rank at a tighter cutoff.
+
+The second return value is a dictionary described by `AdaptiveHybridReport`.
+It retains both covers, the selected MPS, the original `hybrid`,
+and a rank-indexed `history` of tested candidates. Inspect
+`history[chi][step]` for a tested rank and `by_step[step]` for the selected
+candidate. The first two ranks supply comparisons only. The `scores` tuple
+starts at distance 1. An unresolved step uses the highest rank and has
+`stable_by_step[step] == False`. Success indicates parameter stability.
+Only an independent reference check measures the error.
+
+For small chains, pass a matching full-chain `FermionicCoreSimulator`
+as `full_fallback` to replace unstable outputs. Inspect `fallback_steps`
+to identify them. This replays the full circuit from the beginning
+through the last missed step. Its cost grows exponentially and packed
+storage adds rounding error. The original stability flags never change.
+Each replacement carries `info["fallback_for"] == "adaptive-hybrid"`.
+Use `report["hybrid"][step]` for the estimate before substitution.
+The two mappings share readout objects for unchanged steps.
+
+The [adaptive driver](../../../examples/ccs_hubbard_adaptive.py)
+scores both sources separately and saves pre-fallback moments with the
+`raw_` prefix. The `source` array records the estimator at each returned
+time. `fallback_steps` identifies full-sector substitutions. The driver
+reads the reference after selection and requires a distinct output path.
+
+~~~bash
+python -m examples.ccs_hubbard_adaptive --alternate --reference full --fallback int12
+~~~
+
+See the [validation record](../../development/notes/2026-12-30-ccs-adaptive.md)
+for examples where a fixed distance performed better.
+
 ## Replay a Hubbard circuit
 
 This example uses the spinful

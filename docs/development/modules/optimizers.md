@@ -23,6 +23,11 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   interpolates uniform and nonuniform grids. CCS and DMT share
   `_chain_geometry.py` for coordinate supports and ordered graphs.
 
+- [XY response and OTOCs](../../api/optimizers/ccs_response.md) use
+  NumPy on CPU. `ccs/xy.py` owns the open-chain MPS and Gaussian
+  reference. `ccs/otoc.py` uses the common gate parser, moves SWAPs
+  into site labels and shares one sampled bath history across each echo.
+
 - [FermionicCoreSimulator](../../api/optimizers/fermionic_ccs.md) in
   `ccs/fermionic.py` combines occupation moments from overlapping sectors.
   `_fermion_sector.py` evolves two spin species in NumPy or CuPy determinant bases.
@@ -39,6 +44,9 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   compares ranks and optionally two layouts. `run_hybrid` replaces
   long-range connected correlations of chain intervals with MPS values
   before projection and tracks both convergence reports.
+  `run_adaptive_hybrid` selects a distance and rank for each time and
+  tracks optional full-sector replacements. `FermionicCoreResult.compare`
+  defines the error metrics for convergence and the benchmark drivers.
   [MPO DMT](../../api/optimizers/mpo.md#native-hubbard-replay) replays
   the native gates in `mpo/dmt.py` and uses
   `operators/_symmetric_dmt.py` to distribute one rank budget over charges.

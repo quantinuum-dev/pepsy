@@ -1,6 +1,7 @@
 """Native spinful blocks, inter-block compression and physical readout."""
 
 import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -202,8 +203,8 @@ def test_fresh_zero_step_and_failed_run_preserve_last_published_optimizer(monkey
     assert model.optimizer is previous and model.info == row.info
 
 
-def test_tied_singular_values_report_actual_bond():
-    model = FermionicMpsSimulator(
+def _two_site_hop():
+    return FermionicMpsSimulator(
         [(1, 0), (0, 1)],
         t=1,
         U=0,
@@ -211,11 +212,40 @@ def test_tied_singular_values_report_actual_bond():
         blocks=((0,), (1,)),
         chi=1,
     )
+
+
+def test_tied_singular_values_report_actual_bond(monkeypatch):
+    model = _two_site_hop()
+    # At pi/4 both spins hop with probability 1/2. The four Schmidt
+    # coefficients are exactly 1/2, but an expm can split them by one
+    # ulp. Pin only the half-amplitudes in this test's gate so the
+    # multiplet check exercises an exact tie on every BLAS build.
+    gates = model.hubbard_gates(np.pi / 4)
+    hop, sites = gates[0]
+    assert sites == (0, 1)
+    hop.apply_to_arrays(
+        lambda block: np.where(abs(abs(block) - 0.5) < 1e-14, np.round(2 * block) / 2, block)
+    )
+    monkeypatch.setattr(model, "hubbard_gates", lambda *args, **kwargs: gates)
     with pytest.warns(RuntimeWarning, match="above chi=1"):
         row = model.run(np.pi / 4)
     rank = model.optimizer.p.max_bond()
-    assert row.info["peak_step_bond"] == rank > model.chi
+    assert row.info["peak_step_bond"] == rank == 4
     assert row.info["bond_sizes"] == (rank,)
+    np.testing.assert_allclose(row.occupations, 0.5, atol=1e-14, rtol=0)
+
+
+def test_physical_hop_warns_exactly_when_the_native_split_exceeds_chi():
+    model = _two_site_hop()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        row = model.run(np.pi / 4)
+    rank = model.optimizer.p.max_bond()
+    assert 1 <= rank <= 4
+    assert row.info["peak_step_bond"] == rank
+    assert row.info["bond_sizes"] == (rank,)
+    overflow = [w for w in caught if "above chi=1" in str(w.message)]
+    assert len(overflow) == int(rank > model.chi)
 
 
 @pytest.mark.parametrize(

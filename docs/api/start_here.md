@@ -14,6 +14,8 @@ its options. Import examples use the owning `pepsy` namespace; see the
 | Replay an MPS circuit | `MpsOptimizer` | [MPS](optimizers/mps.md) |
 | Replay gates with patch density fitting | `DmtOptimizer` | [DMT](optimizers/dmt.md) |
 | Estimate Z and ZZ from a gate stream or Ising schedule | `CoherentCoreSimulator` | [Overlapping cores](optimizers/ccs.md) |
+| Measure the response of an open XY chain | `xy_response` | [XY response](optimizers/ccs_response.md#xy-response) |
+| Estimate scrambling with correlated bath histories | `OtocCoreSimulator` | [Experimental OTOCs](optimizers/ccs_response.md#shared-history-otocs) |
 | Evolve spin-resolved Hubbard occupations | `FermionicCoreSimulator` | [Fermionic coherent cores](optimizers/fermionic_ccs.md) |
 | Evolve Hubbard blocks with finite MPS bonds | `FermionicMpsSimulator`, `blocked_fermion_mps` | [Fermionic blocks](optimizers/fermionic_blocks.md) |
 | Anneal one MPS of disjoint spin blocks | `BlockedMpsSimulator` | [Blocked MPS-CCS](optimizers/blocked_mps.md) |
