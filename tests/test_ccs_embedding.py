@@ -35,11 +35,13 @@ def test_far_spin_decomposition_separates_mean_products_and_connected_errors():
     assert scores["far_product_rmse"] == scores["far_connected_rmse"] == 1
 
 
-def test_two_sided_schmidt_projection_matches_interleaved_fock_svd():
-    up = _Basis((1, 0, 0, 1, 0))
-    down = _Basis((0, 1, 1, 1, 0))
+@pytest.mark.parametrize("n_up,n_down,chi", [(2, 3, 7), (1, 1, 3), (4, 4, 3)])
+def test_two_sided_schmidt_projection_matches_interleaved_fock_svd(n_up, n_down, chi):
+    up = _Basis(tuple(i < n_up for i in range(5)))
+    down = _Basis(tuple(i < n_down for i in range(5)))
     rng = np.random.default_rng(711)
-    ket = rng.normal(size=(10, 10)) + 1j * rng.normal(size=(10, 10))
+    shape = (len(up.occupations), len(down.occupations))
+    ket = rng.normal(size=shape) + 1j * rng.normal(size=shape)
     ket /= np.linalg.norm(ket)
     dense = np.zeros((2,) * 10, complex)
     entries = []
@@ -49,18 +51,35 @@ def test_two_sided_schmidt_projection_matches_interleaved_fock_svd():
             sign = (-1) ** sum(d[k] * u[k + 1 :].sum() for k in range(5))
             entries.append((mode, sign))
             dense[mode] = sign * ket[i, j]
-    bath = SchmidtBath((2, 2), 7)
+    bath = SchmidtBath((2, 2), chi)
     for step, cuts in enumerate(((2, 3), (3, 2)), 1):
         bath(ket, up.occupations, down.occupations, np, step)
         for cut in cuts:
             a, s, b = np.linalg.svd(dense.reshape(4**cut, -1), full_matrices=False)
             rank, loss = bath.history[-1]["left" if cut == 2 else "right"]
-            assert rank == 7
-            assert loss == pytest.approx(sum(s[7:] ** 2), abs=1e-13)
-            dense = ((a[:, :7] * s[:7]) @ b[:7]).reshape(dense.shape)
+            assert rank == chi
+            assert loss == pytest.approx(sum(s[chi:] ** 2), abs=1e-13)
+            dense = ((a[:, :chi] * s[:chi]) @ b[:chi]).reshape(dense.shape)
             dense /= np.linalg.norm(dense)
         expected = np.array([sign * dense[mode] for mode, sign in entries]).reshape(ket.shape)
         np.testing.assert_allclose(ket, expected, atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("start", [0, 10])
+def test_dilute_bath_diagonalizes_smaller_charge_blocks(monkeypatch, start):
+    sizes = []
+    eigh = np.linalg.eigh
+
+    def checked(a):
+        sizes.append(a.shape)
+        return eigh(a)
+
+    monkeypatch.setattr(np.linalg, "eigh", checked)
+    sim = FermionicCoreSimulator([(1, 0)] * 3 + [(0, 0)] * 17, core_size=10, t=1, U=0)
+    row = sim.run_mps_bath(0.22, start=start, chi=3)[1]
+    # The four up-charge matrices have shapes 1×120, 10×45, 45×10 and 120×1.
+    assert sizes == [(1, 1), (10, 10), (10, 10), (1, 1)]
+    np.testing.assert_allclose(row.diagnostics()["particle_numbers"], (3, 0), atol=1e-12)
 
 
 @pytest.mark.parametrize("start", [0, 1, 2])

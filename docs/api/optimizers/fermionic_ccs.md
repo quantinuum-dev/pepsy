@@ -379,11 +379,13 @@ second projection sees the updated state. The sweep starts on the
 left on odd steps and on the right on even steps, including skipped
 readouts. The next step evolves that projected ket.
 
-`history` records (retained dimension, relative discarded weight) per
-nonempty side. Ties within relative tolerance $10^{-10}$ are retained.
-When the threshold is nonpositive the entire exterior basis is kept,
-since a Gram eigenvalue can lose precision near zero. Inspect the actual
-dimensions. The usual `max_sector_size` guard applies to the full ket.
+Each spin-number sector uses the smaller of the two basis dimensions
+for its Gram matrix. `history` records the retained Schmidt dimension
+and relative discarded weight per nonempty side. Ties within relative
+tolerance $10^{-10}$ are retained. A nonpositive threshold can reflect
+roundoff near zero. In that case the projection leaves the ket intact
+and reports the sum of the smaller dimensions as an upper bound on rank.
+The usual `max_sector_size` guard applies to the full ket.
 `sector_bytes` excludes phase tables, Gram matrices and scratch memory.
 These independent runs leave `sim.info` unchanged.
 

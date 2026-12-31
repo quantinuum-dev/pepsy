@@ -34,6 +34,39 @@ def test_batch_reproduces_individual_histories(sampling, pairs):
             assert out["c4_off"] == pytest.approx(separate["c4_off"], abs=1e-12)
 
 
+@pytest.mark.parametrize("capacity", [2, 11])
+def test_pauli_draws_are_bounded_and_keep_seeded_history_order(monkeypatch, capacity):
+    from pepsy.optimizers.ccs import otoc
+
+    sim = OtocCoreSimulator(8, ladder(8, 5, 13), probe=0, butterfly=7, core_size=4)
+    opts = dict(histories=8, batch_size=5, cut=12, pauli_pairs=5, seed=22, sampling="random")
+    expected = sim.run(**opts)
+    limit = 2 * len(sim.core) * capacity
+    monkeypatch.setattr(otoc, "_PAULI_DRAW_LIMIT", limit)
+    default_rng = np.random.default_rng
+    sizes = []
+
+    class CheckedRng:
+        def __init__(self, seed):
+            self.rng = default_rng(seed)
+
+        def integers(self, high, size):
+            sizes.append(np.prod(size))
+            return self.rng.integers(high, size=size)
+
+        def random(self, size):
+            return self.rng.random(size)
+
+    monkeypatch.setattr(np.random, "default_rng", CheckedRng)
+    actual = sim.run(**opts)
+    assert max(sizes) <= limit
+    assert actual["contacts"] == expected["contacts"]
+    np.testing.assert_allclose(actual["samples"], expected["samples"], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(
+        actual["diagonal_samples"], expected["diagonal_samples"], atol=1e-12, rtol=0
+    )
+
+
 def test_deterministic_bath_branches_and_cut_batch():
     gates = [("X", 1), ("H", 0), ("CZ", 1, 0), ("CZ", 0, 2), ("H", 0)]
     sim = OtocCoreSimulator(3, gates, probe=0, butterfly=0, core_size=1)

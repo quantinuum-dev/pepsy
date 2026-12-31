@@ -475,8 +475,8 @@ class FermionicCoreSimulator(_HubbardCircuit):
         if self._storage != "native" or self._dtype != "complex128":
             raise ValueError("Schmidt baths require native complex128.")
         self._require_open_chain("Schmidt bath evolution")
-        # The exterior Gram matrix can dwarf the sector for asymmetric
-        # cuts. Restrict this control to the smaller half on either side.
+        # Keep each exterior at most as large as its complement, as
+        # specified by this three-block control.
         if 2 * max(widths) > len(sites):
             raise ValueError("Each exterior block may span at most half the chain.")
         shapes = self._sector_shapes([tuple(range(len(sites)))])

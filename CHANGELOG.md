@@ -8,6 +8,11 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- The [Schmidt bath](docs/api/optimizers/fermionic_ccs.md#schmidt-bath-control)
+  uses the smaller Gram matrix in each charge sector. The
+  [OTOC estimator](docs/api/optimizers/ccs_response.md#shared-history-otocs)
+  limits Pauli labels to 1 MiB per draw and preserves seeded history order.
+
 - [Embedded Hubbard evolution](docs/api/optimizers/fermionic_blocks.md#evolve-an-embedded-core)
   assigns separate MPS ranks to the center, interfaces and bath.
   [Self-consistent fitting](docs/api/optimizers/fermionic_blocks.md#fit-the-core-and-its-quantum-environment-together)

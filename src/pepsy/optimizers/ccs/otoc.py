@@ -11,6 +11,7 @@ from ._replay import validated_gates
 
 
 _PAULI = np.array([np.eye(2), [[0, 1], [1, 0]], [[0, -1j], [1j, 0]], np.diag([1, -1])])
+_PAULI_DRAW_LIMIT = 1 << 17  # At most 1 MiB of int64 labels per draw.
 
 
 class OtocResult(TypedDict):
@@ -293,6 +294,11 @@ class OtocCoreSimulator:
             cut = normalize_integer(cut, name="cut")
             if not 0 <= cut <= self._gate_count:
                 raise ValueError("Invalid physical gate cut.")
+            # Preserve history-major RNG order without materializing an
+            # arbitrarily large (histories, pairs, 2, core) array. A history
+            # longer than one panel must finish before drawing the next.
+            capacity = max(1, _PAULI_DRAW_LIMIT // (2 * len(self.core)))
+            batch = min(batch, max(1, capacity // pairs))
         dim = len(self.bath_clusters)
         # Changing the number of Pauli pairs must leave the bath histories
         # and the unmodified C2 and C4 estimates reproducible.
@@ -321,12 +327,14 @@ class OtocCoreSimulator:
             values[region] = np.stack(_echo(queue, initial, self._probe, self._targets), axis=1)
             if pairs:
                 offset = sum(t < cut for t, _, _ in history)
-                # Draw history-major even though we evaluate pair-major.
-                draws = rng.integers(4, size=(n, pairs, 2, len(self.core)))
-                for pair in draws.transpose(1, 2, 0, 3):
-                    diagonal[region] += _echo(
-                        queue, initial, self._probe, self._targets, offset, pair
-                    )[1]
+                for first in range(0, pairs, capacity):
+                    width = min(capacity, pairs - first)
+                    draws = rng.integers(4, size=(n, width, 2, len(self.core)))
+                    for pair in draws.transpose(1, 2, 0, 3):
+                        diagonal[region] += _echo(
+                            queue, initial, self._probe, self._targets, offset, pair
+                        )[1]
+                    del draws, pair
                 diagonal[region] /= pairs
         c2, c4 = np.mean(values, axis=0)
         result = OtocResult(c2=float(c2), c4=float(c4), samples=values, contacts=tuple(signs))

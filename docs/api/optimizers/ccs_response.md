@@ -132,6 +132,10 @@ batch may be shorter. The same history supplies both echoes and all its
 Pauli pairs. Kets and conditional phases scale with batch size. Returned
 samples and contact records scale with the total number of histories.
 
+The diagonal estimator draws at most 1 MiB of Pauli labels at a time.
+It may use fewer histories per batch or split a single history's pairs
+across draws to preserve the seeded order. This limit covers labels only.
+
 The [ladder example](../../../examples/ccs_echo_scaling.py) estimates
 standard errors over independent scrambles. It checks the full core
 against a physical-statevector calculation unless `--no-reference` is set.
