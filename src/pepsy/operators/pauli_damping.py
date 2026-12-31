@@ -131,14 +131,43 @@ class PauliDampingMPO:
         # source first so callers cannot corrupt a subsequently reused MPO.
         return tuple(_array_like(core.copy(), like) for core in self._cores)
 
+    def to_matrix_unit_cores(self, *, like=None):
+        """Return (left, right, output, input) transfers for ordinary qubit MPOs.
+
+        The two physical labels fuse (ket, bra) in row-major order. These
+        cores can be passed directly to MpoOptimizer.apply_transfer_mpo.
+        """
+        # X, Y and Z have the same counter transition. Separate the scalar
+        # and traceless projectors to avoid complex arithmetic on real MPOs.
+        identity = np.eye(2).reshape(4)
+        scalar = np.outer(identity, identity) * 0.5
+        traceless = np.eye(4) - scalar
+        if like is not None:
+            like = _dense_filter_reference(like)
+            scalar, traceless = _array_like(scalar, like), _array_like(traceless, like)
+        return tuple(
+            core[..., 0, None, None] * scalar + core[..., 1, None, None] * traceless
+            for core in self.to_diagonal_cores(like=like)
+        )
+
+    def to_pauli_transfer_cores(self, *, like=None):
+        """Return open (left, right, output, input) transfers for PauliDMT.
+
+        Physical indices are I/X/Y/Z. Diagonal damping commutes with
+        Pauli reweighting, so these cores also act on weighted storage.
+        """
+        return tuple(
+            _einsum("abp,pq->abpq", diagonal, _array_like(np.eye(4), diagonal))
+            for diagonal in self.to_diagonal_cores(like=like)
+        )
+
     def to_mpo(self, *, like=None):
         """Return an independent Quimb MPO with physical dimensions 4 × 4."""
 
         from quimb.tensor import MatrixProductOperator
 
         arrays = []
-        for site, diagonal in enumerate(self.to_diagonal_cores(like=like)):
-            core = _einsum("abp,pq->abpq", diagonal, _array_like(np.eye(4), diagonal))
+        for site, core in enumerate(self.to_pauli_transfer_cores(like=like)):
             if site == 0:
                 core = core[0]
             if site == self.nsites - 1:

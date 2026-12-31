@@ -97,14 +97,15 @@ def _select_region_cover(candidates, supports):
 
 def square_lattice_dmt_regions(
     lx, ly, *, region_size=3, mapper=None, map_mode="snake", site_order=None, periodic=False,
-    max_clusters=100_000, required_supports=None,
+    max_clusters=100_000, required_supports=None, region_shape=None,
 ):
     """Return physical square-lattice regions as tuples of MPO site indices.
 
     ``region_size=ell`` means every connected region of exactly ``ell``
     spins (default three), including straight, bent, branched and cyclic
     shapes. Connectivity uses physical nearest-neighbor edges, not chain
-    distance. ``max_clusters`` bounds the intermediate inventory
+    distance. For triples, ``region_shape="L"`` retains only right-angle
+    corners, including wrapped ones. ``max_clusters`` bounds the intermediate inventory
     of connected subsets up to that size; exceeding it raises rather than
     silently omitting regions. An explicit mapper takes precedence over ``map_mode``.
     ``site_order`` optionally maps each MPO storage position to a logical
@@ -133,6 +134,8 @@ def square_lattice_dmt_regions(
         raise ValueError("max_clusters must be a positive integer.")
     if not isinstance(periodic, bool):
         raise ValueError("periodic must be True or False.")
+    if region_shape is not None and (region_shape != "L" or region_size != 3 or min(lx, ly) < 2):
+        raise ValueError("region_shape='L' requires region_size=3 and two nontrivial axes.")
     if mapper is None:
         mapper = OneDMap(int(lx), int(ly), mode=map_mode)
     if not isinstance(mapper, OneDMap) or mapper.shape != (lx, ly):
@@ -155,6 +158,8 @@ def square_lattice_dmt_regions(
         logical_sites=[int(indices[x, y]) for x in range(lx) for y in range(ly)],
         site_order=[int(i) for i in order],
     )
+    if region_shape is not None:
+        geometry["region_shape"] = region_shape
     if required_supports is not None:
         geometry["required_supports"] = _normalize_regions(required_supports, nsites, allow_empty=True)
     return _square_lattice_regions_json(json.dumps(geometry, sort_keys=True, separators=(",", ":")))
@@ -187,8 +192,15 @@ def _square_lattice_regions_json(geometry_json):
         positions = {logical: position for position, logical in enumerate(geometry["site_order"])}
         indices = {(x, y): positions[geometry["logical_sites"][x * ly + y]]
                    for x in range(lx) for y in range(ly)}
+        clusters = (region for region in plan.index_clusters if len(region) == size)
+        if geometry.get("region_shape") == "L":
+            # Connected triples spanning both physical axes have one turn.
+            # Test before mapping to the possibly permuted storage order.
+            clusters = (r for r in clusters if all(
+                len({lattice.sites[i][axis] for i in r}) == 2 for axis in (0, 1)
+            ))
         regions = tuple(sorted(tuple(sorted(indices[lattice.sites[i]] for i in region))
-                               for region in plan.index_clusters if len(region) == size))
+                               for region in clusters))
     return regions
 
 

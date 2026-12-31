@@ -201,7 +201,9 @@ compressed = rho.compress_dmt(max_bond=40, regions=regions)
 
 **ℓ is the number of spins in each connected physical region.** The helper
 selects every connected region of exactly `region_size=ell` spins, with
-`region_size=3` by default. The former `kind` selector has been removed.
+`region_size=3` by default. For three spins, `region_shape="L"` restricts
+the inventory to corners with perpendicular physical edges. This selection
+precedes support coverage and respects periodic wrapping and site layouts.
 The helper generates open square-lattice neighborhoods by default.
 Set `periodic=True` to wrap both physical axes. Pass explicit MPO site
 sequences for other geometries. The mapping must match the order of `rho`.
@@ -635,6 +637,26 @@ input/output dimension two. `superoperator` represents the linear map
 $\mathcal D[O]$; physical multiplication `damping @ observable` is not its
 application API.
 
+For ordinary dense qubit MPOs,
+[`MpoOptimizer`](../optimizers/mpo.md#daoe-on-a-mapped-lattice) schedules
+the filter and recompresses it. `damping.to_matrix_unit_cores(like=sample)`
+supplies the corresponding `(left, right, output, input)` transfers with
+fused row-major (ket, bra) pairs. At each counter transition the identity
+and traceless components have weights $W_I$ and $W_X=W_Y=W_Z$.
+
+$$
+{\color{blue}T}=W_I\,\Pi_I+W_X(\mathbf 1_4-\Pi_I),\qquad
+{\color{purple}\Pi_I}=\frac{\operatorname{vec}(I)\operatorname{vec}(I)^\dagger}{2}.
+$$
+
+This representation keeps real inputs real. A damping step on the MPO
+has the same physical action for every site ordering.
+
+`damping.to_pauli_transfer_cores(like=sample)` retains explicit
+dimension-one boundary bonds and I/X/Y/Z labels for
+[`PauliDMT` replay](../optimizers/pauli_dmt.md#daoe-with-physical-2d-regions).
+The native driver can reuse the same transfer over multiple periods.
+
 For an observable core $A$ and damping core $W$, application contracts
 
 $$
@@ -686,11 +708,13 @@ Study damping, filter interval, weight threshold, time step and bond cutoff
 separately. The filter is not a local Kraus noise channel and does not preserve
 the Hilbert-Schmidt norm. Keep `renorm=False` when tracking amplitudes.
 
-This is the first DAOE building block. Local gates currently embed a global
-gate MPO and multiply native cores; a scalable local TEBD/TDVP driver,
-transport benchmarks, extrapolation workflow and native Symmray support
-remain future work. CuPy/device execution is implemented through shared
-dispatch. JAX placement is checked on a second logical CPU device;
+For local gate replay on native cores, use
+[PauliDMT](../optimizers/pauli_dmt.md#daoe-with-physical-2d-regions).
+The optimizer APIs support [adaptive damping](../optimizers/mpo.md#adaptive-daoe)
+and [extrapolation](../optimizers/pauli_dmt.md#zero-damping-extrapolation).
+See also the [exchange transport example](../../../examples/pauli_daoe_transport.py).
+Native Symmray support remains open. CuPy/device execution uses shared
+dispatch. JAX placement has been checked on a second logical CPU device.
 CuPy and accelerator execution remain unverified.
 
 ## Gates and channels

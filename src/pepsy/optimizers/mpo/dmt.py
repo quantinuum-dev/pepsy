@@ -253,10 +253,11 @@ def sandwich_current(opt, operator, *, variant, regions, return_report, **option
     )
 
 
-def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cutoff_mode, variant,
-                     regions, return_report, truncation, max_refinement_sweeps,
-                     region_selection, constraint_mode, constraint_weight, check_regions,
-                     preservation_check, measure_errors, protected_observables=(), observable_side="auto"):
+def transfer_current(opt, start, transfer_cores, *, absorb="auto", update="interval", cutoff, cutoff_mode,
+                     variant="density", regions, return_report=False, truncation=None, max_refinement_sweeps=0,
+                     region_selection="smallest", constraint_mode="strict", constraint_weight=100.,
+                     check_regions=False, preservation_check="raise", measure_errors=False,
+                     protected_observables=(), observable_side="auto", damping=None):
     if isinstance(start, bool) or not isinstance(start, Integral):
         raise ValueError('start must be an integer MPO storage position.')
     if not isinstance(measure_errors, bool):
@@ -288,9 +289,15 @@ def transfer_current(opt, start, transfer_cores, *, absorb, update, cutoff, cuto
     else:
         workspace = workspace.copy()
         workspace.set_protected_observables(protected_observables, side=observable_side)
-    candidate, report, workspace = _transfer_mpo_dmt(source, workspace, start, operators,
-                                                   absorb=absorb, update=update)
+    if damping is None:
+        candidate, report, workspace = _transfer_mpo_dmt(source, workspace, start, operators,
+                                                       absorb=absorb, update=update)
+    else:
+        candidate, workspace, event = damping.protected(opt, 0, source, workspace, absorb=absorb, update=update)
+        report = event["dmt_report"]
     _commit(opt, candidate, center=workspace.center)
+    if damping is not None:
+        opt._daoe_reports = [event]
     _remember(opt, workspace)
     opt._dmt_reports = [report] if report is not None else []
     opt._append_norm_proxy_sample(opt.p)
@@ -325,7 +332,7 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
            truncation=None, max_refinement_sweeps=0, region_selection="smallest",
            constraint_mode="strict", constraint_weight=100., check_regions=False,
            preservation_check="raise", update="interval", measure_errors=False,
-           protected_observables=(), observable_side="auto"):
+           protected_observables=(), observable_side="auto", damping=None):
     from tqdm.auto import tqdm
 
     opt._dmt_reports = []
@@ -407,6 +414,13 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
                     bra_gate, cutoff=0.0, cutoff_mode="rel", gate_cutoff=0.0,
                 )
                 candidate, report, next_workspace = _compress(opt, target, **split_options)
+            event = None
+            if damping is not None and damping.due(step, len(gates)):
+                # A failed filter must never publish just the gate, even
+                # with atomic=False. Keep gate and filter reports separate.
+                candidate, next_workspace, event = opt._timed_call(
+                    "daoe.filter", damping.protected, opt, step, candidate, next_workspace,
+                )
             opt._check_finite(finite_check, candidate)
             _commit(opt, candidate, center=next_workspace.center if next_workspace is not None else None)
             if next_workspace is not None:
@@ -414,6 +428,8 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
             workspace = next_workspace
             if report is not None:
                 opt._dmt_reports.append(report)
+            if event is not None:
+                opt._daoe_reports.append(event)
             if step in sample_steps:
                 opt._append_norm_proxy_sample(opt.p)
             bar.update()

@@ -65,6 +65,12 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
         base_r = _dag(u) @ row
         unresolved_row = row - u @ base_r
         unresolved_col = col - (col @ v) @ _dag(v)
+        if pivot_rank > 1:
+            # Dividing by a small pivot value amplifies mixing with the
+            # other singular directions. Restore the two known projections
+            # before forming the Schur product, without changing its rank.
+            base_l = base_l + ql @ (u - _dag(ql) @ base_l)
+            base_r = base_r + (ps[:pivot_rank, None] * pv[:pivot_rank] - base_r @ qr) @ _dag(qr)
     else:
         pivot_rank = 0
         base_l, base_r = m[:, :0], m[:0, :]

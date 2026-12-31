@@ -16,6 +16,8 @@ _SYMBOL_MODULES = {
     "CoherentCoreSimulator": ".ccs",
     "CoreResult": ".ccs",
     "DmtOptimizer": ".dmt",
+    "DAOEExtrapolation": "._daoe",
+    "extrapolate_daoe": "._daoe",
     "EnergyEstimate": ".energy",
     "blocked_fermion_mps": ".ccs",
     "blocked_fermion_operator": ".ccs",

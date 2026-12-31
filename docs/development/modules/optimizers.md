@@ -81,6 +81,12 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   transfer matrices once per evolution call, and retains bounded reports.
   See the [1D/2D-region DMT API](../../api/optimizers/pauli_dmt.md).
 
+- `_daoe.py` owns the shared filter cadence, transfer cache, physical
+  weight spectrum, adaptive strength and recompression guard for both
+  MPO drivers. It also provides the host analysis helper
+  [extrapolate_daoe](../../api/optimizers/pauli_dmt.md#zero-damping-extrapolation).
+  See [DAOE diagnostics](../../api/optimizers/mpo.md#daoe-diagnostics).
+
 - `_stream_events.py`: shared control, conditional, and sub-MPO parsing.
   Geometry and tree replay use this module directly, without importing MPS
   replay. Existing parser imports from `mps.optimizer` remain available.
@@ -135,6 +141,8 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   - `normalization.py`: empty compatibility import path with no numerical
     imports; internal normalization execution is in `_norm.py`.
 - `mpo/`: MPO gate-stream optimization.
+  - `daoe.py` schedules Pauli damping, reuses matrix-unit transfers and
+    records filter norms. Protected updates reuse the DMT workspace.
   - `dmt.py`: disposable exact gate targets, canonical-workspace reuse for
     adjacent updates and protected nonlocal routing after the first sweep,
     ordinary-MPO protected SVD,

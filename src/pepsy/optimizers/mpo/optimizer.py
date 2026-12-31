@@ -410,6 +410,8 @@ class MpoOptimizer:
         ``"dmt"`` applies dense or neutral Symmray one-/two-site gates
         without truncation and compresses each target while protecting
         selected reduced operators.
+        ``"daoe"`` uses direct gate replay and a scheduled Pauli damping MPO.
+        Use ``"dmt"`` with the same filter for protected recompression.
     ind_id_k : str, optional
         Format of the ket indices. Defaults to the input MPO's upper format.
     ind_id_b : str, optional
@@ -449,6 +451,7 @@ class MpoOptimizer:
             "dmrg3",
             "svd",
             "dmt",
+            "daoe",
             "mpo",
             "quimb",
         }
@@ -660,6 +663,7 @@ class MpoOptimizer:
         self._norm_log_survival = 0.0
         self._dmt_compression_seen = False
         self._dmt_reports = []
+        self._daoe_reports = []
         self._dmt_canonical_cache = None
         self.fit_diagnostics = []
         self._last_dmrg_fit_diagnostics = None
@@ -1036,6 +1040,7 @@ class MpoOptimizer:
         self._norm_log_survival = 0.0
         self._dmt_compression_seen = False
         self._dmt_reports = []
+        self._daoe_reports = []
         self.fit_diagnostics = []
         self._last_dmrg_fit_diagnostics = None
         self.last_run_timing = None
@@ -1261,14 +1266,20 @@ class MpoOptimizer:
         gate streams where ``<O|O>`` can over- or under-flow.
         """
         with self._dmt_backend_context(p):
+            # Greedy paths can join dozens of unit virtual legs before
+            # contracting the physical pairs of a product MPO. Remove the
+            # trivial bonds on a copy to keep these intermediates bounded.
+            if (self.mode in {"daoe", "dmt"} and not p.cyclic and p.L > 1
+                    and not self._has_symmray_data(p) and p.max_bond() == 1):
+                p = p.squeeze()
             mantissa, exponent = tn_norm(p, contraction_opt=self.contraction_opt, strip_exponent=True)
         return self._real_float(mantissa), float(exponent)
 
     def _dmt_backend_context(self, p=None, mode=None):
-        """Bind dense DMT contractions to their native backend, locally."""
+        """Bind dense DMT and DAOE contractions to their native backend locally."""
         from contextlib import nullcontext
 
-        if str(self.mode if mode is None else mode).strip().lower() != "dmt":
+        if str(self.mode if mode is None else mode).strip().lower() not in {"dmt", "daoe"}:
             return nullcontext()
         from quimb.tensor import contract_backend
 
@@ -1518,8 +1529,8 @@ class MpoOptimizer:
         cumulative fidelity fields are ratios of expected and observed norms,
         so this scale cancels without being discarded from the diagnostics.
         """
-        # DMT is not an orthogonal projection: norm survival is not a fidelity
-        # estimate for any stream containing it. Historical events stay intact.
+        # DMT and intentional DAOE damping both invalidate norm-survival
+        # fidelity. Historical events stay intact.
         valid = ([] if self._dmt_compression_seen else
                  [event for event in self.norm_events if event["valid"]])
         cumulative_fidelity = (
@@ -3407,6 +3418,7 @@ class MpoOptimizer:
             "norm_log_survival": self._norm_log_survival,
             "dmt_compression_seen": self._dmt_compression_seen,
             "dmt_reports": list(self._dmt_reports),
+            "daoe_reports": list(self._daoe_reports),
             # Committed records are append-only; only their list containers
             # need snapshots. Public accessors keep defensive deep copies.
             "fit_diagnostics": list(self.fit_diagnostics),
@@ -3428,6 +3440,7 @@ class MpoOptimizer:
         self._norm_log_survival = snapshot["norm_log_survival"]
         self._dmt_compression_seen = snapshot["dmt_compression_seen"]
         self._dmt_reports = snapshot["dmt_reports"]
+        self._daoe_reports = snapshot["daoe_reports"]
         self.fit_diagnostics = snapshot["fit_diagnostics"]
         self._last_dmrg_fit_diagnostics = snapshot["last_fit"]
         self.channel_events = snapshot["channel_events"]
@@ -4352,6 +4365,7 @@ class MpoOptimizer:
         method=None,
         compression_seed=None,
         compression_opts=None,
+        damping=None,
     ):
         """Sweep the gate stream with :func:`gate_nonlocal_opt` compression.
 
@@ -4394,6 +4408,10 @@ class MpoOptimizer:
                 )
                 idx += 1
                 self.p = p
+                if damping is not None and damping.due(idx, len(G_seq)):
+                    p = self._timed_call(
+                        "daoe.filter", damping.unprotected, self, idx, cutoff, cutoff_mode
+                    )
                 self._check_finite(finite_check, p)
                 if idx in sample_steps:
                     norm_proxy = self._append_norm_proxy_sample(p)
@@ -4503,8 +4521,12 @@ class MpoOptimizer:
                     ),
                 )
 
-            self._check_finite(finite_check, p)
             idx += 1
+            if damping is not None and damping.due(idx, len(G_seq)):
+                p = self._timed_call(
+                    "daoe.filter", damping.unprotected, self, idx, cutoff, cutoff_mode
+                )
+            self._check_finite(finite_check, p)
             if idx in sample_steps:
                 norm_proxy = self._append_norm_proxy_sample(self.p)
 
@@ -4551,6 +4573,11 @@ class MpoOptimizer:
         dmt_check_regions=False,
         dmt_preservation_check="raise",
         dmt_update="interval",
+        daoe=None,
+        daoe_every=None,
+        daoe_diagnostics=False,
+        daoe_max_norm_ratio=None,
+        daoe_max_relative_change=None,
         fidelity_samples=10,
         k_2q_batch=1,
         fit_block_size=2,
@@ -4596,7 +4623,22 @@ class MpoOptimizer:
             adaptive block fitting, the initial block phase hands the
             remaining sweeps to one-site refinement. Ignored by ``svd`` and
             ``dmt`` modes.
-        mode : {"direct", "dmrg", "dmrg1", "dmrg2", "dmrg3", "svd", "dmt", "quimb-<method>"} | None, default=None
+        daoe : PauliDampingMPO or None
+            Required for mode="daoe". Optional for mode="dmt" to use the
+            same protected compression after both gates and damping.
+        daoe_every : positive int or None
+            Filter after each complete group of this many queue entries.
+            None applies one filter at the end of a nonempty run.
+        daoe_diagnostics : bool
+            Measure physical Pauli weight fractions and separate intentional
+            damping from the subsequent recompression.
+        daoe_max_norm_ratio : float or None
+            Optional upper bound (at least one) on the output norm relative
+            to the exact filtered norm. Enables DAOE diagnostics.
+        daoe_max_relative_change : float or None
+            Adapt gamma up to the supplied strength to bound the relative
+            Hilbert-Schmidt change before recompression. Zero disables DAOE.
+        mode : {"direct", "dmrg", "dmrg1", "dmrg2", "dmrg3", "svd", "dmt", "daoe", "quimb-<method>"} | None, default=None
             Optional mode override for this run. Bare Quimb method names
             such as ``"src"`` are accepted as aliases for ``"quimb-src"``.
         compression_seed : int | None, default=None
@@ -4795,6 +4837,17 @@ class MpoOptimizer:
         if self.mode != "dmt":
             self._dmt_canonical_cache = None
 
+        damping = None
+        if (daoe is not None or self.mode == "daoe" or daoe_every is not None
+                or daoe_diagnostics is not False or daoe_max_norm_ratio is not None
+                or daoe_max_relative_change is not None):
+            from .daoe import DampingPlan
+
+            if self.mode not in {"daoe", "dmt"}:
+                raise ValueError("daoe requires mode='daoe' or mode='dmt'")
+            damping = DampingPlan(self, daoe, daoe_every, daoe_diagnostics, daoe_max_norm_ratio,
+                                  daoe_max_relative_change)
+
         fit_finite_check = finite_check
 
         if self.mode == "dmt":
@@ -4883,6 +4936,7 @@ class MpoOptimizer:
                 raise
             if timing:
                 self._finish_run_timing("complete")
+            self._daoe_reports = []
             return self.p
 
         if not isinstance(fit_patience, Integral) or int(fit_patience) < 1:
@@ -4950,6 +5004,7 @@ class MpoOptimizer:
             raise TypeError("fit_finite_check must be bool, callable, or None.")
 
         snapshot = self._capture_run_state() if atomic or fit_fallback else None
+        self._daoe_reports = []
         fallback_event_count = len(self.fallback_events)
         self.last_run_status = "running"
         self.last_run_error = None
@@ -4998,9 +5053,9 @@ class MpoOptimizer:
                 fallback_event_count=fallback_event_count,
             )
 
-        if self.mode in {"svd", "dmt"} or self._is_mpo_mode(self.mode):
+        if self.mode in {"svd", "dmt", "daoe"} or self._is_mpo_mode(self.mode):
             return self._run_compression_replay(
-                G_seq, where_seq, snapshot=snapshot,
+                G_seq, where_seq, snapshot=snapshot, damping=damping,
                 progbar=progbar, cutoff=cutoff, cutoff_mode=cutoff_mode,
                 fidelity_samples=fidelity_samples, finite_check=fit_finite_check,
                 fit_target_strategy=fit_target_strategy,
@@ -5265,7 +5320,7 @@ class MpoOptimizer:
         dmt_constraint_mode="strict", dmt_constraint_weight=100.,
         dmt_check_regions=False, dmt_measure_errors=False,
         dmt_preservation_check="raise",
-        dmt_update="interval",
+        dmt_update="interval", damping=None,
     ):
         """Execute direct/SVD replay with one success and rollback boundary."""
         # Generic layer compression loses native charge-sector metadata.
@@ -5280,6 +5335,8 @@ class MpoOptimizer:
                 finite_check=finite_check,
                 fit_target_strategy=fit_target_strategy,
             )
+            if damping is not None:
+                replay_options["damping"] = damping
             if self.mode == "dmt":
                 stage = "dmt.replay"
                 runner = self._run_dmt
@@ -5526,13 +5583,14 @@ class MpoOptimizer:
         return replay(self, gates, wheres, **options)
 
     def dmt_lattice_regions(self, mapper, *, region_size=3, periodic=False,
-                           max_clusters=100_000, required_supports=None):
+                           max_clusters=100_000, required_supports=None, region_shape=None):
         """Build square-lattice DMT regions in the optimizer's current storage order.
 
         ``mapper`` maps 2D coordinates to logical gate labels. An installed
         layout then maps those labels to MPO positions. ``periodic=True``
         wraps both physical axes. ``region_size=ell`` selects every connected
-        ell-spin region (default three); ``max_clusters`` bounds the complete
+        ell-spin region (default three). Use ``region_shape="L"`` for corners
+        only. ``max_clusters`` bounds the complete
         intermediate inventory. Geometry inventories are cached automatically
         using canonical JSON including the current layout.
         ``required_supports`` optionally selects connected parents covering
@@ -5554,6 +5612,7 @@ class MpoOptimizer:
         return square_lattice_dmt_regions(
             *mapper.shape, mapper=mapper, periodic=periodic, site_order=self.logical_order,
             region_size=region_size, max_clusters=max_clusters, required_supports=required_supports,
+            region_shape=region_shape,
         )
 
     def compress_dmt(self, *, cutoff="auto", cutoff_mode="auto", variant="density",
@@ -5691,6 +5750,68 @@ class MpoOptimizer:
     def get_dmt_reports(self):
         """Return immutable reports from the latest diagnostic DMT operation."""
         return tuple(self._dmt_reports)
+
+    def apply_daoe(self, damping=None, *, max_weight=None, gamma=None,
+                   cutoff="auto", cutoff_mode="auto", regions=None, daoe_diagnostics=False,
+                   daoe_max_norm_ratio=None, daoe_max_relative_change=None, **dmt_options):
+        """Filter the current MPO once without consuming the gate queue.
+
+        Supply a PauliDampingMPO or both max_weight and gamma. In DMT mode
+        or with explicit regions, recompress the filtered target with
+        apply_transfer_mpo and its options. Otherwise use ordinary SVD.
+        As in run, daoe_max_relative_change limits the physical change
+        before compression and daoe_max_norm_ratio checks recompression.
+        The identity filter leaves the MPO and canonical gauge untouched.
+        """
+        from ...operators.pauli_damping import PauliDampingMPO
+        from .daoe import DampingPlan
+
+        if damping is None:
+            damping = PauliDampingMPO(self.p.L, max_weight=max_weight, gamma=gamma)
+        elif max_weight is not None or gamma is not None:
+            raise ValueError("Supply a damping MPO or max_weight and gamma, not both")
+        plan = DampingPlan(self, damping, None, daoe_diagnostics, daoe_max_norm_ratio,
+                           daoe_max_relative_change)
+        protected = self.mode == "dmt" or regions is not None
+        if not protected and dmt_options:
+            raise ValueError("DMT options require mode='dmt' or explicit regions")
+        if plan.is_identity:
+            self._daoe_reports = []
+            return (self.p, None) if dmt_options.get("return_report") else self.p
+
+        with self._dmt_backend_context(mode="dmt"):
+            if protected:
+                from .dmt import transfer_current
+
+                return transfer_current(
+                    self, 0, (), cutoff=cutoff, cutoff_mode=cutoff_mode,
+                    regions=regions, damping=plan, **dmt_options,
+                )
+            cutoff = self._resolve_cutoff(cutoff, self.p)
+            if cutoff_mode in (None, "auto"):
+                cutoff_mode = "rsum2"
+            result = plan.unprotected(self, 0, cutoff, cutoff_mode)
+            self._append_norm_proxy_sample(self.p)
+            return result
+
+    def get_daoe_reports(self):
+        """Return filter placements and physical norms from the latest run or filter."""
+        return tuple(dict(record) for record in self._daoe_reports)
+
+    def get_pauli_weight_fractions(self):
+        """Contract physical squared-HS fractions at weights 0 through N."""
+        from ...operators.mpo_dmt import _extract_cores
+        from .._daoe import _spectrum
+        from .dmt import _promote
+
+        if self._has_symmray_data(self.p):
+            raise NotImplementedError("Pauli weight fractions require a dense qubit MPO")
+        source = self.p.copy()
+        _promote(source)
+        cores, _, dimension = _extract_cores(source)
+        if dimension != 2:
+            raise ValueError("Pauli weight fractions require a qubit MPO")
+        return _spectrum(cores)[1]
 
     def compress(self, *, cutoff=1e-12, cutoff_mode="rsum2"):
         """Compress the current MPO to ``chi`` while preserving its backend.

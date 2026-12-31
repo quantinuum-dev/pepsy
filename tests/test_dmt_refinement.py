@@ -43,6 +43,23 @@ def test_closed_form_beats_conservative_budget_and_handles_smaller_cap():
     np.testing.assert_allclose(smaller, np.diag([1., 0., 0.]), atol=1e-14)
 
 
+def test_rotated_weak_pivot_preserves_both_borders_under_truncation():
+    # A resolved small singular value mixes the two protected directions
+    # during inversion. Both projections must survive the rank-three split.
+    rng = np.random.default_rng(4)
+    q = np.eye(6)[:, :2]
+    u, v = (np.linalg.qr(rng.normal(size=(2, 2)))[0] for _ in range(2))
+    m = 0.1 * rng.normal(size=(6, 6))
+    m[:2, :2] = u @ np.diag([1.0, 1.e-6]) @ v.T
+    m[2:, :2] *= 1.e-6
+
+    result, report = split(m, q, q, 3, sweeps=0)
+    assert report.protected_rank_cost == 2
+    assert np.linalg.norm(result - m) > 1.e-3
+    np.testing.assert_allclose(q.T @ (result - m), 0., atol=1.e-13)
+    np.testing.assert_allclose((result - m) @ q, 0., atol=1.e-13)
+
+
 def test_density_norm_guard_rejects_a_norm_growing_schur_completion(monkeypatch):
     from pepsy.operators import _dmt_relax, _pauli_dmt
 

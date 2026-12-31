@@ -171,6 +171,7 @@ class PauliDMT:
             initial_trace=initial_trace(workspace.cores, workspace.scale_exponent) if rdm_check_every else None,
             hs_error_sum=0. if track_overlap else None, hs_overlap_product=1. if track_overlap else None,
         )
+        self._daoe_reports = []
         self.set_gates(gates)
 
     @property
@@ -288,21 +289,104 @@ class PauliDMT:
         return self
 
     @_tracks_canonical_info
-    def run(self, *, steps=1):
+    def run(self, *, steps=1, daoe=None, daoe_every=None, daoe_diagnostics=False,
+            daoe_max_norm_ratio=None, daoe_max_relative_change=None):
         """Replay the queue in order and return an independent state snapshot.
 
         Each step repeats the entire stream. Successful gates commit individually.
         The queue stays installed and ``time`` is unchanged. Replace trainable
         gates with a fresh graph before a new backward pass.
+
+        A PauliDampingMPO in ``daoe`` filters once per nonempty step.
+        With ``daoe_every=k``, filter after every k queued gates across
+        the steps of this call. A scheduled gate and filter commit together.
+        Filters count as separate updates for DMT sampling and summaries.
+        ``daoe_diagnostics`` measures physical Pauli weight fractions.
+        ``daoe_max_norm_ratio`` optionally limits the recompressed norm
+        relative to the exact filtered norm and enables those diagnostics.
+        Set ``daoe_max_relative_change`` in [0, 1] to bound the physical
+        relative HS displacement per filter before recompression. The
+        configured gamma then serves as a ceiling. Zero disables DAOE.
         """
         if isinstance(steps, bool) or not isinstance(steps, Integral) or steps < 0:
             raise ValueError("steps must be a nonnegative integer.")
         if self.mode != self._queue_mode:
             self.set_gates(self.gate_stream)
+        damping = None
+        if (daoe is not None or daoe_every is not None or daoe_diagnostics is not False
+                or daoe_max_norm_ratio is not None or daoe_max_relative_change is not None):
+            from ._daoe import DampingSchedule
+
+            damping = DampingSchedule(len(self._workspace.cores), daoe, daoe_every,
+                                      daoe_diagnostics, daoe_max_norm_ratio, daoe_max_relative_change)
+        self._daoe_reports = []
+        index = 0
         for _ in range(steps):
             for _, where, action in self._queue:
-                self._apply_action(where, action)
+                index += 1
+                if damping is None or not damping.due(index, len(self._queue)):
+                    self._apply_action(where, action)
+                    continue
+                previous, summary = self._workspace, self._summary
+                self._workspace = previous.copy()
+                try:
+                    self._apply_action(where, action)
+                    self._filter(damping, index)
+                except Exception:
+                    self._workspace, self._summary = previous, summary
+                    raise
         return self.state
+
+    def get_daoe_reports(self):
+        """Return filter records for the latest replay or manual filter."""
+        return tuple(dict(event) for event in self._daoe_reports)
+
+    def get_pauli_weight_fractions(self):
+        """Return physical squared-HS fractions at weights 0 through N."""
+        from ._daoe import _spectrum
+
+        return _spectrum(self._workspace.cores, pauli=True, alpha=self._workspace.pauli_weight)[1]
+
+    @_tracks_canonical_info
+    def apply_daoe(self, damping=None, *, max_weight=None, gamma=None,
+                   daoe_diagnostics=False, daoe_max_norm_ratio=None, daoe_max_relative_change=None):
+        """Apply one filter with the current protection, returning its DMT report.
+
+        As in run, daoe_max_relative_change limits the physical change
+        before compression and daoe_max_norm_ratio checks recompression.
+        The queue and time stay unchanged. Identity filters return None
+        without changing the canonical workspace or summary.
+        """
+        from ..operators.pauli_damping import PauliDampingMPO
+        from ._daoe import DampingSchedule
+
+        length = len(self._workspace.cores)
+        if damping is None:
+            damping = PauliDampingMPO(length, max_weight=max_weight, gamma=gamma)
+        elif max_weight is not None or gamma is not None:
+            raise ValueError("Supply a damping MPO or max_weight and gamma, not both")
+        plan = DampingSchedule(length, damping, None, daoe_diagnostics, daoe_max_norm_ratio,
+                               daoe_max_relative_change)
+        if plan.is_identity:
+            self._daoe_reports = []
+            return None
+        return self._filter(plan, 0)
+
+    def _filter(self, plan, step):
+        before = plan.native_measurement(self._workspace)
+        candidate = self._workspace.copy()
+        operators = plan.transfers(candidate.cores[0], before, pauli=True)
+        candidate.apply_window(0, operators, absorb="auto")
+        after = plan.native_measurement(candidate)
+        summary = self._summary._updated(candidate.reports, candidate.window_sample, candidate.update_errors)
+        report = candidate.report(summary=summary)
+        event = plan.record(step, before, after, protected=True, report=report)
+        self._workspace, self._summary = candidate, summary
+        if step:
+            self._daoe_reports.append(event)
+        else:
+            self._daoe_reports = [event]
+        return report
 
     def compile_gate(self, gate, where, *, factorization="auto"):
         """Return ``(start, cores)`` for repeated ``apply_transfer_mpo(*prepared)``.

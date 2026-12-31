@@ -36,6 +36,25 @@ except ModuleNotFoundError:
     from dmt_window_scaling import gated_window
 
 
+def grid_input(lx, ly, map_mode, pure_weight):
+    """Build the mapped rectangle and product mixture without an exponential reference."""
+    n = lx * ly
+    mapper = OneDMap(lx, ly, mode=map_mode)
+    coords, mapping = mapper.build()
+    physical_edges = ([((x, y), (x + 1, y)) for x in range(lx - 1) for y in range(ly)]
+                      + [((x, y), (x, y + 1)) for x in range(lx) for y in range(ly - 1)])
+    edges = [tuple(mapping[c] for c in edge) for edge in physical_edges]
+    vectors = []
+    for j in range(n):
+        x, y = coords[j]
+        theta = np.pi / 2 + .35 * (-1)**(x + y)
+        phi = .7 + .3 * np.cos(np.pi * x / (lx - 1))
+        vectors.append(np.array([np.cos(theta / 2), np.exp(1j * phi) * np.sin(theta / 2)]))
+    pure = qtn.MPO_product_operator([np.outer(v, v.conj()) for v in vectors])
+    initial = pure_weight * pure + (1 - pure_weight) / 2**n * qtn.MPO_identity(n)
+    return mapper, edges, vectors, initial
+
+
 def problem(lx, ly, dt, *, hx=1.05, hz=.5, pure_weight=.6, map_mode="snake-row-major",
             initial_kind="depolarized-pure", polarization=.4, dense_reference=True):
     """Distribute each site's field over its incident physical edges once."""
@@ -49,11 +68,7 @@ def problem(lx, ly, dt, *, hx=1.05, hz=.5, pure_weight=.6, map_mode="snake-row-m
     if initial_kind not in {"depolarized-pure", "product-mixed"} or not 0 <= polarization <= 1:
         raise ValueError("Unknown initial_kind or polarization outside [0, 1]")
     n = lx * ly
-    mapper = OneDMap(lx, ly, mode=map_mode)
-    coords, mapping = mapper.build()
-    physical_edges = ([((x, y), (x + 1, y)) for x in range(lx - 1) for y in range(ly)]
-                      + [((x, y), (x, y + 1)) for x in range(lx) for y in range(ly - 1)])
-    edges = [tuple(mapping[c] for c in edge) for edge in physical_edges]
+    mapper, edges, vectors, initial = grid_input(lx, ly, map_mode, pure_weight)
     degree = Counter(s for edge in edges for s in edge)
     field = hx * ref.X + hz * ref.Z
     terms = [np.kron(ref.Z, ref.Z) + np.kron(field / degree[a], ref.I)
@@ -63,15 +78,7 @@ def problem(lx, ly, dt, *, hx=1.05, hz=.5, pure_weight=.6, map_mode="snake-row-m
     gates = list(zip(half[:-1], edges[:-1]))
     gates += [(expm(-1j * dt * terms[-1]), edges[-1])]
     gates += list(reversed(list(zip(half[:-1], edges[:-1]))))
-    vectors = []
-    for j in range(n):
-        x, y = coords[j]
-        theta = np.pi / 2 + .35 * (-1)**(x + y)
-        phi = .7 + .3 * np.cos(np.pi * x / (lx - 1))
-        vectors.append(np.array([np.cos(theta / 2), np.exp(1j * phi) * np.sin(theta / 2)]))
     psi = ref.product_vector(vectors)
-    pure = qtn.MPO_product_operator([np.outer(v, v.conj()) for v in vectors])
-    initial = pure_weight * pure + (1 - pure_weight) / 2**n * qtn.MPO_identity(n)
     # A 16-spin density has 2^32 entries. The sparse-reference caller uses
     # only a statevector plus the analytically invariant identity component.
     initial_density = density(psi, pure_weight) if dense_reference else None

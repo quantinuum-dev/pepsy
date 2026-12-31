@@ -22,6 +22,134 @@ result = opt.run(cutoff=0.0)
 `run()` updates the current MPO and returns it. Another call replays the same
 queue on that updated MPO. The operator retains its absolute scale.
 
+## DAOE on a mapped lattice
+
+Dissipation-assisted operator evolution (DAOE) damps high-weight Pauli
+strings once per chosen interval. Use an open, dense qubit MPO and the
+same physical coordinate map for the initial state, gates and regions.
+Here one queue is one time step on an open square lattice.
+
+```python
+import numpy as np
+import quimb.tensor as qtn
+from pepsy.operators import PauliDampingMPO
+from pepsy.optimizers import MpoOptimizer
+from pepsy.tensors import OneDMap
+
+mapper = OneDMap(2, 3, mode="snake-row-major")
+_, sites = mapper.build()
+rho = qtn.MPO_product_operator([np.ones((2, 2), dtype=complex) / 2] * 6)
+zz = np.diag(np.exp(-0.2j * np.array([1, -1, -1, 1])))
+gates = [(zz, (a, sites[b])) for (x, y), a in sites.items()
+         for b in ((x + 1, y), (x, y + 1)) if b in sites]
+opt = MpoOptimizer(rho, gates, chi=16, mode="dmt")
+corners = opt.dmt_lattice_regions(mapper, region_shape="L")
+damping = PauliDampingMPO(6, max_weight=3, gamma=0.03)
+rho_next = opt.run(daoe=damping, dmt_regions=corners, dmt_check_regions=True)
+print(opt.get_daoe_reports())
+```
+
+- `mode="daoe"` uses direct gate replay and an ordinary SVD sweep after
+  damping. The SVD may change trace and local densities.
+- `mode="dmt"` with `daoe=damping` enforces the selected DMT constraints
+  after every gate and again during filter compression. Omit `daoe` for
+  the undamped control. For traceless operators use `dmt_variant="operator"`.
+- By default a nonempty `run` applies one filter at the end.
+  `daoe_every=k` filters after entries $k,2k,\ldots$ of each run, counting
+  single-site gates too. A partial last group receives no extra filter.
+  `gamma` is the damping per application. An identity filter skips the sweep.
+- `opt.apply_daoe(damping)` filters once without replaying the queue.
+  It also accepts `max_weight=...` and `gamma=...` directly. Pass
+  `regions=corners` to request protected compression in any mode.
+  In DMT mode the default regions are contiguous chain triples. Supply
+  the lattice regions again for every call.
+
+The [weight filter](../operators/pauli_mpo.md#daoe-weight-filter) preserves
+every reduced operator on at most `max_weight` sites before compression.
+At threshold three, strict feasible DMT can therefore preserve all selected
+L-shaped densities through the entire filter step. With a lower threshold,
+DMT preserves the **filtered** targets. Increasing the threshold increases
+the counter bond, up to `max_weight + 1`. A filter sweeps the whole chain.
+
+`get_daoe_reports()` returns one record per applied filter in the latest
+run or manual filter. Each includes the one-based `after_gate` (zero for
+manual filtering), parameters, compression method, Hilbert–Schmidt norms
+before filtering and after recompression, and an optional `dmt_report`.
+Use `dmt_diagnostics=True` for detailed filter and gate reports.
+`get_dmt_reports()` keeps the gate reports separate during replay.
+The norm change combines intentional dissipation and compression error.
+Norm-survival fidelity becomes unavailable after filtering.
+
+Later gates can convert damped strings back to local observables. Compare
+with zero damping and vary the interval, threshold and bond dimension.
+Trace preservation alone gives no guarantee of accuracy, stability or
+positivity. See the [2D Ising comparison](../../development/notes/2026-12-30-mpo-daoe.md).
+
+### DAOE diagnostics
+
+Both `MpoOptimizer` and [native PauliDMT](pauli_dmt.md#daoe-with-physical-2d-regions)
+accept `daoe_diagnostics=True` on `run` and `apply_daoe`.
+Retrieve the results with `get_daoe_reports()`. The fields below separate
+the intentional change to the operator from growth during recompression.
+
+| Field | Physical meaning |
+| --- | --- |
+| `weight_fractions_before`, `weight_fractions_after` | Squared Hilbert–Schmidt fractions at weights 0 through $N$ before the filter and after recompression |
+| `norm_filtered` | Exact damped target norm inferred from the input fractions |
+| `filter_hs_error` | Hilbert–Schmidt distance between the input and the exact damped target |
+| `gamma`, `gamma_cap` | Strength used for this filter and the requested upper limit |
+| `filter_relative_change`, `max_relative_change` | Exact filter displacement divided by the input norm and the optional limit |
+| `recompression_norm_ratio` | Output norm divided by the exact damped target norm |
+
+For input fractions $p_w$ and multipliers $f_w=\exp[-\gamma\max(0,w-\ell_*)]$,
+
+$$
+{\color{blue}\|\mathcal D(\rho)\|_F^2}
+=\|\rho\|_F^2\sum_w p_w f_w^2,\qquad
+{\color{purple}\|\mathcal D(\rho)-\rho\|_F^2}
+=\|\rho\|_F^2\sum_w p_w(1-f_w)^2.
+$$
+
+`get_pauli_weight_fractions()` measures the current operator without
+filtering it. This works on an undamped control too. The calculation
+propagates one doubled-bond environment per weight and takes
+$O(N^2\chi^3)$ work and $O(N\chi^2)$ working memory. It avoids enumerating
+Pauli strings. Fractions for a zero operator are all zero. An unchanged
+zero target has ratio one. Diagnostics are host scalars and tuples.
+
+Set `daoe_max_norm_ratio` to a finite bound of at least one to enable
+these measurements and raise `FloatingPointError` before committing an
+excessively amplified filter result. The comparison allows a roundoff
+margin of $64N$ times machine epsilon. For example, 1.1 allows 10% growth
+relative to the damped target. This check covers filter recompression
+only. Use `atomic=True` for whole-run rollback in `MpoOptimizer`.
+Monitor the physical norm and a reference observable over time as well.
+The guard defaults to disabled.
+
+### Adaptive DAOE
+
+Pass `daoe_max_relative_change=b` to `run` or `apply_daoe` on either
+driver. The default `None` uses the fixed strength. Zero skips the
+filter and its compression sweep. For $0<b\le1$ the driver measures the
+physical weight spectrum immediately before each filter, enables the
+diagnostics above and selects
+
+$$
+{\color{blue}\gamma_t}=\max\left\{\gamma\in[0,\gamma_{\rm cap}]:
+\sqrt{\sum_w p_w(t)\left(1-e^{-\gamma(w-\ell_*)_+}\right)^2}
+\le {\color{purple}b}\right\}.
+$$
+
+The supplied `PauliDampingMPO.gamma` stays fixed as the cap. If the cap
+exceeds the budget, a scalar bisection on the host reduces the strength.
+The returned change is zero for zero input. The bound covers the exact
+filter alone. Truncation, gate errors and repeated steps can still
+accumulate. Set `daoe_max_norm_ratio` independently to catch growth
+during recompression. The adaptive decision is outside the gradient graph.
+
+See the [2D replay and zero-damping fit](pauli_dmt.md#zero-damping-extrapolation)
+and the [convergence study](../../development/notes/2026-12-30-daoe-convergence.md).
+
 ## DMT gate-stream replay
 
 For an open Symmray MPO, see [native Hubbard replay](#native-hubbard-replay).
@@ -115,6 +243,8 @@ rho_t, report = opt.compress_dmt(regions=regions, return_report=True, max_refine
 returns storage positions. `region_size=ell` selects all connected regions
 of exactly ℓ spins, default three. Inventories are cached automatically by
 canonical JSON geometry and current layout. `periodic=True` wraps both axes.
+For triples, `region_shape="L"` selects only a central site and two
+perpendicular nearest neighbors. The default includes straight triples too.
 Use the same boundary choice to build the gate queue. The example uses a
 single pass through the lattice edges. The queue defines the gate order.
 
@@ -300,6 +430,7 @@ Ising targets. These update orders can produce different truncated trajectories.
 | Purpose | Controls | What to keep in mind |
 | --- | --- | --- |
 | Compression | `mode`, `submpo_method`, `compression_opts`, `compression_seed` | `mode` persists; compression overrides apply to this call |
+| Pauli damping | `daoe`, `daoe_every` | Use `mode="daoe"` for SVD or `mode="dmt"` for protected compression |
 | Accuracy | Constructor `chi`; run `cutoff`, `cutoff_mode` | Bond cap and truncation rule are separate |
 | FIT schedule | `n_iter`, `fit_block_size`, `fit_adaptive_sweeps`, `fit_rtol` | Named DMRG modes determine their block schedule |
 | FIT target and guess | `target_cutoff`, `fit_target_strategy`, `fit_init_strategy` | The disposable guess does not replace the exact target |

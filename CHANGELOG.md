@@ -8,6 +8,20 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Adaptive DAOE](docs/api/optimizers/mpo.md#adaptive-daoe) optionally
+  bounds the physical change per filter in both MPO drivers.
+  [Zero-damping extrapolation](docs/api/optimizers/pauli_dmt.md#zero-damping-extrapolation)
+  fits local observables across fixed positive damping strengths.
+
+- [Native Pauli DMT](docs/api/optimizers/pauli_dmt.md#daoe-with-physical-2d-regions)
+  supports scheduled DAOE with physical lattice constraints. Both MPO
+  drivers can measure Pauli weight distributions, separate filter damping
+  from recompression and reject excessive norm growth during that sweep.
+
+- [MPO DAOE](docs/api/optimizers/mpo.md#daoe-on-a-mapped-lattice) applies
+  scheduled Pauli-weight damping with SVD or DMT compression. Mapped
+  square lattices can protect just the three-site L-shaped regions.
+
 - [Wider Hubbard densities](docs/api/optimizers/fermionic_ccs.md#wider-one-body-densities)
   let overlap, spin bath and fixed hybrid readouts use a separate interval
   width for occupations while retaining the original double occupancies.

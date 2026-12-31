@@ -153,6 +153,112 @@ sequence and use `mode="heisenberg"`. Each gate commits separately. `run`
 leaves `time` unchanged and returns the stored state. Read `physical_state`
 to remove Pauli weights. For per-gate diagnostics use `apply_gate` directly.
 
+## DAOE with physical 2D regions
+
+Use a [Pauli weight filter](../operators/pauli_mpo.md#daoe-weight-filter)
+on the persistent workspace. The following queue is one period of an open
+2×3 spin circuit. It includes every physical lattice edge once.
+
+```python
+import numpy as np
+from pepsy.operators import PauliDampingMPO, PauliMPO, square_lattice_dmt_regions
+from pepsy.optimizers import PauliDMT
+from pepsy.tensors import OneDMap
+
+mapper = OneDMap(2, 3, mode="snake-row-major")
+_, sites = mapper.build()
+corners = square_lattice_dmt_regions(2, 3, mapper=mapper, region_shape="L")
+zero = np.array([0.5, 0., 0., 0.5])[None, None, :]
+rho = PauliMPO.from_pauli_cores([zero] * 6)
+gates = [("ry", 0.3, i) for i in range(6)]
+gates += [("rzz", 0.4, a, sites[b]) for (x, y), a in sites.items()
+          for b in ((x + 1, y), (x, y + 1)) if b in sites]
+driver = PauliDMT(rho, gates, max_bond=24, regions=corners, check_regions=True)
+filter_mpo = PauliDampingMPO(6, max_weight=3, gamma=0.01)
+driver.run(steps=4, daoe=filter_mpo, daoe_diagnostics=True)
+for event in driver.get_daoe_reports():
+    print(event["after_gate"], event["norm_filtered"], event["recompression_norm_ratio"])
+rho_t = driver.physical_state
+```
+
+- Without `daoe_every`, DAOE runs after each complete nonempty step.
+  `daoe_every=k` instead counts queued gates across all steps in this
+  call, including single-site gates. Set `k=2 * len(gates)` to filter
+  every two periods. Each call restarts the counter. Incomplete groups
+  receive no filter. The queue and `time` stay unchanged.
+- `driver.apply_daoe(filter_mpo)` filters immediately and returns the
+  DMT report. An identity filter skips the sweep and returns `None`.
+  As with `apply_transfer_mpo`, an applied filter is one update in
+  `summary.gates` and in the RDM sampling cadence. The DAOE record's
+  `after_gate` counts only queued gates, starting at one (zero for manual).
+- A scheduled filter and its preceding gate commit together. If either
+  fails, earlier successful updates remain. The filter reuses the current
+  regions, protection tiers, observables and DMT settings. The final
+  `report` describes the last update. `get_daoe_reports()` covers filters
+  in the latest run or manual filter. Read the reports before the next run.
+- `mode="heisenberg", variant="operator"` also supports DAOE on traceless
+  observables. Supply gates in the intended Heisenberg order. Damping is
+  diagonal in both ordinary and reweighted Pauli coordinates. For
+  `pauli_weight=alpha`, prepare the [weighted input](#dense-gates-on-distant-sites)
+  as usual. Filter diagnostics use physical unweighted coefficients.
+
+To [adapt damping](mpo.md#adaptive-daoe) on a fresh run, use the same
+initial state and gates. Here 5% bounds the relative Hilbert–Schmidt
+change of each exact filter. The separate guard rejects recompression
+growth above 10% relative to the damped target.
+
+```python
+adaptive = PauliDMT(rho, gates, max_bond=24, regions=corners)
+adaptive.run(steps=4, daoe=PauliDampingMPO(6, 3, 0.2),
+             daoe_max_relative_change=0.05, daoe_max_norm_ratio=1.1)
+for event in adaptive.get_daoe_reports():
+    print(event["gamma"], event["filter_relative_change"], event["recompression_norm_ratio"])
+```
+
+### Zero-damping extrapolation
+
+Fit each observable at the same time and fixed bond cap across **fixed**
+positive strengths. Restart from the same input each time. Keep the
+filter interval, threshold, storage weight, gate order and protection
+unchanged. Hold out zero damping for validation. An adaptive run has
+its own strength history and cannot be represented by its mean strength.
+
+```python
+from pepsy.optimizers import extrapolate_daoe
+
+def edge_density(gamma):
+    run = PauliDMT(rho, gates, max_bond=24, regions=corners)
+    run.run(steps=4, daoe=PauliDampingMPO(6, 3, gamma))
+    return run.physical_state.partial_trace((0, 1), keep=True).to_dense()
+
+gammas = (0.005, 0.01, 0.02)
+edges = np.stack([edge_density(g) for g in gammas])
+fit = extrapolate_daoe(gammas, edges)
+near = extrapolate_daoe(gammas[:-1], edges[:-1])
+print(np.linalg.norm(fit.estimate - edge_density(0.0)))
+print(np.linalg.norm(fit.estimate - near.estimate), fit.amplification)
+```
+
+`extrapolate_daoe(gammas, values, *, degree=1)` takes a host array
+with strengths along axis zero. A real or complex sample can be a scalar,
+a matrix or a whole trajectory. Fit the entries **before** computing RMS
+errors. Linear and quadratic fits require at least two and three distinct
+positive strengths respectively. The scaled design matrix must have
+condition number below $1/\sqrt{\epsilon_{\rm float64}}$.
+
+The returned `DAOEExtrapolation` holds the intercept `estimate`, `degree`,
+`gammas`, `condition_number` and intercept `weights` in input order.
+`amplification` sums the absolute weights and bounds amplification of
+uniform absolute sample errors. `fit_rms` is the RMS residual per scalar
+entry, or `None` when there are exactly enough samples to interpolate.
+Neither diagnostic measures truncation bias. Check the fit window and
+repeat at larger bond caps. The zero-strength control skips a sweep,
+which can matter at finite rank.
+
+See the [shared diagnostics](mpo.md#daoe-diagnostics),
+[4×4 benchmark](../../development/notes/2026-12-30-pauli-dmt-daoe.md)
+and [4×4 to 5×5 study](../../development/notes/2026-12-30-daoe-convergence.md).
+
 ## Dense gates on distant sites
 
 Pass the original dense gate and its **ordered MPO positions** to the
