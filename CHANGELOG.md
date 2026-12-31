@@ -8,6 +8,10 @@ patch versions remain compatible.
 
 ## [Unreleased]
 
+- [Wider Hubbard densities](docs/api/optimizers/fermionic_ccs.md#wider-one-body-densities)
+  let overlap, spin bath and fixed hybrid readouts use a separate interval
+  width for occupations while retaining the original double occupancies.
+
 - [Mobile spin baths](docs/api/optimizers/fermionic_ccs.md#mobile-spin-bath)
   extend open Hubbard cores with spin-selective hopping. The experimental
   [gradual MPS crossover](docs/api/optimizers/fermionic_blocks.md#gradual-mps-crossover)

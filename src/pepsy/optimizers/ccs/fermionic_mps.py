@@ -140,7 +140,7 @@ def _estimate(rows):
         info.update(
             estimator="hybrid-mixture", core_size=a.info["core_size"], mps_from=a.info["mps_from"]
         )
-        for key in ("mps_until", "bath_sites"):
+        for key in ("mps_until", "bath_sites", "density_width", "density_max_change"):
             if key in a.info:
                 info[key] = a.info[key]
     return FermionicCoreResult(a.sites, joint.diagonal().copy(), joint, info)
@@ -218,8 +218,9 @@ def _hybrid_row(core, mps, mask, width, mps_from, mps_until=None):
     )
     if mps_until is not None:
         info["mps_until"] = int(mps_until)
-    if "bath_sites" in core.info:
-        info["bath_sites"] = core.info["bath_sites"]
+    for key in ("bath_sites", "density_width", "density_max_change"):
+        if key in core.info:
+            info[key] = core.info[key]
     return FermionicCoreResult(core.sites, n, joint, info)
 
 
@@ -477,6 +478,7 @@ class FermionicMpsSimulator(_HubbardCircuit):
         mps_from,
         mps_until=None,
         bath_sites=0,
+        density_width=None,
         steps=1,
         read_steps=None,
         lower_chis=None,
@@ -489,7 +491,8 @@ class FermionicMpsSimulator(_HubbardCircuit):
         the connected covariance at separations >= mps_from. Set mps_until
         to ramp the MPS fraction linearly from zero at mps_from - 1 to one
         at mps_until. Positive bath_sites requests run_spin_bath for the
-        short-range estimate. Both extensions are experimental.
+        short-range estimate. A larger density_width uses separate means
+        while preserving short-range doublons. These options are experimental.
         Project the combined moments while preserving all on-site probabilities.
         With two layouts each is projected separately before averaging.
 
@@ -509,7 +512,7 @@ class FermionicMpsSimulator(_HubbardCircuit):
             lower_chis,
             alternate_blocks,
             atol,
-            hybrid=(overlap, mask, int(mps_from), mps_until, depth),
+            hybrid=(overlap, mask, int(mps_from), mps_until, depth, density_width),
         )
 
     def run_adaptive_hybrid(
@@ -626,15 +629,16 @@ class FermionicMpsSimulator(_HubbardCircuit):
         previous, history = {}, {}
         if hybrid is not None or adaptive is not None:
             if hybrid is not None:
-                overlap, mask, distance, end, depth = hybrid
+                overlap, mask, distance, end, depth, density_width = hybrid
             else:
-                overlap, depth = adaptive[0], 0
+                overlap, depth, density_width = adaptive[0], 0, None
+            opts = dict(steps=steps, read_steps=reads)
+            if density_width is not None:
+                opts["density_width"] = density_width
             if depth:
-                cores = copy(overlap).run_spin_bath(
-                    dt, steps=steps, read_steps=reads, bath_sites=depth
-                )
+                cores = copy(overlap).run_spin_bath(dt, bath_sites=depth, **opts)
             else:
-                cores = copy(overlap).run_trajectory(dt, steps=steps, read_steps=reads)
+                cores = copy(overlap).run_trajectory(dt, **opts)
             for step, r in cores.items():
                 try:
                     fixed_sites(r.occupations, r.joint_occupations, preserve_doublons=True)

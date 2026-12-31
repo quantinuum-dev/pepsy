@@ -39,6 +39,9 @@ important downstream time-compression consumer that depends on Pepsy behavior.
   `_fermion_bath.py` combines connected corrections on a fixed parent.
   `_fermion_spin_bath.py` builds nested interval covers with one mobile
   spin species in the exterior and averages connected moments over depth.
+  It also constructs the wider one-body cover. The shared overlap solve
+  in `fermionic.py` groups both covers by circuit and retains the original
+  doublons when it replaces the means.
   [FermionicMpsSimulator](../../api/optimizers/fermionic_blocks.md) in
   `ccs/fermionic_mps.py` shares the Hubbard circuit, uses
   `ccs/fermionic_blocks.py` for graded fusion and observable embedding,

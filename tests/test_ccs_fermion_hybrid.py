@@ -95,6 +95,24 @@ def test_mobile_bath_and_linear_crossover_are_separate_options():
         sim.run_hybrid(0.2, **opts, bath_sites=-1)
 
 
+@pytest.mark.parametrize("depth", [0, 2])
+def test_hybrid_density_width_metadata_and_constraints(depth):
+    sim, core = _mps(), _overlap()
+    opts = dict(steps=4, read_steps=[0, 4], bath_sites=depth, mps_from=3, mps_until=4)
+    original, _ = sim.run_hybrid(0.2, overlap=core, **opts)
+    rows, report = sim.run_hybrid(0.2, overlap=core, density_width=5, alternate_blocks=_B, **opts)
+    assert sim.info == {} and core.info == {}
+    target = _overlap(5).run(0.2, steps=4)
+    assert rows[4].info["density_width"] == 5
+    assert report["overlap"][4].info["statevector_bytes"] == (120 if depth else 100) * 16
+    assert rows[4].info["density_max_change"] == pytest.approx(
+        np.max(np.abs(original[4].occupations - target.occupations))
+    )
+    np.testing.assert_allclose(rows[4].occupations, target.occupations, atol=1e-14, rtol=0)
+    np.testing.assert_array_equal(rows[4].double_occupancy, original[4].double_occupancy)
+    np.testing.assert_allclose(rows[4].diagnostics()["number_variances"], 0, atol=1e-11)
+
+
 def test_hybrid_rank_sweep_runs_core_once_and_reports_each_estimator(monkeypatch):
     model, core = _mps(), _overlap()
     calls = []

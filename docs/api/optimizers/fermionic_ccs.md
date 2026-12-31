@@ -247,13 +247,59 @@ limit. It never silently drops a constraint.
 To supply long-range correlations from a second calculation, see
 [hybrid chain readout](fermionic_blocks.md#combine-overlap-and-mps-correlations).
 
+### Wider one-body densities
+
+Set `density_width` on `run_trajectory` or `run_spin_bath` to estimate
+occupations on wider intervals of the same open chain. This experimental
+option can reduce local spin errors without increasing the largest ket
+when the bath already uses a comparable sector.
+
+~~~python
+from pepsy.optimizers import FermionicCoreSimulator
+
+sim = FermionicCoreSimulator(
+    [(0, 1), (1, 0)] * 4, core_size=6, t=1, U=-2, formula="mirrored"
+)
+rows = sim.run_spin_bath(
+    0.2, steps=5, read_steps=[0, 5], bath_sites=2, density_width=7
+)
+print(rows[5].info["density_max_change"], rows[5].info["statevector_bytes"])
+projected = rows[5].project_covariance(preserve_doublons=True)
+~~~
+
+Use a complete interval cover and choose
+`core_size < density_width <= len(initial_state)`. A width equal to
+the chain length requires the full sector. All regions must fit
+`max_sector_size`. Both covers use the same gate order, storage,
+precision and device. Shared intervals reuse the original solve.
+Native intervals needed only for densities skip the pair contractions.
+Omit `density_width` to retain the original means.
+
+For modes $p,q$ at different sites, combine the original covariance
+with the wider means. Restore the diagonal and the original on-site
+double occupancies separately.
+
+$$
+J'_{pq}={\color{blue} C_{pq}}+{\color{green} n'_p n'_q}.
+$$
+
+Raw results use `density-overlap` or `density-spin-bath`. The per-step
+`density_max_change` is the largest absolute change in one occupation.
+It measures sensitivity to the width. Check `diagnostics()` before
+interpreting the raw moments. The new means can be incompatible with a
+fixed doublon. Projection and hybrid runs reject infeasible constraints.
+
+Use `--density-width` in the [quench example](../../../examples/ccs_hubbard.py).
+The archive includes the width and the full change series.
+See the [exact and finite-rank checks](../../development/notes/2026-12-30-ccs-density.md).
+
 ### Mobile spin bath
 
 Use `run_spin_bath` to let particles of one spin species hop beyond
 each open-chain interval. This experimental extension changes connected
-moments, including double occupancy. It keeps both one-body densities
-from the ordinary overlap calculation. It cannot repair an inaccurate
-local spin density.
+moments, including double occupancy. By default it keeps both one-body
+densities from the ordinary overlap calculation. Use
+[wider densities](#wider-one-body-densities) to change that estimate.
 
 ~~~python
 from pepsy.optimizers import FermionicCoreSimulator

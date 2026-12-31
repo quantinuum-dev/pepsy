@@ -126,8 +126,8 @@ def _rotation_kernel():
     return rotate
 
 
-def _moments(state, up, down, xp=np):
-    """Return first and second moments in site-major order."""
+def _marginals(state, up, down, xp):
+    """Compute both determinant marginals and site-major means once."""
     if state.dtype == np.complex64:
         # Square in double before summation. Remove accumulated ket norm
         # drift only at readout, before forming any signed cover weights.
@@ -141,6 +141,18 @@ def _moments(state, up, down, xp=np):
         prob = xp.abs(state) ** 2
     u, d = prob.sum(axis=1), prob.sum(axis=0)
     mean = xp.stack((u @ up, d @ down), axis=1).ravel()
+    return prob, u, d, mean
+
+
+def density_readout(state, up, down, xp):
+    """Skip all pair contractions on regions used only for the densities."""
+    mean = _marginals(state, up, down, xp)[-1]
+    return (mean if xp is np else xp.asnumpy(mean)), None
+
+
+def _moments(state, up, down, xp=np):
+    """Return first and second moments in site-major order."""
+    prob, u, d, mean = _marginals(state, up, down, xp)
     joint = xp.empty((mean.size, mean.size), dtype=xp.float64)
     joint[::2, ::2] = up.T @ (u[:, None] * up)
     joint[1::2, 1::2] = down.T @ (d[:, None] * down)

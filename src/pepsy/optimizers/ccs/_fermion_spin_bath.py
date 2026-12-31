@@ -1,7 +1,6 @@
 """Nested interval expansion with one mobile spin species in the exterior."""
 
 from collections import Counter
-from copy import copy
 from math import comb
 
 import numpy as np
@@ -15,21 +14,36 @@ def _intervals(size, width):
     """Signed open cover in half-open coordinates, including intersections."""
     for start in range(size - width + 1):
         yield (start, start + width), 1
-        if start:
+        if start and width > 1:
             yield (start, start + width - 1), -1
+
+
+def _check_intervals(sim):
+    sites = sim.lattice.sites
+    if {frozenset(e) for e in sim.lattice.edges} != {frozenset(e) for e in zip(sites, sites[1:])}:
+        raise ValueError("Expected an open chain in site order.")
+    cover = {tuple(range(*span)): w for span, w in _intervals(len(sites), sim.core_size)}
+    if sim._weights != cover:
+        raise ValueError("Expected the complete interval cover.")
+
+
+def density_cover(sim, density_width):
+    """Build the wider signed cover in the original circuit's site order."""
+    width = normalize_integer(density_width, name="density_width")
+    size = len(sim._initial)
+    if not sim.core_size < width <= size:
+        raise ValueError("density_width must exceed core_size and fit the chain.")
+    _check_intervals(sim)
+    return {tuple(range(*span)): weight for span, weight in _intervals(size, width)}
 
 
 def _placements(sim, dt, depth):
     width, size = sim.core_size, len(sim._initial)
-    sites = sim.lattice.sites
-    if {frozenset(e) for e in sim.lattice.edges} != {frozenset(e) for e in zip(sites, sites[1:])}:
-        raise ValueError("A spin bath requires an open chain in site order.")
+    _check_intervals(sim)
     if width < 2 or not 1 <= depth <= size - width:
         raise ValueError("Require core_size >= 2 and 1 <= bath_sites <= sites - core_size.")
     if sim._storage != "native":
         raise ValueError("A spin bath requires native storage.")
-    if sim._weights != {tuple(range(*span)): w for span, w in _intervals(size, width)}:
-        raise ValueError("A spin bath requires the complete interval cover.")
 
     # Equal weight for each depth. Interior windows at consecutive depths
     # cancel exactly. Depth zero is handled by the ordinary overlap solver.
@@ -54,8 +68,8 @@ def _placements(sim, dt, depth):
     return placements
 
 
-def spin_bath_covariances(sim, dt, steps, reads, bath_sites):
-    """Anchor the means to the overlap and average connected moments over depths."""
+def spin_bath_covariances(sim, dt, reads, bath_sites, density_width):
+    """Average connected moments before any independent density correction."""
     depth = normalize_integer(bath_sites, name="bath_sites")
     placements = _placements(sim, dt, depth)
     # Check every mobile sector before allocating even the depth-zero ket.
@@ -69,7 +83,7 @@ def spin_bath_covariances(sim, dt, steps, reads, bath_sites):
             f"Largest bath sector needs {largest} amplitudes, exceeding max_sector_size={sim._cap}."
         )
 
-    base = copy(sim).run_trajectory(dt, steps=steps, read_steps=reads)
+    base, densities = sim._overlap(dt, reads, density_width)
     covariances = {s: row.covariance for s, row in base.items()}
     for (circuit, bath), targets in placements.items():
         left, right, _ = bath
@@ -95,8 +109,10 @@ def spin_bath_covariances(sim, dt, steps, reads, bath_sites):
         estimator="spin-bath",
         bath_sites=depth,
         distinct_bath_circuits=len(placements),
-        statevector_bytes=max(sim.statevector_bytes, largest * np.dtype(sim._dtype).itemsize),
+        statevector_bytes=max(
+            base[reads[-1]].info["statevector_bytes"], largest * np.dtype(sim._dtype).itemsize
+        ),
     )
     for covariance in covariances.values():
         covariance /= depth + 1
-    return base, covariances, info
+    return base, covariances, densities, info

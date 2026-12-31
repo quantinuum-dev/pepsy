@@ -171,6 +171,9 @@ def main():
         "--bath-sites", type=int, default=0, help="Mobile spin bath depth for chain cores"
     )
     parser.add_argument(
+        "--density-width", type=int, help="Wider open-chain core for the one-body densities"
+    )
+    parser.add_argument(
         "--mps-until", type=int, help="Reach full MPS weight at this separation in --hybrid"
     )
     parser.add_argument(
@@ -212,6 +215,10 @@ def main():
         parser.error("--hybrid requires a chain and --block-size")
     if args.mps_until is not None and not args.hybrid:
         parser.error("--mps-until requires --hybrid")
+    if args.density_width is not None and (
+        not args.case.startswith("chain") or (args.block_size is not None and not args.hybrid)
+    ):
+        parser.error("--density-width requires a chain core or hybrid")
     if args.bath_sites < 0 or (
         args.bath_sites
         and (not args.case.startswith("chain") or (args.block_size is not None and not args.hybrid))
@@ -251,13 +258,16 @@ def main():
                 mps_from=distance,
                 mps_until=args.mps_until,
                 bath_sites=args.bath_sites,
+                density_width=args.density_width,
             )
             results = list(rows.values())
         else:
-            if args.bath_sites:
-                rows = sim.run_spin_bath(
-                    0.2, steps=30, read_steps=range(31), bath_sites=args.bath_sites
-                )
+            if args.bath_sites or args.density_width is not None:
+                opts = dict(steps=30, read_steps=range(31), density_width=args.density_width)
+                if args.bath_sites:
+                    rows = sim.run_spin_bath(0.2, bath_sites=args.bath_sites, **opts)
+                else:
+                    rows = sim.run_trajectory(0.2, **opts)
                 raw = list(rows.values())
             else:
                 raw = list(readouts(sim, args.time))
@@ -346,6 +356,9 @@ def main():
                 metadata[f"{source}_joint_occupations"] = [r.joint_occupations for r in series]
         if args.bath_sites:
             metadata["bath_sites"] = args.bath_sites
+        if args.density_width is not None:
+            metadata["density_width"] = args.density_width
+            metadata["density_max_change"] = [r.info["density_max_change"] for r in results]
         if args.mps_until is not None:
             metadata["mps_until"] = args.mps_until
         np.savez_compressed(

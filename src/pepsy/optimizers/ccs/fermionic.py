@@ -15,13 +15,14 @@ from ._fermion_bath import parent_weights
 from ._fermion_circuit import hopping_layers, native_gates, parameters
 from ._fermion_packed import evolve_packed, packed_bytes, validate_packing
 from ._fermion_sector import (
+    density_readout,
     evolve_region,
     exchange_spins,
     restrict_circuit,
     sector_shape,
     validate_execution,
 )
-from ._fermion_spin_bath import spin_bath_covariances
+from ._fermion_spin_bath import density_cover, spin_bath_covariances
 from ._model import _mapped_groups, _mapped_lattice
 from ._regions import _region_positions, weighted_regions
 from ._schedule import _read_steps
@@ -160,7 +161,7 @@ class FermionicCoreResult:
         from ._fermion_covariance import project_moments
 
         estimator = self.info.get("estimator")
-        if estimator not in ("overlap", "spin-bath"):
+        if estimator not in ("overlap", "spin-bath", "density-overlap", "density-spin-bath"):
             raise ValueError("Projection requires a full overlap readout or spin bath.")
         n, joint, changes = project_moments(
             self.occupations,
@@ -380,11 +381,16 @@ class FermionicCoreSimulator(_HubbardCircuit):
             info.update(storage=self._storage, block_size=self._block_size, repack=self._repack)
         return info
 
-    def _evolve(self, circuit, reads):
+    def _evolve(self, circuit, reads, *, densities_only=False):
         mirrored = self.formula == "mirrored"
         if self._storage == "native":
             yield from evolve_region(
-                circuit, reads, mirrored, device=self._device, dtype=self._dtype
+                circuit,
+                reads,
+                mirrored,
+                device=self._device,
+                dtype=self._dtype,
+                readout=density_readout if densities_only else None,
             )
             return
         # Row blocking breaks transposition symmetry at finite precision.
@@ -459,22 +465,26 @@ class FermionicCoreSimulator(_HubbardCircuit):
         return (result, info) if return_info else result
 
     def run_spin_bath(
-        self, dt, *, bath_sites=1, steps=1, read_steps=None
+        self, dt, *, bath_sites=1, density_width=None, steps=1, read_steps=None
     ) -> dict[int, FermionicCoreResult]:
         """Estimate open-chain connected moments with a mobile spin bath.
 
         Average the ordinary overlap and all extensions through bath_sites.
         For each extension, either spin can hop throughout the wider interval.
         Its partner moves only inside the core and supplies its chain-average
-        filling outside. Keep the overlap means and reset the Bernoulli
-        diagonal. The raw result can violate number sum rules and pair bounds.
+        filling outside. By default keep the overlap means. A larger
+        density_width replaces them after bath averaging, preserving the
+        bath doublons and off-site covariances. The raw result can violate
+        number sum rules and pair bounds.
 
         Experimental. Requires native storage and the complete interval cover.
         The sector cap applies to each extended ket before any evolution.
         """
         dt, steps = _duration(dt, steps)
         reads = _read_steps(read_steps, steps)
-        base, covariances, details = spin_bath_covariances(self, dt, steps, reads, bath_sites)
+        base, covariances, densities, details = spin_bath_covariances(
+            self, dt, reads, bath_sites, density_width
+        )
         results = {}
         for step, row in base.items():
             mean = row.occupations
@@ -484,21 +494,63 @@ class FermionicCoreSimulator(_HubbardCircuit):
             info = dict(row.info, **details)
             info["distinct_circuits"] += details["distinct_bath_circuits"]
             results[step] = FermionicCoreResult(row.sites, mean, joint, info)
-        self.info = results[reads[-1]].info.copy()
-        return results
+        return self._finish_trajectory(results, densities)
 
-    def run_trajectory(self, dt, *, steps=1, read_steps=None) -> dict[int, FermionicCoreResult]:
-        """Read requested depths, including zero if given. Default to the final step."""
+    def run_trajectory(
+        self, dt, *, steps=1, read_steps=None, density_width=None
+    ) -> dict[int, FermionicCoreResult]:
+        """Read requested depths, including zero if given. Default to the final step.
+
+        On a complete open chain, optionally use a wider interval cover for
+        the one-body densities only. Keep on-site double occupancies and
+        off-site covariances from the original core. The wider spin sectors
+        must fit max_sector_size. Raw moments can violate probability bounds.
+        """
         dt, steps = _duration(dt, steps)
         reads = _read_steps(read_steps, steps)
+        results, densities = self._overlap(dt, reads, density_width)
+        return self._finish_trajectory(results, densities)
+
+    def _finish_trajectory(self, results, densities):
+        if densities is not None:
+            for step, row in results.items():
+                mean = densities[step]
+                joint = row.covariance + np.outer(mean, mean)
+                np.fill_diagonal(joint, mean)
+                # n_up n_down is a separately estimated observable. Replacing
+                # its disconnected term would silently change the doublon.
+                up = np.arange(0, len(mean), 2)
+                joint[up, up + 1] = joint[up + 1, up] = row.double_occupancy
+                info = dict(
+                    row.info,
+                    estimator="density-" + row.info["estimator"],
+                    density_max_change=float(np.max(np.abs(mean - row.occupations))),
+                )
+                results[step] = FermionicCoreResult(row.sites, mean, joint, info)
+        self.info = results[next(reversed(results))].info.copy()
+        return results
+
+    def _overlap(self, dt, reads, density_width):
+        """Share identical circuits across the pair and one-body covers."""
+        weights = {}
+        details = {}
+        ket_bytes = self.statevector_bytes
+        if density_width is not None:
+            weights = density_cover(self, density_width)
+            shapes = self._sector_shapes(weights)
+            ket_bytes = max(ket_bytes, self._ket_bytes(shapes))
+            details.update(density_width=int(density_width), density_regions=len(weights))
         n = 2 * len(self.lattice.sites)
         moments = {s: (np.zeros(n), np.zeros((n, n))) for s in reads}
+        densities = {s: np.zeros(n) for s in reads} if weights else None
         layers, interaction = self._circuit(dt)
         # Translated regions often share a circuit. Match the occupations,
         # directed phases and every gate in order, including mirrored spin
         # assignments. Only one ket is live even for a long uniform chain.
         placements = {}
-        for region, weight in self._weights.items():
+        # Keep the ordinary cover's accumulation order even when a wider
+        # density cover shares some of its circuits.
+        for region in self._weights | weights:
             circuit = restrict_circuit(self._initial, region, layers, interaction)
             spins = (0, 1)
             if circuit not in placements:
@@ -508,16 +560,23 @@ class FermionicCoreSimulator(_HubbardCircuit):
                 if exchanged in placements:
                     circuit, spins = exchanged, (1, 0)
             modes = [2 * i + spin for i in region for spin in spins]
-            placements.setdefault(circuit, []).append((weight, modes, np.ix_(modes, modes)))
-        for circuit, targets in placements.items():
-            for s, (mean, joint) in self._evolve(circuit, reads):
+            pair_targets, density_targets = placements.setdefault(circuit, ([], []))
+            if region in self._weights:
+                pair_targets.append((self._weights[region], modes, np.ix_(modes, modes)))
+            if region in weights:
+                density_targets.append((weights[region], modes))
+        for circuit, (targets, density_targets) in placements.items():
+            for s, (mean, joint) in self._evolve(circuit, reads, densities_only=not targets):
+                for weight, modes in density_targets:
+                    densities[s][modes] += weight * mean
+                if not targets:
+                    continue
                 occupation, covariance = moments[s]
                 connected = joint - np.outer(mean, mean)
                 for weight, modes, pairs in targets:
                     occupation[modes] += weight * mean
                     covariance[pairs] += weight * connected
         results = {}
-        ket_bytes = self.statevector_bytes
         for s, (occupation, joint) in moments.items():
             # Eqs. 16-21 reconstruct distinct pairs from the signed sum of
             # covariances. Impose n_p^2=n_p separately without clipping.
@@ -532,8 +591,8 @@ class FermionicCoreSimulator(_HubbardCircuit):
                 regions=len(self._weights),
                 distinct_circuits=len(placements),
                 statevector_bytes=ket_bytes,
+                **details,
                 **self.backend_info(),
             )
             results[s] = FermionicCoreResult(self.lattice.sites, occupation, joint, info)
-        self.info = results[reads[-1]].info.copy()
-        return results
+        return results, densities
