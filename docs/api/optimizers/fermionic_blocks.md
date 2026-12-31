@@ -48,7 +48,7 @@ fixed-parent estimators use separate sector calculations.
   `U1` protects total particle number, `Z2Z2` both spin parities and `Z2`
   total parity. The code checks the native charge at every readout.
   Two-component `info["charge"]` uses Symmray order (down, up).
-  Physical occupations use (up, down). This solver uses NumPy complex128.
+  Physical occupations use (up, down). The default is NumPy complex128.
   `backend_info()` reports the local array backend before a run and
   the actual grouped MPS backend after a successful run.
 - **Compression** occurs in graded SVD splits at block boundaries,
@@ -69,6 +69,39 @@ python -m examples.ccs_hubbard --case chain16 --block-size 2 --chi 16 --cutoff 1
 The archive includes the execution backend, charge, norm, bond dimensions
 and compression survival for checking a comparison. A missing survival
 estimate is stored as `NaN`.
+
+### Choose the block backend
+
+Pass a Pepsy `to_backend` converter as with `MpsOptimizer`. The simulator
+uses it for the native Symmray state, Hubbard gates and number operators.
+For example, this runs a four-site quench on Torch CPU. Change `"cpu"` to
+`"cuda"` for a CUDA device.
+
+```python
+import torch
+from pepsy.backends import build_backend
+from pepsy.optimizers import FermionicMpsSimulator
+
+convert = build_backend("cpu", dtype=torch.complex64, set_default=False)
+sim = FermionicMpsSimulator(
+    [(1, 0), (0, 1), (0, 0), (1, 0)], blocks=((0, 1), (2, 3)),
+    chi=16, t=1, U=-2, to_backend=convert,
+)
+result = sim.run(0.2, steps=3)
+print(sim.backend_info(), result.occupations)
+```
+
+NumPy and Torch support complex64 and complex128. Use
+`pepsy.backends.backend_numpy(dtype="complex64")` for single-precision
+NumPy. Omitting the converter keeps the NumPy complex128 default even
+when another backend is active globally. Use `sim.to_backend(gate)` for
+native fermionic arrays of the same symmetry. The conversion retains
+their grading. The public occupation arrays are NumPy float64 on the
+host. Their accuracy still depends on the propagation precision.
+
+Both `examples.ccs_hubbard` and `examples.ccs_hubbard_adaptive` accept
+`--mps-backend numpy|torch-cpu|torch-cuda` and `--mps-dtype complex64|complex128`.
+In a hybrid run the sector solver has its own device and precision.
 
 For a ground state from `SymDMRG2`, restore native grading with
 `dmrg.fermionic_state(fermion=model)` before applying physical gates with

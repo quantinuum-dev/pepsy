@@ -33,6 +33,10 @@ applies the chosen cut policy before the perturbation. During evolution,
 SVD at the orthogonality center limits the relative discarded squared
 weight to `tail=1e-8` inside the core. Bath and interface bonds use `chi`.
 The internal rank has no hard cap. Setting `tail=0` can be expensive.
+XY moves the center by QR before a local split. It shares the
+discarded-weight calculation with blocked MPS stars. XY accepts a tail
+equal to the bound, so a zero bound discards only exact zeros. Star
+truncation retains its strict inequality.
 
 The default core follows the scaling experiment. Pass `core=(start, stop)`
 to select a half-open interval or `(0, 0)` for uniform rank.
@@ -80,11 +84,15 @@ SWAP. Reversed endpoints and asymmetric phases are retained.
 Supply `core` and disjoint `bath_clusters` in the **initial** labeling.
 Omitted bath spins evolve as singletons. Alternatively, supply `core_size`
 for a heuristic using chronological paths and the overlap of forward
-and backward influence weights. The default keeps all sites. The
+and backward influence weights. The selector accumulates these weights
+in log space to avoid overflow on long circuits. The default keeps all sites. The
 `max_qubits=20` guard applies to each individual ket.
 
 After moving SWAPs into the labels, a product of one-site phases acts
 locally. Bare SWAPs and identities preserve all bath coherences.
+The test for a product phase compares the magnitude of the two-by-two
+phase determinant with eight machine epsilons at the input gate precision.
+Use complex128 input to resolve weak contacts near the complex64 threshold.
 At an entangling boundary contact the bath spin is measured in Z and its cluster
 state is projected and normalized. The selected slice of the diagonal
 gate acts on the core. Contacts between clusters measure both spins.

@@ -44,7 +44,7 @@ skills:
     upload: [SKILL.md, references/**]
   - name: ccs-optimizer
     path: .github/skills/ccs-optimizer
-    # Includes blocked ensembles, adaptive bond ranks and batched Torch replay.
+    # Includes Ising cores and stars, Hubbard sectors and hybrids, XY and OTOCs.
     role: domain
     upload: [SKILL.md]
   - name: dmt-optimizer

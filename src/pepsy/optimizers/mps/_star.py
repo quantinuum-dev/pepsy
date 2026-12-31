@@ -10,6 +10,8 @@ import autoray as ar
 import numpy as np
 from quimb.tensor import decomp
 
+from .compression import _rank_from_tail, _schmidt_tail
+
 # Only the private star compiler attaches this tag. Retain the actual
 # identity MPO tensors for Quimb and optional overlap measurements.
 GAP_TAG = "_PEPSY_STAR_IDENTITY"
@@ -29,19 +31,16 @@ def _select_ranks(spectra, chi, cutoff, adaptive=None):
     values = ar.to_numpy(values).astype(np.float64, copy=False)
     order = np.argsort(-values, kind="stable") if len(lengths) > 1 else None
     ordered = values if order is None else values[order]
-    tail = np.cumsum(ordered[::-1] ** 2)
+    tail = _schmidt_tail(ordered)
     total = tail[-1]
-    if not np.isfinite(total) or total <= 0:
-        raise FloatingPointError("Star compression requires a positive finite norm.")
-    drop = np.searchsorted(tail, cutoff * total, side="left") if cutoff else 0
-    keep = min(chi, max(1, len(values) - int(drop)))
+    keep = min(chi, _rank_from_tail(tail, cutoff, inclusive=False))
     if adaptive is not None:
         # Spend extra rank only if the measured loss at the working
         # cap would reach the relaxed tolerance. Decide before slicing U,V.
         working, tolerance = adaptive
         if keep > working:
-            allowed = np.searchsorted(tail, tolerance * total, side="left")
-            keep = min(keep, max(working, len(values) - int(allowed)))
+            required = _rank_from_tail(tail, tolerance, inclusive=False)
+            keep = min(keep, max(working, required))
     lost = tail[len(values) - keep - 1] / total if keep < len(values) else 0.0
     if order is None:
         counts = (keep,)

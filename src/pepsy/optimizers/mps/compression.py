@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import quimb.tensor as qtn
 import autoray as ar
+import numpy as np
 
 from ...backends.convert import _small_matrix_precision
 
@@ -18,6 +19,21 @@ from ..._internal.quimb import (
 )
 
 __all__ = ["guess", "svd_guess"]
+
+
+def _schmidt_tail(descending):
+    """Accumulate discarded squared norms from the smallest host values first."""
+    tail = np.cumsum(np.asarray(descending, dtype=np.float64)[::-1] ** 2)
+    if not tail.size or not np.isfinite(tail[-1]) or tail[-1] <= 0:
+        raise FloatingPointError("Schmidt truncation requires a positive finite norm.")
+    return tail
+
+
+def _rank_from_tail(tail, cutoff, *, inclusive):
+    """Keep at least one value. Star budgets are strict, XY bounds allow equality."""
+    dropped = np.searchsorted(tail, cutoff * tail[-1], side="right" if inclusive else "left")
+    return max(1, len(tail) - int(dropped))
+
 
 # Cutoff, seed, and interior-workaround groups describe separate policies;
 # do not merge them or forward one family's options to another.

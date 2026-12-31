@@ -39,10 +39,10 @@ def _zz_phase(entry, gate, index, arrays):
     return arrays.real(ar.do("angle", odd), "RZZ phase")
 
 
-def prepare_queue(gates, size, coordinates, bath, regions, arrays):
-    """Use the same symbolic grammar, support order and unitary checks as DMT."""
+def validated_gates(gates, size, coordinates, arrays):
+    """Yield the descriptor, unitary at its supplied precision and ordered sites."""
     if gates is None:
-        return ()
+        return
     raw = compile_trajectory_stream(_wrap_single_descriptor(gates))
     # Validate each rotation at the precision at which it was generated.
     # Casting a float32 rotation up first would impose a float64 tolerance.
@@ -66,21 +66,27 @@ def prepare_queue(gates, size, coordinates, bath, regions, arrays):
         entries.append((gate, where))
 
     checked = _prepare_qubit_gates(size, entries)
-    queue = []
-    projected = {}
-    constants = {}
     for i, (gate, where) in enumerate(checked):
         # The light-cone validator intentionally detaches its Torch copy.
         # Keep the validated shape but take trainable data from the source.
         source = entries[i][0]
         if tracks_grad(source):
             gate = snapshot(source.reshape(gate.shape))
+        yield raw.entries[i], gate, where
+
+
+def prepare_queue(gates, size, coordinates, bath, regions, arrays):
+    """Use the same symbolic grammar, support order and unitary checks as DMT."""
+    queue = []
+    projected = {}
+    constants = {}
+    for i, (entry, gate, where) in enumerate(validated_gates(gates, size, coordinates, arrays)):
         phase = None
         if len(where) == 2 and bath.mean_field:
             if where not in projected:
                 projected[where] = bath.requires_projection(*where, regions)
             if projected[where]:
-                phase = _zz_phase(raw.entries[i], gate, i, arrays)
+                phase = _zz_phase(entry, gate, i, arrays)
         # Intern immutable host gates before placement. Identical local
         # circuits can then share one replay without comparing device data.
         if isinstance(gate, np.ndarray):

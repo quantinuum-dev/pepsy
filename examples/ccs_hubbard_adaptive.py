@@ -7,6 +7,7 @@ import sys
 
 import numpy as np
 
+from examples.ccs_hubbard import add_mps_backend_options, mps_converter
 from examples.ccs_hubbard_convergence import _reference, discrepancy, partition
 from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
 
@@ -23,6 +24,8 @@ def study(
     max_sector_size,
     fallback=None,
     device="cpu",
+    mps_backend=None,
+    mps_dtype=None,
 ):
     """Yield one row per time and optionally save returned and pre-fallback moments."""
     if length < 4 or length % 2 or steps < 1 or len(chis) < 3:
@@ -47,7 +50,8 @@ def study(
         )
 
     model = FermionicMpsSimulator(
-        **args, blocks=partition(length, "pairs"), chi=chis[-1], cutoff=1e-14
+        **args, blocks=partition(length, "pairs"), chi=chis[-1], cutoff=1e-14,
+        to_backend=mps_converter(mps_backend, mps_dtype),
     )
     full = None
     if fallback:
@@ -59,10 +63,11 @@ def study(
             storage=fallback,
             **({} if fallback == "native" else dict(block_size=32, repack="spin")),
         )
+    overlap = sector(widths[1])
     rows, report = model.run_adaptive_hybrid(
         0.2,
         **reads,
-        overlap=sector(widths[1]),
+        overlap=overlap,
         smaller_overlap=sector(widths[0]),
         lower_chis=chis[:-1],
         atol=atol,
@@ -82,6 +87,8 @@ def study(
             case=f"chain{length}",
             sites=np.arange(length),
             estimator="adaptive-hybrid",
+            **{f"mps_{key}": value for key, value in model.backend_info().items()},
+            **{f"overlap_{key}": value for key, value in overlap.backend_info().items()},
             time=np.arange(steps + 1) * 0.2,
             widths=widths,
             ranks=chis,
@@ -136,6 +143,7 @@ def main():
     parser.add_argument("--max-sector-size", type=int, default=2**22)
     parser.add_argument("--fallback", choices=("native", "scaled-fp16", "int12"))
     parser.add_argument("--device", default="cpu", help="Sector device, including any fallback")
+    add_mps_backend_options(parser)
     writer = None
     try:
         for record in study(**vars(parser.parse_args())):

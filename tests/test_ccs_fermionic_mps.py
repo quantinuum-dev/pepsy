@@ -7,10 +7,17 @@ import numpy as np
 import pytest
 from scipy.linalg import expm
 
+from pepsy.backends import (
+    backend_infer,
+    backend_numpy,
+    build_backend,
+    get_default_array_backend,
+    set_default_array_backend,
+)
 from pepsy.operators import ClusterLattice
 from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator, MpsOptimizer, SymDMRG2
 from pepsy.optimizers.ccs.fermionic_mps import _moments, _numbers
-from pepsy.tensors import OneDMap, ps_to_mps
+from pepsy.tensors import Fermion, OneDMap, ps_to_mps
 
 pytest.importorskip("symmray")
 
@@ -22,6 +29,68 @@ _CHAIN = dict(
     formula="mirrored",
 )
 _BLOCKS = ((0, 1), (2, 3), (4, 5))
+
+
+@pytest.mark.parametrize("device", ["numpy", "cpu", "cuda"])
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_grouped_backend_tracks_state_gates_and_moments(device, dtype):
+    if device == "numpy":
+        convert = backend_numpy(dtype=dtype)
+    else:
+        torch = pytest.importorskip("torch")
+        if device == "cuda" and not torch.cuda.is_available():
+            pytest.skip("Requires CUDA")
+        convert = build_backend(device, dtype=getattr(torch, dtype), set_default=False)
+    args = dict(initial_state=[(1, 0), (0, 1), (0, 0), (1, 0)], t=1, U=-2, formula="mirrored")
+    exact = FermionicCoreSimulator(**args, core_size=4)
+    assert exact.backend == exact.array_backend == "numpy"
+    assert exact.backend_dtype == "complex128" and exact.backend_device == "cpu"
+    sim = FermionicMpsSimulator(**args, blocks=_BLOCKS[:2], chi=16, to_backend=convert)
+    info = sim.backend_info()
+    assert sim.backend == "symmray" and sim.backend_dtype == dtype
+    assert sim.array_backend == ("numpy" if device == "numpy" else "torch")
+    assert sim.backend_device.split(":")[0] == ("cuda" if device == "cuda" else "cpu")
+    original = Fermion(spinful=True).hopping_gate(0.2, t=1)
+    converted = sim.to_backend(original)
+    assert converted.fermionic and converted.charge == original.charge
+    assert backend_infer(converted) == info
+    assert backend_infer(original)["array_backend"] == "numpy"
+    for gate, _ in sim.hubbard_gates(0.2, steps=2):
+        assert backend_infer(gate) == info
+    results = sim.run_trajectory(0.2, steps=3, read_steps=[0, 1, 3])
+    assert sim.optimizer.backend_info() == sim.backend_info() == info
+    assert sim.to_backend(converted) is converted
+    for step, row in results.items():
+        assert info.items() <= row.info.items()
+        assert row.occupations.dtype == row.joint_occupations.dtype == np.float64
+        assert row.compare(exact.run(0.2, steps=step))["max_error"] < (
+            3e-6 if dtype == "complex64" else 2e-12
+        )
+
+
+def test_hubbard_defaults_are_independent_of_global_torch_placement():
+    torch = pytest.importorskip("torch")
+    previous = get_default_array_backend()
+    try:
+        build_backend("cpu", dtype=torch.complex64, set_default=True)
+        sim = FermionicMpsSimulator(**_CHAIN, blocks=_BLOCKS, chi=8)
+        sector = FermionicCoreSimulator(**_CHAIN, core_size=4)
+        for solver in (sim, sector):
+            assert solver.array_backend == "numpy" and solver.backend_dtype == "complex128"
+            solver.run(0.1, steps=1)
+            assert solver.array_backend == "numpy" and solver.backend_dtype == "complex128"
+    finally:
+        set_default_array_backend(previous)
+
+
+def test_graded_conversion_requires_native_matching_symmetry():
+    sim = FermionicMpsSimulator(**_CHAIN, blocks=_BLOCKS, chi=8)
+    with pytest.raises(TypeError, match="Symmray"):
+        sim.to_backend(np.eye(4))
+    with pytest.raises(TypeError, match="symmetry"):
+        sim.to_backend(Fermion(spinful=True, symmetry="Z2").observable("number_up"))
+    with pytest.raises(TypeError, match="to_backend"):
+        FermionicMpsSimulator(**_CHAIN, blocks=_BLOCKS, chi=8, to_backend="cuda")
 
 
 def test_convergence_checks_each_read_and_leaves_saved_mps_unchanged():
@@ -296,5 +365,9 @@ def test_hubbard_cli_reports_native_rank_and_rejects_mixed_options(tmp_path, mon
         np.testing.assert_array_equal(data["occupations"][0, ::2].sum(), 7)
     with pytest.raises(ValueError, match="Sector options"):
         quench("chain16", None, block_size=2, chi=8, dtype="complex64")
+    with pytest.raises(ValueError, match="require --block-size"):
+        quench("chain16", 4, mps_backend="numpy")
+    sim, _ = quench("chain16", None, block_size=2, chi=8, mps_dtype="complex64")
+    assert sim.backend_dtype == "complex64" and sim.array_backend == "numpy"
     with pytest.raises(ValueError, match="require --block-size"):
         quench("chain16", 4, chi=8)

@@ -14,8 +14,30 @@ from time import perf_counter
 
 import numpy as np
 
+from pepsy.backends import backend_numpy, build_backend
 from pepsy.operators import ClusterLattice
 from pepsy.optimizers import FermionicCoreSimulator, FermionicMpsSimulator
+
+
+def add_mps_backend_options(parser):
+    """Keep MPS placement independent of the overlap and fallback sectors."""
+    parser.add_argument("--mps-backend", choices=("numpy", "torch-cpu", "torch-cuda"))
+    parser.add_argument("--mps-dtype", choices=("complex64", "complex128"))
+
+
+def mps_converter(backend, dtype):
+    if backend is None and dtype is None:
+        return None
+    dtype = dtype or "complex128"
+    if backend in (None, "numpy"):
+        return backend_numpy(dtype=dtype)
+    if backend not in ("torch-cpu", "torch-cuda"):
+        raise ValueError("Choose numpy, torch-cpu or torch-cuda for --mps-backend.")
+    import torch
+
+    if backend == "torch-cuda" and not torch.cuda.is_available():
+        raise ValueError("Torch CUDA requires a visible GPU.")
+    return build_backend(backend.removeprefix("torch-"), dtype=getattr(torch, dtype), set_default=False)
 
 
 @contextmanager
@@ -90,9 +112,13 @@ def quench(
     storage=None,
     scale_block=None,
     repack=None,
+    mps_backend=None,
+    mps_dtype=None,
 ):
     """Return a digitized quench and the initial sublattice signs."""
     if block_size is None:
+        if mps_backend is not None or mps_dtype is not None:
+            raise ValueError("MPS backend options require --block-size.")
         if any(v is not None for v in (chi, symmetry, cutoff)):
             raise ValueError("--chi, --symmetry and --cutoff require --block-size.")
         options = dict(
@@ -114,6 +140,7 @@ def quench(
             chi=chi,
             symmetry="U1U1" if symmetry is None else symmetry,
             cutoff=0.0 if cutoff is None else cutoff,
+            to_backend=mps_converter(mps_backend, mps_dtype),
         )
     if family is not None:
         if core_size is not None or case not in ("square4", "square6"):
@@ -167,6 +194,7 @@ def main():
     cover.add_argument("--family", choices=("F0", "F1", "F2", "F3", "F4"), help="Square cover")
     cover.add_argument("--block-size", type=int, help="Sites per disjoint MPS block")
     parser.add_argument("--chi", type=int, help="Target MPS bond dimension")
+    add_mps_backend_options(parser)
     parser.add_argument(
         "--bath-sites", type=int, default=0, help="Mobile spin bath depth for chain cores"
     )
@@ -247,6 +275,8 @@ def main():
             chi=args.chi,
             symmetry=args.symmetry,
             cutoff=args.cutoff,
+            mps_backend=args.mps_backend,
+            mps_dtype=args.mps_dtype,
             **sector,
         )
         if args.hybrid:

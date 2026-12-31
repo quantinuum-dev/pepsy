@@ -1207,7 +1207,10 @@ class MpoOptimizer:
         never need to reconstruct the physical norm first.
         """
         try:
-            if self._has_symmray_data(p):
+            # A layered FIT target has several tensors on a site. Its open
+            # transfer can have more than two axes, so center discovery's
+            # matrix identity test is invalid even for a dense target.
+            if self._has_symmray_data(p) or p.num_tensors != p.L:
                 return self._norm_measurement_from_squared(self._measure_norm(p))
             if center is None:
                 # Native block-sparse MPOs can make
@@ -1788,13 +1791,9 @@ class MpoOptimizer:
     def _materialize_split_gate(cls, p, where):
         """Contract lazy native split-gate tensors back into site tensors.
 
-        Quimb's ``split-gate`` application is deliberately lazy: for a
-        non-local gate it temporarily leaves an extra tensor at each endpoint
-        carrying the site tag. That is useful for general tensor-network
-        workflows, but ``MatrixProductOperator.right_canonize_site`` expects
-        exactly one tensor per site. Native Symmray arrays cannot use the
-        dense swap-gate fallback, so materialize the endpoint tensors before
-        the MPO canonicalization/compression sweep.
+        Adjacent split gates leave an extra tensor at each endpoint.
+        Canonicalization requires one tensor per site. Distant native gates
+        take the full-span route in ``_apply_gate_pair`` before this step.
         """
         if not cls._has_symmray_data(p):
             return p
@@ -2410,6 +2409,18 @@ class MpoOptimizer:
         two index families stay decoupled.
         """
         n_sites = len(where)
+        if (
+            contract == "split-gate" and n_sites == 2
+            and abs(where[0] - where[1]) > 1 and self._has_symmray_data(p)
+        ):
+            # Contracting just the endpoints leaves a shortcut bond outside
+            # the open chain. Route both layers across the complete span
+            # before any sweep assumes a canonical MPO or imposes chi.
+            return self._compress_mpo_gate_pair(
+                p if inplace else p.copy(), gate, where, bra_gate,
+                cutoff=cutoff, cutoff_mode=cutoff_mode, gate_cutoff=cutoff,
+                max_bond=None,
+            )
         if p is self.p and n_sites == 1 and not self._is_unitary_gate_pair(gate, bra_gate):
             # Non-unitary left/right multiplication invalidates an off-center
             # isometry. Move the center before acting, preserving the absolute
@@ -2695,12 +2706,17 @@ class MpoOptimizer:
             return False
         try:
             gram = dense.conj().T @ dense
+            # Account for the precision of the stored rotation and the
+            # length of a Gram dot product, including off-diagonal zeros.
+            roundoff = 0.0
+            if dense.dtype.kind in "fc":
+                roundoff = min(1.0e-5, dense.shape[0] * np.finfo(dense.dtype).eps)
             return bool(
                 np.allclose(
                     gram,
                     np.eye(dense.shape[0], dtype=dense.dtype),
                     rtol=1.0e-10,
-                    atol=1.0e-12,
+                    atol=max(1.0e-12, roundoff),
                 )
             )
         except (TypeError, ValueError, np.linalg.LinAlgError):
@@ -4257,7 +4273,9 @@ class MpoOptimizer:
                     gate,
                     where,
                     bra_gate=bra_gate,
-                    cutoff=cutoff,
+                    # The uncapped nonlocal target must retain both layers
+                    # until the requested compression in left_compress.
+                    cutoff=0.0 if contract == "split-gate" else cutoff,
                     cutoff_mode=cutoff_mode,
                     contract=contract,
                     inplace=True,

@@ -12,6 +12,12 @@ patch versions remain compatible.
   let overlap, spin bath and fixed hybrid readouts use a separate interval
   width for occupations while retaining the original double occupancies.
 
+- [MPO replay](docs/api/optimizers/mpo.md#norm-and-run-diagnostics) fixes
+  distant native fermionic gates and norm checks for layered targets.
+  [Hubbard MPS](docs/api/optimizers/fermionic_blocks.md#choose-the-block-backend)
+  accepts NumPy and Torch CPU/CUDA converters. [Stochastic echoes](docs/api/optimizers/ccs_response.md)
+  preserve product phases at input precision and rank deep circuits in log space.
+
 - [Mobile spin baths](docs/api/optimizers/fermionic_ccs.md#mobile-spin-bath)
   extend open Hubbard cores with spin-selective hopping. The experimental
   [gradual MPS crossover](docs/api/optimizers/fermionic_blocks.md#gradual-mps-crossover)

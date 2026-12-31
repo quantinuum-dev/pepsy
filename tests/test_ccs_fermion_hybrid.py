@@ -388,10 +388,28 @@ def test_adaptive_cli_separates_reference_and_fallback(tmp_path):
     rows = list(study(6, [4, 5], [2, 4, 8], 4, 1e-7, False, "full", dest, 1024, "native"))
     assert rows[-1]["full_sector"] and not rows[-1]["stable"] and rows[-1]["accurate"]
     with np.load(dest, allow_pickle=False) as data:
+        assert data["mps_backend"] == "symmray" and data["mps_array_backend"] == "numpy"
+        assert data["overlap_backend"] == "numpy"
         assert data["fallback_steps"][-1] == 4
         assert data["source"].tolist() == ["hybrid" if ok else "overlap" for ok in data["stable"]]
         assert data["joint_occupations"].shape == (5, 12, 12)
         assert not np.allclose(data["raw_joint_occupations"][-1], data["joint_occupations"][-1])
+
+
+def test_adaptive_mps_placement_is_independent_of_the_overlap(tmp_path):
+    pytest.importorskip("torch")
+    from examples.ccs_hubbard_adaptive import study
+
+    dest = tmp_path / "adaptive-torch.npz"
+    rows = list(study(
+        4, [2, 3], [2, 4, 8], 1, 1e-3, False, "full", dest, 1024,
+        mps_backend="torch-cpu", mps_dtype="complex64",
+    ))
+    assert len(rows) == 2
+    with np.load(dest, allow_pickle=False) as data:
+        assert data["mps_array_backend"] == "torch" and data["mps_device"] == "cpu"
+        assert data["mps_dtype"] == "complex64"
+        assert data["overlap_backend"] == "numpy" and data["overlap_dtype"] == "complex128"
 
 
 def test_adaptive_cli_protects_its_reference_before_evolution(tmp_path, monkeypatch):

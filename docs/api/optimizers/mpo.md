@@ -729,7 +729,15 @@ expected norm of the uncompressed gate target. For a provably unitary default
 `U O U†` gate, the expected value is read from the live canonical center, so no
 extra target contraction is needed. Explicit ket/bra pairs and non-unitary
 gates use a disposable exact target, keeping physical norm changes separate
-from truncation loss.
+from truncation loss. The unitarity check allows for roundoff in the
+stored gate precision. Layered targets with multiple tensors on a site
+use a full norm contraction because a single canonical center need
+not exist.
+
+Native Symmray SVD replay routes distant two-site gates through every
+intervening bond before the compression sweep. The ket and bra updates
+preserve the open chain even when the endpoints arrive in reverse order.
+This can increase the intermediate rank above `chi`.
 
 ```python
 diagnostics = opt.norm_diagnostics()

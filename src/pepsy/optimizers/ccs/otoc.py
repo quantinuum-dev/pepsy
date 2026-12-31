@@ -7,8 +7,7 @@ import numpy as np
 from pepsy._internal.validation import normalize_integer, normalize_integer_tuple
 
 from ._arrays import CoreArrays
-from ._bath import Bath
-from ._replay import prepare_queue
+from ._replay import validated_gates
 
 
 _PAULI = np.array([np.eye(2), [[0, 1], [1, 0]], [[0, -1j], [1j, 0]], np.diag([1, -1])])
@@ -28,10 +27,16 @@ class OtocResult(TypedDict):
 
 def _frame(size, gates):
     """Factor off SWAPs, retaining the input order of unequal diagonal phases."""
-    queue = prepare_queue(gates, size, None, Bath("isolated"), (), CoreArrays("plus", np.asarray))
+    queue = validated_gates(gates, size, None, CoreArrays("plus", np.asarray))
     labels = list(range(size))
     logical = []
-    for t, (gate, where, _) in enumerate(queue):
+    count = 0
+    for t, (_, gate, where) in enumerate(queue):
+        count += 1
+        # Casting to complex128 cannot recover bits lost when the diagonal
+        # was formed. Bound the determinant error at the input precision.
+        eps = np.finfo(gate.dtype).eps
+        gate = np.asarray(gate, dtype=np.complex128)
         sites = tuple(labels[i] for i in where)
         if len(sites) == 2:
             gate = gate.reshape(4, 4)
@@ -47,35 +52,42 @@ def _frame(size, gates):
             # an identity or a bare SWAP, destroying later interference.
             phase = gate.diagonal().reshape(2, 2)
             a, b, c, d = phase.flat
-            if abs(a * d - b * c) <= 8 * np.finfo(float).eps:
+            if abs(a * d - b * c) <= 8 * eps:
                 # Keep both factors at the same physical gate index. A cut
                 # for the Pauli estimator can never fall between them.
                 logical.append((t, np.diag(phase[:, 0]), (sites[0],)))
                 logical.append((t, np.diag(phase[0] / a), (sites[1],)))
                 continue
         logical.append((t, gate.reshape(2 ** len(sites), -1), sites))
-    return tuple(logical), tuple(labels), len(queue)
+    return tuple(logical), tuple(labels), count
 
 
+@np.errstate(under="ignore")  # logaddexp can safely drop a vanishing relative weight.
 def _select(size, queue, probe, targets, width):
     """Time-ordered influence overlap, reserving shortest paths when they fit."""
     edges = [sites for _, _, sites in queue if len(sites) == 2]
-    f = np.zeros(size)
-    f[probe] = 1
+    # Each contact adds half of the opposite influence. Keep the weights
+    # and their time sum in log space so deep circuits preserve relative
+    # scores across cuts. An unreachable site has log weight -infinity.
+    log_half = np.log(0.5)
+    f = np.full(size, -np.inf)
+    f[probe] = 0
     forward = [f.copy()]
     paths = {probe: (probe,)}
     for i, j in edges:
-        f[[i, j]] += 0.5 * f[[j, i]]
+        f[[i, j]] = np.logaddexp(f[[i, j]], log_half + f[[j, i]])
         forward.append(f.copy())
         for a, b in ((i, j), (j, i)):
             if a in paths and (b not in paths or len(paths[a]) + 1 < len(paths[b])):
                 paths[b] = (*paths[a], b)
-    back = np.zeros(size)
-    back[list(targets)] = 1
-    scores = back * forward.pop()
+    back = np.full(size, -np.inf)
+    back[list(targets)] = 0
+    scores = back + forward.pop()
     for i, j in reversed(edges):
-        back[[i, j]] += 0.5 * back[[j, i]]
-        scores += back * forward.pop()
+        back[[i, j]] = np.logaddexp(back[[i, j]], log_half + back[[j, i]])
+        np.logaddexp(scores, back + forward.pop(), out=scores)
+    if not np.all(np.isfinite(scores) | np.isneginf(scores)):
+        raise FloatingPointError("Invalid OTOC influence score.")
     core = {probe, *targets}
     for target in targets:
         path = paths.get(target, ())

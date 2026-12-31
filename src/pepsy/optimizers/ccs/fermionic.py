@@ -209,6 +209,27 @@ class _HubbardCircuit:
         self.info = {}
 
     @property
+    def backend(self):
+        """State representation, including Symmray for a grouped MPS."""
+        return self.backend_info()["backend"]
+
+    @property
+    def array_backend(self):
+        """Array library holding the sector ket or native charge blocks."""
+        info = self.backend_info()
+        return info.get("array_backend", info["backend"])
+
+    @property
+    def backend_dtype(self):
+        """Complex arithmetic precision of the state."""
+        return self.backend_info()["dtype"]
+
+    @property
+    def backend_device(self):
+        """Device holding the state during evolution."""
+        return self.backend_info()["device"]
+
+    @property
     def lattice(self):
         """Physical sites in resolved readout order and original directed bonds."""
         return self._lattice

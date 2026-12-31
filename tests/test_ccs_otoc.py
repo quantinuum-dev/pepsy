@@ -95,10 +95,11 @@ def test_pauli_pair_diagonal_and_seeded_sampling():
 
 @pytest.mark.parametrize("swap", [True, False])
 @pytest.mark.parametrize("angle", [0.0, 0.37])
-def test_local_phases_across_boundary_preserve_bath_interference_and_cut(swap, angle):
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_local_phases_across_boundary_preserve_bath_interference_and_cut(swap, angle, dtype):
     # With zero angle, H twice leaves the bath in |0>. A spurious
     # measurement between the two gates would randomize its next contact.
-    local = np.kron(rz(-angle), rz(angle))
+    local = np.kron(rz(-angle), rz(angle)).astype(dtype)
     if swap:
         local = local[[0, 2, 1, 3]]
 
@@ -112,13 +113,37 @@ def test_local_phases_across_boundary_preserve_bath_interference_and_cut(swap, a
     result = combined.run(**settings, cut=3)
     expected = separate.run(**settings, cut=4)
     for key in ("samples", "diagonal_samples"):
-        np.testing.assert_allclose(result[key], expected[key], atol=1e-13, rtol=0)
+        np.testing.assert_allclose(
+            result[key], expected[key], atol=2e-6 if dtype == np.complex64 else 1e-13, rtol=0
+        )
     for (contact,), (reference,) in zip(result["contacts"], expected["contacts"], strict=True):
         assert contact == (4, 1, reference[2])
         if angle == 0:
             assert contact[2] == 1
     with pytest.raises(ValueError, match="cut"):
         combined.run(cut=7, pauli_pairs=1)
+
+
+@pytest.mark.parametrize("dtype,angle", [(np.complex64, 1e-5), (np.complex128, 1e-10)])
+def test_resolved_weak_phase_still_measures_bath(dtype, angle):
+    gate = np.diag([1, 1, 1, np.exp(1j * angle)]).astype(dtype)
+    sim = OtocCoreSimulator(2, [(gate, (0, 1))], probe=0, butterfly=0, core=(0,))
+    assert sim.run()["contacts"] == (((0, 1, 1),),)
+
+
+@pytest.mark.parametrize("depth", [1000, 1800])
+def test_core_influence_stays_on_connected_spins(depth):
+    with np.errstate(all="raise"):
+        sim = OtocCoreSimulator(5, [("CZ", 4, 3)] * depth, probe=4, butterfly=4, core_size=2)
+    assert sim.core == (3, 4)
+
+
+def test_core_influence_handles_widely_separated_paths():
+    # The path through 0 has exponentially less influence than the one through 3.
+    gates = [("CZ", 4, 0)] + [("CZ", 4, 3)] * 2000 + [("CZ", 4, 0)]
+    with np.errstate(all="raise"):
+        sim = OtocCoreSimulator(5, gates, probe=4, butterfly=4, core_size=2)
+    assert sim.core == (3, 4)
 
 
 def test_bath_draws_are_independent_of_pauli_sampling():

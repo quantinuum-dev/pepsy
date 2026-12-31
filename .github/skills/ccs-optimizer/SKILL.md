@@ -1,6 +1,6 @@
 ---
 name: ccs-optimizer
-description: 'Run, review or extend Pepsy CoherentCoreSimulator and BlockedMpsSimulator. Use for OC-CCS or MPS-CCS comparisons, star MPOs, overlap weights, statevector replay, Ising annealing, cluster mean-field and conditional baths, Z and ZZ reconstruction, gradients, memory planning and CPU/GPU placement.'
+description: 'Run, review or extend Pepsy CCS methods including CoherentCoreSimulator, BlockedMpsSimulator, FermionicCoreSimulator, FermionicMpsSimulator, xy_response and OtocCoreSimulator. Use for OC-CCS, star MPOs, Ising annealing, Hubbard sectors and hybrid covariance, XY chains, stochastic baths, OTOCs, gradients, precision and CPU/GPU placement.'
 ---
 
 # Coherent core simulation in Pepsy
@@ -12,6 +12,14 @@ gate grammar or exact-batch engine. Use [DMT](../dmt-optimizer/SKILL.md)
 for a comparison involving mapped DMT gate streams.
 
 ## Identify the method
+
+| Entry point | State and execution | Placement |
+| --- | --- | --- |
+| `CoherentCoreSimulator` | Dense kets on NumPy or Torch | `to_backend` and optional CPU/CUDA split |
+| `BlockedMpsSimulator` | Block MPS with NumPy or Torch arrays | `to_backend` |
+| `FermionicCoreSimulator` | Particle sectors on NumPy CPU or CuPy CUDA | `device`, `dtype`, `storage` |
+| `FermionicMpsSimulator` | Symmray blocks on NumPy or Torch CPU/CUDA | `to_backend` |
+| `xy_response`, `OtocCoreSimulator` | NumPy complex128 | CPU |
 
 - The [original CCS paper](https://arxiv.org/pdf/2612.17309#page=3)
   describes several environment models. Pepsy implements reciprocal
@@ -38,7 +46,52 @@ for a comparison involving mapped DMT gate streams.
   The [blocked ensemble runner](../../../examples/ccs_mps_ensemble.py)
   uses five seeds on the 2 and 7 ns cylinders and twenty elsewhere.
 
-## Reproduce the physical problem
+## Hubbard sectors and grouped MPS
+
+- Use [FermionicCoreSimulator](../../../docs/api/optimizers/fermionic_ccs.md)
+  for overlapping sectors, fixed-parent expansions and mobile spin baths.
+  Match the directed bonds, flux, mapper, initial occupations, Trotter
+  formula and step parity. Check a tiny full sector before comparing
+  intervals, rectangles, perimeter corrections or closed walks.
+  Record `device`, `dtype`, `storage` and repacking frequency. Compare
+  CuPy CUDA and packed scaled-fp16 or int12 against native complex128.
+- Use [FermionicMpsSimulator](../../../docs/api/optimizers/fermionic_blocks.md)
+  for grouped Symmray blocks. Check the physical (up, down) occupations
+  against native (down, up) charges. Pass `to_backend` for NumPy or Torch
+  CPU/CUDA. Check generated gates, `backend_info()` and the grouped
+  state before comparing host float64 readouts. Follow the
+  [fermion conventions](../pepsy-fermion-operators/SKILL.md) for graded
+  gates. For [MPO replay](../mpo-dmt/SKILL.md), include a distant hop,
+  its reversed order and a subsequent adjacent hop. Check trace and
+  occupations. Native fermionic DMT uses NumPy blocks.
+- For fixed, gradual or adaptive hybrids, compare both inputs separately
+  at each readout. Record the distance switch, rank, interval widths,
+  density source and any covariance projection. Check particle sums,
+  local doublons and error by separation. Preserve the adaptive estimates
+  before full-sector fallback. Report instability and fallback steps.
+  A fallback can replace an unstable estimate after a valid sweep.
+  Infeasible local probabilities require a wider cover. Rank agreement
+  alone cannot certify long-time accuracy.
+
+## XY response and scrambling
+
+Use the [response and stochastic echo guide](../../../docs/api/optimizers/ccs_response.md).
+Both methods use NumPy CPU.
+
+- For `xy_response` match the ground-state parity, preparation rank,
+  core, probes and time grid. Compare the circuit against the Gaussian
+  reference. Verify the mixed canonical center, isometries and norm.
+  Keep the inclusive core tail bound separate from the fixed interface
+  and bath rank. Check zero and equality at the truncation threshold.
+- For `OtocCoreSimulator` check exact full-core C2 and C4 before sampling.
+  Follow the moving labels through SWAPs. Check contacts for product
+  phases at both input precisions and for genuine entangling phases.
+  Reuse the same measurement history in the echo. Compare clustered
+  baths at fixed seeds, record Sobol or random sampling and separate
+  sampling uncertainty from the bath approximation. Exercise automatic
+  selection on deep circuits and check the Pauli cut in physical gate order.
+
+## Reproduce the Ising problem
 
 1. Match the product preparation, lattice edge order, periodic seams,
    chain map, time units and observable before comparing results.
@@ -75,7 +128,7 @@ for a comparison involving mapped DMT gate streams.
   the symbolic RZZ generator angle across a cut. A dense matrix only
   determines the principal phase.
 
-## Verify backend and gradients
+## Verify spin backends and gradients
 
 Resolve the converter once using Pepsy's backend helpers. Check
 `backend_info()`, the actual ket and readout devices, and the real precision
@@ -119,7 +172,7 @@ norm drift and pair residuals against the standard and double paths.
 For the scaled CUDA phase, compare with explicit angles at the same
 precision and exercise shared-spin corrections and gradient fallback.
 
-## Validate a paper comparison
+## Validate an annealing paper comparison
 
 Use the [validation record](../../../docs/development/notes/2026-12-29-coherent-cores.md)
 for data sources and commands. Match the corrected ADV1 schedule, lattice,

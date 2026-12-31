@@ -418,6 +418,13 @@ The sector solver defaults to `device="cpu"`, `storage="native"` and
 an error. `backend_info()` and each result's `info` report the selected
 backend, device and ket dtype.
 
+Both Hubbard simulators expose `backend`, `array_backend`, `backend_device`
+and `backend_dtype`. For sectors, `backend` and `array_backend` both name
+NumPy or CuPy. For a [grouped MPS](fermionic_blocks.md#choose-the-block-backend),
+`backend` is `"symmray"` and `array_backend` identifies NumPy or Torch.
+Pass `to_backend` to the MPS simulator. Use the sector solver's `device`,
+`dtype` and `storage` options to configure the independent sector kets.
+
 With `dtype="complex64"`, propagation uses single precision. Readout
 squares and normalizes the ket in double precision before combining
 signed region contributions. Both execution paths return NumPy float64

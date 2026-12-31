@@ -8,6 +8,8 @@ import numpy as np
 
 from pepsy._internal.validation import normalize_integer, normalize_integer_tuple
 
+from ..mps.compression import _rank_from_tail, _schmidt_tail
+
 
 _X = np.array([[0, 1], [1, 0]])
 _Y = np.array([[0, -1j], [1j, 0]])
@@ -119,9 +121,9 @@ class _Chain:
         if gate is not None:
             pair = (gate @ pair.reshape(left, 4, right)).reshape(2 * left, -1)
         u, s, vh = np.linalg.svd(pair, full_matrices=False)
-        weights = np.cumsum(s[::-1] ** 2)
-        rank = len(s) - np.searchsorted(weights, tail * weights[-1], side="right")
-        rank = max(1, min(rank, cap)) if cap else max(1, rank)
+        rank = _rank_from_tail(_schmidt_tail(s), tail, inclusive=True)
+        if cap is not None:
+            rank = min(rank, cap)
         u, s, vh = u[:, :rank], s[:rank], vh[:rank]
         s = s / np.linalg.norm(s)
         if backward:

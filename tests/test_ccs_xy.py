@@ -7,6 +7,47 @@ import pytest
 from scipy.linalg import expm
 
 from pepsy.optimizers import XYResponseResult, xy_response
+from pepsy.optimizers.ccs.xy import _Chain
+from pepsy.optimizers.mps._star import _select_ranks
+
+
+def test_qr_and_truncated_splits_keep_the_orthogonality_center():
+    rng = np.random.default_rng(95)
+    state = _Chain([1] * 6)
+    for i in (0, 2, 4, 1, 3, 2):
+        gate, _ = np.linalg.qr(rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))
+        state.split(i, gate, cap=3, tail=1e-10, backward=bool(i % 2))
+
+    def dense():
+        return reduce(lambda a, b: np.tensordot(a, b, axes=1), state.sites).ravel()
+
+    original = dense()
+    for center in (0, 5, 2):
+        state.move(center)
+        np.testing.assert_allclose(dense(), original, atol=2e-14, rtol=0)
+        for i, site in enumerate(state.sites):
+            if i < center:
+                matrix = site.reshape(-1, site.shape[-1])
+                gram = matrix.conj().T @ matrix
+            elif i > center:
+                matrix = site.reshape(site.shape[0], -1)
+                gram = matrix @ matrix.conj().T
+            else:
+                assert np.linalg.norm(site) == pytest.approx(1.0, abs=2e-14)
+                continue
+            np.testing.assert_allclose(gram, np.eye(len(gram)), atol=2e-14, rtol=0)
+
+
+def test_xy_allows_equality_at_the_discarded_weight_bound():
+    # A normalized Bell state places exactly half the weight in either term.
+    state = _Chain([1, 1])
+    gate = np.eye(4)
+    gate[:, 0] = [1, 0, 0, 1]
+    gate[:, 3] = [1, 0, 0, -1]
+    gate[:, [0, 3]] /= np.sqrt(2)
+    state.split(0, gate, cap=None, tail=0.5)
+    assert state.sites[0].shape[2] == 1
+    assert _select_ranks([np.ones(2)], 2, 0.5)[0] == (2,)
 
 
 def test_six_site_ground_state_and_both_response_branches():

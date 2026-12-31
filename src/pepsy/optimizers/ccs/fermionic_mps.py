@@ -5,13 +5,15 @@ from numbers import Real
 from typing import TypedDict
 import warnings
 
+import autoray as ar
 import numpy as np
 import quimb.tensor as qtn
 
 from pepsy._internal.validation import normalize_integer, normalize_integer_tuple
-from pepsy.backends import backend_infer
+from pepsy.backends import backend_infer, infer_backend_converter_from_sample
 from pepsy.tensors import Fermion, ps_to_mps
 
+from ._arrays import CoreArrays
 from ._fermion_covariance import fixed_sites, project_moments
 from ._schedule import _read_steps
 from .fermionic import FermionicCoreResult, FermionicCoreSimulator, _duration, _HubbardCircuit
@@ -86,12 +88,15 @@ def _moments(state, operators):
     right = [None] * state.L
     for i in reversed(range(1, state.L)):
         right[i - 1] = _transfer(ket[i], bra[i], right[i])
-    norm = _transfer(ket[0], bra[0], right[0])
+    norm = complex(_transfer(ket[0], bra[0], right[0]))
     if not np.isfinite(norm) or norm.real <= 0:
         raise FloatingPointError("Fermionic MPS has zero or nonfinite norm.")
 
     size = sum(map(len, operators))
-    joint = np.zeros((size, size), dtype=complex)
+    # Accumulate on the block device. Only the compact observable matrix
+    # crosses to the NumPy result API used by the sector and hybrid solvers.
+    sample = state[0].data.get_any_array()
+    joint = ar.do("zeros", (size, size), like=sample, dtype="complex128")
     left, previous = None, []
     for i, numbers in enumerate(operators):
         k, b, ind = ket[i], bra[i], state.site_ind(i)
@@ -115,10 +120,11 @@ def _moments(state, operators):
             previous = [_transfer(k, b, env) for env in previous] + inserts
             left = _transfer(k, b, left)
 
-    joint /= norm.real
+    joint = ar.to_numpy(joint) / norm.real
+    tol = max(1e-10, 64 * np.finfo(ar.get_dtype_name(sample)).eps)
     if (
         not np.isfinite(joint).all()
-        or max(abs(norm.imag / norm.real), abs(joint.imag).max()) > 1e-10
+        or max(abs(norm.imag / norm.real), abs(joint.imag).max()) > tol
     ):
         raise FloatingPointError("Invalid complex fermionic occupation moments.")
     joint = joint.real + np.tril(joint.real, -1).T
@@ -372,7 +378,9 @@ class FermionicMpsSimulator(_HubbardCircuit):
     Internal gates are exact.
 
     The default U1U1 conserves both spin populations. U1, Z2Z2 and Z2 use
-    coarser charge sectors. The solver runs with complex128 NumPy blocks.
+    coarser charge sectors. Pass a Pepsy to_backend converter for NumPy
+    or Torch CPU/CUDA blocks. The default is NumPy complex128. Readouts
+    are NumPy float64 arrays in both precisions.
     Each call starts fresh and publishes optimizer.p only after success.
     """
 
@@ -391,6 +399,7 @@ class FermionicMpsSimulator(_HubbardCircuit):
         symmetry="U1U1",
         cutoff=0.0,
         max_elements=_DEFAULT_ELEMENTS,
+        to_backend=None,
     ):
         super().__init__(
             initial_state,
@@ -410,7 +419,13 @@ class FermionicMpsSimulator(_HubbardCircuit):
         if isinstance(cutoff, bool) or not isinstance(cutoff, Real) or not 0 <= cutoff < 1:
             raise ValueError("cutoff must be in [0, 1).")
         self.cutoff = float(cutoff)
-        self.fermion = Fermion(spinful=True, symmetry=symmetry, dtype="complex128")
+        # Resolve an explicit block converter once for the state, generated
+        # gates and observables. Preserve the established CPU default even
+        # when another simulator has installed a package-wide converter.
+        arrays = CoreArrays("plus", np.asarray if to_backend is None else to_backend)
+        self.fermion = Fermion(
+            spinful=True, symmetry=symmetry, dtype=arrays.info["dtype"], to_backend=arrays.complex
+        )
         self._charge = self.fermion.total_charge(self._initial, spin_occupations=True)
         self.blocks = self._checked_blocks(blocks)
         self.optimizer = None
@@ -433,6 +448,17 @@ class FermionicMpsSimulator(_HubbardCircuit):
         if self.optimizer is not None:
             return self.optimizer.backend_info()
         return backend_infer(self.fermion.observable("number_up"))
+
+    def to_backend(self, array):
+        """Place a native fermionic gate on the MPS device, preserving its grading."""
+        if not getattr(array, "fermionic", False) or str(array.symmetry) != self.fermion.symmetry:
+            raise TypeError("Supply a native fermionic Symmray array with matching symmetry.")
+        if backend_infer(array) == self.backend_info():
+            return array
+        sample = self.fermion.observable("number_up")
+        if self.optimizer is not None:
+            sample = self.optimizer.p[0].data
+        return infer_backend_converter_from_sample(sample)(array)
 
     def hubbard_gates(self, dt, *, steps=1, fermion=None, format="mps"):
         """Export the unblocked circuit with this solver's symmetry by default."""
@@ -702,7 +728,11 @@ class FermionicMpsSimulator(_HubbardCircuit):
         dt, steps = _duration(dt, steps)
         reads = _read_steps(read_steps, steps)
         state = ps_to_mps(
-            len(self._initial), fermion=self.fermion, occupations=self._initial, dtype="complex128"
+            len(self._initial),
+            fermion=self.fermion,
+            occupations=self._initial,
+            dtype=self.fermion.dtype.name,
+            to_backend=self.fermion.to_backend,
         )
         # The mirrored chain alternates two different hopping orders. Lift
         # just one period and keep the same MPS across all readout times.

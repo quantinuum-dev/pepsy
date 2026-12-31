@@ -1,4 +1,4 @@
 interface:
-  display_name: "Pepsy Coherent Core Simulator"
-  short_description: "Review OC-CCS and blocked MPS-CCS dynamics and benchmarks"
-  default_prompt: "Use $ccs-optimizer to review Pepsy coherent cores and blocked MPS annealing against the CCS papers, including star MPOs, baths, readouts and CPU/GPU placement."
+  display_name: "Pepsy Coherent Core Simulation"
+  short_description: "Review Ising, Hubbard, XY and stochastic OTOC simulations"
+  default_prompt: "Use $ccs-optimizer to review Pepsy CCS methods for Ising annealing, Hubbard sectors and MPS hybrids, XY response or stochastic OTOCs. Check the physical reference, bath, readout, precision and device placement."

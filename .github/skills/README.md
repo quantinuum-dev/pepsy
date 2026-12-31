@@ -47,7 +47,9 @@ the existing router instead of adding a duplicate writing skill.
 
 - [Coherent cores](ccs-optimizer/SKILL.md) covers `CoherentCoreSimulator`,
   `BlockedMpsSimulator`, OC-CCS and MPS-CCS ensembles, batched star MPOs,
-  conditional and cluster mean-field baths, ZZ readouts and CPU/GPU placement.
+  Ising baths and ZZ readouts, `FermionicCoreSimulator`, `FermionicMpsSimulator`,
+  Hubbard hybrids, `xy_response`, `OtocCoreSimulator`, stochastic echoes
+  and CPU/GPU placement.
 
 - [MPO DMT](mpo-dmt/SKILL.md) covers ordinary and Pauli MPO replay, dense gate compilation, protected
   density-matrix truncation, rank reserves, 2D layouts, region caches and tiers, weighted diagnostics,
