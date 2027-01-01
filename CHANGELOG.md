@@ -65,6 +65,21 @@ patch versions remain compatible.
 - [Protected PEPO updates](docs/api/optimizers/pepo.md#protected-svd)
   support real `PauliPEPO` and ordinary qubit PEPOs, weighted Pauli
   coefficients, SU or BP norm environments and frozen pair or trace protection.
+  [Weighted SVD](docs/api/optimizers/pepo.md#weighted-svd) provides an
+  unconstrained baseline. Both modes offer independent trace and small-system
+  dense diagnostics. Protected splits support an optional norm growth
+  limit. Fixed virtual-slice reality checks, signed trace BP
+  initialization, parallel seam validation and loss of accuracy at small weights.
+  [Adaptive protection](docs/api/optimizers/pepo.md#adaptive-protection)
+  bounds the extra local error relative to weighted SVD and reports each
+  relaxation. Optional local BP scheduling verifies convergence with a
+  full sweep.
+  [Plaquette correction](docs/api/optimizers/pepo.md#plaquette-correction)
+  contracts the neighboring squares jointly and refines weighted and
+  protected splits with SU or BP closure, larger patches or the full
+  norm. [Single-layer pair protection](docs/api/optimizers/pepo.md#single-layer-pair-protection)
+  uses cached boundary MPSs or the exact exterior. Optional SU gauges
+  can supply trace and norm messages without a BP solve.
 
 - [Fermionic CCS](docs/api/optimizers/fermionic_ccs.md) can diagnose
   negative covariance eigenvalues and group hopping gates by spin before

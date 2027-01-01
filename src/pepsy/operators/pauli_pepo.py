@@ -11,8 +11,9 @@ _PAULI = _pauli_basis_tensor().reshape(4, 4).T / np.sqrt(2)
 
 
 def _check_network(state, *, coefficients=False):
-    if state.is_cyclic_x() or state.is_cyclic_y():
-        raise ValueError("Protected PEPO replay requires open boundaries")
+    # Quimb's cyclic checks cannot distinguish parallel bonds on a size-two
+    # axis. Check the actual virtual edges, including each site's multiplicity.
+    endpoints = {}
     for site in state.gen_site_coos():
         tensor = state[site]
         if not isinstance(tensor, qtn.Tensor) or not isinstance(tensor.data, np.ndarray):
@@ -24,10 +25,24 @@ def _check_network(state, *, coefficients=False):
         if not np.isfinite(tensor.data).all():
             raise ValueError("Nonfinite PEPO data")
         if coefficients:
-            if tensor.ind_size(state.site_ind(site)) != 4:
+            physical = (state.site_ind(site),)
+            if tensor.ind_size(physical[0]) != 4:
                 raise ValueError("Pauli cores require a physical leg of dimension four")
-        elif any(tensor.ind_size(ix) != 2 for ix in (state.upper_ind(site), state.lower_ind(site))):
-            raise ValueError("Protected PEPO replay requires qubits")
+        else:
+            physical = (state.upper_ind(site), state.lower_ind(site))
+            if any(tensor.ind_size(ix) != 2 for ix in physical):
+                raise ValueError("Protected PEPO replay requires qubits")
+        for ix in tensor.inds:
+            if ix not in physical:
+                endpoints.setdefault(ix, []).append(site)
+    edges = set()
+    for sites in endpoints.values():
+        if len(sites) != 2 or sum(abs(a - b) for a, b in zip(*sites)) != 1:
+            raise ValueError("Expected adjacent PEPO bonds and open boundaries")
+        edge = frozenset(sites)
+        if edge in edges:
+            raise ValueError("Expected open boundaries with one bond per adjacent pair")
+        edges.add(edge)
 
 
 def _fuse_pepo(state, *, pauli):
@@ -43,9 +58,9 @@ def _fuse_pepo(state, *, pauli):
         data = data.reshape(*data.shape[:-2], 4)
         if pauli:
             data = data @ _PAULI.conj()
-            # Global Hermiticity alone does not imply real *local* cores in
-            # an arbitrary virtual gauge. Never project away that information.
-            if np.max(np.abs(data.imag)) > 1e-13 * np.max(np.abs(data)):
+            # A small virtual slice can be amplified by its neighbour. Test
+            # each local 2x2 operator against its own scale before projecting.
+            if np.any(np.max(np.abs(data.imag), axis=-1) > 1e-13 * np.max(np.abs(data), axis=-1)):
                 raise ValueError(
                     f"Complex Pauli core at {site}. Use basis='computational' "
                     "or supply a locally real Pauli gauge."

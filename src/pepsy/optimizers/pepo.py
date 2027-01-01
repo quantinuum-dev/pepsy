@@ -18,8 +18,10 @@ class PepoOptimizer:
 
     Each entry ``(G, where)`` applies ``G @ rho @ G.conj().T``.  The
     supported modes are local ``svd``, ``simple-update`` and boundary-MPS
-    ``full-update``, experimental regional ``dmt``, and ``protected-svd``
-    with simple-update or BP norm weights and frozen trace messages.
+    ``full-update``, experimental regional ``dmt``, and ``weighted-svd``
+    or ``protected-svd`` with simple-update or BP norm weights. In the
+    protected mode, ``trace_environment`` selects product messages (BP
+    or SU) or a joint pair map (boundary MPS or exact contraction).
     """
 
     def __init__(self, state, gates=None, chi=None, *, mode="svd",
@@ -33,37 +35,87 @@ class PepoOptimizer:
                  dmt_objective_regions=None, dmt_objective_max_pair_growth=2.,
                  dmt_svd_mix_seeds=0, basis=None, environment="su",
                  pauli_weight=1., bp_iterations=3, bp_damping=0., bp_tol=1e-8,
-                 protection="pair", truncation="optimized"):
+                 protection=None, truncation=None, max_weighted_norm_ratio=None,
+                 max_weighted_error_ratio=None, bp_schedule="global",
+                 loop_correction=None, loop_sweeps=2, loop_max_elements=2**24,
+                 loop_radius=0, trace_environment=None, su_gauges=None):
         from ..operators.pauli_pepo import PauliPEPO
 
         native = isinstance(state, PauliPEPO)
-        if native and mode != "protected-svd":
-            raise ValueError("PauliPEPO requires mode='protected-svd'")
+        weighted = mode in ("protected-svd", "weighted-svd")
+        if trace_environment is not None and mode != "protected-svd":
+            raise ValueError("trace_environment requires mode='protected-svd'")
+        if mode == "protected-svd" and trace_environment is None:
+            trace_environment = "bp"
+        if trace_environment == "boundary-mps" and fit_mode != "direct":
+            raise ValueError("trace_environment='boundary-mps' requires fit_mode='direct'")
+        self.su_gauges = None
+        if su_gauges is not None:
+            if not weighted or "su" not in (environment, trace_environment):
+                raise ValueError("su_gauges requires a weighted or protected SU environment")
+            from ._pepo_protected import copy_su_gauges
+
+            self.su_gauges = copy_su_gauges(state.network if native else state, su_gauges)
+        if loop_correction is not None and not weighted:
+            raise ValueError("loop_correction requires weighted-svd or protected-svd")
+        if loop_correction != "plaquette" and loop_radius != 0:
+            raise ValueError("loop_radius requires loop_correction='plaquette'")
+        if loop_correction is None and loop_sweeps != 2:
+            raise ValueError("loop_sweeps requires loop_correction")
+        if (loop_correction is None and loop_max_elements != 2**24
+                and trace_environment not in ("exact", "boundary-mps")):
+            raise ValueError("loop_max_elements requires loop_correction or a joint trace environment")
+        if native and not weighted:
+            raise ValueError("PauliPEPO requires mode='protected-svd' or 'weighted-svd'")
+        if max_weighted_norm_ratio is not None and mode != "protected-svd":
+            raise ValueError("max_weighted_norm_ratio requires mode='protected-svd'")
+        if max_weighted_error_ratio is not None and (
+            mode != "protected-svd" or protection != "adaptive"
+        ):
+            raise ValueError("max_weighted_error_ratio requires protection='adaptive'")
+        if bp_schedule != "global" and not weighted:
+            raise ValueError("bp_schedule requires mode='protected-svd' or 'weighted-svd'")
+        if bp_schedule == "local" and trace_environment != "bp" and environment == "su":
+            raise ValueError("bp_schedule='local' requires trace or norm BP")
         if not native and not all(hasattr(state, name) for name in ("upper_ind", "lower_ind", "Lx", "Ly")):
             raise TypeError("state must be a two-dimensional PEPO")
         if not native and uses_symmray_arrays(state):
             raise NotImplementedError("PepoOptimizer currently requires dense PEPO arrays")
         if isinstance(chi, bool) or not isinstance(chi, Integral) or chi < 1:
             raise ValueError("chi must be a positive integer")
-        if mode not in {"svd", "simple-update", "full-update", "dmt", "protected-svd"}:
-            raise ValueError("mode must be 'svd', 'simple-update', 'full-update', 'dmt' or 'protected-svd'")
-        if mode == "protected-svd":
+        if not weighted and mode not in {"svd", "simple-update", "full-update", "dmt"}:
+            raise ValueError("mode must be 'svd', 'simple-update', 'full-update', 'dmt', "
+                             "'weighted-svd' or 'protected-svd'")
+        if weighted:
             from ._pepo_protected import ProtectedOptions
 
             if basis is None:
                 basis = "real-pauli" if native else "computational"
+            if mode == "protected-svd":
+                protection = "pair" if protection is None else protection
+                truncation = "optimized" if truncation is None else truncation
+                if protection == "adaptive":
+                    if max_weighted_norm_ratio is None:
+                        max_weighted_norm_ratio = 1.05
+                    if max_weighted_error_ratio is None:
+                        max_weighted_error_ratio = 1.25
+            elif protection is not None or truncation is not None:
+                raise ValueError("protection and truncation require mode='protected-svd'")
             self._protected = ProtectedOptions(
                 basis, environment,
                 pauli_weight, bp_iterations, bp_damping, bp_tol, protection, truncation,
+                max_weighted_norm_ratio, max_weighted_error_ratio, bp_schedule,
+                loop_correction, loop_sweeps, loop_max_elements, loop_radius,
+                trace_environment, boundary_chi,
             )
             if native and self._protected.basis != "real-pauli":
                 raise ValueError("PauliPEPO input requires basis='real-pauli'")
-            if regions != "L" or boundary_chi is not None or boundary_kwargs or full_update_kwargs:
-                raise ValueError("protected-svd uses protection and environment, not regional or boundary options")
+            if regions != "L" or boundary_kwargs or full_update_kwargs:
+                raise ValueError(f"{mode} does not accept regional or boundary options")
         elif (basis is not None or environment != "su" or pauli_weight != 1.
               or bp_iterations != 3 or bp_damping != 0. or bp_tol != 1e-8
-              or protection != "pair" or truncation != "optimized"):
-            raise ValueError("These compression options require mode='protected-svd'")
+              or protection not in (None, "pair") or truncation not in (None, "optimized")):
+            raise ValueError("These options require mode='protected-svd' or 'weighted-svd'")
         if fit_mode not in {"direct", "dmrg"}:
             raise ValueError("fit_mode must be 'direct' or 'dmrg'")
         _patch_backend_string_namespace_key()
@@ -143,6 +195,7 @@ class PepoOptimizer:
             if not (1e-14 < self.dmt_tolerance < 1) or self.dmt_max_nfev < 1 or self.dmt_max_map_elements < 1:
                 raise ValueError("invalid DMT tolerance or solver/map limit")
         self._records = []
+        self._physical = {}
 
     def _entries(self):
         entries = []
@@ -163,18 +216,42 @@ class PepoOptimizer:
             entries.append((payload, sites))
         return entries
 
-    def run(self):
-        """Replay the stream on the current state and return the updated PEPO."""
-        entries = self._entries()
+    def run(self, *, physical_diagnostics=None):
+        """Replay the stream, optionally measuring 'trace' or small-system 'dense' diagnostics."""
         self._records = []
-        if not entries:
-            return self.state
-        if self.mode == "protected-svd":
-            from ._pepo_protected import replay
+        self._physical = {}
+        entries = self._entries()
+        weighted = self.mode in ("protected-svd", "weighted-svd")
+        if physical_diagnostics is not None and (
+            not weighted or physical_diagnostics not in ("trace", "dense")
+        ):
+            raise ValueError("Use 'trace' or 'dense' diagnostics in weighted-svd or protected-svd")
+        if weighted:
+            from ._pepo_protected import measure_physical, replay
 
-            self.state, self._records = replay(
-                self.state, entries, self._protected, self.chi, self.cutoff, self.cutoff_mode
-            )
+            state, records, gauges = self.state, [], self.su_gauges
+            if physical_diagnostics is not None:
+                before = measure_physical(state, physical_diagnostics, self.contraction_opt)
+            if entries:
+                state, records, gauges = replay(
+                    state, entries, self._protected, self.chi, self.cutoff, self.cutoff_mode, gauges
+                )
+            if physical_diagnostics is not None:
+                after = (measure_physical(state, physical_diagnostics, self.contraction_opt)
+                         if entries else before)
+                self._physical = dict(initial_trace=before["trace"], **after)
+                self._physical["trace_change"] = abs(after["trace"] - before["trace"])
+                if physical_diagnostics == "dense":
+                    norm = before["hs_norm"]
+                    self._physical.update(
+                        initial_hs_norm=norm,
+                        hs_norm_ratio=after["hs_norm"] / norm if norm else None,
+                    )
+            self.state, self._records = state, records
+            if self.su_gauges is not None:
+                self.su_gauges = gauges
+            return self.state
+        if not entries:
             return self.state
         sample = next(iter(self.state)).data
         if ar.infer_backend(sample) == "cupy":
@@ -270,5 +347,9 @@ class PepoOptimizer:
         return self.state
 
     def get_step_records(self):
-        """Return full-update, DMT or protected split records for the latest run."""
+        """Return full-update, DMT, weighted or protected records for the latest run."""
         return list(self._records)
+
+    def get_physical_diagnostics(self):
+        """Return independent measurements from the latest run, or an empty dict."""
+        return self._physical.copy()
