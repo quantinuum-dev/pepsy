@@ -4723,12 +4723,30 @@ class MpoOptimizer:
             Canonical keeps the original SWAP routing
             for regional protection. Both reuse the canonical workspace and
             can retry with a full target. Full forces a sweep after every gate.
-        dmt_truncation : {None, "protected-svd", "optimized"}, default=None
+        dmt_truncation : {None, "protected-svd", "optimized", "paired", "paired-optimized", "paired-stabilized"}, default=None
             ``"protected-svd"`` truncates the free residual by SVD.
             ``"optimized"`` also tries Schur completion and optional
             constrained refinement. ``None`` selects ``"optimized"`` with
             explicit regions and ``"protected-svd"`` for default chain
             triples. ``"paper"`` is an alias for ``"protected-svd"``.
+            Symmray density replay accepts ``"paired-optimized"`` for
+            adjoint-balanced Schur allocation and output verification.
+            ``"paired-stabilized"`` also tries a bounded correction of
+            accepted Hermiticity drift after lossy sweeps.
+            With explicit sites or pairs it also accepts ``"paired"``
+            to keep complete residual spectral groups.
+        dmt_protected_observables : sequence or callable, default=()
+            Protect these MPO expectations against each post-gate target.
+            Symmray states require matching native MPOs. Pass an empty
+            region collection to protect only the trace and observables.
+            For native Symmray replay a callable ``select(step, where)``
+            can choose the observables for each gate. Steps start at zero
+            and ``where`` lists storage positions in gate operand order.
+        dmt_observable_side : {"auto", "left", "right", "both", "scalar", "adaptive"}, default="auto"
+            Choose which observable channels to retain. Scalar protection
+            solves for expectations across the retained charge sectors.
+            Native adaptive protection adds channels when a trial split
+            changes the corresponding expectation.
         dmt_max_refinement_sweeps : int, default=0
             Alternating refinement limit for optimized splits. Zero tries
             feasible protected SVD and Schur candidates. A positive limit
@@ -4855,14 +4873,22 @@ class MpoOptimizer:
             from ...operators._dmt_observables import normalize_observables
             from ...operators._pauli_dmt import _preservation_policy, _refinement_options, _resolve_truncation
 
-            dmt_protected_observables = normalize_observables(dmt_protected_observables)
-            if dmt_observable_side not in {"auto", "left", "right", "both", "scalar"}:
-                raise ValueError("dmt_observable_side must be 'auto', 'left', 'right', 'both' or 'scalar'.")
+            if callable(dmt_protected_observables):
+                if not self._has_symmray_data(self.p):
+                    raise TypeError("Per-gate observable selection requires native Symmray DMT.")
+            else:
+                dmt_protected_observables = normalize_observables(dmt_protected_observables)
+            if dmt_observable_side == "adaptive":
+                if not self._has_symmray_data(self.p):
+                    raise ValueError("Adaptive observable protection requires native Symmray DMT.")
+            elif dmt_observable_side not in {"auto", "left", "right", "both", "scalar"}:
+                raise ValueError("dmt_observable_side must be 'auto', 'left', 'right', 'both', 'scalar' or 'adaptive'.")
             if dmt_protected_observables and dmt_constraint_mode != "strict":
                 raise ValueError("Exact protected observables require dmt_constraint_mode='strict'.")
             dmt_truncation = _resolve_truncation(dmt_truncation, dmt_regions)
             _refinement_options(dmt_truncation, dmt_max_refinement_sweeps, dmt_region_selection,
-                                dmt_constraint_mode, dmt_constraint_weight)
+                                dmt_constraint_mode, dmt_constraint_weight,
+                                symmetric=self._has_symmray_data(self.p))
             if not isinstance(dmt_check_regions, bool):
                 raise ValueError("dmt_check_regions must be True or False.")
             if not isinstance(dmt_measure_errors, bool):
@@ -5626,11 +5652,18 @@ class MpoOptimizer:
         regions for mapped lattices. The default protects contiguous triples.
         ``truncation=None`` selects optimized refinement with explicit
         regions and protected SVD for default chain triples.
+        Symmray densities with explicit sites or pairs also support
+        ``truncation="paired"`` for complete residual spectral groups.
+        Use ``"paired-optimized"`` for inverse-charge allocation with
+        arbitrary regions and an output Hermiticity check.
+        ``"paired-stabilized"`` adds a bounded correction after that check.
         ``max_refinement_sweeps=0`` tries only SVD seeds.
         ``region_selection='min_cover'`` shares strings across regions.
         ``protected_observables`` adds exact MPO expectations in strict mode;
         ``observable_side`` chooses auto/left/right/both channel subspaces
         or ``'scalar'`` for an expectation solve in the retained center.
+        On native MPOs ``'adaptive'`` tests each expectation before adding
+        protected channels.
         ``regions=()`` then selects observable and trace protection only.
         Auto cutoff uses the state dtype; auto mode thresholds the free
         residual spectrum relatively, leaving protected directions intact.

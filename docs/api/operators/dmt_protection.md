@@ -5,6 +5,41 @@ observables during a protected compression. All conditions refer to the
 current **post-gate target**; they do not hold a nonconserved measurement
 fixed across physical evolution.
 
+## Symmray observables
+
+On a [native Symmray MPO](mpo_dmt.md#symmray-charge-sectors), supply
+open neutral MPOs with matching length, symmetry, grading, NumPy blocks
+and physical charge conventions. Pair operators may omit unused physical
+sectors. Fixed snapshots from `prepare_dmt_observables` are supported.
+Each sweep builds graded trace environments in the current state gauge.
+The dense weight caches and interval updates below apply to dense states.
+
+With `observable_side="auto"`, the solver sums the added ranks over all
+charges before choosing one side per observable. Explicit `"left"`,
+`"right"` and `"both"` retain the corresponding channel spans.
+With `"scalar"`, the solver instead corrects the retained right factors
+in the null space of the protected rows and columns. A single system
+couples the charged sectors, including the contributions lost when
+discarding a sector. A singular system is allowed if the targets are
+consistent. An infeasible correction raises before writeback.
+
+With `observable_side="adaptive"` a trial split first protects only
+the regions. For each requested expectation the solver contracts the
+discarded center with the graded observable environments, summing
+over all charges. A change above $16\epsilon$ in the internally scaled
+contraction adds the observable's full channel span on the side chosen
+by `"auto"`. It retries from the same center and tests all remaining
+observables again. The final sweep checks every requested expectation
+against its post-gate target under the normal verification policy.
+`active_observable_indices` on each bond lists the zero-based indices
+that needed channels. Pass the two spin currents separately if their
+sum can vanish. The adaptive option requires a native split other than
+`"paired"`.
+
+Use `protected_observable_errors` for absolute sweep errors and
+`adjoint_defect` to monitor Hermiticity. See the
+[native Hubbard example](../optimizers/mpo.md#native-hubbard-replay).
+
 ## Selected connected ℓ-spin regions
 
 An explicit rectangular support in `dmt_regions` protects its entire

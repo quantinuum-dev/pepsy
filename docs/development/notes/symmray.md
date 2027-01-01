@@ -14,6 +14,23 @@ Phys. Rev. Research 7, 023193 (2025).
 
 ## Upstream audit and current opportunities
 
+### 2026-12-30 · Graded density truncation
+
+For [native MPO DMT](../../api/operators/mpo_dmt.md#symmray-charge-sectors)
+the installed 0.5.0 supports the [graded array operations](https://symmray.readthedocs.io/en/latest/fermionic_arrays.html)
+used here. Synchronize lazy phases before reading blocks. Use
+`conj(phase_dual=True)` for a scalar expectation gradient with the two
+open virtual legs. The adjoint of a whole MPO additionally exchanges
+ket and bra and inverts virtual charges. The online guide identifies
+a 0.5.1 development version. The index was inaccessible on this check.
+
+**Adopt** the installed charge operations and block indices to filter
+transfers in the protected marginal basis. **Prototype** the guarded
+Hermitian average with a charge-wise direct sum. **Defer** changes
+to Symmray or upstream SVD policies. See the
+[tests](../../../tests/test_mpo_fermion_dmt.py) and
+[numerical record](2026-12-30-fermionic-dmt.md#orbital-cuts-and-drift).
+
 ### 2026-12-30 · Native Hubbard blocks
 
 Checked the [Symmray guides](https://symmray.readthedocs.io/en/latest/index.html),

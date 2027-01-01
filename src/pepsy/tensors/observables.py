@@ -51,7 +51,7 @@ def _contract_mpo_trace(mpo, sites=(), operator=None):
 
 
 def trace_mpo(mpo, operator=None, where=None, *, normalize=False):
-    """Return the physical trace or Tr(mpo @ operator) on one or two sites.
+    """Return the physical trace or Tr(mpo @ operator) on an ordered support.
 
     Supply ordered chain positions and an operator with output legs first.
     For a native Symmray MPO supply an operator in the same symmetry and
@@ -74,10 +74,10 @@ def trace_mpo(mpo, operator=None, where=None, *, normalize=False):
         raise ValueError("Supply operator and where together.")
     sites = () if where is None else normalize_integer_tuple(where, name="where")
     if operator is not None:
-        if not 1 <= len(sites) <= 2 or len(set(sites)) != len(sites) or not all(
+        if not sites or len(set(sites)) != len(sites) or not all(
             0 <= i < mpo.L for i in sites
         ):
-            raise ValueError("where must name one or two distinct sites in the MPO.")
+            raise ValueError("where must name one or more distinct sites in the MPO.")
         sample = mpo[sites[0]].data
         native = _is_symmray_array(sample)
         if native != _is_symmray_array(operator) or (

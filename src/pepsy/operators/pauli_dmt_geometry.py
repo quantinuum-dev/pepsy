@@ -303,7 +303,7 @@ def _cover_flow(crossing, physical_dim, *, count_only=False):
     return (lm, {s for s, i in li.items() if i not in reached}), (rm, {s for s, i in ri.items() if i in reached})
 
 
-def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
+def _support_cover(regions, bond, physical_dim, identity_label, *, reverse, supports_only=False):
     """Choose the fewest string endpoints that cover every crossing product.
 
     A product is protected if either endpoint is selected. Empty strings
@@ -333,6 +333,9 @@ def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
         ls, rs = crossing[0]
         take_left = len(ls) < len(rs) or (len(ls) == len(rs) and not reverse)
         sites = ls if take_left else rs
+        if supports_only:
+            panel = ((), tuple((s, 0) for s in sites))
+            return (panel, ((),)) if take_left else (((),), panel)
         strings = ((),) + tuple(
             tuple((s, p) for s, p in zip(sites, digits) if p != identity_label)
             for digits in product(range(physical_dim), repeat=len(sites))
@@ -341,7 +344,7 @@ def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
     if reverse:
         crossing = [(r, l) for l, r in crossing]
     left, right = _cover_flow(crossing, physical_dim)
-    labels = tuple(i for i in range(physical_dim) if i != identity_label)
+    labels = () if supports_only else tuple(i for i in range(physical_dim) if i != identity_label)
 
     def expand(memberships, selected, side):
         # Extending a string can only remove neighbors. If a prefix was
@@ -352,6 +355,11 @@ def _support_cover(regions, bond, physical_dim, identity_label, *, reverse):
             if mask in selected:
                 supports += [(prefix + (site,), shared) for prefix, previous in supports
                              if (shared := previous & mask) in selected]
+        if supports_only:
+            # Native panels span every labelling on a support, including
+            # all its subsets. Keep the cover costs in physical units.
+            maximal = _maximal_regions(sites for sites, _ in supports[1:])
+            return ((),) + tuple(tuple((i, 0) for i in sites) for sites in maximal)
         ordered = []
         for support, mask in supports[1:]:
             # The lowest set bit identifies the first containing region.

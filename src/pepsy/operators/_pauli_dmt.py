@@ -98,6 +98,11 @@ class PauliDMTBondReport:
     border and ``residual_rank_budget`` is the remaining capacity before
     cutoff. Exact pass-throughs can leave both unmeasured. Each entry of
     ``tier_rejections`` records (level, reason, cost) in attempted order.
+    ``active_observable_indices`` lists the zero-based requests that
+    required channels during a native adaptive split. It is None when
+    adaptive selection was disabled.
+    ``neutral_tie_resolved`` records selection of a Hermitian subspace
+    from a tied neutral spectrum during a native density split.
     """
 
     bond: int
@@ -130,6 +135,8 @@ class PauliDMTBondReport:
     residual_rank_budget: int | None = None
     requested_reserve: int = 0
     tier_rejections: tuple[tuple[int, str, int], ...] = ()
+    active_observable_indices: tuple[int, ...] | None = None
+    neutral_tie_resolved: bool = False
 
     @property
     def reserve_shortfall(self):
@@ -152,6 +159,12 @@ class PauliDMTReport:
     the driver's lifetime, including steps whose reports were discarded.
     ``protected_observable_errors`` compares complete sweep/interval targets,
     or aggregates maximum per-split defects for a multi-gate Pauli report.
+    ``adjoint_defect`` is the Frobenius norm of the output minus its adjoint
+    when measured by a native Symmray MPO sweep.
+    ``adjoint_retry`` marks a repeated sweep with a wider spectral gap test.
+    ``adjoint_correction_norm`` is the physical HS displacement of an
+    accepted stabilization. Its separate bond reports describe the
+    recompression of the Hermitian average.
     ``rdm_samples`` contains the physical checkpoints for this operation.
     The overlap and distance fields use the metric set by ``pauli_weight``.
     Persistent Pauli drivers attach a lifetime ``summary`` snapshot.
@@ -178,6 +191,10 @@ class PauliDMTReport:
     rdm_samples: tuple[PauliDMTSample, ...] = ()
     pauli_weight: float = 1.
     summary: PauliDMTSummary | None = None
+    adjoint_defect: float | None = None
+    adjoint_retry: bool = False
+    adjoint_correction_norm: float | None = None
+    correction_bond_reports: tuple[PauliDMTBondReport, ...] = ()
 
     @property
     def preservation_errors(self):
@@ -1212,7 +1229,11 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
             paper = None
         left, right, report = _refined_split(m, lv, rv, ql, qr, paper, **options)
         return u @ left, right @ vh, report
-    budget = max_bond - p - q
+    # The two trace constraints share one disconnected outer product.
+    # Paired Symmray cuts protect the left endpoint of each crossing pair,
+    # so the only right constraint is the trace.
+    shared_trace = truncation == "paired" and variant == "density"
+    budget = max_bond - p - q + int(shared_trace)
     if budget < 0:
         # A redundantly represented low-rank input may already fit. Accept
         # its SVD only if both the matrix and the original physical trace
@@ -1246,14 +1267,24 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
     else:
         residual_left, residual_right = m[:, :0], m[:0, :]
         residual_rank, discarded = 0, _float(_norm(residual))
-    km = m @ qr - ql @ (_dag(ql) @ m @ qr)
-    fixed_right = _dag(qr)
-    if variant == "density":
-        row = _dag(a) @ m
-        row = row - (row @ qr) @ _dag(qr)
-        fixed_right = fixed_right + (_dag(qr) @ b) @ row / tau
-    x = _cat((ql, km, residual_left), axis=1)
-    y = _cat((_dag(ql) @ m, fixed_right, residual_right), axis=0)
+    if shared_trace:
+        # _basis places the identity first. The extra left columns protect
+        # only connected correlations, since the anchor already carries both
+        # half-chain marginals. Never split the anchor by a second SVD.
+        row = (_dag(a) @ m) / tau
+        extra = ql[:, 1:]
+        connected_rows = _dag(extra) @ m - (_dag(extra) @ m @ b) @ row
+        x = _cat((m @ b, extra, residual_left), axis=1)
+        y = _cat((row, connected_rows, residual_right), axis=0)
+    else:
+        km = m @ qr - ql @ (_dag(ql) @ m @ qr)
+        fixed_right = _dag(qr)
+        if variant == "density":
+            row = _dag(a) @ m
+            row = row - (row @ qr) @ _dag(qr)
+            fixed_right = fixed_right + (_dag(qr) @ b) @ row / tau
+        x = _cat((ql, km, residual_left), axis=1)
+        y = _cat((_dag(ql) @ m, fixed_right, residual_right), axis=0)
     # In the zero-operator case at least one zero channel is still needed
     # for a valid tensor train. Normal cases have at most p+q+budget factors.
     if x.shape[1] == 0:
@@ -1276,7 +1307,7 @@ def _split_scaled(matrix, left_vectors, right_vectors, *, max_bond, cutoff,
         bond, k, p, q, residual_rank, left.shape[1], discarded,
         support_error, violation if diagnostics else None,
         relative if diagnostics else None,
-        protected_rank_cost=p + q, residual_rank_budget=budget,
+        protected_rank_cost=max_bond - budget, residual_rank_budget=budget,
     )
     return u @ left, right @ vh, report
 
@@ -1347,8 +1378,11 @@ def _resolve_truncation(truncation, regions):
 
 
 def _refinement_options(truncation, max_refinement_sweeps, region_selection,
-                        constraint_mode="strict", constraint_weight=100.):
-    if truncation not in {"protected-svd", "optimized"}:
+                        constraint_mode="strict", constraint_weight=100., *, symmetric=False):
+    if truncation in {"paired", "paired-optimized", "paired-stabilized"}:
+        if not symmetric:
+            raise ValueError(f"{truncation} truncation requires a Symmray MPO.")
+    elif truncation not in {"protected-svd", "optimized"}:
         raise ValueError("truncation must be 'protected-svd' or 'optimized'.")
     if (isinstance(max_refinement_sweeps, bool) or not isinstance(max_refinement_sweeps, Integral)
             or max_refinement_sweeps < 0):

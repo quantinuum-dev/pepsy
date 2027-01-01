@@ -98,8 +98,15 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
     Dense arrays support NumPy, Torch and JAX. Neutral Symmray MPOs with
     NumPy blocks use sectorwise protected splits under one shared cap,
     including the physical trace for graded fermion tensors. This route
-    requires strict, smallest-side region protection without extra MPO
-    observables.
+    requires strict constraints. Use native, matching MPO observables.
+    ``truncation="paired-optimized"`` balances inverse charge ranks in
+    Symmray density DMT and checks the output adjoint defect by default.
+    ``"paired-stabilized"`` also tries to remove small accepted adjoint
+    defects by recompressing the Hermitian average under the same cap.
+    With complex blocks, singleton regions and no extra observables it
+    can retain a Hermitian part of a tied neutral singular subspace.
+    With explicit sites or pairs, ``truncation="paired"`` keeps whole
+    residual spectral groups using left endpoint protection.
     Cutoffs and discarded norms use physical
     Hilbert-Schmidt units. Density DMT requires resolved nonzero trace;
     ``variant='operator'`` also handles traceless operators. Positivity and
@@ -121,6 +128,8 @@ def compress_mpo_dmt(mpo, *, max_bond, cutoff="auto", cutoff_mode="auto",
     expectation must survive compression. Their contracted channels augment
     the protected subspaces; ``observable_side='auto'`` chooses the smaller
     added numerical rank. Explicit left/right/both choices are supported.
+    On native MPOs ``observable_side='adaptive'`` adds channels only for
+    expectations that change in a trial split, retesting after each retry.
     ``observable_side='scalar'`` instead solves for the expectations in
     the retained center. An unresolved constraint raises before writeback.
     ``regions=()`` with nonempty observables protects only them and the trace.
@@ -222,7 +231,8 @@ def _compress_mpo_dmt(mpo, *, max_bond, cutoff, cutoff_mode,
             region_selection=region_selection, constraint_mode=constraint_mode,
             constraint_weight=constraint_weight, check_regions=check_regions,
             preservation_check=preservation_check, measure_errors=measure_errors,
-            protected_observables=protected_observables, density_norm_guard=density_norm_guard,
+            protected_observables=protected_observables, observable_side=observable_side,
+            density_norm_guard=density_norm_guard,
         )
     workspace, cores = _prepare_mpo_dmt(
         mpo, max_bond=max_bond, cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant,

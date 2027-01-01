@@ -48,7 +48,8 @@ These are the names to use in new code.
 | Elementary gates/builders | gate constructors (`x`, `rx`, `cnot`, etc.), `gate`, `build_mpo_from_gates`, `build_pepo_from_gates` | `operators.gates` |
 
 `PauliDampingMPO` owns reusable weight-counter construction, explicit
-dimension-four Quimb MPO export and direct diagonal application.
+dimension-four Quimb MPO export, direct diagonal application and
+matrix-unit transfers for [ordinary MPO replay](../../api/optimizers/mpo.md#daoe-on-a-mapped-lattice).
 `PauliMPO.apply_daoe` is its one-application convenience wrapper;
 `apply_damping` reuses an existing filter. They keep filtering separate from
 native SVD compression and Hamiltonian evolution;

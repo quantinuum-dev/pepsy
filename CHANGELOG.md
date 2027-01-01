@@ -71,6 +71,31 @@ patch versions remain compatible.
   rounding packed states. [MPS convergence checks](docs/api/optimizers/fermionic_blocks.md#check-bond-convergence)
   can repeat the highest rank with a tighter cutoff.
 
+- Native [Hubbard replay](docs/api/optimizers/mpo.md#native-hubbard-replay)
+  supports per-gate observables, adaptive charge-channel protection and
+  opt-in `paired-stabilized` truncation. Marginal protection now skips
+  transfers forbidden on the other side of a cut. With singleton
+  protection, complex densities can use Hermitian directions inside
+  tied neutral singular spaces. The physical MPO
+  trace accepts ordered supports including four-orbital pair transfers.
+
+- [Native Symmray DMT](docs/api/operators/mpo_dmt.md#symmray-charge-sectors)
+  supports strict MPO-observable protection, scalar solves across charges
+  and shared region covers. The opt-in `paired-optimized` split balances
+  inverse charges under one rank cap and checks output Hermiticity.
+  Native error reports include `adjoint_defect` when measured.
+
+- Fixed [Symmray DMT](docs/api/operators/mpo_dmt.md#symmray-charge-sectors)
+  rank allocation for `optimized`. Resolved sectors now share the pivot
+  and compete on their Schur residuals. Stabilized protected projections
+  for multidimensional pivots and fixed distance reports when a charge
+  disappears at one endpoint of a virtual bond.
+
+- [Fermionic MPO DMT](docs/api/operators/mpo_dmt.md#paired-density-truncation)
+  adds an opt-in paired split for Symmray density MPOs with one-site or
+  two-site protection. `pepsy.operators.MajoranaMPO` supports real
+  parity-blocked coefficients and graded gate replay from Fock states.
+
 - [Simultaneous patch compression](docs/api/optimizers/peps.md#simultaneous-patch-compression)
   adds `PepsOptimizer.run_patch` for an entire PEPO step or an ordered gate
   layer. PEPO steps default to [grouped-site BP](docs/api/bp.md#grouped-site-bp).

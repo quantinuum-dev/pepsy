@@ -45,6 +45,27 @@ def test_trace_dense_nonhermitian_reversed_support_and_gradient():
     assert all(t.data.grad is not None for t in rho)
 
 
+def test_four_orbital_pair_trace_on_reversed_sites():
+    pytest.importorskip("symmray")
+    from pepsy.optimizers import MpoOptimizer
+
+    f = Fermion(spinful=False, symmetry="U1", dtype="complex128")
+    rho = ps_to_mpo(5, fermion=f, occupations=[1, 1, 1, 0, 0])
+    # Both hops cross the odd spectator. Their product has positive
+    # parity and two factors of i in the amplitude of the transferred pair.
+    gate = f.hopping_gate(0.31, t=1.0)
+    opt = MpoOptimizer(rho, [(gate, (0, 3)), (gate, (1, 4))], chi=64, mode="dmt")
+    out = opt.run(progbar=False, fidelity_samples=0, dmt_regions=[(i,) for i in range(5)])
+    pair = f.operator_term(
+        [(1.0, ((0, "create"), (1, "create"), (3, "annihilate"), (2, "annihilate")))],
+        sites=(0, 1, 2, 3),
+        add_hc=True,
+    )
+    expected = -2 * (np.sin(0.31) * np.cos(0.31)) ** 2
+    for sites in [(0, 1, 3, 4), (3, 4, 0, 1)]:
+        assert trace_mpo(out, pair, sites) == pytest.approx(expected, abs=1e-12)
+
+
 def test_native_mpo_backend_and_input_errors():
     torch = pytest.importorskip("torch")
     pytest.importorskip("symmray")

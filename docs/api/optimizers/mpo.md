@@ -480,8 +480,87 @@ distant and reversed supports. Match their grading, symmetry and physical
 charge maps to the MPO. All update settings use the full gated target and
 a [charge-resolved sweep](../operators/mpo_dmt.md#symmray-charge-sectors)
 with one shared `chi`. Use `dmt_measure_errors=True` for per-gate local
-and global distances. Interval transfers, MPO sandwiches and additional
-protected MPO observables remain dense-only.
+and global distances and the output adjoint defect. Interval transfers
+and MPO sandwiches remain dense-only.
+
+For the spin solver's usual three-site protection, omit `dmt_regions`.
+Use `dmt_truncation="protected-svd"` or `dmt_truncation="optimized"`
+to compare the two rank allocations on identical windows. The first is
+the default for implicit triples. Explicit regions default to the second.
+Enable `dmt_check_regions=True` to check each gate's compressed output
+against its uncompressed target. The final error against exact evolution
+can be much larger than these per-gate marginal errors.
+
+For a Hermitian density, `dmt_truncation="paired-optimized"` combines
+the optimized split with inverse-charge allocation and checks the
+output adjoint defect. The following example protects a spin-resolved
+hopping expectation and a pair transfer in addition to all one-site
+marginals. It uses the same three-site `f` and `gates` as above.
+
+```python
+rho = pepsy.ps_to_mpo(3, fermion=f, occupations=((1, 0), (0, 1), (0, 0)))
+observables = [
+    f.build_mpo({(0, 2): op}, L=3)
+    for op in (f.hopping_operator(spin="up", peierls_angle=0.3), f.eta_pair_operator())
+]
+opt = pepsy.MpoOptimizer(rho, gates=gates, chi=16, mode="dmt")
+rho = opt.run(
+    dmt_truncation="paired-optimized",
+    dmt_regions=[(i,) for i in range(3)],
+    dmt_protected_observables=observables,
+    dmt_observable_side="auto",
+    dmt_diagnostics=True,
+    progbar=False,
+)
+worst = max(max(r.protected_observable_errors) for r in opt.get_dmt_reports())
+```
+
+For native replay, `dmt_protected_observables` also accepts a function
+of the zero-based step and the ordered tuple of storage positions.
+The driver collects the requests in execution order before applying
+gates and builds the environments on each post-gate state. For example,
+the following selector protects the two spin currents separately and
+the Hermitian transfer of a doublon on each active edge.
+
+```python
+from functools import cache
+from math import pi
+from pepsy.operators import prepare_dmt_observables
+
+@cache
+def edge(where):
+    ops = [f.hopping_operator(spin=s, peierls_angle=pi / 2) for s in ("up", "down")]
+    ops.append(f.eta_pair_operator())
+    return prepare_dmt_observables([f.build_mpo({where: op}, L=3) for op in ops])
+
+def select(step, where):
+    return edge(where) if len(where) == 2 else ()
+
+rho = pepsy.ps_to_mpo(3, fermion=f, occupations=((1, 0), (0, 1), (0, 0)))
+opt = pepsy.MpoOptimizer(rho, gates=gates, chi=16, mode="dmt")
+rho = opt.run(
+    dmt_regions=[(i,) for i in range(3)],
+    dmt_protected_observables=select,
+    dmt_observable_side="adaptive",
+    dmt_truncation="paired-stabilized",
+    dmt_diagnostics=True,
+    progbar=False,
+)
+```
+
+An empty selection is valid when region protection remains active.
+With `dmt_regions=()`, supply at least one observable at every step.
+See [adaptive protection](../operators/dmt_protection.md#symmray-observables)
+and [bounded Hermiticity correction](../operators/mpo_dmt.md#paired-density-truncation).
+
+Use [scalar protection](../operators/dmt_protection.md#symmray-observables)
+to constrain just the expectations when the retained sectors allow it.
+The alternative `dmt_truncation="paired"` works together with
+`dmt_regions=[(i,) for i in range(rho.L)]` or explicit pairs. This
+keeps complete groups of tied residual singular values within the cap.
+The [paired split and real Majorana example](../operators/mpo_dmt.md#paired-density-truncation)
+describe the charge and parity options. For gates that mix spins but
+conserve total number, choose `symmetry="U1"`.
 
 ## Exact MPO sandwich followed by DMT
 

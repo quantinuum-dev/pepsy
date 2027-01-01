@@ -341,7 +341,20 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
         max_refinement_sweeps, region_selection, constraint_mode, constraint_weight,
         check_regions, preservation_check)
     workspace = _cached_workspace(opt, options, measure_errors) if update != "full" else None
-    protected_observables = normalize_observables(protected_observables)
+    schedule = None
+    if callable(protected_observables):
+        # Resolve against the actual execution stream before any gate can
+        # update the state. Only MPO inputs are scheduled. The numerical
+        # maps must be built anew on the full post-gate target each time.
+        schedule = tuple(
+            normalize_observables(protected_observables(step, tuple(where)))
+            for step, where in enumerate(wheres)
+        )
+        if regions == () and not all(schedule):
+            raise ValueError("Empty regions require protected observables at every gate.")
+        protected_observables = ()
+    else:
+        protected_observables = normalize_observables(protected_observables)
     split_options = dict(
         cutoff=cutoff, cutoff_mode=cutoff_mode, variant=variant, regions=regions, diagnostics=diagnostics,
         truncation=truncation, max_refinement_sweeps=max_refinement_sweeps,
@@ -357,6 +370,8 @@ def replay(opt, gates, wheres, *, progbar, cutoff, cutoff_mode,
     with tqdm(total=len(gates), desc="dmt", disable=not progbar, leave=False) as bar:
         for step, (payload, where) in enumerate(zip(gates, wheres), 1):
             gate, bra_gate, where = opt._parse_gate_entry(payload, where)
+            if schedule is not None:
+                split_options["protected_observables"] = schedule[step - 1]
             original = gate
             source = opt.p.copy()
             if not native and gate is bra_gate:

@@ -101,17 +101,169 @@ the contracted ket so an occupied Fock projector has physical trace one.
 
 The canonical sweep projects the requested regions in each charge sector.
 Only the neutral sector has the disconnected density term. The sweep
-reserves the protected ranks and compares remaining singular values across
-all sectors under **one global bond cap per cut**. Optimized refinement
-runs within each sector's allocation. A conservative protected budget can
-exceed the cap even when a different allocation might work.
+compares residual singular values across charges in common units under
+**one global bond cap per cut**. The methods allocate this cap differently.
 
-Use `constraint_mode="strict"` and `region_selection="smallest"`.
-The native path supports both truncation methods and explicit noncontiguous
-regions. Additional protected MPO observables and relaxed constraints are
-unsupported. With `measure_errors=True` the global Hilbert–Schmidt distance
-comes from a charge-resolved difference MPO. The computation keeps the
-physical and virtual sectors separate throughout.
+- `protected-svd` reserves the left and right protected ranks, bounded by
+  the sector dimension. A sector that fits its allocation passes through
+  exactly. This can retain information that a single dense paper split
+  would discard.
+- `optimized` counts a resolved shared pivot once and projects out both
+  fixed strips **before** comparing residual spectra. It uses the same
+  Schur calculation as the spin solver. For one-site density protection
+  this reserves one neutral channel across the entire bond. An unresolved
+  sector can still require a conservative allocation. The final guarded
+  solve and optional alternating refinements operate within each sector's
+  allocation. The bond report names the overall policy.
+
+Equal singular values at a cap can give different optimal subspaces in
+different bases. Both methods can retain only one member of an adjoint
+pair. Check Hermiticity separately when it matters for later evolution.
+See the [one-cut comparison](../../development/notes/2026-12-30-fermionic-dmt.md#checking-the-two-standard-splits).
+
+Use `constraint_mode="strict"`. Both standard methods and
+`paired-optimized` accept noncontiguous regions. On uniform chains,
+`region_selection="min_cover"` shares physical strings across regions.
+`"rank_aware"` compares complete covers by protected rank and then
+discarded norm. Neither option drops a region to fit the cap.
+Relaxed constraints and density norm guards are unavailable.
+
+For each cut, marginal protection keeps the charge transfers possible
+on both halves of a requested region. On an up/down pair of spin orbitals
+with separate particle numbers, only the zero transfer contributes to
+that pair's density. A pair of up orbitals also allows opposite unit
+transfers. This filter only affects the protected marginal basis. The
+free spectrum and explicit observable channels still compete across
+the full charge inventory.
+
+Pass [native MPO observables](dmt_protection.md#symmray-observables) in
+`protected_observables`. Use `regions=()` to keep only the requested
+expectations and the density trace. With `measure_errors=True`, the
+global Hilbert–Schmidt distance and `adjoint_defect` come from
+charge-resolved difference MPOs. The latter measures
+$\|\rho_{\rm out}-\rho_{\rm out}^\dagger\|_F$ in physical units.
+
+### Paired density truncation
+
+Use `truncation="paired-optimized"` for Hermitian densities with arbitrary
+regions, including implicit triples. The optimized solver first reserves
+the resolved protected border. It then maximizes the sum of squared
+retained free singular values over sector prefixes that fit the remaining
+budget and cutoff. Inverse charges take equal free ranks. Tied groups
+within a charge stay together. An odd spare slot can keep a neutral
+correlation even when another inverse pair would exceed the cap.
+
+After each sweep the default policy checks the relative adjoint defect
+against $\sqrt{\epsilon}$. If a truncated sweep fails, the solver retries
+once from the original target, grouping within-sector gaps up to
+$\epsilon^{1/4}$ times the largest free score at each cut. The report
+records `adjoint_retry=True`. The same rank cap, protected constraints and
+acceptance tolerance apply. A second failure raises before writeback.
+`"warn"` records the violation and `"off"` disables this check.
+Use Hermitian observables or protect a set closed under adjoint.
+This check certifies neither positivity nor accuracy after later gates.
+See the [Hubbard checks](../../development/notes/2026-12-30-fermionic-dmt.md#hermiticity-and-observable-protection).
+
+Use `truncation="paired-stabilized"` to suppress accumulated roundoff
+after an accepted lossy split. When the adjoint defect exceeds
+$48\epsilon\max(\|\rho\|_F, |\mathrm{Tr}\,\rho|)$, the solver forms
+$(\rho+\rho^\dagger)/2$ by a graded direct sum and recompresses with
+the same cap and zero extra cutoff. It keeps a correction only if the
+defect decreases, the relative displacement stays within
+$\sqrt{\epsilon}$ and the trace, all protected regions and requested
+expectations agree with the original target. These extra checks can be
+expensive. An unsuccessful trial leaves the first accepted candidate
+in place. A failed initial Hermiticity check still follows the policy
+above. Setting `preservation_check="off"` disables stabilization.
+
+`adjoint_correction_norm` gives the physical Frobenius displacement or
+`None` when no correction was accepted. `bond_reports` describes the
+first accepted sweep and `correction_bond_reports` the extra sweep.
+The output bonds and full-state measurements describe the returned MPO.
+
+With complex NumPy blocks, singleton regions and no extra observables,
+`paired-stabilized` can also use part of a tied neutral singular space.
+It selects Hermitian directions using the physical adjoint in the
+isometric left basis, then checks the trace borders and SVD error.
+The reported `neutral_tie_resolved` identifies such cuts. If the local
+matrix elements cannot distinguish enough directions, the solver keeps
+whole groups. The [XY control](../../development/notes/2026-12-30-fermionic-dmt.md#xy-spin-control)
+describes the limited one-cut optimality result.
+
+Choose `truncation="paired"` for a Symmray density with explicit one-site
+or two-site regions. The replay spelling is `dmt_truncation="paired"`.
+When truncating, this experimental method keeps the longest leading
+part of the connected spectrum that retains equal counts in opposite
+charge sectors and whole groups of numerically tied singular values.
+It leaves protected directions intact. A bond may finish below the cap.
+This method uses `region_selection="smallest"` and left endpoint
+protection. Observable choices are `"auto"` (left), `"left"` and
+`"scalar"`. Both paired methods are opt-in.
+
+For a canonical center $M$, left and right trace vectors $a,b$ and
+resolved trace $\tau=a^\dagger M b$, the neutral sector uses
+
+$$
+{\color{blue}A}=\frac{(M b)(a^\dagger M)}{\tau},\qquad
+{\color{purple}C}=M-{\color{blue}A}.
+$$
+
+The rank-one term $A$ carries both half-chain marginals. In the other
+sectors $A=0$. Each protected pair that crosses the cut adds its left
+endpoint to the protected column space. The sweep keeps its projection
+of $C$ and truncates the remaining connected correlations. See the
+[derivation and numerical limits](../../development/notes/2026-12-30-fermionic-dmt.md).
+The inverse-charge check tolerates spectral drift between distinct
+charges. Within a self-inverse sector, pairing relies on numerical
+gaps alone. A split can still amplify roundoff. This method does not
+enforce positivity or repair a non-Hermitian input.
+
+### Real Majorana MPO
+
+`pepsy.operators.MajoranaMPO` stores an even operator as a real Symmray
+coefficient MPS. It starts from at least two Fock sites, accepts matching
+neutral NumPy Symmray gates and returns a new object after each gate.
+One-site marginals and paired truncation are the defaults here.
+
+```python
+from pepsy.operators import MajoranaMPO
+from pepsy.tensors import Fermion
+
+f = Fermion(spinful=True, symmetry="U1U1")
+rho = MajoranaMPO(f, [(1, 0), (0, 1), (0, 0)])
+rho = rho.apply_gate_dmt(f.hopping_gate(0.2, t=1.0), (0, 1), max_bond=16)
+pair = rho.expectation(f.eta_pair_operator(), (0, 1))
+report = rho.compression_report
+```
+
+Use `rho.trace()` for the physical trace. The expectation is unnormalized.
+To protect a particular pair during a split, pass e.g. `regions=[(0, 1)]`.
+Larger regions require `truncation="protected-svd"` or `"optimized"`.
+Only the current post-gate target is protected. Later gates can turn errors
+in discarded correlations into errors on a protected region.
+
+| Symmetry of the input gates | Native MPO blocks | Real coefficient blocks |
+| --- | --- | --- |
+| Total number or parity | U1 or Z2 | Z2 |
+| Separate spin counts or parities | U1U1 or Z2Z2 | Z2Z2 |
+
+Each local mask in `rho.masks` selects ordered Majoranas, with the least
+significant bits selecting the two up-spin generators. There are four
+labels for a spinless mode and sixteen for a spinful site. For $k$ selected
+generators in chain order the basis string is
+
+$$
+B_S={\color{blue}d^{-L/2}}\,{\color{purple}i^{\lfloor k/2\rfloor}}
+\gamma_{s_1}\cdots\gamma_{s_k},\qquad s_1<\cdots<s_k .
+$$
+
+Here $d$ is the local Fock dimension. Each string is Hermitian. Real
+coefficients enforce Hermiticity even after a lossy split. A U1 rotation
+mixes the two Majoranas of a mode. Number conservation therefore has no
+separate diagonal block label in this representation. The native path
+retains that finer structure. The real path uses float64 blocks, explicit
+graded swaps and exact QR routing. Local transfers can be dense, and
+intermediate bonds can exceed the final cap.
 
 ## Contract
 

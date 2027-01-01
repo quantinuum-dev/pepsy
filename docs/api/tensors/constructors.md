@@ -66,11 +66,14 @@ The default preparation follows `f.half_filled_occupations(L)`.
 An explicit `to_backend` takes priority over the model's converter.
 
 `trace_mpo(mpo, operator=None, where=None, *, normalize=False)` contracts
-an open MPO with one tensor per site. Supply a one- or two-site operator
+an open MPO with one tensor per site. Supply a local operator
 with its outputs first and sites in operand order to obtain
 $\mathrm{Tr}(\rho O)$. For a dense MPO a matrix is also accepted.
 Spectators are traced locally. For fermions the parity correction on
 the outgoing legs gives the physical trace, including in odd sectors.
+The support may contain any distinct sites, including the four spin
+orbitals of a pair transfer. All selected physical legs remain open until
+the final contraction, so memory grows exponentially in the support size.
 Normalization divides by $\mathrm{Tr}(\rho)$ and cancels the network
 exponent before rescaling. See [Hubbard replay](../optimizers/mpo.md#native-hubbard-replay)
 for protected evolution with `MpoOptimizer`.

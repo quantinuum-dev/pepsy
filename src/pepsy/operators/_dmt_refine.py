@@ -51,15 +51,14 @@ def _resolved_rank(spectrum, scale, rtol, *, direct=False):
     return rank
 
 
-def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank,
-                 direct=False):
-    """Return a completion, protected cost and optional direct-solve error certificate."""
+def _schur_parts(m, ql, qr, *, border, norm, rtol, direct=False):
+    """Resolve the shared pivot and both protected strips before assigning free rank."""
     row, col, pivot_svd = border
     if pivot_svd is not None:
         pu, ps, pv, _ = pivot_svd
         pivot_rank = _resolved_rank(ps, norm, rtol, direct=direct)
         if pivot_rank is None or (direct and pivot_rank != len(ps)):
-            return None, None, None
+            return None
         u, v = pu[:, :pivot_rank], _dag(pv[:pivot_rank])
         base_l = (col @ v) / ps[:pivot_rank]
         base_r = _dag(u) @ row
@@ -78,7 +77,7 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
     schur = base_l @ base_r
     schur_norm = _float(_norm(schur))
     if not math.isfinite(schur_norm) or schur_norm > norm / math.sqrt(rtol):
-        return None, None, None
+        return None
 
     # These two off-diagonal blocks consume rank even with a singular or
     # rectangular corner. Their spaces can absorb free-block entries.
@@ -89,15 +88,43 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
         l, s, _, _ = _svd(unresolved_col)
         rank = _resolved_rank(s, norm, rtol, direct=direct)
         if rank is None:
-            return None, None, None
+            return None
         left = l[:, :rank]
     if _float(_norm(unresolved_row)) > rtol * norm:
         _, s, r, _ = _svd(unresolved_row)
         rank = _resolved_rank(s, norm, rtol, direct=direct)
         if rank is None:
-            return None, None, None
+            return None
         right = r[:rank]
-    required_bond = pivot_rank + left.shape[1] + right.shape[0]
+    return base_l, base_r, left, right, schur, schur_norm
+
+
+def _schur_free(remainder, ql, qr, left, right, *, need_free):
+    """Remove the directions already represented by the fixed strips."""
+    strip_row = _dag(left) @ remainder
+    strip_col = remainder @ _dag(right) - left @ (strip_row @ _dag(right))
+    free = None
+    if need_free:
+        free = remainder - left @ strip_row - strip_col @ right
+        free = free - ql @ (_dag(ql) @ free)
+        free = free - (free @ qr) @ _dag(qr)
+    return strip_row, strip_col, free
+
+
+def _schur_border(m, ql, qr):
+    row, col = _dag(ql) @ m, m @ qr
+    pivot_svd = _svd(row @ qr) if row.shape[0] and col.shape[1] else None
+    return row, col, pivot_svd
+
+
+def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol, reserve_rank,
+                 direct=False):
+    """Return a completion, protected cost and optional direct-solve error certificate."""
+    parts = _schur_parts(m, ql, qr, border=border, norm=norm, rtol=rtol, direct=direct)
+    if parts is None:
+        return None, None, None
+    base_l, base_r, left, right, schur, schur_norm = parts
+    required_bond = base_l.shape[1] + left.shape[1] + right.shape[0]
     budget = max_bond - required_bond
     # Reserve capacity by rejecting an expensive border, never by reducing
     # the SVD cap for the free block. A shared pivot consumes rank only once.
@@ -106,14 +133,9 @@ def _schur_split(m, ql, qr, *, border, max_bond, cutoff, cutoff_mode, norm, rtol
     if direct and (not budget or required_bond != max(ql.shape[1], qr.shape[1])):
         return None, None, None
 
-    remainder = m - schur
-    strip_row = _dag(left) @ remainder
-    strip_col = remainder @ _dag(right) - left @ (strip_row @ _dag(right))
+    strip_row, strip_col, free = _schur_free(m - schur, ql, qr, left, right, need_free=budget)
     tail = None
     if budget:
-        free = remainder - left @ strip_row - strip_col @ right
-        free = free - ql @ (_dag(ql) @ free)
-        free = free - (free @ qr) @ _dag(qr)
         if direct:
             # If the cutoff leaves the full residual budget in use, the
             # Schur tail bounds all feasible completions. Matching it after
@@ -245,9 +267,7 @@ def refine_bond(m, lv, rv, ql, qr, paper, *, max_bond, bond, cutoff,
     if paper is not None:
         accept(*paper, canonical=True)
 
-    row, col = _dag(ql) @ m, m @ qr
-    pivot_svd = _svd(row @ qr) if row.shape[0] and col.shape[1] else None
-    options = dict(border=(row, col, pivot_svd), max_bond=max_bond, cutoff=cutoff,
+    options = dict(border=_schur_border(m, ql, qr), max_bond=max_bond, cutoff=cutoff,
                    cutoff_mode=cutoff_mode, norm=norm, rtol=rtol, reserve_rank=reserve_rank)
     method = 'schur'
     candidate, required_bond, tail = _schur_split(m, ql, qr, direct=direct, **options)
